@@ -10,7 +10,7 @@
 use std::fmt;
 use std::fs;
 
-use crate::nginx::conf_scan::{DbDrop, db_drop_decision};
+use crate::nginx::conf_scan::{DbDrop, db_drop_decision, site_may_use_db};
 use crate::utils::{db, ssl};
 
 /// Something that still exists for a site name without an e2sp config.
@@ -24,8 +24,9 @@ pub enum Leftover {
     Database(String),
     /// acme.sh still renews the domain (name).
     AcmeRegistration(String),
-    /// The database exists but other configured sites map to the same name:
-    /// it is theirs and is never dropped.
+    /// The database exists but other configured sites that may use a
+    /// database (not proven static) map to the same name: it is theirs and
+    /// is never dropped.
     SharedDatabase {
         /// Database name.
         name: String,
@@ -119,7 +120,8 @@ pub fn find_leftovers(
 }
 
 /// How an existing database of `site_name` is reported: its own, or
-/// [`Leftover::SharedDatabase`] when other configured sites map to it.
+/// [`Leftover::SharedDatabase`] when other configured sites that may use a
+/// database (not proven static) map to it.
 ///
 /// # Arguments
 ///
@@ -131,7 +133,7 @@ fn database_leftover(
     db_name: &str,
     configured: &Result<Vec<String>, String>,
 ) -> Leftover {
-    match db_drop_decision(site_name, configured) {
+    match db_drop_decision(site_name, configured, site_may_use_db) {
         DbDrop::KeepShared(sites) => Leftover::SharedDatabase {
             name: db_name.to_string(),
             sites,

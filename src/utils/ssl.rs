@@ -25,7 +25,7 @@ use crate::utils::fs_atomic::rename_noreplace;
 use crate::utils::sites::get_sudo_user;
 use colored::*;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -1263,82 +1263,6 @@ pub fn print_ssl_warning(site_name: &str) {
     println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
 }
 
-/// Asks for user confirmation before proceeding with SSL generation.
-///
-/// Displays a warning message about SSL requirements and prompts the user
-/// to confirm they want to proceed. This interactive function ensures users
-/// are aware of DNS requirements before attempting certificate generation.
-///
-/// # Arguments
-///
-/// * `site_name` - The domain name for which SSL will be configured
-///
-/// # Returns
-///
-/// * `true` - If user responds with "y" or "yes" (case-insensitive)
-/// * `false` - For any other response including empty input
-///
-/// # Interaction Flow
-///
-/// 1. Displays warning message with requirements
-/// 2. Prompts user with "Do you want to continue with SSL? [y/N]: "
-/// 3. Reads user input from stdin
-/// 4. Interprets response (default is No)
-///
-/// # Example
-///
-/// ```ignore
-/// if ask_for_ssl_confirmation("example.com") {
-///     // User confirmed, proceed with SSL
-///     generate_ssl(&nginx_config)?;
-/// } else {
-///     // User declined, skip SSL generation
-///     println!("Skipping SSL generation, creating HTTP-only site");
-/// }
-/// ```
-///
-/// # User Input
-///
-/// Accepts the following responses as confirmation:
-/// - "y" or "Y"
-/// - "yes" or "YES" or any case variation
-///
-/// All other inputs (including Enter key alone) are treated as "No".
-///
-/// # Terminal Behavior
-///
-/// - Flushes stdout to ensure prompt is visible before reading input
-/// - Trims whitespace from user input
-/// - Handles EOF gracefully (treats as "No")
-///
-/// # Design Rationale
-///
-/// This confirmation step prevents failed SSL attempts due to:
-/// - Domains not yet pointing to the server
-/// - DNS propagation still in progress
-/// - Typos in domain names
-/// - Testing domains that don't exist
-pub fn ask_for_ssl_confirmation(site_name: &str) -> bool {
-    println!();
-    println!("⚠️  SSL CONFIGURATION WARNING ⚠️");
-    println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
-    println!("For SSL installation to succeed:");
-    println!(
-        "• The domain '{}' MUST already be pointing to this server",
-        site_name
-    );
-    println!("• DNS propagation must be complete");
-    println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
-
-    print!("\nDo you want to continue with SSL? [y/N]: ");
-    io::stdout().flush().unwrap();
-
-    let mut input = String::new();
-    io::stdin().read_line(&mut input).unwrap();
-    let response = input.trim().to_lowercase();
-    response == "y" || response == "yes"
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2145,26 +2069,6 @@ mod tests {
             // This ensures the function handles various domain formats
             print_ssl_warning(domain);
         }
-    }
-
-    #[test]
-    #[ignore] // Requires stdin mocking
-    fn test_ask_for_ssl_confirmation_yes() {
-        // This would require stdin mocking
-        // Example with a hypothetical stdin mock:
-        //
-        // let input = "y\n";
-        // let result = with_stdin(input, || {
-        //     ask_for_ssl_confirmation("test.com")
-        // });
-        // assert_eq!(result, true);
-    }
-
-    #[test]
-    #[ignore] // Requires stdin mocking  
-    fn test_ask_for_ssl_confirmation_no() {
-        // Test various "no" responses
-        // Would need stdin mocking framework
     }
 
     // ===== Path Construction Tests =====

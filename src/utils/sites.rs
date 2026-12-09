@@ -179,7 +179,7 @@ pub fn revert_site_spawn(
         }
 
         match step {
-            SpawnSteps::CreateNginxConfig => {
+            SpawnSteps::CreateNginxConfig | SpawnSteps::CreateNginxConfigWithSSL => {
                 println!("Reverting: Deleting Nginx config for site: {}", site_name);
                 remove_file(&nginx_config.nginx_config_file_path).unwrap_or_else(|e| {
                     eprintln!(
@@ -187,73 +187,46 @@ pub fn revert_site_spawn(
                         site_name, e
                     );
                 });
-                reverted_steps_completed.push(SpawnSteps::CreateNginxConfig);
             }
-            SpawnSteps::CreateSiteDirectory => {
-                println!("Reverting: Deleting site directory for site: {}", site_name);
-                remove_directory(&nginx_config.root).unwrap_or_else(|e| {
-                    eprintln!(
-                        "✗ Failed to delete site directory for site: {}: {}",
-                        site_name, e
-                    );
-                });
-                reverted_steps_completed.push(SpawnSteps::CreateSiteDirectory);
+            SpawnSteps::CreateSiteDirectory | SpawnSteps::CreateWPConfigFile => {
+                revert_directory(site_name, "site", Some(&nginx_config.root));
             }
-            SpawnSteps::CreateSSLDirectory => {
-                println!("Reverting: Deleting SSL directory for site: {}", site_name);
-                remove_directory(nginx_config.ssl_root.as_ref().unwrap()).unwrap_or_else(|e| {
-                    eprintln!(
-                        "✗ Failed to delete SSL directory for site: {}: {}",
-                        site_name, e
-                    );
-                });
-                reverted_steps_completed.push(SpawnSteps::CreateSSLDirectory);
+            SpawnSteps::CreateSSLDirectory | SpawnSteps::CreateSSL => {
+                revert_directory(site_name, "SSL", nginx_config.ssl_root.as_deref());
             }
             SpawnSteps::AcmeRegistration { registered_before } => {
                 revert_acme_registration(site_name, *registered_before);
-                reverted_steps_completed.push(step.clone());
-            }
-            SpawnSteps::CreateSSL => {
-                println!("Reverting: Deleting SSL directory for site: {}", site_name);
-                remove_directory(nginx_config.ssl_root.as_ref().unwrap()).unwrap_or_else(|e| {
-                    eprintln!(
-                        "✗ Failed to delete SSL directory for site: {}: {}",
-                        site_name, e
-                    );
-                });
-                reverted_steps_completed.push(SpawnSteps::CreateSSL);
-            }
-            SpawnSteps::CreateNginxConfigWithSSL => {
-                println!("Reverting: Deleting Nginx config for site: {}", site_name);
-                remove_file(&nginx_config.nginx_config_file_path).unwrap_or_else(|e| {
-                    eprintln!(
-                        "✗ Failed to delete Nginx config for site: {}: {}",
-                        site_name, e
-                    );
-                });
-                reverted_steps_completed.push(SpawnSteps::CreateNginxConfigWithSSL);
             }
             SpawnSteps::CreateDatabase(db_name) => {
                 println!("Reverting: Dropping database: {}", db_name);
                 db::drop_database(db_name).unwrap_or_else(|e| {
                     eprintln!("✗ Failed to drop database: {}: {}", db_name, e);
                 });
-                reverted_steps_completed.push(SpawnSteps::CreateDatabase(db_name.clone()));
-            }
-            SpawnSteps::CreateWPConfigFile => {
-                println!("Reverting: Deleting site directory for site: {}", site_name);
-                remove_directory(&nginx_config.root).unwrap_or_else(|e| {
-                    eprintln!(
-                        "✗ Failed to delete site directory for site: {}: {}",
-                        site_name, e
-                    );
-                });
-                reverted_steps_completed.push(SpawnSteps::CreateWPConfigFile);
             }
         }
+        reverted_steps_completed.push(step.clone());
     }
     println!("Site creation process reverted for site: {}", site_name);
     process::exit(1);
+}
+
+/// Removes one of a spawn's directories during [`revert_site_spawn`], best
+/// effort (a failure is reported and the rollback goes on).
+///
+/// # Arguments
+///
+/// * `site_name` - Name of the site being reverted
+/// * `kind` - `site` or `SSL`, for the messages
+/// * `dir` - The directory; `None` (an SSL step without an SSL directory, a
+///   programming error) is reported instead of panicking
+fn revert_directory(site_name: &str, kind: &str, dir: Option<&str>) {
+    println!("Reverting: Deleting {kind} directory for site: {site_name}");
+    let result = dir
+        .ok_or_else(|| format!("no {kind} directory is configured"))
+        .and_then(|dir| remove_directory(dir).map_err(|e| e.to_string()));
+    if let Err(e) = result {
+        eprintln!("✗ Failed to delete {kind} directory for site: {site_name}: {e}");
+    }
 }
 
 /// Reverts [`SpawnSteps::AcmeRegistration`]: unregisters the domain from
@@ -1197,56 +1170,58 @@ pub fn get_sudo_user() -> String {
 
 /// Removes a directory and all its contents recursively.
 ///
-/// Safely removes a directory tree, similar to `rm -rf` in Unix.
-/// If the directory doesn't exist, the operation succeeds silently
-/// (idempotent behavior).
+/// Removes a directory tree like `rm -rf`; succeeds when nothing is there.
+///
+/// See [`remove_directory_if_present`] (symlinks are removed, never followed).
 ///
 /// # Arguments
 ///
 /// * `dir_path` - Path to the directory to remove
 ///
+/// # Errors
+///
+/// [`FileCreationError::DirectoryCreationFailed`] when the path cannot be
+/// inspected or removed (permissions, I/O).
+pub fn remove_directory(dir_path: &str) -> Result<(), FileCreationError> {
+    remove_directory_if_present(dir_path).map(|_| ())
+}
+
+/// Removes whatever is at `dir_path`, without following a symlink there.
+///
+/// Uses `symlink_metadata`, so a symlink (dangling or not) is removed as a
+/// link and its target is never touched; a directory is removed recursively
+/// (`fs::remove_dir_all`, which does not follow links inside it); any other
+/// file is removed. **Destructive and non-recoverable.**
+///
+/// # Arguments
+///
+/// * `dir_path` - Path to remove
+///
 /// # Returns
 ///
-/// * `Ok(())` if directory was removed or didn't exist
-/// * `Err(FileCreationError)` if removal failed
-///
-/// # Warning
-///
-/// This operation is **destructive** and **non-recoverable**.
-/// All files and subdirectories will be permanently deleted.
-///
-/// # Examples
-///
-/// ```ignore
-/// // Remove a site directory
-/// remove_directory("/var/www/old-site")?;
-///
-/// // Safe to call even if directory doesn't exist
-/// remove_directory("/tmp/may-not-exist")?;  // Returns Ok(())
-/// ```
+/// `Ok(true)` when something was removed, `Ok(false)` when nothing was there.
 ///
 /// # Errors
 ///
-/// Returns an error if:
-/// - Insufficient permissions to remove directory
-/// - Directory is in use by another process
-/// - I/O error occurs during removal
-///
-/// # Implementation Note
-///
-/// Uses `fs::remove_dir_all` which recursively removes all contents
-/// before removing the directory itself.
-pub fn remove_directory(dir_path: &str) -> Result<(), FileCreationError> {
-    let path = Path::new(&dir_path);
-    if path.exists() {
-        fs::remove_dir_all(path).map_err(|e| {
-            FileCreationError::DirectoryCreationFailed(format!(
-                "Cannot remove directory '{}': {}",
-                dir_path, e
-            ))
-        })?;
+/// [`FileCreationError::DirectoryCreationFailed`] when the path cannot be
+/// inspected or removed.
+pub fn remove_directory_if_present(dir_path: &str) -> Result<bool, FileCreationError> {
+    let fail = |e: io::Error| {
+        FileCreationError::DirectoryCreationFailed(format!(
+            "Cannot remove directory '{dir_path}': {e}"
+        ))
+    };
+    let meta = match fs::symlink_metadata(dir_path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(fail(e)),
+        Ok(meta) => meta,
+    };
+    if meta.is_dir() {
+        fs::remove_dir_all(dir_path).map_err(fail)?;
+    } else {
+        fs::remove_file(dir_path).map_err(fail)?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Checks if a site already exists on the filesystem.
@@ -1614,6 +1589,62 @@ mod tests {
         // Should succeed even if directory doesn't exist
         let result = remove_directory(dir_path.to_str().unwrap());
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_remove_directory_if_present_reports_what_it_did() {
+        let temp_dir = TempDir::new().unwrap();
+        let dir_path = temp_dir.path().join("tree");
+        fs::create_dir_all(dir_path.join("sub")).unwrap();
+        fs::write(dir_path.join("sub/f"), "x").unwrap();
+        let dir = dir_path.to_str().unwrap();
+        assert!(remove_directory_if_present(dir).unwrap());
+        assert!(fs::symlink_metadata(&dir_path).is_err());
+        assert!(!remove_directory_if_present(dir).unwrap());
+    }
+
+    #[test]
+    fn test_remove_directory_removes_dangling_symlink() {
+        let temp_dir = TempDir::new().unwrap();
+        let link = temp_dir.path().join("dangling");
+        std::os::unix::fs::symlink(temp_dir.path().join("missing"), &link).unwrap();
+        assert!(remove_directory_if_present(link.to_str().unwrap()).unwrap());
+        assert!(fs::symlink_metadata(&link).is_err());
+    }
+
+    #[test]
+    fn test_remove_directory_removes_link_never_its_target() {
+        let temp_dir = TempDir::new().unwrap();
+        let target = temp_dir.path().join("target");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("keep"), "x").unwrap();
+        let link = temp_dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        remove_directory(link.to_str().unwrap()).unwrap();
+        assert!(fs::symlink_metadata(&link).is_err());
+        assert!(target.join("keep").exists());
+    }
+
+    #[test]
+    fn test_remove_directory_removes_a_plain_file() {
+        let temp_dir = TempDir::new().unwrap();
+        let file = temp_dir.path().join("file");
+        fs::write(&file, "x").unwrap();
+        assert!(remove_directory_if_present(file.to_str().unwrap()).unwrap());
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn test_remove_directory_reports_uninspectable_path() {
+        let temp_dir = TempDir::new().unwrap();
+        let file = temp_dir.path().join("file");
+        fs::write(&file, "x").unwrap();
+        // A path "below" a regular file fails with ENOTDIR, not NotFound.
+        let below = file.join("child");
+        assert!(matches!(
+            remove_directory_if_present(below.to_str().unwrap()),
+            Err(FileCreationError::DirectoryCreationFailed(_))
+        ));
     }
 
     #[test]

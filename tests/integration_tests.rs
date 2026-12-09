@@ -2480,8 +2480,10 @@ posts_per_page = 7
     /// The auditor's I1 repro: a hand-written site served by a config with
     /// another name (`<site>-custom.conf`) plus e2sp-named site dir, SSL dir
     /// and DB. `delete` has no e2sp config to trust: it refuses, lists the
-    /// leftovers and changes nothing (site still served). `delete --force`
-    /// removes them but never the custom config; a further `delete` finds
+    /// leftovers and changes nothing (site still served). While the custom
+    /// config uses the site dir (its `root`), `delete --force` refuses too
+    /// (P6.9). Once it no longer does, `delete --force` removes the
+    /// leftovers but never the custom config; a further `delete` finds
     /// nothing (exit 0).
     #[test]
     #[ignore]
@@ -2528,6 +2530,31 @@ posts_per_page = 7
         assert_eq!(fixture.state(), before, "after delete");
         assert_eq!(file_bytes(&custom), custom_bytes);
         served("still served after the refused delete");
+
+        // P6.9: the custom config's `root` is the e2sp-named site dir.
+        let stderr = e2sp_refused(&["delete", site, "--force"]);
+        assert!(
+            stderr.contains(&format!("{} is used by {custom}", fixture.0.root())),
+            "{stderr}"
+        );
+        assert_eq!(fixture.state(), before, "after the refused delete --force");
+        assert_eq!(file_bytes(&custom), custom_bytes);
+        served("still served after the refused delete --force");
+
+        // Test-made: serve the same text without using the site dir.
+        let custom_conf = format!(
+            "server {{\n    listen 80;\n    server_name {site};\n    return 200 \"hand-written site\\n\";\n}}\n"
+        );
+        std::fs::write(&custom, custom_conf).unwrap();
+        let custom_bytes = file_bytes(&custom);
+        assert!(
+            std::process::Command::new("nginx")
+                .args(["-s", "reload"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        served("served without the site dir");
 
         e2sp_ok(&["delete", site, "--force"]);
         let after = fixture.state();
@@ -2590,7 +2617,8 @@ posts_per_page = 7
     }
 
     /// `guard-col-a` and `guard.col.a` map to the same database
-    /// (`wp_guard_col_a_e2sp_test`, owned by the managed `guard-col-a`):
+    /// (`wp_guard_col_a_e2sp_test`, owned by the managed `guard-col-a`, a
+    /// WordPress site: a static one would not own a database since P6.9):
     /// a WordPress `spawn` of the other name is refused before any change;
     /// `delete` of the unconfigured name (with or without `--force`) has
     /// nothing of its own to delete (exit 0) and only notes the DB as used
@@ -2606,6 +2634,8 @@ posts_per_page = 7
         let db = owner.site.db_name();
         assert_eq!(db, other.site.db_name());
         owner.spawn(&["--no-wp"]);
+        // Test-made WordPress marker: e2sp writes wp-config.php for every WP site.
+        std::fs::write(format!("{}/wp-config.php", owner.site.root()), "<?php\n").unwrap();
         assert!(mariadb_exec(&format!(
             "CREATE DATABASE `{db}`; CREATE TABLE `{db}`.`owned` (id INT)"
         )));
@@ -2662,8 +2692,8 @@ posts_per_page = 7
     /// A legacy mixed-case site (`Guard-Leg.e2sp.test.conf`, managed marker,
     /// plus its dir) is never acted on through the lowercased name: `spawn`
     /// (WP or static) refuses before creating anything, and `delete` with
-    /// and without `--force` refuses with a letter-case hint; config and dir
-    /// stay untouched.
+    /// and without `--force`, `deactivate`, `activate` and `update` (P6.9)
+    /// refuse with a letter-case hint; config and dir stay untouched.
     #[test]
     #[ignore]
     fn test_guard_legacy_mixed_case_site_refused_as_root() {
@@ -2690,7 +2720,14 @@ posts_per_page = 7
             assert!(std::fs::symlink_metadata(lower.root()).is_err(), "{args:?}");
             assert_eq!(file_bytes(&conf).as_deref(), Some(content.as_bytes()));
         }
-        for args in [&["delete", lower.0][..], &["delete", lower.0, "--force"]] {
+        for args in [
+            &["delete", lower.0][..],
+            &["delete", lower.0, "--force"],
+            &["deactivate", lower.0],
+            &["activate", lower.0],
+            &["update", lower.0, "--wp"],
+            &["update", lower.0, "--php", "8.5"],
+        ] {
             let stderr = e2sp_refused(args);
             assert!(
                 stderr.contains("differs only in letter case"),
@@ -3318,6 +3355,385 @@ x67_license = "X67-LICENSE-VALUE-123"
     }
 
     // ===== END P6.8 =====
+
+    // ===== BEGIN P6.9: final-audit fixes (shared dirs, symlinks, legacy, DB owner) =====
+    // Root-only `#[ignore]` tests on dedicated `p69-*.e2sp.test` names, same
+    // rules as P6.8 (lock first, freshness check, cleanup guards).
+
+    /// Writes a throwaway self-signed `fullchain.pem` + `privkey.pem` into
+    /// `dir` (created) with `openssl`, so a test config can load them.
+    fn write_test_cert(dir: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        let ok = std::process::Command::new("openssl")
+            .args(["req", "-x509", "-newkey", "ec", "-pkeyopt"])
+            .args(["ec_paramgen_curve:P-256", "-nodes", "-days", "2"])
+            .args(["-subj", "/CN=e2sp-test", "-keyout"])
+            .arg(format!("{dir}/privkey.pem"))
+            .arg("-out")
+            .arg(format!("{dir}/fullchain.pem"))
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "openssl could not write a test certificate into {dir}");
+    }
+
+    /// Whether `nginx -t` accepts the current configuration.
+    fn nginx_config_ok() -> bool {
+        std::process::Command::new("nginx")
+            .arg("-t")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    }
+
+    /// Reloads nginx, asserting the configuration is valid first.
+    fn reload_nginx_checked() {
+        assert!(nginx_config_ok(), "nginx -t failed");
+        assert!(
+            std::process::Command::new("nginx")
+                .args(["-s", "reload"])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    /// A hand-written HTTPS server block for `server_name` that loads the
+    /// certificate in `ssl_dir` (and serves no files).
+    fn https_conf_using(server_name: &str, ssl_dir: &str) -> String {
+        format!(
+            "server {{\n    listen 443 ssl;\n    server_name {server_name};\n    \
+             ssl_certificate {ssl_dir}/fullchain.pem;\n    \
+             ssl_certificate_key {ssl_dir}/privkey.pem;\n    return 204;\n}}\n"
+        )
+    }
+
+    /// Drops a test-made database on drop (also after a panic). Best effort.
+    struct DropDbOnDrop(String);
+
+    impl Drop for DropDbOnDrop {
+        /// `DROP DATABASE IF EXISTS`, reported on failure.
+        fn drop(&mut self) {
+            if !mariadb_exec(&format!("DROP DATABASE IF EXISTS `{}`", self.0)) {
+                eprintln!("cleanup failed: drop database {} manually", self.0);
+            }
+        }
+    }
+
+    /// Asserts `delete <site>` (and with `--force`) refused because `config`
+    /// uses `dir`, and that `nginx -t` still passes.
+    fn assert_delete_refused_dir_in_use(site: &str, dir: &str, config: &str) {
+        for args in [&["delete", site][..], &["delete", site, "--force"]] {
+            let stderr = e2sp_refused(args);
+            assert!(
+                stderr.contains(&format!("Cannot delete site '{site}'")),
+                "{args:?}: {stderr}"
+            );
+            assert!(
+                stderr.contains(&format!("{dir} is used by {config}")),
+                "{args:?}: {stderr}"
+            );
+            assert!(stderr.contains("nothing was changed"), "{stderr}");
+            assert!(nginx_config_ok(), "{args:?} broke nginx");
+        }
+    }
+
+    /// F1 (managed): another config loads certificates from a managed
+    /// site's SSL dir. `delete` (± `--force`) refuses before any change
+    /// (config, site dir, SSL dir, served site and `nginx -t` intact); once
+    /// that config is gone, `delete` removes everything.
+    #[test]
+    #[ignore]
+    fn test_p69_delete_keeps_ssl_dir_used_by_another_config_as_root() {
+        let _root = root_test_lock();
+        let other = SslTestSite("p69-other.e2sp.test");
+        other.assert_fresh();
+        let mut life = LifecycleCleanup::fresh("p69-ms.e2sp.test");
+        life.spawn(&["--no-wp"]);
+        let ssl_dir = life.site.ssl_root();
+        write_test_cert(&ssl_dir);
+        std::fs::write(other.conf(), https_conf_using(other.0, &ssl_dir)).unwrap();
+        let other_guard = RemoveOnDrop(other.conf());
+        reload_nginx_checked();
+        let (conf, root_tree, ssl_tree) = (
+            file_bytes(&life.site.conf()),
+            tree_listing(&life.site.root()),
+            tree_listing(&ssl_dir),
+        );
+
+        assert_delete_refused_dir_in_use(life.site.0, &ssl_dir, &other.conf());
+        assert_eq!(file_bytes(&life.site.conf()), conf);
+        assert_eq!(tree_listing(&life.site.root()), root_tree);
+        assert_eq!(tree_listing(&ssl_dir), ssl_tree);
+        assert_serves_static_index(life.site.0);
+
+        drop(other_guard);
+        reload_nginx_checked();
+        life.delete();
+        assert_eq!(life.site.site_leftovers(), Vec::<String>::new());
+    }
+
+    /// F1 (`--force`, no e2sp config): a hand-written `<site>-custom.conf`
+    /// loads certificates from the e2sp-named SSL dir. `delete` lists the
+    /// leftover, `delete --force` refuses (dir in use), both change nothing
+    /// and keep `nginx -t` passing; without that config `--force` removes it.
+    #[test]
+    #[ignore]
+    fn test_p69_delete_force_keeps_ssl_dir_used_by_custom_config_as_root() {
+        let _root = root_test_lock();
+        let site = SslTestSite("p69-hw.e2sp.test");
+        site.assert_fresh();
+        let custom = "/etc/nginx/conf.d/p69-hw.e2sp.test-custom.conf";
+        assert!(
+            std::fs::symlink_metadata(custom).is_err(),
+            "{custom} exists"
+        );
+        let ssl_dir = site.ssl_root();
+        let ssl_guard = RemoveOnDrop(ssl_dir.clone());
+        write_test_cert(&ssl_dir);
+        std::fs::write(custom, https_conf_using(site.0, &ssl_dir)).unwrap();
+        let custom_guard = RemoveOnDrop(custom.to_string());
+        reload_nginx_checked();
+        let ssl_tree = tree_listing(&ssl_dir);
+
+        let stderr = e2sp_refused(&["delete", site.0]);
+        assert!(stderr.contains("leftovers were found"), "{stderr}");
+        let stderr = e2sp_refused(&["delete", site.0, "--force"]);
+        assert!(
+            stderr.contains(&format!("{ssl_dir} is used by {custom}")),
+            "{stderr}"
+        );
+        assert_eq!(tree_listing(&ssl_dir), ssl_tree);
+        assert!(nginx_config_ok(), "the refused delete broke nginx");
+
+        drop(custom_guard);
+        reload_nginx_checked();
+        e2sp_ok(&["delete", site.0, "--force"]);
+        assert!(std::fs::symlink_metadata(&ssl_dir).is_err());
+        assert!(e2sp_ok(&["delete", site.0]).contains("nothing to delete"));
+        drop(ssl_guard);
+    }
+
+    /// F2: a dangling symlink at the site root is a leftover `delete`
+    /// lists; `delete --force` removes the link (never its target) and a
+    /// further `delete` finds nothing (no refuse/force loop).
+    #[test]
+    #[ignore]
+    fn test_p69_delete_force_removes_dangling_root_symlink_as_root() {
+        let _root = root_test_lock();
+        let site = SslTestSite("p69-dang.e2sp.test");
+        site.assert_fresh();
+        let target = "/nonexistent-p69-dang.e2sp.test";
+        assert!(
+            std::fs::symlink_metadata(target).is_err(),
+            "{target} exists"
+        );
+        std::os::unix::fs::symlink(target, site.root()).unwrap();
+        let _link_guard = RemoveOnDrop(site.root());
+
+        let stderr = e2sp_refused(&["delete", site.0]);
+        assert!(stderr.contains("site directory"), "{stderr}");
+        e2sp_ok(&["delete", site.0, "--force"]);
+        assert!(std::fs::symlink_metadata(site.root()).is_err(), "link kept");
+        assert!(e2sp_ok(&["delete", site.0]).contains("nothing to delete"));
+    }
+
+    /// F4: `p69-col-a` (static) and `p69.col.a` (WordPress: its DB plus a
+    /// test-made `wp-config.php`) share `wp_p69_col_a_e2sp_test`. Deleting
+    /// the static site keeps the DB ("used by" the WP site); deleting the
+    /// WP site drops it although a static site maps to the same name.
+    #[test]
+    #[ignore]
+    fn test_p69_static_site_never_owns_a_shared_db_as_root() {
+        let _root = root_test_lock();
+        let mut fixed = LifecycleCleanup::fresh("p69-col-a.e2sp.test");
+        let mut wp = LifecycleCleanup::fresh("p69.col.a.e2sp.test");
+        let db = wp.site.db_name();
+        assert_eq!(db, fixed.site.db_name());
+        fixed.spawn(&["--no-wp"]);
+        wp.spawn(&["--no-wp"]);
+        let _db_guard = DropDbOnDrop(db.clone());
+        assert!(mariadb_exec(&format!(
+            "CREATE DATABASE `{db}`; CREATE TABLE `{db}`.`wp_options` (id INT)"
+        )));
+        std::fs::write(format!("{}/wp-config.php", wp.site.root()), "<?php\n").unwrap();
+
+        let out = e2sp_ok(&["delete", fixed.site.0]);
+        fixed.delete_site = false;
+        assert!(
+            out.contains(&format!("is used by site '{}'; not dropped", wp.site.0)),
+            "{out}"
+        );
+        assert!(
+            database_exists(&db),
+            "the static site's delete dropped the DB"
+        );
+
+        fixed.spawn(&["--no-wp"]);
+        let out = e2sp_ok(&["delete", wp.site.0]);
+        wp.delete_site = false;
+        assert!(!out.contains("not dropped"), "{out}");
+        assert!(
+            !database_exists(&db),
+            "the WP site's DB was kept for a static site"
+        );
+        fixed.delete();
+    }
+
+    /// F5: a managed `<site>.conf.deactivated` whose site dir is gone still
+    /// blocks `spawn` (WP or static): exit 1 suggesting `activate` /
+    /// `delete`, no `.conf` or site dir created; `delete` then cleans up.
+    #[test]
+    #[ignore]
+    fn test_p69_spawn_refuses_existing_deactivated_config_as_root() {
+        let _root = root_test_lock();
+        let mut life = LifecycleCleanup::fresh("p69-dz.e2sp.test");
+        life.spawn(&["--no-wp"]);
+        e2sp_ok(&["deactivate", life.site.0]);
+        std::fs::remove_dir_all(life.site.root()).unwrap(); // test-made
+        let deactivated = file_bytes(&life.deactivated_conf());
+
+        for args in [
+            &["spawn", life.site.0, "--no-wp"][..],
+            &["spawn", life.site.0],
+        ] {
+            let stderr = e2sp_refused(args);
+            assert!(
+                stderr.contains("already exists as a deactivated site"),
+                "{args:?}: {stderr}"
+            );
+            assert!(stderr.contains("e2sp activate"), "{stderr}");
+            assert!(
+                std::fs::symlink_metadata(life.site.conf()).is_err(),
+                "{args:?}"
+            );
+            assert!(
+                std::fs::symlink_metadata(life.site.root()).is_err(),
+                "{args:?}"
+            );
+            assert_eq!(file_bytes(&life.deactivated_conf()), deactivated);
+        }
+        life.delete();
+        assert_eq!(life.site.site_leftovers(), Vec::<String>::new());
+    }
+
+    /// I1: the SSL dir is used outside `conf.d` or not by its absolute path:
+    /// from `sites-enabled` (Debian's default include), through an
+    /// `include`d snippet, as `ssl/<site>/…` (relative to `/etc/nginx`) and
+    /// as `./ssl/<site>`, `/etc/nginx//ssl/<site>`, `/etc/nginx/./ssl/<site>`.
+    /// Each time `delete` (± `--force`) refuses before any change, naming
+    /// the file `nginx -T` reports, and `nginx -t` keeps passing.
+    #[test]
+    #[ignore]
+    fn test_p69_delete_sees_every_config_nginx_loads_as_root() {
+        let _root = root_test_lock();
+        let other = SslTestSite("p69-loaded.e2sp.test");
+        other.assert_fresh();
+        let site = "p69-ld.e2sp.test";
+        let ssl_dir = SslTestSite(site).ssl_root();
+        let sites_enabled = "/etc/nginx/sites-enabled";
+        let enabled = format!("{sites_enabled}/{}", other.0);
+        let snippet = format!("/etc/nginx/{}.inc", other.0);
+        for path in [&enabled, &snippet] {
+            assert!(std::fs::symlink_metadata(path).is_err(), "{path} exists");
+        }
+        let block = |certs: &str| {
+            format!(
+                "server {{\n    listen 443 ssl;\n    server_name {};\n    {certs}\n    return 204;\n}}\n",
+                other.0
+            )
+        };
+        let absolute = format!(
+            "ssl_certificate {ssl_dir}/fullchain.pem; ssl_certificate_key {ssl_dir}/privkey.pem;"
+        );
+        let relative = format!(
+            "ssl_certificate ssl/{site}/fullchain.pem; ssl_certificate_key ssl/{site}/privkey.pem;"
+        );
+        // (files to write, the file delete must name)
+        let mut variants = vec![
+            (
+                vec![
+                    (other.conf(), block(&format!("include {snippet};"))),
+                    (snippet.clone(), absolute.clone()),
+                ],
+                snippet.clone(),
+            ),
+            (vec![(other.conf(), block(&relative))], other.conf()),
+        ];
+        // Other spellings nginx resolves to the same files.
+        for dir in [
+            format!("./ssl/{site}"),
+            format!("/etc/nginx//ssl/{site}"),
+            format!("/etc/nginx/./ssl/{site}"),
+        ] {
+            let certs = format!(
+                "ssl_certificate {dir}/fullchain.pem; ssl_certificate_key {dir}/privkey.pem;"
+            );
+            variants.push((vec![(other.conf(), block(&certs))], other.conf()));
+        }
+        if std::path::Path::new(sites_enabled).is_dir() {
+            variants.push((vec![(enabled.clone(), block(&absolute))], enabled.clone()));
+        } else {
+            // The image is Debian's nginx: sites-enabled must exist there.
+            assert!(!in_e2e_image(), "{sites_enabled} is missing in the image");
+            print_skip(
+                "test_p69_delete_sees_every_config_nginx_loads_as_root (sites-enabled case)",
+                "/etc/nginx/sites-enabled is missing",
+            );
+        }
+
+        for (files, user) in variants {
+            let mut life = LifecycleCleanup::fresh(site);
+            life.spawn(&["--no-wp"]);
+            write_test_cert(&ssl_dir);
+            let guards: Vec<RemoveOnDrop> = files
+                .iter()
+                .map(|(path, content)| {
+                    std::fs::write(path, content).unwrap();
+                    RemoveOnDrop(path.clone())
+                })
+                .collect();
+            reload_nginx_checked();
+            let ssl_tree = tree_listing(&ssl_dir);
+
+            assert_delete_refused_dir_in_use(site, &ssl_dir, &user);
+            assert!(std::path::Path::new(&life.site.conf()).exists(), "{user}");
+            assert_eq!(tree_listing(&ssl_dir), ssl_tree, "{user}");
+            assert_serves_static_index(site);
+
+            drop(guards);
+            reload_nginx_checked();
+            life.delete();
+            assert_eq!(life.site.site_leftovers(), Vec::<String>::new());
+        }
+    }
+
+    /// M1: a deactivated site is not "missing" just because a legacy
+    /// letter-case variant exists: `deactivate` again is a no-op (exit 0,
+    /// "Nothing to deactivate"), no case hint.
+    #[test]
+    #[ignore]
+    fn test_p69_case_hint_only_without_own_config_as_root() {
+        let _root = root_test_lock();
+        let mut life = LifecycleCleanup::fresh("p69-cv.e2sp.test");
+        let legacy = life.site.conf().replace("p69-cv", "P69-Cv");
+        assert!(
+            std::fs::symlink_metadata(&legacy).is_err(),
+            "{legacy} exists"
+        );
+        life.spawn(&["--no-wp"]);
+        e2sp_ok(&["deactivate", life.site.0]);
+        std::fs::write(&legacy, format!("# {HTTP_CONFIG_MARKER}\n")).unwrap();
+        let _legacy_guard = RemoveOnDrop(legacy);
+
+        let out = e2sp_ok(&["deactivate", life.site.0]);
+        assert!(out.contains("Nothing to deactivate"), "{out}");
+        assert!(std::path::Path::new(&life.deactivated_conf()).exists());
+    }
+
+    // ===== END P6.9 =====
 
     // ===== Output Format Tests =====
 
