@@ -302,7 +302,7 @@ fn setup_profile_error_lines(name: &str, error: &ConfigError) -> Vec<String> {
     if matches!(error, ConfigError::Insecure(_)) {
         lines.push(format!(
             "  Expected: {E2SP_CONFIG_PATH} a regular file owned by root:root with mode 0600 \
-             (0644 is allowed only without admin_password); /etc/e2sp and /etc owned by root, \
+             (0644 is allowed only without admin_password or non-empty options); /etc/e2sp and /etc owned by root, \
              not group/world-writable."
         ));
     }

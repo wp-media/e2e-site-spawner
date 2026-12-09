@@ -507,7 +507,8 @@ pub const DEFAULT_SETUP_PROFILE: &str = "default";
 /// Loaded by [`crate::utils::setup_config::load_profile`], which refuses it
 /// unless it and its two parent directories are root-owned and not
 /// group/world-writable (and the file not group/world-readable when it holds
-/// an `admin_password`). Missing → built-in `default` profile only.
+/// an `admin_password` or custom `options`). Missing → built-in `default`
+/// profile only.
 pub const E2SP_CONFIG_PATH: &str = "/etc/e2sp/config.toml";
 
 /// Default site title template (`blogname`); `{site}` becomes the site name.
