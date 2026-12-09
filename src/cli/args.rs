@@ -111,7 +111,8 @@ const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "\n", env!("CARGO_PKG_A
 /// - **Options**: `--wp` (install WordPress), `--ssl` (add HTTPS, keeping the
 ///   site's PHP version), `--php <VERSION>` (switch PHP-FPM version; no default),
 ///   `--setup` (finish a not-yet-installed WordPress via WP-CLI, after the
-///   other steps; counts as an update on its own)
+///   other steps; counts as an update on its own), `--profile <NAME>` (setup
+///   profile, same rules as on `spawn`; requires `--setup`)
 ///
 /// #### `list`
 /// Shows every configured site with its status, SSL, WordPress and path.
@@ -143,6 +144,9 @@ const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "\n", env!("CARGO_PKG_A
 ///
 /// # Add WordPress to a static site and install it (no wizard)
 /// e2sp update example.com --wp --setup
+///
+/// # Same, with the `qa` profile from /etc/e2sp/config.toml
+/// e2sp update example.com --wp --setup --profile qa
 ///
 /// # Delete a site
 /// e2sp delete example.com
@@ -208,16 +212,10 @@ pub fn build_cli() -> Command {
                         .conflicts_with("no-wp"),
                 )
                 .arg(
-                    Arg::new("profile")
-                        .long("profile")
-                        .help(format!("Setup profile from {E2SP_CONFIG_PATH} (default: '{DEFAULT_SETUP_PROFILE}', built in when the file does not define it); requires --setup"))
-                        .value_name("NAME")
-                        .value_parser(parse_profile_name)
-                        .requires("setup")
-                        // clap skips `requires` when the required arg conflicts
-                        // with a present one, so `--no-wp --profile x` would
-                        // otherwise parse and silently ignore the profile.
-                        .conflicts_with("no-wp"),
+                    // clap skips `requires` when the required arg conflicts
+                    // with a present one, so `--no-wp --profile x` would
+                    // otherwise parse and silently ignore the profile.
+                    profile_arg().conflicts_with("no-wp"),
                 )
                 .arg(
                     Arg::new("php")
@@ -281,7 +279,8 @@ pub fn build_cli() -> Command {
                     e2sp update example.e2e.rocketlabsqa.ovh --php 8.5  # Switch the site to PHP-FPM 8.5\n    \
                     e2sp update example.e2e.rocketlabsqa.ovh --php 8.5 --ssl # Switch to 8.5, then add SSL on 8.5\n    \
                     e2sp update example.e2e.rocketlabsqa.ovh --wp --setup    # Add WordPress and install it (no wizard)\n    \
-                    e2sp update example.e2e.rocketlabsqa.ovh --setup         # Finish the install of an existing WordPress site")
+                    e2sp update example.e2e.rocketlabsqa.ovh --setup         # Finish the install of an existing WordPress site\n    \
+                    e2sp update example.e2e.rocketlabsqa.ovh --setup --profile qa # Same, with the 'qa' profile from the config file")
                 .arg(
                     Arg::new("site_name")
                         .help("The name of the site to update (e.g., example.e2e.rocketlabsqa.ovh)")
@@ -313,7 +312,10 @@ pub fn build_cli() -> Command {
                         .long("setup")
                         .help(format!("Install and configure WordPress with WP-CLI after the other steps (only if they all succeeded); refused if the site has no wp-config.php (use --wp --setup) or is already installed; requires WP-CLI at {WP_CLI_PATH}"))
                         .action(clap::ArgAction::SetTrue),
-                ),
+                )
+                // `update --setup` conflicts with nothing, so `requires`
+                // alone always applies (unlike spawn's `--no-wp`).
+                .arg(profile_arg()),
         )
         .subcommand(
             Command::new("list")
@@ -336,6 +338,17 @@ pub fn build_cli() -> Command {
                     NOTES:\n    \
                     Sites are detected by scanning Nginx configuration files in /etc/nginx/conf.d/")
         )
+}
+
+/// `--profile <NAME>` shared by `spawn` and `update`: validated by
+/// [`parse_profile_name`] (exit 2) and requiring `--setup`.
+fn profile_arg() -> Arg {
+    Arg::new("profile")
+        .long("profile")
+        .help(format!("Setup profile from {E2SP_CONFIG_PATH} (default: '{DEFAULT_SETUP_PROFILE}', built in when the file does not define it); requires --setup"))
+        .value_name("NAME")
+        .value_parser(parse_profile_name)
+        .requires("setup")
 }
 
 /// `--profile` value parser: accepts names matching the profile-name rule
@@ -671,5 +684,97 @@ mod tests {
     #[test]
     fn test_default_setup_profile_constant_passes_the_profile_parser() {
         assert!(parse_profile_name(DEFAULT_SETUP_PROFILE).is_ok());
+    }
+
+    /// Returns the `--profile` value of a successfully parsed `update` invocation.
+    fn update_profile(args: &[&str]) -> Option<String> {
+        let matches = parse(args).expect("update should parse");
+        matches
+            .subcommand_matches("update")
+            .expect("update subcommand")
+            .get_one::<String>("profile")
+            .cloned()
+    }
+
+    #[test]
+    fn test_update_profile_is_optional_and_parsed_with_setup() {
+        assert_eq!(update_profile(&["update", "x.com", "--setup"]), None);
+        assert_eq!(
+            update_profile(&["update", "x.com", "--setup", "--profile", "qa-1_x"]).as_deref(),
+            Some("qa-1_x")
+        );
+        assert_eq!(
+            update_profile(&[
+                "update",
+                "--profile=rocket",
+                "x.com",
+                "--wp",
+                "--ssl",
+                "--php",
+                "8.3",
+                "--setup"
+            ])
+            .as_deref(),
+            Some("rocket")
+        );
+    }
+
+    #[test]
+    fn test_update_profile_requires_setup_with_any_other_flag() {
+        for args in [
+            vec!["update", "x.com", "--profile", "qa"],
+            vec!["update", "x.com", "--wp", "--profile", "qa"],
+            vec!["update", "x.com", "--ssl", "--profile", "qa"],
+            vec!["update", "x.com", "--php", "8.3", "--profile", "qa"],
+            vec![
+                "update",
+                "x.com",
+                "--wp",
+                "--ssl",
+                "--php",
+                "8.3",
+                "--profile",
+                "qa",
+            ],
+        ] {
+            let err = parse(&args).expect_err("needs --setup");
+            assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument, "{args:?}");
+            assert_eq!(err.exit_code(), 2);
+        }
+    }
+
+    #[test]
+    fn test_update_profile_rejects_invalid_names() {
+        let too_long = "a".repeat(33);
+        for bad in [
+            "",
+            "QA",
+            "-qa",
+            "_qa",
+            "q a",
+            "qa.x",
+            "qa/x",
+            too_long.as_str(),
+        ] {
+            let flag = format!("--profile={bad}");
+            let err = parse(&["update", "x.com", "--setup", &flag]).expect_err(bad);
+            assert_eq!(err.kind(), ErrorKind::ValueValidation, "{bad:?}");
+            assert_eq!(err.exit_code(), 2);
+        }
+    }
+
+    #[test]
+    fn test_update_profile_rejects_repeated_flag() {
+        let err = parse(&[
+            "update",
+            "x.com",
+            "--setup",
+            "--profile",
+            "a",
+            "--profile",
+            "b",
+        ])
+        .expect_err("repeated flag");
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
     }
 }
