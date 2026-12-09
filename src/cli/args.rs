@@ -105,7 +105,9 @@ const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "\n", env!("CARGO_PKG_A
 /// Modifies an existing managed site:
 /// - **Required**: Site name to update
 /// - **Options**: `--wp` (install WordPress), `--ssl` (add HTTPS, keeping the
-///   site's PHP version), `--php <VERSION>` (switch PHP-FPM version; no default)
+///   site's PHP version), `--php <VERSION>` (switch PHP-FPM version; no default),
+///   `--setup` (finish a not-yet-installed WordPress via WP-CLI, after the
+///   other steps; counts as an update on its own)
 ///
 /// #### `list`
 /// Shows every configured site with its status, SSL, WordPress and path.
@@ -131,6 +133,9 @@ const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "\n", env!("CARGO_PKG_A
 ///
 /// # Switch an existing site to PHP-FPM 8.5
 /// e2sp update example.com --php 8.5
+///
+/// # Add WordPress to a static site and install it (no wizard)
+/// e2sp update example.com --wp --setup
 ///
 /// # Delete a site
 /// e2sp delete example.com
@@ -248,13 +253,15 @@ pub fn build_cli() -> Command {
         .subcommand(
             Command::new("update")
                 .about("Modifies an existing site's configuration")
-                .long_about("Updates an existing site: switches its PHP-FPM version, adds WordPress and/or adds SSL. Steps run in that order; --ssl keeps the site's PHP version (or the --php target)")
+                .long_about("Updates an existing site: switches its PHP-FPM version, adds WordPress and/or adds SSL. Steps run in that order; --ssl keeps the site's PHP version (or the --php target). --setup then installs WordPress via WP-CLI, only if every other step succeeded")
                 .after_help("EXAMPLES:\n    \
                     e2sp update example.e2e.rocketlabsqa.ovh --wp       # Add WordPress to a static site\n    \
                     e2sp update example.e2e.rocketlabsqa.ovh --ssl      # Add SSL certificate to HTTP-only site\n    \
                     e2sp update example.e2e.rocketlabsqa.ovh --wp --ssl # Add both WordPress and SSL\n    \
                     e2sp update example.e2e.rocketlabsqa.ovh --php 8.5  # Switch the site to PHP-FPM 8.5\n    \
-                    e2sp update example.e2e.rocketlabsqa.ovh --php 8.5 --ssl # Switch to 8.5, then add SSL on 8.5")
+                    e2sp update example.e2e.rocketlabsqa.ovh --php 8.5 --ssl # Switch to 8.5, then add SSL on 8.5\n    \
+                    e2sp update example.e2e.rocketlabsqa.ovh --wp --setup    # Add WordPress and install it (no wizard)\n    \
+                    e2sp update example.e2e.rocketlabsqa.ovh --setup         # Finish the install of an existing WordPress site")
                 .arg(
                     Arg::new("site_name")
                         .help("The name of the site to update (e.g., example.e2e.rocketlabsqa.ovh)")
@@ -280,6 +287,12 @@ pub fn build_cli() -> Command {
                         .help("Switch the site's PHP-FPM version (X.Y); its socket must exist. Omit to keep the current version")
                         .value_name("VERSION")
                         .value_parser(PhpVersion::parse_cli),
+                )
+                .arg(
+                    Arg::new("setup")
+                        .long("setup")
+                        .help(format!("Install and configure WordPress with WP-CLI after the other steps (only if they all succeeded); refused if the site has no wp-config.php (use --wp --setup) or is already installed; requires WP-CLI at {WP_CLI_PATH}"))
+                        .action(clap::ArgAction::SetTrue),
                 ),
         )
         .subcommand(
@@ -505,6 +518,42 @@ mod tests {
     #[test]
     fn test_spawn_setup_takes_no_value() {
         assert!(parse(&["spawn", "x.com", "--setup=qa"]).is_err());
+    }
+
+    /// Returns the `--setup` flag of a successfully parsed `update` invocation.
+    fn update_setup(args: &[&str]) -> bool {
+        let matches = parse(args).expect("update should parse");
+        matches
+            .subcommand_matches("update")
+            .expect("update subcommand")
+            .get_flag("setup")
+    }
+
+    #[test]
+    fn test_update_setup_defaults_to_false() {
+        assert!(!update_setup(&["update", "x.com", "--wp"]));
+    }
+
+    #[test]
+    fn test_update_setup_alone_and_with_every_other_flag() {
+        assert!(update_setup(&["update", "x.com", "--setup"]));
+        assert!(update_setup(&[
+            "update", "--setup", "x.com", "--wp", "--ssl", "--php", "8.3"
+        ]));
+    }
+
+    #[test]
+    fn test_update_setup_takes_no_value_and_names_wp_cli_path() {
+        assert!(parse(&["update", "x.com", "--setup=qa"]).is_err());
+        let mut cmd = build_cli();
+        let update = cmd.find_subcommand_mut("update").expect("update");
+        let setup = update
+            .get_arguments()
+            .find(|a| a.get_id() == "setup")
+            .expect("--setup");
+        let help = setup.get_help().expect("help").to_string();
+        assert!(help.contains(WP_CLI_PATH), "{help}");
+        assert!(help.contains("--wp --setup"), "{help}");
     }
 
     #[test]
