@@ -9,7 +9,7 @@
 - Values come from a **profile**. A built-in `default` profile works with zero config. Optional root-owned `/etc/e2sp/config.toml` overrides it and adds named profiles (`--profile qa`).
 - WP-CLI runs as `www-data` (never as root), with the PHP CLI matching the site's PHP-FPM version. Secrets and option values go through STDIN, never argv.
 - Everything (WP-CLI, PHP `mysqli`, timezone, profile, site-name length) is checked **before** anything is created. A failed setup during `spawn` reverts the whole site (existing rollback). `update --setup` runs only after nginx changes were applied successfully, and refuses already-installed sites.
-- A throwaway all-in-one **Docker e2e stack** (P6: nginx + PHP-FPM 8.1/8.3/8.5 + MariaDB + WP-CLI on Debian trixie-slim) runs the root-only `#[ignore]` tests and full CLI flows for the **whole tool**, locally and in an advisory CI job. Layout leaves room for an Apache flavour.
+- A throwaway all-in-one **Docker e2e stack** (P6: nginx + PHP-FPM 8.1/8.3/8.5 + MariaDB + WP-CLI on Debian trixie-slim) runs the root-only `#[ignore]` tests and full CLI flows for the **whole tool**, locally and in a required CI job. Layout leaves room for an Apache flavour.
 - P6.5 fixes a pre-existing leak found by P6.3: a failed SSL step (`spawn` rollback, `update --ssl`) now also unregisters the domain from acme.sh when that run registered it, and tests that make e2sp request a certificate (`--issue`) run only against the Docker fake.
 - P6.6 fixes gaps found by P6.4: `delete`, `deactivate` and `activate` refuse sites whose nginx config lacks e2sp's marker (like `update`); `delete` also removes a deactivated site's `.conf.deactivated`, and refuses leftovers of a name without any e2sp config unless `--force`; site names are lowercased.
 - P6.7 fixes cross-phase issues from the integrated audit: `update --setup` re-run hints that could never succeed (repeated `--ssl`), an over-broad PHP package hint, and adds container tests for `--setup` with `--ssl` and the spawn rollback after a failed setup.
@@ -199,7 +199,7 @@ Effort: xs < 1h · s ≈ half day · m ≈ 1 day. Difficulty: low / med / high. 
 
 ### P6 — Docker e2e test stack ✅
 Tests the **whole tool** in a throwaway all-in-one container laid out like a QA LNMP host: `docker/{common,nginx}/` (layout, run commands, test inventory: [`docker/README.md`](../../docker/README.md)); `apache/` is a future flavour with the same contract (entrypoint starts MariaDB, every `php-fpmX.Y`, then `start-web`; `tini` PID 1). Test binaries are built outside the image and mounted at the same absolute path (`CARGO_BIN_EXE_e2sp` is compile-time); they must need glibc ≤ 2.41.
-- **User decisions:** one all-in-one container, plain shell entrypoint, no systemd/supervisor; Debian trixie-slim + sury PHP; e2e tests stay Rust `#[ignore]` tests run as root; CI job advisory, x64 only.
+- **User decisions:** one all-in-one container, plain shell entrypoint, no systemd/supervisor; Debian trixie-slim + sury PHP; e2e tests stay Rust `#[ignore]` tests run as root; CI job advisory (later promoted to required, see P6.2), x64 only.
 
 #### P6.1 — Image, entrypoint, in-container runner ✅ `98692c4`
 - **Shipped:** `docker/nginx/{Dockerfile,start-web.sh}`, `docker/common/{entrypoint.sh,db-init.sql,run-tests.sh}`, root `.dockerignore` (allowlist), `docker/README.md`. `e2sp-e2e-run-tests` refuses fixture leftovers, spawns the not-installed WP fixture `qa-fixture.e2sp.test` for the `qa_*` tests, runs every binary `--ignored --test-threads=1`, deletes the fixture.
@@ -209,7 +209,7 @@ Tests the **whole tool** in a throwaway all-in-one container laid out like a QA 
 - **Shipped:** `.github/workflows/ci.yml` job `E2E (nginx, advisory)` (`ubuntu-24.04` x64, `continue-on-error`, not in the `CI` gate, GHA layer cache scope `e2e-<server>`, logs artifact on failure); README CI table row.
 - **Deviations:** `docker run` without `--rm` (stopped container's `/var/log` is copied out on failure; the runner VM is discarded); `permissions: actions: read` for buildx's GHA cache key listing; hadolint not run in CI.
 - **Result (GHA, 2026-12-09):** cold (first run `48373576139`) 2 min 38 s: image build 81 s, test binaries 32 s, tests 23 s. Warm (`48384638069`) 1 min 09 s: image 17 s, binaries 8 s, tests 28 s. With the P6.7 suite (`48417466159`) 2 min 33 s: image 17 s, tests 100 s. Every run green.
-- **Pending:** promote to the `CI` gate once stable (user decision).
+- **Promoted (user decision):** now `E2E (nginx)`, required: in the `CI` gate's `needs`/failure condition, no `continue-on-error`, after 9/9 green runs. One CI-only retry in a fresh container when the first attempt failed on a wordpress.org download network error (curl exit code in e2sp's error); the retry must pass.
 
 #### P6.3 — Offline SSL: fake `acme.sh` + shims ✅ `1243ecc`
 - **Shipped:** `docker/common/fake-acme.sh` (exact `ssl.rs` argv shapes, anything else exit 1; `E2SP_FAKE_ACME_FAIL=issue|install`, `E2SP_FAKE_ACME_LOG`), `shims/{sudo,systemctl}`; `test_ssl_*_as_root` (`curl --cacert` on the installed chain). Gate: `--version` marker `e2sp-fake-acme`, else `SKIPPED` (fails with `E2SP_E2E=1`).
@@ -273,7 +273,7 @@ Tests the **whole tool** in a throwaway all-in-one container laid out like a QA 
 | Network hang (language packs/plugins) | Like the existing `curl` download, no timeout. If it shows up on QA, wrap with coreutils `timeout` (follow-up). |
 | WP-CLI / real acme.sh behaviour differs from source reading and the container | Verified from upstream source where possible; [QA-VM checklist](#qa-vm-checklist) before release. |
 | `https` siteurl on HTTP-only nginx after an update rollback | D13. |
-| e2e runs depend on wordpress.org (`LATEST_WORDPRESS_URL`; fixture + every WP spawn download it) | CI job advisory; failures name the download step; observed flakes (`curl: (92)`/`(56)`) green on re-run. Retry/mirror is a follow-up. |
+| e2e runs depend on wordpress.org (`LATEST_WORDPRESS_URL`; fixture + every WP spawn download it) | E2E is a required check, so a flake blocks a merge: the job retries the whole run once only on that download's curl network error (never in CI so far; locally `curl: (92)`/`(56)` twice, green on re-run); a second failure fails the job. Retry/mirror in e2sp is a follow-up. |
 | Third-party sury repo (supply chain, availability) | Keyring pinned by sha256 + `signed-by`; build fails on fetch errors (`--error-on=any`); GHA layer cache. Fallback: trixie's PHP 8.4 only (tests would need `--php 8.4`). |
 | Image drifts from the QA servers | apt sources are live, so uncached rebuilds take the newest packages; base tag bumped deliberately; stock Debian layout (only P6.3's SSL fakes). The QA VM stays the source of truth. |
 | Host-built test binaries need a newer glibc than trixie (2.41) | Measured: at most `GLIBC_2.39` (CI runner ubuntu-24.04 = 2.39). Else build in `rust:<ver>-slim-trixie`. |
@@ -298,7 +298,7 @@ Tests the **whole tool** in a throwaway all-in-one container laid out like a QA 
 - `acme.sh` missing from root's `PATH` (e.g. installed only in `~/.acme.sh`) → `delete` treats registrations as not registered and leaves them renewing; consider also probing `/root/.acme.sh/acme.sh`.
 - D12: a file with only `[…options]` (possibly license keys) may be world-readable; require 0600 for options too? (user decision).
 - wordpress.org download flakes in e2e: retry in `put_wordpress_in_site_directory` / the fixture, or a configurable mirror.
-- Promote the E2E job to the `CI` gate; arm64 E2E leg; Apache flavour (needs e2sp Apache support first).
+- arm64 E2E leg; Apache flavour (needs e2sp Apache support first).
 - Network timeout for language-pack/plugin downloads (Risks).
 - Run the QA-VM checklist below.
 

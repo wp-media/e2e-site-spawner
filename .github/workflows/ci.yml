@@ -203,18 +203,19 @@ jobs:
           tool: cargo-audit
       - run: cargo audit
 
-  # ── Docker e2e (advisory) ────────────────────────────────────────────────
+  # ── Docker e2e ───────────────────────────────────────────────────────────
   # Runs the root-only `#[ignore]`d tests as root inside a throwaway LNMP
-  # container (docker/README.md). Advisory and NOT part of the CI gate until it
-  # has proven stable: every run downloads WordPress from wordpress.org, and an
-  # uncached image rebuild pulls live Debian/sury packages.
+  # container (docker/README.md). Part of the CI gate. External dependencies:
+  # every run downloads WordPress from wordpress.org (retried once below, only
+  # on a network error of that download), and an uncached image rebuild pulls
+  # live Debian/sury packages.
   # x64 only: the image is arch-neutral, an arm64 leg would only double cost.
   e2e:
-    name: E2E (${{ matrix.server }}, advisory)
+    name: E2E (${{ matrix.server }})
     runs-on: ubuntu-24.04
     timeout-minutes: 25
-    continue-on-error: true
-    # Deliberately no `needs: [check]`: starts in parallel for faster feedback.
+    # Deliberately no `needs: [check]`: starts in parallel for faster feedback;
+    # the `ci` gate waits for both anyway.
     permissions:
       contents: read
       # Read-only: lets the buildx GHA cache list existing entries through the
@@ -267,22 +268,49 @@ jobs:
           cache-from: type=gha,scope=e2e-${{ matrix.server }}
           cache-to: type=gha,scope=e2e-${{ matrix.server }},mode=max
       - name: Run e2e tests in the container
+        # A full run takes ~2 min; 15 min covers a retry with ample headroom.
         timeout-minutes: 15
         env:
           SERVER: ${{ matrix.server }}
-        # No --rm: on failure the stopped container's logs are copied out
+          # e2sp's WordPress-download error (`put_wordpress_in_site_directory`:
+          # "Command failed with status exit status: N:"). `sh -c 'curl && tar
+          # && rm'` exits with curl's code; these are curl's network codes
+          # (resolve, connect, partial file, timeout, TLS connect, empty reply,
+          # receive, HTTP/2 stream); tar/rm exit 1-2. The tests' own local
+          # curl calls never produce this text, so it cannot mask them.
+          WP_DOWNLOAD_NET_ERROR: "Command failed with status exit status: (6|7|18|28|35|52|56|92):"
+        # No --rm: on failure the stopped containers' logs are copied out
         # below; the runner VM is discarded after the job anyway. A slower
         # shared runner gets 60 s (default 30) per service to come up.
+        # One retry, in a fresh container, only when the first attempt failed
+        # AND its output shows a network error of the wordpress.org download;
+        # the retry must pass in full, so a real failure still fails the job.
         run: |
           readarray -t bins < "$RUNNER_TEMP/e2e-bins"
-          docker run --name e2sp-e2e -e E2SP_E2E_TIMEOUT=60 \
-            -v "$PWD:$PWD" -w "$PWD" "e2sp-e2e:$SERVER" \
-            e2sp-e2e-run-tests --e2sp "$PWD/target/debug/e2sp" "${bins[@]}"
+          # run_attempt NAME — full run in a fresh container NAME; output is
+          # streamed and kept in $RUNNER_TEMP/NAME.out for the retry decision.
+          run_attempt() {
+            docker run --name "$1" -e E2SP_E2E_TIMEOUT=60 \
+              -v "$PWD:$PWD" -w "$PWD" "e2sp-e2e:$SERVER" \
+              e2sp-e2e-run-tests --e2sp "$PWD/target/debug/e2sp" "${bins[@]}" 2>&1 \
+              | tee "$RUNNER_TEMP/$1.out"
+          }
+          run_attempt e2sp-e2e && exit 0
+          if ! grep -Eq "$WP_DOWNLOAD_NET_ERROR" "$RUNNER_TEMP/e2sp-e2e.out"; then
+            exit 1
+          fi
+          echo "::warning::E2E attempt 1 failed on a wordpress.org download network error; retrying once in a fresh container."
+          run_attempt e2sp-e2e-retry
       - name: Collect service logs
         if: failure()
-        # MariaDB, nginx and PHP-FPM all log under /var/log (docker/README.md).
-        # `|| true`: if the run never started there is no container to copy.
-        run: docker cp e2sp-e2e:/var/log "$RUNNER_TEMP/e2e-logs" || true
+        # MariaDB, nginx and PHP-FPM all log under /var/log (docker/README.md),
+        # one directory per attempt. `|| true`: a container that never started
+        # (or no retry) has nothing to copy.
+        run: |
+          mkdir -p "$RUNNER_TEMP/e2e-logs"
+          for name in e2sp-e2e e2sp-e2e-retry; do
+            docker cp "$name:/var/log" "$RUNNER_TEMP/e2e-logs/$name" 2>/dev/null || true
+          done
       - uses: actions/upload-artifact@v7
         if: failure()
         with:
@@ -296,11 +324,12 @@ jobs:
   # ("Test (linux-arm64)", "Build (aarch64-unknown-linux-gnu)"), so this job
   # provides one stable name — "CI" — to configure as the required status
   # check; matrix changes then never break the protection rule.
-  # `test-beta`, `audit` and `e2e` are advisory and intentionally excluded.
+  # `e2e` is required (user decision, after a green record in CI); `test-beta`
+  # and `audit` are advisory and intentionally excluded.
   ci:
     name: CI
     if: always()
-    needs: [check, test, build]
+    needs: [check, test, build, e2e]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -308,5 +337,6 @@ jobs:
         if: >-
           needs.check.result != 'success' ||
           needs.test.result != 'success' ||
-          needs.build.result != 'success'
+          needs.build.result != 'success' ||
+          needs.e2e.result != 'success'
         run: exit 1

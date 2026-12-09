@@ -393,8 +393,8 @@ To run the root-only `#[ignore]`d tests safely, use the throwaway Docker e2e sta
 | `Test (beta, advisory)` | Same suite on the beta toolchain. Advisory—never blocks a merge. |
 | `Build (x86_64-unknown-linux-gnu)`, `Build (aarch64-unknown-linux-gnu)` | `cargo build --release --locked` natively on each architecture, smoke-tests `--version` / `--help`, and uploads `e2sp-<version>-<commit>-<target>.tar.gz` (30-day retention) so QA can grab any `develop` build. |
 | `Security audit (advisory)` | `cargo audit` against `Cargo.lock`. Advisory, so an advisory freshly published against a transitive dependency cannot block unrelated PRs. |
-| `E2E (nginx, advisory)` | Builds the test binaries and the [Docker e2e image](docker/README.md) (GHA layer cache), then runs every `#[ignore]`d test as root inside the throwaway container. Uploads the container's service logs on failure. Advisory—never blocks a merge. |
-| `CI` | Aggregate gate with a stable name—configure **this** one as the required status check in branch protection, since the matrix job names change whenever the matrix does. |
+| `E2E (nginx)` | Builds the test binaries and the [Docker e2e image](docker/README.md) (GHA layer cache), then runs every `#[ignore]`d test as root inside the throwaway container. Retried once, in a fresh container, only when the wordpress.org download failed with a network error. Uploads the containers' service logs on failure. Required (part of `CI`). |
+| `CI` | Aggregate gate over `Check`, `Test`, `Build` and `E2E` with a stable name—configure **this** one as the required status check in branch protection, since the matrix job names change whenever the matrix does. |
 
 The arm64 legs use the `ubuntu-24.04-arm` runner, which is free for public repositories and unavailable in private ones.
 
