@@ -30,6 +30,9 @@ use crate::utils::wp_cli::{RunStep, WpCliError, WpCliStep};
 /// installed (WP-CLI `Core_Command::install`).
 pub const ALREADY_INSTALLED_MESSAGE: &str = "WordPress is already installed.";
 
+/// Label of the `core install` step (the first step of every plan).
+pub const CORE_INSTALL_LABEL: &str = "install WordPress";
+
 /// Label of the `wp core is-installed` check.
 const IS_INSTALLED_LABEL: &str = "check whether WordPress is installed";
 
@@ -69,8 +72,6 @@ pub enum SslOutcome {
 /// Base URL of a site, e.g. `https://example.com` (no trailing slash).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SiteUrl {
-    /// Scheme part.
-    scheme: Scheme,
     /// Full URL.
     url: String,
 }
@@ -85,19 +86,8 @@ impl SiteUrl {
     ///   [`crate::utils::validators::validate_site_name`].
     pub fn new(scheme: Scheme, site: &str) -> Self {
         Self {
-            scheme,
             url: format!("{}://{site}", scheme.as_str()),
         }
-    }
-
-    /// The scheme this URL uses.
-    pub fn scheme(&self) -> Scheme {
-        self.scheme
-    }
-
-    /// The URL as a string.
-    pub fn as_str(&self) -> &str {
-        &self.url
     }
 }
 
@@ -281,7 +271,7 @@ fn core_install_step(setup: &ResolvedSetup, url: &SiteUrl) -> SetupStep {
     // `--prompt` reads one line, so the password ends with a newline.
     let stdin = format!("{}\n", setup.admin_password().expose());
     step(
-        "install WordPress".to_string(),
+        CORE_INSTALL_LABEL.to_string(),
         &all,
         Some(stdin),
         Expectation::FreshInstall,
@@ -580,12 +570,12 @@ mod tests {
 
     #[test]
     fn site_url_formats_scheme_and_site() {
-        let url = SiteUrl::new(Scheme::Https, SITE);
-        assert_eq!(url.as_str(), "https://example.com");
-        assert_eq!(url.to_string(), "https://example.com");
-        assert_eq!(url.scheme(), Scheme::Https);
         assert_eq!(
-            SiteUrl::new(Scheme::Http, SITE).as_str(),
+            SiteUrl::new(Scheme::Https, SITE).to_string(),
+            "https://example.com"
+        );
+        assert_eq!(
+            SiteUrl::new(Scheme::Http, SITE).to_string(),
             "http://example.com"
         );
     }

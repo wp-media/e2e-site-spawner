@@ -115,7 +115,8 @@ const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "\n", env!("CARGO_PKG_A
 /// - **Options**: `--wp` (install WordPress), `--ssl` (add HTTPS, keeping the
 ///   site's PHP version), `--php <VERSION>` (switch PHP-FPM version; no default),
 ///   `--setup` (finish a not-yet-installed WordPress via WP-CLI, after the
-///   other steps; counts as an update on its own), `--profile <NAME>` (setup
+///   other steps and only if they and the nginx apply succeeded; counts as an
+///   update on its own), `--profile <NAME>` (setup
 ///   profile, same rules as on `spawn`; requires `--setup`)
 ///
 /// #### `list`
@@ -264,7 +265,7 @@ pub fn build_cli() -> Command {
         .subcommand(
             Command::new("update")
                 .about("Modifies an existing site's configuration")
-                .long_about("Updates an existing site: switches its PHP-FPM version, adds WordPress and/or adds SSL. Steps run in that order; --ssl keeps the site's PHP version (or the --php target). --setup then installs WordPress via WP-CLI, only if every other step succeeded")
+                .long_about("Updates an existing site: switches its PHP-FPM version, adds WordPress and/or adds SSL. Steps run in that order; --ssl keeps the site's PHP version (or the --php target). --setup then installs WordPress via WP-CLI, only if every other step and the final nginx validation and reload succeeded")
                 .after_help("EXAMPLES:\n    \
                     e2sp update example.e2e.rocketlabsqa.ovh --wp       # Add WordPress to a static site\n    \
                     e2sp update example.e2e.rocketlabsqa.ovh --ssl      # Add SSL certificate to HTTP-only site\n    \
@@ -299,7 +300,7 @@ pub fn build_cli() -> Command {
                 .arg(
                     Arg::new("setup")
                         .long("setup")
-                        .help(format!("Install and configure WordPress with WP-CLI after the other steps (only if they all succeeded); refused if the site has no wp-config.php (use --wp --setup) or is already installed; requires WP-CLI at {WP_CLI_PATH}"))
+                        .help(format!("Install and configure WordPress with WP-CLI after the other steps (only if they and the final nginx validation and reload all succeeded); refused if the site has no wp-config.php (use --wp --setup) or is already installed; requires WP-CLI at {WP_CLI_PATH}"))
                         .action(clap::ArgAction::SetTrue),
                 )
                 // `update --setup` conflicts with nothing, so `requires`

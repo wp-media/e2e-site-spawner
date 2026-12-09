@@ -28,14 +28,39 @@ use crate::utils::php::PhpVersion;
 use crate::utils::setup_profile::{ResolvedSetup, SetupError, SetupProfile, resolve};
 use crate::utils::wp_cli::{PhpCliChoice, RunStep, WpCli, WpCliError, ensure_wp_cli_state_dir};
 use crate::utils::wp_setup::{
-    SetupFailure, SiteUrl, SslOutcome, WpSetupError, plan_setup, run_setup, setup_scheme,
+    CORE_INSTALL_LABEL, SetupFailure, SiteUrl, SslOutcome, WpSetupError, plan_setup, run_setup,
+    setup_scheme,
 };
 
 /// Path appended to the site URL for the admin login.
 const ADMIN_PATH: &str = "/wp-admin";
 
-/// Last line of every pre-mutation failure report.
+/// Last line of every `spawn` pre-mutation failure report.
 const NOTHING_CREATED: &str = "Nothing was created.";
+
+/// Last line of every `update` pre-mutation failure report (the site
+/// exists, so nothing is "created" either way).
+const NOTHING_CHANGED: &str = "Nothing was changed.";
+
+/// The command whose setup preflight runs; picks the closing line of a
+/// preflight refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetupCommand {
+    /// `spawn --setup`: the site does not exist yet.
+    Spawn,
+    /// `update --setup`: the site exists and is left as it was.
+    Update,
+}
+
+impl SetupCommand {
+    /// Closing line of a refusal before any change.
+    fn nothing_done(self) -> &'static str {
+        match self {
+            Self::Spawn => NOTHING_CREATED,
+            Self::Update => NOTHING_CHANGED,
+        }
+    }
+}
 
 /// A validated setup plus the runner that will apply it, built before any
 /// mutation by [`prepare_setup`].
@@ -61,11 +86,31 @@ impl PreparedSetup {
 /// The `--profile` argument that re-selects `profile_name` in a printed
 /// re-run command (pure): empty for [`DEFAULT_SETUP_PROFILE`] (implied by
 /// `--setup`), otherwise ` --profile <name>`.
-pub fn profile_flag(profile_name: &str) -> String {
+fn profile_flag(profile_name: &str) -> String {
     if profile_name == DEFAULT_SETUP_PROFILE {
         return String::new();
     }
     format!(" --profile {profile_name}")
+}
+
+/// The `update` command that (re-)runs a setup, as printed in every hint
+/// (pure): the single place this format is defined.
+///
+/// # Arguments
+///
+/// * `site_name` - The site.
+/// * `flags` - Other `update` flags to repeat, in order (e.g. `--ssl`).
+/// * `profile_name` - Profile to re-select (see [`profile_flag`]).
+///
+/// # Returns
+///
+/// `sudo e2sp update <site> [flags…] --setup [--profile <name>]`.
+pub fn update_setup_command(site_name: &str, flags: &[String], profile_name: &str) -> String {
+    let flags: String = flags.iter().map(|f| format!(" {f}")).collect();
+    format!(
+        "sudo e2sp update {site_name}{flags} --setup{}",
+        profile_flag(profile_name)
+    )
 }
 
 #[cfg(test)]
@@ -204,6 +249,7 @@ fn php_packages_hint(php: PhpVersion) -> String {
 /// * `site_name` - Validated site name.
 /// * `site_root` - WordPress root (need not exist yet).
 /// * `php` - The site's PHP-FPM version (selects the PHP CLI).
+/// * `command` - The command preparing it (closing line of a refusal).
 ///
 /// # Returns
 ///
@@ -214,12 +260,13 @@ pub fn prepare_setup(
     site_name: &str,
     site_root: &Path,
     php: PhpVersion,
+    command: SetupCommand,
 ) -> PreparedSetup {
     let cli = WpCli::for_site(site_root, php);
     if let Some(warning) = php_fallback_warning(cli.php_choice(), php) {
         eprintln!("{} {warning}", "⚠".yellow());
     }
-    match resolve_and_check(profile, profile_name, site_name, &cli, php) {
+    match resolve_and_check(profile, profile_name, site_name, &cli, php, command) {
         Ok((resolved, version)) => {
             println!("✓ WordPress setup preflight passed ({version})");
             PreparedSetup {
@@ -238,7 +285,8 @@ pub fn prepare_setup(
 ///
 /// # Arguments
 ///
-/// * `profile`, `profile_name`, `site_name`, `php` - See [`prepare_setup`].
+/// * `profile`, `profile_name`, `site_name`, `php`, `command` - See
+///   [`prepare_setup`].
 /// * `checks` - Preflight checks to run.
 ///
 /// # Returns
@@ -248,18 +296,19 @@ pub fn prepare_setup(
 /// # Errors
 ///
 /// The lines to print: every profile error, or the failed check with its
-/// hint; both end with "Nothing was created.".
+/// hint; both end with [`SetupCommand`]'s closing line.
 fn resolve_and_check(
     profile: &SetupProfile,
     profile_name: &str,
     site_name: &str,
     checks: &impl PreflightChecks,
     php: PhpVersion,
+    command: SetupCommand,
 ) -> Result<(ResolvedSetup, String), Vec<String>> {
-    let resolved =
-        resolve(profile, site_name).map_err(|errors| resolve_error_lines(profile_name, &errors))?;
-    let version =
-        preflight(checks, resolved.timezone()).map_err(|e| preflight_failure_lines(&e, php))?;
+    let resolved = resolve(profile, site_name)
+        .map_err(|errors| resolve_error_lines(profile_name, &errors, command))?;
+    let version = preflight(checks, resolved.timezone())
+        .map_err(|e| preflight_failure_lines(&e, php, command))?;
     Ok((resolved, version))
 }
 
@@ -283,17 +332,21 @@ fn exit_with_lines(lines: &[String]) -> ! {
 ///
 /// * `error` - The first failed check.
 /// * `php` - The site's PHP-FPM version, for the package hint.
+/// * `command` - Picks the closing line.
 ///
 /// # Returns
 ///
-/// The cause, a package hint when PHP can explain it, and "Nothing was
-/// created.".
-fn preflight_failure_lines(error: &PreflightError, php: PhpVersion) -> Vec<String> {
+/// The cause, a package hint when PHP can explain it, and the closing line.
+fn preflight_failure_lines(
+    error: &PreflightError,
+    php: PhpVersion,
+    command: SetupCommand,
+) -> Vec<String> {
     let mut lines = vec![format!("✗ WordPress setup preflight failed: {error}")];
     if error.php_related() {
         lines.push(format!("  {}", php_packages_hint(php)));
     }
-    lines.push(NOTHING_CREATED.to_string());
+    lines.push(command.nothing_done().to_string());
     lines
 }
 
@@ -337,15 +390,20 @@ fn timezone_verdict(timezone: &str, check: Result<bool, WpCliError>) -> Result<(
 ///
 /// * `profile_name` - Profile name for the header.
 /// * `errors` - Every validation failure (values are never included).
+/// * `command` - Picks the closing line.
 ///
 /// # Returns
 ///
-/// A header, one line per error, and "Nothing was created.".
-pub fn resolve_error_lines(profile_name: &str, errors: &[SetupError]) -> Vec<String> {
+/// A header, one line per error, and the closing line.
+fn resolve_error_lines(
+    profile_name: &str,
+    errors: &[SetupError],
+    command: SetupCommand,
+) -> Vec<String> {
     let header = format!("✗ Setup profile '{profile_name}' is invalid for this site:");
     std::iter::once(header)
         .chain(errors.iter().map(|e| format!("  - {e}")))
-        .chain(std::iter::once(NOTHING_CREATED.to_string()))
+        .chain(std::iter::once(command.nothing_done().to_string()))
         .collect()
 }
 
@@ -432,8 +490,8 @@ fn announce_setup(profile_name: &str) {
     println!("Setting up WordPress with WP-CLI (profile '{profile_name}')...");
 }
 
-/// Prints a failed setup step and, when a command failed, the PHP package
-/// hint (the usual cause of `core install` errors).
+/// Prints a failed setup step and, when PHP can explain it, the PHP package
+/// hint (see [`php_hint_applies`]).
 ///
 /// # Arguments
 ///
@@ -455,19 +513,56 @@ pub fn print_setup_failure(setup: &PreparedSetup, error: &WpSetupError) {
 /// # Returns
 ///
 /// `✗ WordPress setup step '<label>' failed: <cause>`, plus the package hint
-/// when the WP-CLI command itself exited non-zero.
+/// when [`php_hint_applies`].
 fn setup_failure_lines(error: &WpSetupError, php: PhpVersion) -> Vec<String> {
     let mut lines = vec![format!(
         "✗ WordPress setup step '{}' failed: {}",
         error.step, error.source
     )];
-    if matches!(
-        error.source,
-        SetupFailure::Command(WpCliError::Failed { .. })
-    ) {
+    if php_hint_applies(error) {
         lines.push(format!("  {}", php_packages_hint(php)));
     }
     lines
+}
+
+/// Whether a missing PHP package can explain a failed setup step (pure):
+/// the WP-CLI command exited non-zero and either it was `core install` (the
+/// first step that needs the database through PHP) or its stderr
+/// [`names_php_runtime`]. Other failures (e.g. an unknown locale) get no
+/// hint.
+///
+/// # Arguments
+///
+/// * `error` - The failed step.
+fn php_hint_applies(error: &WpSetupError) -> bool {
+    let SetupFailure::Command(WpCliError::Failed { stderr, .. }) = &error.source else {
+        return false;
+    };
+    error.step == CORE_INSTALL_LABEL || names_php_runtime(stderr)
+}
+
+/// Whether `text` names the PHP runtime or its MySQL extension (pure,
+/// ASCII case-insensitive), not merely a `.php` file.
+///
+/// Splits into words at every character other than ASCII alphanumerics and
+/// `.`, trims trailing dots, and matches a word `php`, `php<digits/dots>`
+/// (e.g. `php8.3`, `/usr/bin/php8.3`) or one containing `mysqli`. So
+/// `PHP Fatal error`, `Your PHP installation …`, `php8.3: not found` and
+/// `mysqli_connect()` match, while `wp-config.php` or `/x/load.php` do not.
+///
+/// # Arguments
+///
+/// * `text` - E.g. a command's stderr.
+fn names_php_runtime(text: &str) -> bool {
+    text.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '.')
+        .map(|word| word.trim_end_matches('.'))
+        .any(|word| {
+            word.contains("mysqli")
+                || word
+                    .strip_prefix("php")
+                    .is_some_and(|v| v.chars().all(|c| c.is_ascii_digit() || c == '.'))
+        })
 }
 
 /// Prints the login summary (the only place a generated password is shown).
@@ -581,8 +676,14 @@ mod tests {
 
     #[test]
     fn spawn_url_is_https_iff_ssl() {
-        assert_eq!(spawn_setup_url(SITE, true).as_str(), "https://example.com");
-        assert_eq!(spawn_setup_url(SITE, false).as_str(), "http://example.com");
+        assert_eq!(
+            spawn_setup_url(SITE, true).to_string(),
+            "https://example.com"
+        );
+        assert_eq!(
+            spawn_setup_url(SITE, false).to_string(),
+            "http://example.com"
+        );
     }
 
     #[test]
@@ -600,7 +701,7 @@ mod tests {
         };
         let errors = resolve(&profile, &long_site).expect_err("invalid");
         assert!(errors.len() >= 2, "{errors:?}");
-        let lines = resolve_error_lines("default", &errors);
+        let lines = resolve_error_lines("default", &errors, SetupCommand::Spawn);
         assert_eq!(
             lines[0],
             "✗ Setup profile 'default' is invalid for this site:"
@@ -609,6 +710,9 @@ mod tests {
         assert_eq!(lines.last().map(String::as_str), Some(NOTHING_CREATED));
         assert!(lines.iter().any(|l| l.starts_with("  - site name:")));
         assert!(lines.iter().any(|l| l.starts_with("  - admin_user:")));
+        let update = resolve_error_lines("default", &errors, SetupCommand::Update);
+        assert_eq!(update.last().map(String::as_str), Some(NOTHING_CHANGED));
+        assert_eq!(update[..update.len() - 1], lines[..lines.len() - 1]);
     }
 
     #[test]
@@ -649,7 +753,7 @@ mod tests {
             PreflightError::Cli(failed("")),
             PreflightError::Php(failed("x")),
         ] {
-            let lines = preflight_failure_lines(&e, php);
+            let lines = preflight_failure_lines(&e, php, SetupCommand::Spawn);
             assert_eq!(lines.len(), 3, "{e:?}");
             assert!(lines[0].starts_with("✗ WordPress setup preflight failed: "));
             assert_eq!(lines[1], hint);
@@ -660,9 +764,11 @@ mod tests {
             PreflightError::TimezoneCheck(failed("")),
             PreflightError::UnknownTimezone("X".to_string()),
         ] {
-            let lines = preflight_failure_lines(&e, php);
+            let lines = preflight_failure_lines(&e, php, SetupCommand::Spawn);
             assert_eq!(lines.len(), 2, "{e:?}");
             assert_eq!(lines[1], NOTHING_CREATED);
+            let update = preflight_failure_lines(&e, php, SetupCommand::Update);
+            assert_eq!(update, [lines[0].clone(), NOTHING_CHANGED.to_string()]);
         }
     }
 
@@ -797,9 +903,15 @@ mod tests {
     #[test]
     fn resolve_and_check_succeeds_with_resolved_setup() {
         let mock = MockChecks::passing();
-        let (resolved, version) =
-            resolve_and_check(&SetupProfile::default(), "default", SITE, &mock, v("8.5"))
-                .expect("ok");
+        let (resolved, version) = resolve_and_check(
+            &SetupProfile::default(),
+            "default",
+            SITE,
+            &mock,
+            v("8.5"),
+            SetupCommand::Spawn,
+        )
+        .expect("ok");
         assert_eq!(resolved.title(), SITE);
         assert_eq!(version, "WP-CLI 2.12.0");
     }
@@ -811,7 +923,8 @@ mod tests {
             admin_user: Some("-bad".to_string()),
             ..SetupProfile::default()
         };
-        let lines = resolve_and_check(&profile, "qa", SITE, &mock, v("8.5")).expect_err("invalid");
+        let lines = resolve_and_check(&profile, "qa", SITE, &mock, v("8.5"), SetupCommand::Spawn)
+            .expect_err("invalid");
         assert_eq!(lines[0], "✗ Setup profile 'qa' is invalid for this site:");
         assert_eq!(lines.last().map(String::as_str), Some(NOTHING_CREATED));
         assert!(mock.calls().is_empty());
@@ -823,11 +936,18 @@ mod tests {
             php: Err(failed("mysqli missing")),
             ..MockChecks::passing()
         };
-        let lines = resolve_and_check(&SetupProfile::default(), "default", SITE, &mock, v("8.3"))
-            .expect_err("preflight fails");
+        let lines = resolve_and_check(
+            &SetupProfile::default(),
+            "default",
+            SITE,
+            &mock,
+            v("8.3"),
+            SetupCommand::Update,
+        )
+        .expect_err("preflight fails");
         assert!(lines[0].contains("mysqli missing"), "{lines:?}");
         assert!(lines[1].contains("php8.3-cli php8.3-mysql"), "{lines:?}");
-        assert_eq!(lines[2], NOTHING_CREATED);
+        assert_eq!(lines[2], NOTHING_CHANGED);
     }
 
     // --- run_planned_setup / setup_failure_lines --------------------------------
@@ -912,10 +1032,91 @@ mod tests {
     }
 
     #[test]
+    fn names_php_runtime_matches_runtime_words_not_php_files() {
+        for yes in [
+            "PHP Fatal error: Uncaught Error",
+            "PHP Warning: x",
+            "Your PHP installation appears to be missing the MySQL extension.",
+            "missing PHP.",
+            "/usr/bin/php8.3: not found",
+            "php8: command not found",
+            "Call to undefined function mysqli_connect()",
+            "the MYSQLI extension",
+        ] {
+            assert!(names_php_runtime(yes), "{yes}");
+        }
+        for no in [
+            "",
+            "Error: Language 'zz_ZZ' not available.",
+            "Error: in /var/www/x/wp-config.php on line 3",
+            "load.php",
+            "phpinfo disabled",
+            "phpx",
+            "MySQL server has gone away",
+        ] {
+            assert!(!names_php_runtime(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn php_hint_only_for_core_install_or_php_stderr() {
+        let err = |step: &str, stderr: &str| WpSetupError {
+            step: step.to_string(),
+            source: SetupFailure::Command(failed(stderr)),
+        };
+        // core install: any non-zero exit can be a missing PHP package.
+        assert!(php_hint_applies(&err(CORE_INSTALL_LABEL, "Error: db")));
+        // Later steps: only when stderr points at PHP (any case) or mysqli.
+        assert!(php_hint_applies(&err(
+            "install language fr_FR",
+            "PHP Fatal error: x"
+        )));
+        assert!(php_hint_applies(&err(
+            "set option a",
+            "Call to undefined function mysqli_connect()"
+        )));
+        assert!(!php_hint_applies(&err(
+            "install language zz_ZZ",
+            "Error: Language 'zz_ZZ' not available."
+        )));
+        assert!(!php_hint_applies(&err("set option a", "")));
+        // A PHP file path is not the PHP runtime.
+        assert!(!php_hint_applies(&err(
+            "set option a",
+            "Error: Strange wp-config.php file: wp-settings.php is not loaded."
+        )));
+        let lines = setup_failure_lines(&err("install language zz_ZZ", "Error: nope"), v("8.5"));
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        // Non-command failures never get it, even at core install.
+        let installed = WpSetupError {
+            step: CORE_INSTALL_LABEL.to_string(),
+            source: SetupFailure::AlreadyInstalled,
+        };
+        assert!(!php_hint_applies(&installed));
+    }
+
+    #[test]
     fn profile_flag_is_empty_for_default_and_explicit_otherwise() {
         assert_eq!(profile_flag(DEFAULT_SETUP_PROFILE), "");
         assert_eq!(profile_flag("qa"), " --profile qa");
         assert_eq!(profile_flag("rocket-2_x"), " --profile rocket-2_x");
+    }
+
+    #[test]
+    fn update_setup_command_puts_flags_before_setup_and_profile_last() {
+        assert_eq!(
+            update_setup_command("x.com", &[], DEFAULT_SETUP_PROFILE),
+            "sudo e2sp update x.com --setup"
+        );
+        let flags = ["--php 8.5".to_string(), "--ssl".to_string()];
+        assert_eq!(
+            update_setup_command("x.com", &flags, DEFAULT_SETUP_PROFILE),
+            "sudo e2sp update x.com --php 8.5 --ssl --setup"
+        );
+        assert_eq!(
+            update_setup_command("x.com", &flags, "qa"),
+            "sudo e2sp update x.com --php 8.5 --ssl --setup --profile qa"
+        );
     }
 
     #[test]

@@ -68,6 +68,10 @@ No public DNS or Let's Encrypt here, so `acme.sh` is emulated. It accepts exactl
 | `guard_legacy_mixed_case_site_refused` | `Guard-Leg.e2sp.test.conf` + dir: `spawn guard-leg…` (WP / static) and `delete guard-leg…` (± `--force`) refused with a letter-case hint, both untouched |
 | `guard_delete_without_acme_sh` | acme.sh hidden from `PATH`: `delete` of a static site exits 0 and leaves nothing; `delete` of a never-existing name exits 0 |
 
+## Setup + SSL tests
+
+`test_x67_*_as_root` (block `P6.7`; domains `x67-*.e2sp.test`, fake acme.sh required; the two that write `/etc/e2sp/config.toml` also need `E2SP_E2E=1`): `spawn --setup --ssl`, `update --ssl --setup` and `update --wp --ssl --setup` install with an `https` site URL; the `update --setup` re-run hint drops flags whose feature exists and works as printed; `update --wp --setup` on an installed site is refused before any change; after a (simulated) restore the kept certificates block `--ssl` until removed as the message says; a failed setup (invalid locale) reverts the spawn with and without `--ssl` (acme.sh unregistered). Profile secrets never appear in the output.
+
 ## CI
 
 `.github/workflows/ci.yml` job `E2E (nginx, advisory)` runs the steps above on `ubuntu-24.04` (x64) for every push/PR on `develop`, the weekly schedule and manual dispatch. It is advisory: `continue-on-error` and not in the `CI` gate. Differences from the local commands: the image is built with buildx, cached in the GHA cache (scope `e2e-<server>`) and never pushed; the container runs without `--rm`, so on failure its `/var/log` can be copied out and uploaded as artifact `e2e-logs-<server>` (7 days). New flavours join through its `matrix.server`.

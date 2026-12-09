@@ -2927,6 +2927,339 @@ posts_per_page = 7
 
     // ===== END P6.6 =====
 
+    // ===== BEGIN P6.7: --setup with --ssl, re-run hints, setup rollback =====
+    // Uses the P6.3 (`SslTestSite`, `SslCleanup`, fake acme), P6.4
+    // (`ConfigFileGuard`, `e2e_image_or_skip`, `wp_as_web_user`) helpers.
+    // Container only: every test needs the fake acme.sh; those that write
+    // /etc/e2sp/config.toml also need `E2SP_E2E=1`. Domains `x67-*.e2sp.test`,
+    // refused if any of their state exists; guards remove only what the test
+    // made. Each downloads wordpress.org.
+
+    /// Profile password and custom option value of [`X67_PROFILE_TOML`]:
+    /// neither may ever appear in e2sp's output.
+    const X67_SECRETS: [&str; 2] = ["X67-Secret-Pass-2026", "X67-LICENSE-VALUE-123"];
+
+    /// `x67secret` (profile password + a secret custom option) and
+    /// `x67badlocale` (same secrets, plus a locale WordPress cannot install,
+    /// so setup fails after `core install`).
+    const X67_PROFILE_TOML: &str = r#"[profiles.x67secret]
+admin_password = "X67-Secret-Pass-2026"
+
+[profiles.x67secret.options]
+x67_license = "X67-LICENSE-VALUE-123"
+
+[profiles.x67badlocale]
+admin_password = "X67-Secret-Pass-2026"
+locale = "zz_ZZ"
+
+[profiles.x67badlocale.options]
+x67_license = "X67-LICENSE-VALUE-123"
+"#;
+
+    /// Returns `true` when the test may run: acme.sh is the fake and, if
+    /// `writes_config`, this is the e2e image (else a visible `SKIPPED`).
+    fn x67_may_run(test: &str, writes_config: bool) -> bool {
+        fake_acme_or_skip(test) && (!writes_config || e2e_image_or_skip(test))
+    }
+
+    /// Guard for a fresh `domain` (panics if any of its state exists).
+    fn x67_guard(domain: &'static str) -> SslCleanup {
+        let site = SslTestSite(domain);
+        site.assert_fresh();
+        SslCleanup {
+            site,
+            delete_site: false,
+        }
+    }
+
+    /// Runs `e2sp <args>`; arms `cleanup` if it was a successful spawn.
+    /// Returns (exit code, stdout, stderr).
+    fn x67_run(cleanup: &mut SslCleanup, args: &[&str]) -> (Option<i32>, String, String) {
+        let out = cmd!().args(args).output().unwrap();
+        if args.first() == Some(&"spawn") {
+            cleanup.delete_site |= out.status.success();
+        }
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    /// Like [`x67_run`], asserting success; returns stdout.
+    fn x67_ok(cleanup: &mut SslCleanup, args: &[&str]) -> String {
+        let (code, stdout, stderr) = x67_run(cleanup, args);
+        assert_eq!(code, Some(0), "e2sp {args:?}:\n{stdout}{stderr}");
+        stdout
+    }
+
+    /// Panics (without echoing the output) if any [`X67_SECRETS`] value is
+    /// in `output`.
+    fn assert_no_secret(output: &str) {
+        for secret in X67_SECRETS {
+            assert!(!output.contains(secret), "e2sp printed a profile secret");
+        }
+    }
+
+    /// `wp option get <name>` on the site, as the web user.
+    fn x67_option(site: &SslTestSite, name: &str) -> String {
+        let out = wp_as_web_user(&site.root(), &["option", "get", name]);
+        assert!(
+            out.status.success(),
+            "wp option get {name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// Asserts WordPress is installed with `https://<site>` (D13) and the
+    /// setup summary in `stdout` printed the https login.
+    fn assert_https_install(site: &SslTestSite, stdout: &str) {
+        let url = format!("https://{}", site.0);
+        assert!(
+            stdout.contains(&format!("Login:    {url}/wp-admin")),
+            "{stdout}"
+        );
+        assert_eq!(x67_option(site, "siteurl"), url);
+        assert_eq!(x67_option(site, "home"), url);
+    }
+
+    /// The command after `Fix the cause, then run: ` in `stderr`, as e2sp
+    /// args (without `sudo e2sp`).
+    fn printed_rerun_args(stderr: &str) -> Vec<String> {
+        let line = stderr
+            .lines()
+            .find_map(|l| l.split_once("Fix the cause, then run: "))
+            .map(|(_, command)| command.to_string())
+            .unwrap_or_else(|| panic!("no re-run command in:\n{stderr}"));
+        let args = line
+            .strip_prefix("sudo e2sp ")
+            .unwrap_or_else(|| panic!("unexpected command: {line}"));
+        args.split_whitespace().map(str::to_string).collect()
+    }
+
+    /// `spawn --setup --ssl` installs WordPress with an https site URL and
+    /// prints the https login; the site answers over HTTPS.
+    #[test]
+    #[ignore]
+    fn test_x67_spawn_setup_ssl_as_root() {
+        if !x67_may_run("test_x67_spawn_setup_ssl_as_root", false) {
+            return;
+        }
+        let site = "x67-spawn-ssl.e2sp.test";
+        let mut cleanup = x67_guard(site);
+        let stdout = x67_ok(&mut cleanup, &["spawn", site, "--setup", "--ssl"]);
+        assert_ssl_installed(&cleanup.site);
+        assert_https_install(&cleanup.site, &stdout);
+        https_get(&cleanup.site, 200);
+    }
+
+    /// `update --ssl --setup` on a not-installed WordPress site, and
+    /// `update --wp --ssl --setup` on a static one, install with https
+    /// because `--ssl` succeeded in the same run (D13). The second uses a
+    /// profile with a password and a secret option: both are applied and
+    /// never printed.
+    #[test]
+    #[ignore]
+    fn test_x67_update_ssl_setup_as_root() {
+        if !x67_may_run("test_x67_update_ssl_setup_as_root", true) {
+            return;
+        }
+        let (wp_site, static_site) = ("x67-update-ssl.e2sp.test", "x67-update-wp-ssl.e2sp.test");
+        let mut wp = x67_guard(wp_site);
+        let mut stat = x67_guard(static_site);
+        let _config = ConfigFileGuard::install(X67_PROFILE_TOML);
+
+        x67_ok(&mut wp, &["spawn", wp_site]);
+        let stdout = x67_ok(&mut wp, &["update", wp_site, "--ssl", "--setup"]);
+        assert_ssl_installed(&wp.site);
+        assert_https_install(&wp.site, &stdout);
+
+        x67_ok(&mut stat, &["spawn", static_site, "--no-wp"]);
+        let args = [
+            "update",
+            static_site,
+            "--wp",
+            "--ssl",
+            "--setup",
+            "--profile",
+            "x67secret",
+        ];
+        let (code, stdout, stderr) = x67_run(&mut stat, &args);
+        assert_no_secret(&stdout);
+        assert_no_secret(&stderr);
+        assert_eq!(code, Some(0), "{stdout}{stderr}");
+        assert!(
+            stdout.contains("Password: from profile 'x67secret'"),
+            "{stdout}"
+        );
+        assert_ssl_installed(&stat.site);
+        assert_https_install(&stat.site, &stdout);
+        assert_eq!(x67_option(&stat.site, "x67_license"), X67_SECRETS[1]);
+    }
+
+    /// `update --wp --ssl --setup` on a WordPress site that already serves
+    /// HTTPS: both steps are refused (already present), nothing changes, and
+    /// the printed re-run drops both flags (with a note each). Running it as
+    /// printed installs WordPress with https.
+    #[test]
+    #[ignore]
+    fn test_x67_rerun_hint_omits_present_features_as_root() {
+        if !x67_may_run("test_x67_rerun_hint_omits_present_features_as_root", false) {
+            return;
+        }
+        let mut cleanup = x67_guard("x67-present.e2sp.test");
+        let site = cleanup.site.0;
+        x67_ok(&mut cleanup, &["spawn", site, "--ssl"]);
+        let conf = std::fs::read_to_string(cleanup.site.conf()).unwrap();
+
+        let (code, stdout, stderr) =
+            x67_run(&mut cleanup, &["update", site, "--wp", "--ssl", "--setup"]);
+        assert_eq!(code, Some(1), "{stdout}{stderr}");
+        assert!(stderr.contains("✗ setup skipped"), "{stderr}");
+        assert!(
+            stderr.contains("--wp is not repeated: the site already has a wp-config.php."),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("--ssl is not repeated: the site already has an HTTPS block."),
+            "{stderr}"
+        );
+        let rerun = printed_rerun_args(&stderr);
+        assert_eq!(rerun, ["update", site, "--setup"]);
+        assert_eq!(std::fs::read_to_string(cleanup.site.conf()).unwrap(), conf);
+
+        let rerun: Vec<&str> = rerun.iter().map(String::as_str).collect();
+        let stdout = x67_ok(&mut cleanup, &rerun);
+        assert_https_install(&cleanup.site, &stdout);
+    }
+
+    /// The remedy printed after a restore of the pre-update config: the
+    /// restore drops the HTTPS block but keeps the certificates, so
+    /// `update --ssl --setup` refuses (naming the directory) until they are
+    /// removed, then succeeds with https. Simulates the state a restore
+    /// leaves: the pre-update config on disk and live, certificates and
+    /// acme.sh registration kept. (`finish_update` never reloads after a
+    /// restore, as Nginx still runs the old config; here the successful
+    /// `update --ssl` had already reloaded, so the test reloads back.)
+    #[test]
+    #[ignore]
+    fn test_x67_restored_ssl_rerun_as_root() {
+        if !x67_may_run("test_x67_restored_ssl_rerun_as_root", false) {
+            return;
+        }
+        let mut cleanup = x67_guard("x67-restored.e2sp.test");
+        let site = cleanup.site.0;
+        x67_ok(&mut cleanup, &["spawn", site]);
+        let pre_update = std::fs::read_to_string(cleanup.site.conf()).unwrap();
+        x67_ok(&mut cleanup, &["update", site, "--ssl"]);
+        std::fs::write(cleanup.site.conf(), &pre_update).unwrap();
+        let reloaded = std::process::Command::new("nginx")
+            .args(["-s", "reload"])
+            .status()
+            .unwrap();
+        assert!(reloaded.success());
+
+        let (code, stdout, stderr) = x67_run(&mut cleanup, &["update", site, "--ssl", "--setup"]);
+        assert_eq!(code, Some(1), "{stdout}{stderr}");
+        let remedy = format!("sudo rm -r {}", cleanup.site.ssl_root());
+        assert!(stderr.contains(&remedy), "{stderr}");
+        assert_eq!(
+            std::fs::read_to_string(cleanup.site.conf()).unwrap(),
+            pre_update
+        );
+
+        std::fs::remove_dir_all(cleanup.site.ssl_root()).unwrap();
+        let stdout = x67_ok(&mut cleanup, &["update", site, "--ssl", "--setup"]);
+        assert_ssl_installed(&cleanup.site);
+        assert_https_install(&cleanup.site, &stdout);
+    }
+
+    /// `update --wp --setup` on an installed WordPress site is refused by the
+    /// preflight, before any step: no re-run hint (there is nothing to
+    /// re-run), the config and `wp-config.php` untouched.
+    #[test]
+    #[ignore]
+    fn test_x67_update_wp_setup_refuses_installed_site_as_root() {
+        if !x67_may_run(
+            "test_x67_update_wp_setup_refuses_installed_site_as_root",
+            false,
+        ) {
+            return;
+        }
+        let site = "x67-installed.e2sp.test";
+        let mut cleanup = x67_guard(site);
+        x67_ok(&mut cleanup, &["spawn", site, "--setup"]);
+        let conf = std::fs::read_to_string(cleanup.site.conf()).unwrap();
+        let wp_config = format!("{}/wp-config.php", cleanup.site.root());
+        let before = std::fs::read(&wp_config).unwrap();
+
+        let (code, stdout, stderr) = x67_run(&mut cleanup, &["update", site, "--wp", "--setup"]);
+        assert_eq!(code, Some(1), "{stdout}{stderr}");
+        assert!(
+            stderr.contains("✗ WordPress is already installed on this site"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("Nothing was changed."), "{stderr}");
+        assert!(!stderr.contains("Fix the cause"), "{stderr}");
+        assert!(
+            !stdout.contains("Attempting to install WordPress"),
+            "{stdout}"
+        );
+        assert_eq!(std::fs::read_to_string(cleanup.site.conf()).unwrap(), conf);
+        assert_eq!(std::fs::read(&wp_config).unwrap(), before);
+    }
+
+    /// Runs `spawn <site> --setup --profile x67badlocale [extra]`: the
+    /// language step fails after `core install`, so the whole spawn is
+    /// reverted. Asserts exit 1, the failed step, no PHP package hint (the
+    /// failure is not PHP's, M2), no secret in the output, and that none of
+    /// e2sp's artefacts remain. Returns stderr.
+    fn x67_spawn_setup_failure(cleanup: &mut SslCleanup, extra: &[&str]) -> String {
+        let mut args = vec![
+            "spawn",
+            cleanup.site.0,
+            "--setup",
+            "--profile",
+            "x67badlocale",
+        ];
+        args.extend(extra);
+        let (code, stdout, stderr) = x67_run(cleanup, &args);
+        assert_no_secret(&stdout);
+        assert_no_secret(&stderr);
+        assert_eq!(code, Some(1), "{stdout}{stderr}");
+        assert!(
+            stderr.contains("✗ WordPress setup step 'install language zz_ZZ' failed"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("sudo apt install php"), "{stderr}");
+        assert!(stderr.contains("reverting changes"), "{stderr}");
+        assert_eq!(cleanup.site.site_leftovers(), Vec::<String>::new());
+        stderr
+    }
+
+    /// A setup failure reverts the spawn, without and with `--ssl`; with it
+    /// the domain is also unregistered from acme.sh (see
+    /// [`assert_rolled_back`]).
+    #[test]
+    #[ignore]
+    fn test_x67_setup_failure_reverts_spawn_as_root() {
+        if !x67_may_run("test_x67_setup_failure_reverts_spawn_as_root", true) {
+            return;
+        }
+        let mut plain = x67_guard("x67-fail.e2sp.test");
+        let mut ssl = x67_guard("x67-fail-ssl.e2sp.test");
+        let _config = ConfigFileGuard::install(X67_PROFILE_TOML);
+
+        x67_spawn_setup_failure(&mut plain, &[]);
+        assert!(!std::path::Path::new(&plain.site.acme_dir()).exists());
+
+        x67_spawn_setup_failure(&mut ssl, &["--ssl"]);
+        assert_rolled_back(&ssl.site);
+    }
+
+    // ===== END P6.7 =====
+
     // ===== Helper Functions =====
 
     /// Check if running as root (same logic as main.rs)
