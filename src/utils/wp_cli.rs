@@ -1671,33 +1671,49 @@ mod tests {
 
     // --- QA VM only ------------------------------------------------------------
 
-    /// Runner for a real site root on the QA VM (`E2SP_TEST_SITE_ROOT`).
-    fn qa_runner() -> WpCli {
-        let root = std::env::var("E2SP_TEST_SITE_ROOT").unwrap_or_else(|_| "/tmp".into());
-        WpCli::for_site(Path::new(&root), PhpVersion::default_version())
+    /// Runner for the fixture site's root (`E2SP_TEST_SITE_ROOT`), or `None`
+    /// after a visible skip when the fixture env is missing (see
+    /// `test_support::fixture_or_skip`; fails instead inside the e2e image).
+    fn qa_runner(test: &str) -> Option<WpCli> {
+        let fixture = crate::test_support::fixture_or_skip(test)?;
+        Some(WpCli::for_site(
+            Path::new(&fixture.root),
+            PhpVersion::default_version(),
+        ))
     }
 
     #[test]
     #[ignore = "QA VM: needs root, www-data, PHP CLI and the WP-CLI phar"]
     fn qa_cli_version() {
+        let _root = crate::test_support::root_test_lock();
+        let Some(cli) = qa_runner("qa_cli_version") else {
+            return;
+        };
         check_phar(Path::new(WP_CLI_PATH)).expect("phar");
         ensure_wp_cli_state_dir().expect("state dir");
-        let version = qa_runner().check().expect("wp cli version");
+        let version = cli.check().expect("wp cli version");
         assert!(version.starts_with("WP-CLI "), "{version}");
     }
 
     #[test]
     #[ignore = "QA VM: needs root, www-data and php<X.Y>-cli + php<X.Y>-mysql"]
     fn qa_php_check() {
+        let _root = crate::test_support::root_test_lock();
+        let Some(cli) = qa_runner("qa_php_check") else {
+            return;
+        };
         ensure_wp_cli_state_dir().expect("state dir");
-        qa_runner().php_check().expect("mysqli loaded");
+        cli.php_check().expect("mysqli loaded");
     }
 
     #[test]
     #[ignore = "QA VM: needs root, www-data and the PHP CLI"]
     fn qa_timezone_is_valid() {
+        let _root = crate::test_support::root_test_lock();
+        let Some(cli) = qa_runner("qa_timezone_is_valid") else {
+            return;
+        };
         ensure_wp_cli_state_dir().expect("state dir");
-        let cli = qa_runner();
         assert_eq!(cli.timezone_is_valid("Europe/Paris"), Ok(true));
         assert_eq!(cli.timezone_is_valid("UTC"), Ok(true));
         assert_eq!(cli.timezone_is_valid("Mars/Olympus"), Ok(false));

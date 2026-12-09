@@ -1,7 +1,11 @@
 // This file contains integration tests for the CLI tool, ensuring that all commands work as expected.
 
+/// Root-test gates shared with the unit tests (`tests/support/mod.rs`).
+mod support;
+
 #[cfg(test)]
 mod tests {
+    use super::support::{e2e_image_or_skip, fake_acme_or_skip, print_skip, root_test_lock};
     use predicates::prelude::*;
 
     const TEST_DOMAIN: &str = "test.e2e.rocketlabsqa.ovh";
@@ -62,13 +66,8 @@ mod tests {
                 .code(1)
                 .stdout(predicate::str::contains("ELEVATED PRIVILEGES REQUIRED"));
         } else {
-            // With root: expect domain validation error (invalid_domain has no TLD)
-            // or success if domain is valid and system is configured
-            let result = cmd.assert();
-
-            // The command should at least not fail with privilege error
-            let output = String::from_utf8_lossy(&result.get_output().stdout);
-            assert!(!output.contains("ELEVATED PRIVILEGES REQUIRED"));
+            // Would spawn a real site: see the `_as_root` test (P6.8 block).
+            root_branch_moved("test_spawn_site_basic_requires_privileges");
         }
     }
 
@@ -83,24 +82,8 @@ mod tests {
                 .code(1)
                 .stdout(predicate::str::contains("ELEVATED PRIVILEGES REQUIRED"));
         } else {
-            // With root: might succeed or fail based on system state
-            // (nginx installed, paths exist, etc.)
-            let result = cmd.output().unwrap();
-
-            if !result.status.success() {
-                let stderr = String::from_utf8_lossy(&result.stderr);
-                let stdout = String::from_utf8_lossy(&result.stdout);
-
-                // Should NOT be a privilege error
-                assert!(!stdout.contains("ELEVATED PRIVILEGES REQUIRED"));
-                assert!(!stderr.contains("ELEVATED PRIVILEGES REQUIRED"));
-
-                // Might fail for other valid reasons:
-                // - Site already exists
-                // - Nginx not installed
-                // - Path issues
-                // etc.
-            }
+            // Would spawn a real site: see the `_as_root` test (P6.8 block).
+            root_branch_moved("test_spawn_site_with_valid_domain");
         }
     }
 
@@ -152,11 +135,9 @@ mod tests {
                 .code(1)
                 .stdout(predicate::str::contains("ELEVATED PRIVILEGES REQUIRED"));
         } else {
-            // With root: must NOT be a privilege error (it may still fail for other
-            // reasons, e.g. the site does not exist).
-            let result = cmd.output().unwrap();
-            let stdout = String::from_utf8_lossy(&result.stdout);
-            assert!(!stdout.contains("ELEVATED PRIVILEGES REQUIRED"));
+            // Would update a real site if it existed: see the `_as_root` test
+            // (P6.8 block).
+            root_branch_moved("test_update_requires_privileges");
         }
     }
 
@@ -282,52 +263,24 @@ mod tests {
             .stdout(predicate::str::contains("ELEVATED PRIVILEGES REQUIRED"));
     }
 
-    /// Deletes the qa9 site on drop, so cleanup also runs when an assertion
-    /// panics. Only constructed after this test's own spawn succeeded, so a
-    /// pre-existing site is never deleted.
-    struct DeleteSiteGuard(&'static str);
-
-    impl Drop for DeleteSiteGuard {
-        /// Runs `e2sp delete <site>` (non-interactive; no confirmation prompt).
-        fn drop(&mut self) {
-            let ok = cmd!()
-                .args(["delete", self.0])
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false);
-            if !ok {
-                eprintln!("cleanup failed: run `sudo e2sp delete {}` manually", self.0);
-            }
-        }
-    }
-
-    /// Spawns a static site on PHP-FPM 8.3 for real. Run manually as root on a
-    /// disposable QA VM: `sudo cargo test -- --ignored test_spawn_with_php_as_root`.
+    /// Spawns a static site on PHP-FPM 8.3 for real (e2e image, or a
+    /// disposable QA VM: see README "Development").
     /// Succeeds only with a live php8.3-fpm socket; otherwise it must fail with
-    /// the preflight message and leave nothing behind. Only ever touches qa9,
-    /// and refuses to run if qa9 already exists.
+    /// the preflight message and leave nothing behind. Only ever touches its
+    /// own `root-*.e2sp.test` name, and refuses to run if any of its state
+    /// exists ([`LifecycleCleanup::fresh`]).
     #[test]
     #[ignore]
     fn test_spawn_with_php_as_root() {
-        const DOMAIN: &str = "qa9.e2e.rocketlabsqa.ovh";
-        let conf = format!("/etc/nginx/conf.d/{DOMAIN}.conf");
-        let pre_existing = [
-            conf.clone(),
-            format!("{conf}.deactivated"),
-            format!("/var/www/html/{DOMAIN}"),
-        ];
-        for path in &pre_existing {
-            assert!(
-                !std::path::Path::new(path).exists(),
-                "{path} already exists; remove the qa9 site before running this test"
-            );
-        }
+        let _root = root_test_lock();
+        let mut life = LifecycleCleanup::fresh("root-php-spawn.e2sp.test");
+        let conf = life.site.conf();
         let out = cmd!()
-            .args(["spawn", DOMAIN, "--no-wp", "--php", "8.3"])
+            .args(["spawn", life.site.0, "--no-wp", "--php", "8.3"])
             .output()
             .unwrap();
+        life.delete_site = out.status.success();
         if out.status.success() {
-            let _cleanup = DeleteSiteGuard(DOMAIN);
             let content = std::fs::read_to_string(&conf).unwrap();
             assert!(content.contains("php8.3-fpm.sock"));
             assert!(!content.contains("php8.5-fpm.sock"));
@@ -388,38 +341,30 @@ mod tests {
             .stdout(predicate::str::contains("ELEVATED PRIVILEGES REQUIRED"));
     }
 
-    /// Spawns a static qa9 site on PHP-FPM 8.1 (legacy-style), switches it to
+    /// Spawns a static site on PHP-FPM 8.1 (legacy-style), switches it to
     /// 8.5 with `update --php 8.5`, then checks `update --php 9.9` fails without
-    /// touching the file. Run manually as root on a disposable QA VM with
-    /// php8.1-fpm and php8.5-fpm: `sudo cargo test -- --ignored
-    /// test_update_php_as_root`. With a socket missing, the matching preflight
-    /// error is asserted instead. Only ever touches qa9, and refuses to run if
-    /// qa9 already exists.
+    /// touching the file. Needs php8.1-fpm and php8.5-fpm (e2e image or a
+    /// disposable QA VM); with a socket missing, the matching preflight
+    /// error is asserted instead. Only ever touches its own `root-*.e2sp.test`
+    /// name, and refuses to run if any of its state exists.
     #[test]
     #[ignore]
     fn test_update_php_as_root() {
-        const DOMAIN: &str = "qa9.e2e.rocketlabsqa.ovh";
-        let conf = format!("/etc/nginx/conf.d/{DOMAIN}.conf");
-        for path in [
-            conf.clone(),
-            format!("{conf}.deactivated"),
-            format!("/var/www/html/{DOMAIN}"),
-        ] {
-            assert!(
-                !std::path::Path::new(&path).exists(),
-                "{path} already exists; remove the qa9 site before running this test"
-            );
-        }
+        let _root = root_test_lock();
+        const DOMAIN: &str = "root-php-update.e2sp.test";
+        let mut life = LifecycleCleanup::fresh(DOMAIN);
+        let conf = life.site.conf();
         let spawned = cmd!()
             .args(["spawn", DOMAIN, "--no-wp", "--php", "8.1"])
             .output()
             .unwrap();
+        life.delete_site = spawned.status.success();
         if !spawned.status.success() {
             let stderr = String::from_utf8_lossy(&spawned.stderr);
             assert!(stderr.contains("PHP-FPM 8.1 is not available"), "{stderr}");
+            life.site.assert_fresh();
             return;
         }
-        let _cleanup = DeleteSiteGuard(DOMAIN);
 
         let before = std::fs::read_to_string(&conf).unwrap();
         let switched = cmd!()
@@ -581,31 +526,18 @@ mod tests {
             .unwrap()
     }
 
-    /// Spawns a WordPress site with `--setup` for real. Run manually as root
-    /// on a disposable QA VM with WP-CLI at /usr/local/bin/wp (root-owned,
-    /// 0755) and php8.5-cli/-mysql: `sudo cargo test -- --ignored
-    /// test_spawn_setup_as_root`. Only ever touches qa8, and refuses to run
-    /// if qa8 already exists.
+    /// Spawns a WordPress site with `--setup` for real. Needs WP-CLI at
+    /// /usr/local/bin/wp (root-owned, 0755) and php8.5-cli/-mysql (e2e image
+    /// or a disposable QA VM). Only ever touches its own `root-*.e2sp.test`
+    /// name, and refuses to run if any of its state exists.
     #[test]
     #[ignore]
     fn test_spawn_setup_as_root() {
-        const DOMAIN: &str = "qa8.e2e.rocketlabsqa.ovh";
-        let conf = format!("/etc/nginx/conf.d/{DOMAIN}.conf");
-        let root = format!("/var/www/html/{DOMAIN}");
-        for path in [conf.clone(), format!("{conf}.deactivated"), root.clone()] {
-            assert!(
-                !std::path::Path::new(&path).exists(),
-                "{path} already exists; remove the qa8 site before running this test"
-            );
-        }
-        let out = cmd!().args(["spawn", DOMAIN, "--setup"]).output().unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let _cleanup = DeleteSiteGuard(DOMAIN);
-        let stdout = String::from_utf8_lossy(&out.stdout);
+        let _root = root_test_lock();
+        const DOMAIN: &str = "root-setup-spawn.e2sp.test";
+        let mut life = LifecycleCleanup::fresh(DOMAIN);
+        let root = life.site.root();
+        let stdout = life.spawn(&["--setup"]);
         assert!(
             stdout.contains(&format!("Login:    http://{DOMAIN}/wp-admin")),
             "{stdout}"
@@ -723,33 +655,21 @@ mod tests {
             .stderr(predicate::str::contains("setup profile").not());
     }
 
-    /// Turns a static qa7 site into an installed WordPress site with
+    /// Turns a static site into an installed WordPress site with
     /// `update --wp --setup`, then checks `update --setup` refuses the
     /// installed site. Also checks `update --setup` refuses the static site
-    /// first (no `wp-config.php`). Run manually as root on a disposable QA VM
-    /// with WP-CLI at /usr/local/bin/wp (root-owned, 0755) and
-    /// php8.5-fpm/-cli/-mysql: `sudo cargo test -- --ignored
-    /// test_update_wp_setup_as_root`. Only ever touches qa7, and refuses to
-    /// run if qa7 already exists.
+    /// first (no `wp-config.php`). Needs WP-CLI at /usr/local/bin/wp
+    /// (root-owned, 0755) and php8.5-fpm/-cli/-mysql (e2e image or a
+    /// disposable QA VM). Only ever touches its own `root-*.e2sp.test` name,
+    /// and refuses to run if any of its state exists.
     #[test]
     #[ignore]
     fn test_update_wp_setup_as_root() {
-        const DOMAIN: &str = "qa7.e2e.rocketlabsqa.ovh";
-        let conf = format!("/etc/nginx/conf.d/{DOMAIN}.conf");
-        let root = format!("/var/www/html/{DOMAIN}");
-        for path in [conf.clone(), format!("{conf}.deactivated"), root.clone()] {
-            assert!(
-                !std::path::Path::new(&path).exists(),
-                "{path} already exists; remove the qa7 site before running this test"
-            );
-        }
-        let spawned = cmd!().args(["spawn", DOMAIN, "--no-wp"]).output().unwrap();
-        assert!(
-            spawned.status.success(),
-            "{}",
-            String::from_utf8_lossy(&spawned.stderr)
-        );
-        let _cleanup = DeleteSiteGuard(DOMAIN);
+        let _root = root_test_lock();
+        const DOMAIN: &str = "root-setup-update.e2sp.test";
+        let mut life = LifecycleCleanup::fresh(DOMAIN);
+        let root = life.site.root();
+        life.spawn(&["--no-wp"]);
 
         let static_site = cmd!().args(["update", DOMAIN, "--setup"]).output().unwrap();
         assert_eq!(static_site.status.code(), Some(1));
@@ -802,52 +722,14 @@ mod tests {
     // self-signed certs offline. Anywhere else (e.g. a QA VM with the real
     // acme.sh) they print a SKIPPED line and return, so they never request a
     // real certificate. Inside the image (`E2SP_E2E=1`) a missing or broken
-    // fake fails them instead, so the suite cannot pass by skipping.
-
-    /// Marker the fake prints in `acme.sh --version`.
-    const FAKE_ACME_MARKER: &str = "e2sp-fake-acme";
+    // fake fails them instead, so the suite cannot pass by skipping. The gate
+    // (`fake_acme_or_skip`) lives in tests/support/mod.rs since P6.8.
 
     /// Where acme.sh (and the fake) keep per-domain state for root.
     const ACME_HOME: &str = "/root/.acme.sh";
 
     /// Env var the fake reads to inject a failure (`issue` or `install`).
     const FAKE_ACME_FAIL_ENV: &str = "E2SP_FAKE_ACME_FAIL";
-
-    /// Env var the e2e image sets (`ENV E2SP_E2E=1`): the fake must be there.
-    const E2E_IMAGE_ENV: &str = "E2SP_E2E";
-
-    /// Returns `true` when `acme.sh` is the e2sp fake. Otherwise prints
-    /// `SKIPPED (<test>): acme.sh is not the e2sp fake` on stderr and returns
-    /// `false`. libtest has no runtime skip and captures `eprintln!` of
-    /// passing tests, so the line goes straight to the stderr handle (not
-    /// captured) to keep the skip visible.
-    ///
-    /// # Panics
-    /// When [`E2E_IMAGE_ENV`] is set (non-empty) and `acme.sh` is not the
-    /// working fake: inside the e2e image a skip would hide a broken fake.
-    fn fake_acme_or_skip(test: &str) -> bool {
-        use std::io::Write;
-        let is_fake = std::process::Command::new("acme.sh")
-            .arg("--version")
-            .output()
-            .map(|o| {
-                o.status.success() && String::from_utf8_lossy(&o.stdout).contains(FAKE_ACME_MARKER)
-            })
-            .unwrap_or(false);
-        let in_e2e_image = std::env::var_os(E2E_IMAGE_ENV).is_some_and(|v| !v.is_empty());
-        assert!(
-            is_fake || !in_e2e_image,
-            "{test}: {E2E_IMAGE_ENV} is set but `acme.sh --version` is not the working e2sp fake"
-        );
-        if !is_fake {
-            // Best effort: a closed stderr must not fail the (skipped) test.
-            let _ = writeln!(
-                std::io::stderr(),
-                "SKIPPED ({test}): acme.sh is not the e2sp fake"
-            );
-        }
-        is_fake
-    }
 
     /// Paths and names e2sp (and acme.sh) derive from an SSL test domain.
     struct SslTestSite(&'static str);
@@ -977,8 +859,8 @@ mod tests {
     /// differs from `expected` (`nginx -s reload` is asynchronous). Returns
     /// the response headers + body; panics with the last response otherwise.
     fn https_get(site: &SslTestSite, expected: u16) -> String {
-        let mut last = String::new();
-        for _ in 0..25 {
+        let failure = format!("https://{} never answered {expected}", site.0);
+        retry_until(&failure, || {
             let out = std::process::Command::new("curl")
                 .args(["-sS", "-i", "--max-time", "5", "--cacert"])
                 .arg(format!("{}/fullchain.pem", site.ssl_root()))
@@ -987,22 +869,22 @@ mod tests {
                 .arg(format!("https://{}/", site.0))
                 .output()
                 .unwrap();
-            last = format!(
+            let response = format!(
                 "{}{}",
                 String::from_utf8_lossy(&out.stdout),
                 String::from_utf8_lossy(&out.stderr)
             );
             // Status line is `HTTP/<version> <code> ...` (the template enables HTTP/2).
-            let status = last
+            let status = response
                 .lines()
                 .next()
                 .and_then(|l| l.split_whitespace().nth(1));
             if out.status.success() && status == Some(expected.to_string().as_str()) {
-                return last;
+                Ok(response)
+            } else {
+                Err(response)
             }
-            std::thread::sleep(std::time::Duration::from_millis(200));
-        }
-        panic!("https://{} never answered {expected}:\n{last}", site.0);
+        })
     }
 
     /// Asserts the spawn/update installed a working certificate: an HTTPS
@@ -1011,14 +893,8 @@ mod tests {
     fn assert_ssl_installed(site: &SslTestSite) {
         use std::os::unix::fs::PermissionsExt;
         let content = std::fs::read_to_string(site.conf()).unwrap();
-        assert!(
-            content.contains("######E2SP-HTTP-CONFIGURATION######"),
-            "{content}"
-        );
-        assert!(
-            content.contains("######E2SP-HTTPS-CONFIGURATION######"),
-            "{content}"
-        );
+        assert!(content.contains(HTTP_CONFIG_MARKER), "{content}");
+        assert!(content.contains(HTTPS_CONFIG_MARKER), "{content}");
         let key = std::fs::metadata(format!("{}/privkey.pem", site.ssl_root())).unwrap();
         assert_eq!(key.permissions().mode() & 0o777, 0o600);
         assert!(std::path::Path::new(&format!("{}/fullchain.pem", site.ssl_root())).is_file());
@@ -1076,6 +952,7 @@ mod tests {
     #[test]
     #[ignore]
     fn test_ssl_spawn_static_then_delete_as_root() {
+        let _root = root_test_lock();
         if !fake_acme_or_skip("test_ssl_spawn_static_then_delete_as_root") {
             return;
         }
@@ -1098,7 +975,7 @@ mod tests {
         cleanup.delete_site = true;
         assert_ssl_installed(&site);
         let response = https_get(&site, 200);
-        assert!(response.contains("Welcome to Your New Site!"), "{response}");
+        assert!(response.contains(STATIC_INDEX_MARKER), "{response}");
 
         let deleted = cmd!().args(["delete", site.0]).output().unwrap();
         assert!(
@@ -1118,6 +995,7 @@ mod tests {
     #[test]
     #[ignore]
     fn test_ssl_spawn_wordpress_as_root() {
+        let _root = root_test_lock();
         if !fake_acme_or_skip("test_ssl_spawn_wordpress_as_root") {
             return;
         }
@@ -1152,6 +1030,7 @@ mod tests {
     #[test]
     #[ignore]
     fn test_ssl_update_enables_https_as_root() {
+        let _root = root_test_lock();
         if !fake_acme_or_skip("test_ssl_update_enables_https_as_root") {
             return;
         }
@@ -1170,7 +1049,7 @@ mod tests {
         );
         cleanup.delete_site = true;
         let http_only = std::fs::read_to_string(site.conf()).unwrap();
-        assert!(!http_only.contains("######E2SP-HTTPS-CONFIGURATION######"));
+        assert!(!http_only.contains(HTTPS_CONFIG_MARKER));
         assert!(!std::path::Path::new(&site.ssl_root()).exists());
 
         let updated = cmd!().args(["update", site.0, "--ssl"]).output().unwrap();
@@ -1181,7 +1060,7 @@ mod tests {
         );
         assert_ssl_installed(&site);
         let response = https_get(&site, 200);
-        assert!(response.contains("Welcome to Your New Site!"), "{response}");
+        assert!(response.contains(STATIC_INDEX_MARKER), "{response}");
 
         let with_https = std::fs::read_to_string(site.conf()).unwrap();
         let again = cmd!().args(["update", site.0, "--ssl"]).output().unwrap();
@@ -1199,6 +1078,7 @@ mod tests {
     #[test]
     #[ignore]
     fn test_ssl_spawn_rollback_on_issue_failure_as_root() {
+        let _root = root_test_lock();
         if !fake_acme_or_skip("test_ssl_spawn_rollback_on_issue_failure_as_root") {
             return;
         }
@@ -1223,6 +1103,7 @@ mod tests {
     #[test]
     #[ignore]
     fn test_ssl_spawn_rollback_on_install_failure_as_root() {
+        let _root = root_test_lock();
         if !fake_acme_or_skip("test_ssl_spawn_rollback_on_install_failure_as_root") {
             return;
         }
@@ -1332,16 +1213,14 @@ mod tests {
     /// asynchronous) until `accept(status, response)` holds; returns that
     /// response, or panics with the last one, describing the wait as `what`.
     fn http_until(site: &str, what: &str, accept: impl Fn(u16, &str) -> bool) -> String {
-        let mut last = String::new();
-        for _ in 0..25 {
+        retry_until(&format!("http://{site}/ never {what}"), || {
             let (status, response) = http_get(site, "/");
             if accept(status, &response) {
-                return response;
+                Ok(response)
+            } else {
+                Err(response)
             }
-            last = response;
-            std::thread::sleep(std::time::Duration::from_millis(200));
-        }
-        panic!("http://{site}/ never {what}:\n{last}");
+        })
     }
 
     /// Waits until nginx serves `site`'s static landing page (200).
@@ -1476,6 +1355,7 @@ mod tests {
     #[test]
     #[ignore]
     fn test_lifecycle_spawn_list_delete_as_root() {
+        let _root = root_test_lock();
         let mut wp = LifecycleCleanup::fresh("life-wp.e2sp.test");
         let mut stat = LifecycleCleanup::fresh("life-static.e2sp.test");
 
@@ -1516,6 +1396,7 @@ mod tests {
     #[test]
     #[ignore]
     fn test_lifecycle_deactivate_activate_update_delete_as_root() {
+        let _root = root_test_lock();
         let mut life = LifecycleCleanup::fresh("life-cycle.e2sp.test");
         let site = life.site.0;
         let wp_config = format!("{}/wp-config.php", life.site.root());
@@ -1565,6 +1446,7 @@ mod tests {
     #[test]
     #[ignore]
     fn test_lifecycle_delete_deactivated_site_as_root() {
+        let _root = root_test_lock();
         let mut life = LifecycleCleanup::fresh("life-deactivated.e2sp.test");
         let site = life.site.0;
         life.spawn(&["--no-wp"]);
@@ -1804,6 +1686,7 @@ mod tests {
     #[test]
     #[ignore]
     fn test_lifecycle_unmanaged_config_untouched_as_root() {
+        let _root = root_test_lock();
         let fixture = HandWrittenSite::create("life-hand.e2sp.test");
         let site = fixture.0.0;
         let original = fixture.state();
@@ -1882,22 +1765,6 @@ blog_public = true
 date_format = "Y-m-d"
 posts_per_page = 7
 "#;
-
-    /// Returns `true` inside the e2e image ([`E2E_IMAGE_ENV`] is `1`);
-    /// otherwise prints `SKIPPED (<test>): …` on the raw stderr handle (like
-    /// [`fake_acme_or_skip`]) and returns `false`: the test writes
-    /// [`E2SP_CONFIG_FILE`], which a QA VM may rely on.
-    fn e2e_image_or_skip(test: &str) -> bool {
-        use std::io::Write;
-        if std::env::var_os(E2E_IMAGE_ENV).is_some_and(|v| v == "1") {
-            return true;
-        }
-        let _ = writeln!(
-            std::io::stderr(),
-            "SKIPPED ({test}): writes {E2SP_CONFIG_FILE}; runs only in the e2e image ({E2E_IMAGE_ENV}=1)"
-        );
-        false
-    }
 
     /// Installs [`E2SP_CONFIG_FILE`] (root:root 0600) for one test and removes
     /// it on drop, plus [`E2SP_CONFIG_DIR`] if the guard created it.
@@ -2011,12 +1878,16 @@ posts_per_page = 7
     /// A named profile from a root:root 0600 config file is applied by both
     /// `spawn --setup --profile` and `update --wp --setup --profile`
     /// (title, admin, password, timezone, permalinks, visibility, options).
-    /// Container only (see [`e2e_image_or_skip`]); refuses to replace an
+    /// Container only (see `support::e2e_image_or_skip`); refuses to replace an
     /// existing config file and removes its own. Downloads wordpress.org.
     #[test]
     #[ignore]
     fn test_lifecycle_named_profile_as_root() {
-        if !e2e_image_or_skip("test_lifecycle_named_profile_as_root") {
+        let _root = root_test_lock();
+        if !e2e_image_or_skip(
+            "test_lifecycle_named_profile_as_root",
+            &format!("writes {E2SP_CONFIG_FILE}"),
+        ) {
             return;
         }
         let mut spawned = LifecycleCleanup::fresh("life-profile.e2sp.test");
@@ -2043,147 +1914,84 @@ posts_per_page = 7
 
     // ===== END P6.4 =====
 
-    // ===== BEGIN P6.5: acme.sh rollback + container-only root branches =====
-    // Uses the P6.3 helpers above. Root branches of older tests that reach
-    // acme.sh (`delete` runs `acme.sh --remove`, `spawn --ssl` runs
-    // `--issue`) live here, `#[ignore]`d and gated on the fake, so a QA VM's
-    // real acme.sh (and its real sites) are never touched by `cargo test`.
+    // ===== BEGIN P6.5: acme.sh rollback + root branches of older tests =====
+    // Uses the P6.3 helpers above. Root branches of older non-ignored tests
+    // live here as `#[ignore]`d `<test>_as_root` tests, so a non-ignored test
+    // never mutates system state, even as root. Each works only on its own
+    // dedicated `*.e2sp.test` name after a freshness check; only those that
+    // make e2sp `--issue` are gated on the fake acme.sh.
 
     /// Called by a non-ignored test when running as root: its root branch
-    /// moved to `<test>_as_root` (ignored, fake-gated). Prints a visible
-    /// `SKIPPED` line (raw stderr handle: libtest captures `eprintln!`).
+    /// moved to the `#[ignore]`d `<test>_as_root`. Prints a visible
+    /// `SKIPPED` line (`support::print_skip`).
     fn root_branch_moved(test: &str) {
-        use std::io::Write;
-        let _ = writeln!(
-            std::io::stderr(),
-            "SKIPPED ({test}): root branch runs as {test}_as_root (e2e image only)"
+        print_skip(
+            test,
+            &format!("root branch runs as {test}_as_root (#[ignore]d)"),
         );
     }
 
-    /// Root branch of `test_delete_site_behavior`.
+    /// Root branch of `test_delete_site_behavior`: `delete` of a site that
+    /// does not exist succeeds and creates nothing (config, dirs, DB,
+    /// acme.sh state). Never issues, so no fake is needed: a real acme.sh
+    /// (required) is only asked about this dedicated, absent name.
     #[test]
     #[ignore]
     fn test_delete_site_behavior_as_root() {
-        if !fake_acme_or_skip("test_delete_site_behavior_as_root") {
-            return;
-        }
-        assert!(is_running_as_root(), "the e2e image runs tests as root");
-        let mut cmd = cmd!();
-        cmd.arg("delete").arg(TEST_DOMAIN);
-        {
-            // With root: might fail if site doesn't exist
-            let result = cmd.output().unwrap();
-
-            if !result.status.success() {
-                let stderr = String::from_utf8_lossy(&result.stderr);
-                let stdout = String::from_utf8_lossy(&result.stdout);
-
-                // Should not be privilege error
-                assert!(!stdout.contains("ELEVATED PRIVILEGES REQUIRED"));
-
-                // Likely "site not found" or similar
-                assert!(
-                    stderr.contains("not found")
-                        || stderr.contains("does not exist")
-                        || stdout.contains("not found")
-                        || stdout.contains("does not exist")
-                );
-            }
-        }
+        let _root = root_test_lock();
+        let site = SslTestSite("root-delete.e2sp.test");
+        site.assert_fresh();
+        let stdout = e2sp_ok(&["delete", site.0]);
+        assert!(stdout.contains(site.0), "{stdout}");
+        site.assert_fresh();
     }
 
-    /// Root branch of `test_complete_lifecycle`.
+    /// Root branch of `test_complete_lifecycle`: `spawn --no-wp` →
+    /// `deactivate` (config renamed) → `activate` (renamed back) → `delete`
+    /// (nothing left, acme.sh state included).
     #[test]
     #[ignore]
     fn test_complete_lifecycle_as_root() {
-        if !fake_acme_or_skip("test_complete_lifecycle_as_root") {
-            return;
-        }
-        assert!(is_running_as_root(), "the e2e image runs tests as root");
-        use std::time::{SystemTime, UNIX_EPOCH};
+        let _root = root_test_lock();
+        let mut life = LifecycleCleanup::fresh("root-lifecycle.e2sp.test");
+        let site = life.site.0;
+        let conf = life.site.conf();
+        let is_file = |path: &str| std::path::Path::new(path).is_file();
+        life.spawn(&["--no-wp"]);
+        assert!(is_file(&conf) && !is_file(&life.deactivated_conf()));
 
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        e2sp_ok(&["deactivate", site]);
+        assert!(!is_file(&conf) && is_file(&life.deactivated_conf()));
+        e2sp_ok(&["activate", site]);
+        assert!(is_file(&conf) && !is_file(&life.deactivated_conf()));
 
-        let test_site = format!("test-{}.e2e.rocketlabsqa.ovh", timestamp);
-        {
-            // With root: actually test the lifecycle
-            println!("Running lifecycle test with root privileges");
-
-            // 1. Spawn the site
-            let mut spawn_cmd = cmd!();
-            spawn_cmd.arg("spawn").arg(&test_site).arg("--no-wp");
-
-            let spawn_result = spawn_cmd.output().unwrap();
-            if !spawn_result.status.success() {
-                // Print why it failed for debugging
-                eprintln!(
-                    "Spawn failed: {}",
-                    String::from_utf8_lossy(&spawn_result.stderr)
-                );
-                eprintln!("Stdout: {}", String::from_utf8_lossy(&spawn_result.stdout));
-
-                // Common acceptable failures:
-                let stderr = String::from_utf8_lossy(&spawn_result.stderr);
-                assert!(
-                    stderr.contains("nginx") || // Nginx not installed
-                stderr.contains("WordPress") || // WordPress issues
-                stderr.contains("already exists") // Site exists
-                );
-                return; // Skip rest of test if spawn failed for valid reasons
-            }
-
-            // 2. Deactivate the site
-            let mut deactivate_cmd = cmd!();
-            deactivate_cmd.arg("deactivate").arg(&test_site);
-            assert!(deactivate_cmd.output().unwrap().status.success());
-
-            // 3. Activate the site
-            let mut activate_cmd = cmd!();
-            activate_cmd.arg("activate").arg(&test_site);
-            assert!(activate_cmd.output().unwrap().status.success());
-
-            // 4. Delete the site
-            let mut delete_cmd = cmd!();
-            delete_cmd.arg("delete").arg(&test_site);
-            assert!(delete_cmd.output().unwrap().status.success());
-        }
+        life.delete();
+        life.site.assert_fresh();
     }
 
-    /// Root + acme.sh branch of `test_ssl_requires_acme_sh`. Added: refuses a
-    /// pre-existing site and deletes the site if the spawn succeeds (it does
-    /// with the fake), so later tests are unaffected.
+    /// Root + acme.sh branch of `test_ssl_requires_acme_sh`: with acme.sh
+    /// (the fake) `spawn --ssl` of a WordPress site succeeds with a fresh
+    /// issuance, an installed cert and a renewable registration. Refuses a
+    /// pre-existing site and deletes its own. Downloads wordpress.org.
     #[test]
     #[ignore]
     fn test_ssl_requires_acme_sh_as_root() {
+        let _root = root_test_lock();
         if !fake_acme_or_skip("test_ssl_requires_acme_sh_as_root") {
             return;
         }
-        assert!(is_running_as_root(), "the e2e image runs tests as root");
-        let site = SslTestSite(TEST_DOMAIN);
+        let site = SslTestSite("root-ssl.e2sp.test");
         site.assert_fresh();
         let mut cleanup = SslCleanup {
-            site: SslTestSite(TEST_DOMAIN),
+            site: SslTestSite(site.0),
             delete_site: false,
         };
-        let mut cmd = cmd!();
-        cmd.arg("spawn").arg(TEST_DOMAIN).arg("--ssl");
-
-        // With root and acme.sh: might succeed or fail for other reasons
-        let result = cmd.output().unwrap();
-        cleanup.delete_site = result.status.success();
-        if !result.status.success() {
-            let output = String::from_utf8_lossy(&result.stdout);
-            let stderr = String::from_utf8_lossy(&result.stderr);
-
-            // Should not be privilege error
-            assert!(!output.contains("ELEVATED PRIVILEGES REQUIRED"));
-
-            // Might fail for SSL-specific reasons
-            println!("SSL spawn failed (expected): {}", stderr);
-        }
+        let log = AcmeCallLog::new(&site);
+        e2sp_ssl_ok(&["spawn", site.0, "--ssl"], &log, &mut cleanup);
+        let calls = log.calls();
+        assert!(calls.contains("'--issue'"), "{calls}");
+        assert_renewable_registration(&site);
+        assert!(database_exists(&site.db_name()));
     }
 
     /// Spawns `site` as a static HTTP-only site and arms `cleanup`.
@@ -2222,6 +2030,7 @@ posts_per_page = 7
     #[test]
     #[ignore]
     fn test_ssl_update_failure_unregisters_new_registration_as_root() {
+        let _root = root_test_lock();
         if !fake_acme_or_skip("test_ssl_update_failure_unregisters_new_registration_as_root") {
             return;
         }
@@ -2348,6 +2157,7 @@ posts_per_page = 7
     #[test]
     #[ignore]
     fn test_ssl_spawn_rerun_after_rollback_restores_registration_as_root() {
+        let _root = root_test_lock();
         if !fake_acme_or_skip("test_ssl_spawn_rerun_after_rollback_restores_registration_as_root") {
             return;
         }
@@ -2373,6 +2183,7 @@ posts_per_page = 7
     #[test]
     #[ignore]
     fn test_ssl_respawn_after_delete_restores_registration_as_root() {
+        let _root = root_test_lock();
         if !fake_acme_or_skip("test_ssl_respawn_after_delete_restores_registration_as_root") {
             return;
         }
@@ -2394,6 +2205,7 @@ posts_per_page = 7
     #[test]
     #[ignore]
     fn test_ssl_respawn_with_foreign_removed_registration_reissues_as_root() {
+        let _root = root_test_lock();
         if !fake_acme_or_skip("test_ssl_respawn_with_foreign_removed_registration_reissues_as_root")
         {
             return;
@@ -2430,6 +2242,7 @@ posts_per_page = 7
     #[test]
     #[ignore]
     fn test_ssl_update_reuses_healthy_registration_as_root() {
+        let _root = root_test_lock();
         if !fake_acme_or_skip("test_ssl_update_reuses_healthy_registration_as_root") {
             return;
         }
@@ -2460,7 +2273,7 @@ posts_per_page = 7
         assert!(!calls.contains("'--issue'"), "{calls}");
         assert_renewable_registration(&site);
         let response = https_get(&site, 200);
-        assert!(response.contains("Welcome to Your New Site!"), "{response}");
+        assert!(response.contains(STATIC_INDEX_MARKER), "{response}");
     }
 
     /// A failed `update --ssl` keeps a registration that predates it (here a
@@ -2468,6 +2281,7 @@ posts_per_page = 7
     #[test]
     #[ignore]
     fn test_ssl_update_failure_keeps_pre_existing_registration_as_root() {
+        let _root = root_test_lock();
         if !fake_acme_or_skip("test_ssl_update_failure_keeps_pre_existing_registration_as_root") {
             return;
         }
@@ -2517,6 +2331,212 @@ posts_per_page = 7
             .map(|o| o.status.success())
             .unwrap_or(false)
     }
+
+    // ===== BEGIN P6.8: root-test safety (shared helpers + moved root branches) =====
+    // Rules for every `#[ignore]`d test in this file (all need root): its
+    // first statement is `let _root = root_test_lock();` (enforced by
+    // `test_every_ignored_test_takes_the_root_lock`), so root tests are safe
+    // with any `--test-threads`; it works only on its own dedicated
+    // `*.e2sp.test` name(s) after a freshness check, behind a cleanup guard;
+    // tests that make e2sp `--issue` are gated by `fake_acme_or_skip`.
+
+    /// Marker comment e2sp writes into a managed HTTP server block.
+    const HTTP_CONFIG_MARKER: &str = "######E2SP-HTTP-CONFIGURATION######";
+
+    /// Marker comment e2sp writes into a managed HTTPS server block.
+    const HTTPS_CONFIG_MARKER: &str = "######E2SP-HTTPS-CONFIGURATION######";
+
+    /// Calls `attempt` up to 25 times, 200 ms apart (~5 s: `nginx -s reload`
+    /// is asynchronous), until it returns `Ok`. Returns that value; panics
+    /// with `failure` and the last `Err` text otherwise.
+    fn retry_until<T>(failure: &str, mut attempt: impl FnMut() -> Result<T, String>) -> T {
+        let mut last = String::new();
+        for _ in 0..25 {
+            match attempt() {
+                Ok(value) => return value,
+                Err(response) => last = response,
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        panic!("{failure}:\n{last}");
+    }
+
+    /// Asserts `site`'s active config is a managed HTTP-only one.
+    fn assert_managed_http_only(site: &SslTestSite) {
+        let conf = std::fs::read_to_string(site.conf()).unwrap();
+        assert!(conf.contains(HTTP_CONFIG_MARKER), "{conf}");
+        assert!(!conf.contains(HTTPS_CONFIG_MARKER), "{conf}");
+    }
+
+    /// Root branch of `test_spawn_site_basic_requires_privileges`: a plain
+    /// `spawn` creates a managed HTTP-only WordPress site (`wp-config.php`,
+    /// DB) that nginx serves (installer redirect). Downloads wordpress.org.
+    #[test]
+    #[ignore]
+    fn test_spawn_site_basic_requires_privileges_as_root() {
+        let _root = root_test_lock();
+        let mut life = LifecycleCleanup::fresh("root-spawn-wp.e2sp.test");
+        life.spawn(&[]);
+        assert_managed_http_only(&life.site);
+        assert!(std::path::Path::new(&format!("{}/wp-config.php", life.site.root())).is_file());
+        assert!(database_exists(&life.site.db_name()));
+        assert_serves_wp_installer(life.site.0);
+    }
+
+    /// Root branch of `test_spawn_site_with_valid_domain`: `spawn --no-wp`
+    /// creates a managed HTTP-only static site (no `wp-config.php`, no DB)
+    /// that nginx serves (landing page).
+    #[test]
+    #[ignore]
+    fn test_spawn_site_with_valid_domain_as_root() {
+        let _root = root_test_lock();
+        let mut life = LifecycleCleanup::fresh("root-spawn-static.e2sp.test");
+        life.spawn(&["--no-wp"]);
+        assert_managed_http_only(&life.site);
+        assert!(!std::path::Path::new(&format!("{}/wp-config.php", life.site.root())).exists());
+        assert!(!database_exists(&life.site.db_name()));
+        assert_serves_static_index(life.site.0);
+    }
+
+    /// Root branch of `test_update_requires_privileges`: `update --wp` of a
+    /// site that does not exist is refused (exit 1, "does not exist") and
+    /// creates nothing.
+    #[test]
+    #[ignore]
+    fn test_update_requires_privileges_as_root() {
+        let _root = root_test_lock();
+        let mut life = LifecycleCleanup::fresh("root-update-missing.e2sp.test");
+        // The name was fresh: anything there after the update is ours.
+        life.delete_site = true;
+        let stderr = e2sp_refused(&["update", life.site.0, "--wp"]);
+        let expected = format!("Site '{}' does not exist", life.site.0);
+        assert!(stderr.contains(&expected), "{stderr}");
+        life.site.assert_fresh();
+    }
+
+    /// The first statement of every `#[ignore]`d test in this file.
+    const ROOT_LOCK_LINE: &str = "let _root = root_test_lock();";
+
+    /// Whether `line` (trimmed) is a plain `#[ignore]` / `#[ignore = "…"]`
+    /// attribute alone on its line: the only ignore form the check accepts.
+    fn is_plain_ignore(line: &str) -> bool {
+        line == "#[ignore]" || (line.starts_with("#[ignore = \"") && line.ends_with("\"]"))
+    }
+
+    /// The function name if `line` (trimmed) is a fn signature, optionally
+    /// qualified (`pub`, `pub(crate)`, `async`, `unsafe`, `const`).
+    fn fn_signature_name(line: &str) -> Option<&str> {
+        let (qualifiers, rest) = line.split_once("fn ")?;
+        let qualified = qualifiers.split_whitespace().all(|word| {
+            matches!(word, "pub" | "async" | "unsafe" | "const") || word.starts_with("pub(")
+        });
+        qualified.then(|| rest.split('(').next().unwrap_or(rest))
+    }
+
+    /// Problems with the `#[ignore]`d tests in `source` (trimmed lines, rustfmt
+    /// layout): a test whose first body line is not [`ROOT_LOCK_LINE`] (by
+    /// name); an ignore the check cannot follow (`cfg_attr`, several
+    /// attributes on one line), an ignore not followed by a fn, and an
+    /// explicit `drop(_root)` (by line). Only attribute and comment lines may
+    /// sit between the attribute and its fn.
+    fn ignored_tests_without_root_lock(source: &str) -> Vec<String> {
+        let lines: Vec<&str> = source.lines().map(str::trim).collect();
+        let mut problems = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            if *line == "drop(_root);" {
+                problems.push(format!("<drop(_root) at line {}>", i + 1));
+            }
+            if !(line.starts_with("#[") && line.contains("ignore")) {
+                continue;
+            }
+            if !is_plain_ignore(line) {
+                problems.push(format!("<unsupported ignore attribute at line {}>", i + 1));
+                continue;
+            }
+            // The item the attribute applies to: the first non-attribute,
+            // non-comment line after it.
+            let item = lines[i + 1..]
+                .iter()
+                .position(|l| !(l.starts_with("#[") || l.starts_with("//")))
+                .map(|offset| i + 1 + offset);
+            match item.and_then(|at| fn_signature_name(lines[at]).map(|name| (at, name))) {
+                Some((at, name)) if lines.get(at + 1) != Some(&ROOT_LOCK_LINE) => {
+                    problems.push(name.to_string())
+                }
+                Some(_) => {}
+                None => problems.push(format!("<no fn after line {}>", i + 1)),
+            }
+        }
+        problems
+    }
+
+    /// Every root (`#[ignore]`d) test here serializes on the root lock, so
+    /// the suite is safe with the default `--test-threads` too.
+    #[test]
+    fn test_every_ignored_test_takes_the_root_lock() {
+        let missing = ignored_tests_without_root_lock(include_str!("integration_tests.rs"));
+        assert!(
+            missing.is_empty(),
+            "start these #[ignore]d tests with `{ROOT_LOCK_LINE}`: {missing:?}"
+        );
+    }
+
+    /// Runs the check on `lines` joined with newlines. Samples are arrays of
+    /// string literals so this file's own scan never sees them as code.
+    fn check(lines: &[&str]) -> Vec<String> {
+        ignored_tests_without_root_lock(&lines.join("\n"))
+    }
+
+    #[test]
+    fn test_root_lock_check_accepts_locked_and_unignored_tests() {
+        let lock = "    let _root = root_test_lock();";
+        assert!(check(&["#[test]", "#[ignore]", "fn a() {", lock, "}"]).is_empty());
+        let reason = "#[ignore = \"QA VM\"]";
+        assert!(check(&["#[test]", reason, "/// doc", "fn a() {", lock, "}"]).is_empty());
+        assert!(check(&["#[test]", "#[ignore]", "pub(crate) async fn a() {", lock]).is_empty());
+        assert!(check(&["#[test]", "fn plain() {", "work();", "}"]).is_empty());
+        assert!(check(&[]).is_empty());
+    }
+
+    #[test]
+    fn test_root_lock_check_flags_unlocked_and_late_locks() {
+        let lock = "let _root = root_test_lock();";
+        assert_eq!(
+            check(&["#[ignore]", "fn unlocked() {", "work();", "}"]),
+            ["unlocked"]
+        );
+        assert_eq!(
+            check(&["#[ignore]", "fn late() {", "work();", lock, "}"]),
+            ["late"]
+        );
+        assert_eq!(check(&["#[ignore]", "pub fn p() {", "work();"]), ["p"]);
+        assert_eq!(check(&["#[ignore]", "async fn q() {", "work();"]), ["q"]);
+    }
+
+    #[test]
+    fn test_root_lock_check_flags_forms_it_cannot_follow() {
+        let lock = "let _root = root_test_lock();";
+        // An ignore on a non-fn item is never credited to the next fn.
+        assert_eq!(
+            check(&["#[ignore]", "struct S;", "fn locked() {", lock, "}"]),
+            ["<no fn after line 1>"]
+        );
+        assert_eq!(check(&["#[ignore]"]), ["<no fn after line 1>"]);
+        assert_eq!(
+            check(&["#[cfg_attr(unix, ignore)]", "fn a() {", lock]),
+            ["<unsupported ignore attribute at line 1>"]
+        );
+        assert_eq!(
+            check(&["#[test] #[ignore]", "fn a() {", lock]),
+            ["<unsupported ignore attribute at line 1>"]
+        );
+        assert_eq!(
+            check(&["#[ignore]", "fn a() {", lock, "drop(_root);", "}"]),
+            ["<drop(_root) at line 4>"]
+        );
+    }
+
+    // ===== END P6.8 =====
 
     // ===== Output Format Tests =====
 

@@ -1364,45 +1364,10 @@ mod tests {
     // ===== Real-acme.sh guard =====
     // Tests that make e2sp run `acme.sh --issue` would request real
     // certificates from Let's Encrypt (for domains we do not own) wherever a
-    // real acme.sh is on PATH. They are `#[ignore]`d and run only against the
-    // offline fake of the Docker e2e image (docker/common/fake-acme.sh).
-    // Minimal copy of `fake_acme_or_skip` in tests/integration_tests.rs (P6.3).
-
-    /// Marker the fake prints in `acme.sh --version`.
-    const FAKE_ACME_MARKER: &str = "e2sp-fake-acme";
-
-    /// Env var the e2e image sets (`ENV E2SP_E2E=1`): the fake must be there.
-    const E2E_IMAGE_ENV: &str = "E2SP_E2E";
-
-    /// Returns `true` when `acme.sh` is the e2sp fake; otherwise prints a
-    /// visible `SKIPPED (<test>)` line (straight to the stderr handle, which
-    /// libtest does not capture) and returns `false`.
-    ///
-    /// # Panics
-    /// When [`E2E_IMAGE_ENV`] is set (non-empty) but `acme.sh` is not the
-    /// working fake: inside the e2e image a skip would hide a broken fake.
-    fn fake_acme_or_skip(test: &str) -> bool {
-        let is_fake = Command::new("acme.sh")
-            .arg("--version")
-            .output()
-            .map(|o| {
-                o.status.success() && String::from_utf8_lossy(&o.stdout).contains(FAKE_ACME_MARKER)
-            })
-            .unwrap_or(false);
-        let in_e2e_image = std::env::var_os(E2E_IMAGE_ENV).is_some_and(|v| !v.is_empty());
-        assert!(
-            is_fake || !in_e2e_image,
-            "{test}: {E2E_IMAGE_ENV} is set but `acme.sh --version` is not the working e2sp fake"
-        );
-        if !is_fake {
-            // Best effort: a closed stderr must not fail the (skipped) test.
-            let _ = writeln!(
-                io::stderr(),
-                "SKIPPED ({test}): acme.sh is not the e2sp fake"
-            );
-        }
-        is_fake
-    }
+    // real acme.sh is on PATH. They are `#[ignore]`d, hold the root-test lock
+    // and run only against the offline fake of the Docker e2e image
+    // (docker/common/fake-acme.sh); see `tests/support/mod.rs`.
+    use crate::test_support::{fake_acme_or_skip, root_test_lock};
 
     // ===== acme.sh registration rollback Tests =====
 
@@ -2148,6 +2113,7 @@ mod tests {
     #[test]
     #[ignore] // Runs `acme.sh --issue`: only against the e2sp fake (Docker e2e image)
     fn test_generate_ssl_with_valid_config() {
+        let _root = root_test_lock();
         if !fake_acme_or_skip("test_generate_ssl_with_valid_config") {
             return;
         }
@@ -2181,39 +2147,6 @@ mod tests {
             // Should fail with domain verification error
         }
     }
-
-    #[test]
-    #[ignore] // Requires acme.sh and valid domain
-    fn test_generate_ssl_integration() {
-        // This test would only work with:
-        // 1. acme.sh installed
-        // 2. A valid domain pointing to this server
-        // 3. Port 80 accessible
-
-        let config = nginx::config::NginxConfig::new(
-            "your-test-domain.com".to_string(),
-            "/var/www/html".to_string(),
-            "/etc/nginx/conf.d".to_string(),
-            true,
-        );
-
-        match generate_ssl(&config) {
-            Ok(()) => {
-                // Verify certificate files exist
-                let ssl_root = config.ssl_root.as_ref().unwrap();
-                let privkey = format!("{}/privkey.pem", ssl_root);
-                let fullchain = format!("{}/fullchain.pem", ssl_root);
-
-                assert!(std::path::Path::new(&privkey).exists());
-                assert!(std::path::Path::new(&fullchain).exists());
-            }
-            Err(e) => {
-                println!("Expected error in test environment: {}", e);
-            }
-        }
-    }
-
-    // ===== Error Message Tests =====
 
     #[test]
     fn test_generate_ssl_error_messages() {
@@ -2376,6 +2309,7 @@ mod tests {
     #[test]
     #[ignore] // Runs `acme.sh --issue`: only against the e2sp fake (Docker e2e image)
     fn test_command_execution_errors() {
+        let _root = root_test_lock();
         if !fake_acme_or_skip("test_command_execution_errors") {
             return;
         }
@@ -2407,6 +2341,7 @@ mod tests {
     #[test]
     #[ignore] // Runs `acme.sh --issue`: only against the e2sp fake (Docker e2e image)
     fn test_domain_name_handling() {
+        let _root = root_test_lock();
         if !fake_acme_or_skip("test_domain_name_handling") {
             return;
         }
@@ -2570,6 +2505,7 @@ mod tests {
     #[test]
     #[ignore] // Runs `acme.sh --issue`: only against the e2sp fake (Docker e2e image)
     fn test_ssl_generation_error_recovery() {
+        let _root = root_test_lock();
         if !fake_acme_or_skip("test_ssl_generation_error_recovery") {
             return;
         }

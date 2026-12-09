@@ -8,7 +8,7 @@
 - WP-CLI runs as `www-data` (never as root), with the PHP CLI matching the site's PHP-FPM version. Secrets and option values go through STDIN, never argv.
 - Everything (WP-CLI, PHP `mysqli`, timezone, profile, site-name length) is checked **before** anything is created. A failed setup during `spawn` reverts the whole site (existing rollback). `update --setup` runs only after nginx changes were applied successfully, and refuses already-installed sites.
 - A throwaway all-in-one **Docker e2e stack** (P6: nginx + PHP-FPM 8.1/8.3/8.5 + MariaDB + WP-CLI on Debian trixie-slim) runs the root-only `#[ignore]` tests and full CLI flows for the **whole tool**, locally and in an advisory CI job. Layout leaves room for an Apache flavour.
-- P6.5 fixes a pre-existing leak found by P6.3: a failed SSL step (`spawn` rollback, `update --ssl`) now also unregisters the domain from acme.sh when that run registered it, and tests that could reach a real `acme.sh` run only against the Docker fake.
+- P6.5 fixes a pre-existing leak found by P6.3: a failed SSL step (`spawn` rollback, `update --ssl`) now also unregisters the domain from acme.sh when that run registered it, and tests that make e2sp request a certificate (`--issue`) run only against the Docker fake.
 - P6.8 makes the test suite safe on real hosts: no non-ignored test mutates system state as root, no test can request a real certificate, and root tests serialize on a shared lock (dedicated `*.e2sp.test` domains, freshness checks, cleanup guards).
 - Plugins (P7.x) are **approval-gated**: they are implemented only after you approve and send the plugin list.
 
@@ -282,7 +282,7 @@ docker/
 
 #### P6.5 — acme.sh rollback fix + container-only SSL tests
 - **Depends:** P6.3 · **Parallel with:** P6.4 (both edit `tests/integration_tests.rs`: keep to the P6.3 block / an own `BEGIN/END P6.5` block) · **Effort/difficulty:** s / med
-- **Goal:** a rolled-back SSL step leaves no acme.sh registration it created; no non-ignored test can reach a real `acme.sh`.
+- **Goal:** a rolled-back SSL step leaves no acme.sh registration it created; no test can make a real `acme.sh` issue a certificate (tests that only `delete` their own fresh `*.e2sp.test` name are not gated; P6.8).
 - **Changes:**
   - `utils::ssl`: `is_registered_with_acme(site)` (`--info` → `DOMAIN_CONF` exists; fallback: `<home>/<d>[_ecc]/<d>.conf`); pure `acme_rollback_action(registered_before, registered_now)` → `KeepPreExisting | Unregister | Nothing`; `rollback_acme_registration(site, registered_before)` runs it and calls `remove_site_from_acme` only for `Unregister`.
   - `spawn`: before `generate_ssl`, record `SpawnSteps::AcmeRegistration { registered_before }` (after `CreateSSLDirectory`, so LIFO reverts it before the SSL dir; in no step group). `revert_site_spawn` rolls it back best effort (failure → warning + manual `acme.sh --remove` hint; the rollback continues and still exits 1).
@@ -311,6 +311,7 @@ docker/
   - Docs: P6.5 block comment, README "Development" (non-root `cargo test`; root tests: Docker stack, or on a disposable VM test binaries built as the user and run as root via `run-tests.sh`), docker/README (`CARGO_TARGET_DIR`-safe run commands; which tests are fake-gated: only those that `--issue`), plan TLDR/P6.5 wording.
 - **Tests:** support unit tests (env predicate, version marker, poison recovery); meta-test + its parser cases. Verify: gate; a logging `acme.sh` stub on PATH: non-root `cargo test` logs no call; in the container `--ignored` with the stub logs only fake-gated calls; full ignored suite in the container serially and with default threads.
 - **DoD:** gate green; both container runs green; no test weakened (each modified test justified in the commit body).
+- **Result (2026-12-09, arm64 host):** gate green (527 unit + 46 integration non-ignored; 24 + 26 ignored). Container: **50/50 ignored tests pass** both via `run-tests.sh` (`--test-threads=1`) and with libtest's default threads (12 CPUs); nothing left afterwards. Logging `acme.sh` stub: non-root `cargo test` → two read-only calls, `--version` (`ssl::test_acme_sh_availability`) and one without arguments (availability probe in `ssl::test_generate_ssl_error_messages`); in the container with the stub ahead of the fake and `E2SP_E2E=0`, `--ignored` passes with the 18 gated tests `SKIPPED` and only `--version`/`--info` calls, no `--issue`. A first serial run failed once on a wordpress.org download (`curl: (56)`), green on re-run. After the audit follow-ups (meta-test hardening, `qa_*` fixture skip, DB name counter) the serial container run is again 50/50.
 - **Commit:** `test: make the root test suite safe to run on real QA hosts`
 
 ### P7 — Plugins ⛔ **approval-gated: do not start until the user approves and provides the plugin list**
@@ -346,9 +347,10 @@ docker/
 | P6: third-party sury repo (supply chain, availability) | Keyring pinned by sha256 + scoped with `signed-by`; build fails loudly on fetch errors (`--error-on=any`); GHA layer cache avoids refetching. Fallback: trixie's PHP 8.4 only (tests would need `--php 8.4`). |
 | P6: image drifts from the QA servers (versions, config) | Drift is unbounded: the apt sources (Debian, sury) are live, so every uncached rebuild installs the newest packages; the dated base tag only fixes the base layer. CI stability comes from the GHA layer cache; versions are recorded in Stack and the base tag is bumped deliberately; stock Debian layout (no shims except P6.3's SSL fakes). The QA VM stays the source of truth for the QA-VM checklists. |
 | P6: host-built test binaries need a newer glibc than trixie (2.41) | Measured on an Ubuntu 26.04 (glibc 2.43) host: binaries need at most `GLIBC_2.39`; the CI runner (ubuntu-24.04) has glibc 2.39 itself. If a newer symbol appears, build the tests in `rust:<ver>-slim-trixie`. |
-| P6: root tests mutate system state | Only inside the throwaway `--rm` container; tests use dedicated domains and refuse existing ones. P6.3 tests refuse to run unless `acme.sh` is the fake. |
+| P6: root tests mutate system state | Throwaway container by default; on a QA VM (P6.8) every root test uses dedicated `*.e2sp.test` names, refuses existing state, cleans up via drop guards and holds the root lock; non-ignored tests never mutate as root; only the fake `acme.sh` can be asked to issue. |
 | P6.3: fake `acme.sh` diverges from the real one | Emulate only the argv shapes in `ssl.rs`, reject anything else loudly; real issuance is still checked on the QA VM. |
 | P6.5: changing existing rollback behavior (acme.sh `--remove` on failure) | Only registrations proven new (absent before the run) are removed; best effort, never masks the original error or stops the rollback; covered by container tests incl. a pre-existing registration that must survive. |
+| P6.8: rewritten tests lose coverage; merge conflicts with P6.6/P6.7 | Moved/rewritten tests assert more than before (each change justified in the commit); new code sits in a `BEGIN/END P6.8` block, other blocks get one-line lock insertions; the lock meta-test fails until merged-in `#[ignore]` tests take the lock. |
 
 ## Out of scope (noted)
 - `update --ssl` on an **already-installed** WP site leaves `siteurl`/`home` on `http://` (this happens today too). Possible follow-up: `wp search-replace` / `option update` when SSL is added.
@@ -356,7 +358,7 @@ docker/
 - CLI overrides of individual profile fields (`--admin-user`, …): YAGNI, since profiles cover it. A `--admin-password` flag is deliberately excluded because it would leak via argv.
 - Replacing the curl download with `wp core download`.
 - P6.5: an old leftover RSA dir (`<d>/`) next to a healthy `<d>_ecc/` is not handled specially (acme.sh's own dir preference applies).
-- P6: the four weak `#[ignore]` tests (`ssl::test_ask_for_ssl_confirmation_{yes,no}` have empty bodies; `ssl::test_generate_ssl_integration` and `sites::test_put_wordpress_in_site_directory` only print on `Err`) are not rewritten; they run in the container but prove little. `main::try_acme_sh_installation` passes `"|", "sh"` as curl args (cannot work) and has no caller. Also out: real ACME/Pebble, arm64 CI, the Apache image, compose.
+- P6: the three weak `#[ignore]` tests (`ssl::test_ask_for_ssl_confirmation_{yes,no}` have empty bodies; `sites::test_put_wordpress_in_site_directory` only prints on `Err`) are not rewritten (P6.8 removed `ssl::test_generate_ssl_integration`); they run in the container but prove little. `main::try_acme_sh_installation` passes `"|", "sh"` as curl args (cannot work) and has no caller. Also out: real ACME/Pebble, arm64 CI, the Apache image, compose.
 
 ## Critical files
 `src/utils/{wp_cli,setup_profile,wp_setup}.rs` (new), `src/utils/mod.rs`, `src/constants.rs`, `src/cli/{args,commands}.rs`, `src/main.rs`, `Cargo.toml`/`Cargo.lock` (P5), `README.md`, `tests/integration_tests.rs`, `CLAUDE.md` (P8); P6: `docker/**`, `.dockerignore`, `.github/workflows/ci.yml`.

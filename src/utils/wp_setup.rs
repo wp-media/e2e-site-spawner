@@ -1019,15 +1019,16 @@ mod tests {
     /// files owned by www-data). Uses the PHP CLI for
     /// `PhpVersion::default_version()`, so the site must use that PHP-FPM
     /// version (or its CLI must have `mysqli`).
-    fn qa_site() -> (crate::utils::wp_cli::WpCli, String) {
+    /// `None` after a visible skip when the fixture env is missing (see
+    /// `test_support::fixture_or_skip`; fails instead inside the e2e image).
+    fn qa_site(test: &str) -> Option<(crate::utils::wp_cli::WpCli, String)> {
         use crate::utils::php::PhpVersion;
-        let root = std::env::var("E2SP_TEST_SITE_ROOT").expect("E2SP_TEST_SITE_ROOT");
-        let site = std::env::var("E2SP_TEST_SITE").expect("E2SP_TEST_SITE");
+        let fixture = crate::test_support::fixture_or_skip(test)?;
         let cli = crate::utils::wp_cli::WpCli::for_site(
-            std::path::Path::new(&root),
+            std::path::Path::new(&fixture.root),
             PhpVersion::default_version(),
         );
-        (cli, site)
+        Some((cli, fixture.site))
     }
 
     /// PHP single-quoted string literal for `s` (escapes `\` and `'`).
@@ -1038,8 +1039,11 @@ mod tests {
     #[test]
     #[ignore = "QA VM: needs root, www-data, WP-CLI and a fresh WordPress site"]
     fn qa_full_setup_password_and_empty_option() {
+        let _root = crate::test_support::root_test_lock();
+        let Some((cli, site)) = qa_site("qa_full_setup_password_and_empty_option") else {
+            return;
+        };
         crate::utils::wp_cli::ensure_wp_cli_state_dir().expect("state dir");
-        let (cli, site) = qa_site();
         assert_eq!(is_installed(&cli), Ok(false), "site must not be installed");
         // Tab + specials: `--prompt` keeps the piped line intact; WordPress
         // then slashes and trims it (see the password check below).
