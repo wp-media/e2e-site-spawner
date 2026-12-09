@@ -25,3 +25,6 @@ pub mod wp_cli;
 
 /// WordPress setup profile model: defaults, `{site}` rendering, validation.
 pub mod setup_profile;
+
+/// WordPress setup: plans WP-CLI steps from a resolved profile and runs them.
+pub mod wp_setup;

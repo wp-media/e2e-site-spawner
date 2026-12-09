@@ -51,7 +51,7 @@ Re-check both versions with `cargo search` when implementing. External: WP-CLI �
 |---|---|---|
 | `src/utils/wp_cli.rs` (new) | helper, no panics | `WpCli` runner: argv builder (pure) + executor (I/O); `WpCliError`; availability check. |
 | `src/utils/setup_profile.rs` (new) | helper, pure | `SetupProfile` (raw, all `Option`), `ResolvedSetup` (filled + rendered + validated), defaults, validation, `{site}` rendering, password generation. P5 adds `load_profile(path, name)`. |
-| `src/utils/wp_setup.rs` (new) | helper | `plan_setup(&ResolvedSetup, &SiteUrl) -> Vec<WpCliStep>` (pure) + `run_setup(&WpCli, &[WpCliStep]) -> Result<(), WpSetupError>`. |
+| `src/utils/wp_setup.rs` (new) | helper | `setup_scheme`/`config_has_https`/`SiteUrl` (pure), `plan_setup(&ResolvedSetup, &SiteUrl) -> Vec<SetupStep>` (pure), `run_setup(&impl RunStep, &[SetupStep]) -> Result<(), WpSetupError>`, `is_installed(&impl RunStep) -> Result<bool, WpCliError>`. |
 | `src/constants.rs` | — | `WP_CLI_PATH = "/usr/local/bin/wp"`, `PHP_CLI_DIR = "/usr/bin"`, `RUNUSER_BIN = "/usr/sbin/runuser"`, `ENV_BIN = "/usr/bin/env"`, `WP_CLI_STATE_DIR = "/var/cache/e2sp/wp-cli"`, `E2SP_CONFIG_PATH = "/etc/e2sp/config.toml"`, default-profile constants (D9), `DEFAULT_SETUP_PROFILE = "default"`. |
 | `src/cli/{args,commands}.rs`, `src/main.rs` | CLI boundary | flags, preflight, integration into `spawn`/`update`, credential summary. |
 
@@ -59,11 +59,20 @@ Re-check both versions with `cargo search` when implementing. External: WP-CLI �
 ```rust
 pub struct WpCliStep { pub label: String, pub args: Vec<String>, pub stdin: Option<String> } // args after `--path`
 pub struct WpCli { php_bin: PathBuf, wp_path: PathBuf, site_root: PathBuf }               // built by WpCli::for_site
-pub enum WpCliError { NotFound(String), Spawn(String), Failed { label: String, status: i32, stderr: String } }
+pub enum WpCliError { NotFound(String), Insecure(String), Io(String), Spawn(String),
+                      Failed { label: String, status: i32, stderr: String }, Unexpected { label: String, output: String } }
+pub trait RunStep { fn run(&self, step: &WpCliStep) -> Result<String, WpCliError>; } // impl by WpCli; mocked in tests
 pub struct ResolvedSetup { title, admin_user, admin_email, admin_password: Secret, password_generated: bool,
                            locale, timezone, permalink_structure: Option<String>, blog_public: bool,
                            options: BTreeMap<String, String> }   // BTreeMap → deterministic order
 pub struct Secret(String) // Debug/Display print "***"; never logged
+// wp_setup
+pub enum Scheme { Http, Https }   pub enum SslOutcome { NotRequested, Succeeded, Failed }
+pub struct SiteUrl { .. }         // SiteUrl::new(Scheme, site) → "<scheme>://<site>"
+pub enum Expectation { Success, FreshInstall, Equals(String) } // stdout check after exit 0
+pub struct SetupStep { pub cli: WpCliStep, pub expect: Expectation }
+pub struct WpSetupError { pub step: String, pub source: SetupFailure }
+pub enum SetupFailure { Command(WpCliError), AlreadyInstalled, Mismatch { expected: String, actual: String } }
 ```
 
 ### Process argv (built by the pure `WpCli::command_argv(&step) -> Vec<String>`)
@@ -97,7 +106,7 @@ Steps 2+ (including P6 plugin steps) get `--user=<admin_user>` appended by the p
 - site name: the setup preflight also runs `validate_db_name(create_db_name(site))` (≤61-char site names), so a too-long name fails before any mutation instead of mid-spawn as today.
 - admin_email: after rendering, ≤100 chars, exactly one `@`, non-empty local part and domain, domain contains `.`, no whitespace/control chars. WP re-validates; this check is there to fail before mutating.
 - title: 1–200 chars, no control chars.
-- password (if given): 8–128 chars, no `\n`/`\r` (a newline would break the stdin prompt).
+- password (if given): 8–128 chars, no `\n`/`\r` (a newline would break the stdin prompt), no leading/trailing PHP `trim()` chars (space, `\t`, `\n`, `\r`, `\0`, `\x0B`): `wp_install()` trims before hashing.
 - locale `^[a-z]{2,3}(_[A-Z]{2})?(_[a-z0-9]+)?$` (`en_US`, `de_DE_formal`, `pt_BR`).
 - timezone: 1–64 chars of `[A-Za-z0-9/_+-]` (cheap syntax check); the authoritative check is against PHP's identifier list in preflight (see step 3).
 - permalink: `""` (keep WP's plain default, skip step 4) or starts with `/`, no whitespace, ≤200.
@@ -133,8 +142,9 @@ spawn --setup [--profile P]:
 update --setup [--wp] [--ssl] [--php] [--profile P]:
   existing checks → resolve profile + preflight (before any step) → php → wp → ssl → finish_update
   → setup ONLY if every requested step and finish_update succeeded (D13); otherwise skipped + exit 1
-  setup: requires wp-config.php; `core is-installed` exit 0 → refuse; exit 1 with an `Error:` line → Err;
-  exit 1 otherwise → not installed; core install "already installed" → refuse (D11)
+  setup: requires wp-config.php; `core is-installed` exit 0 → refuse; exit 1 without an `Error:` line
+  → not installed; anything else (exit 1 + `Error:`, other status, spawn error) → Err (fail closed);
+  core install "already installed" → refuse (D11)
 ```
 - `--setup` conflicts with `spawn --no-wp` (clap `conflicts_with`, exit 2).
 - `update --setup` failure is a regular failed step (exit 1). There is no rollback: DB rows are left in place. The message says to re-run `update --setup` after fixing the cause, which works because the install did not complete. The edge case where `core install` succeeded and a later step failed is covered in P4.
@@ -170,9 +180,10 @@ Effort: xs < 1h · s ≈ half day · m ≈ 1 day. Difficulty: low / med / high. 
 ### P2 — Setup planner + executor (`utils::wp_setup`)
 - **Depends:** P0, P1 · **Parallel with:** — · **Effort/difficulty:** s / med
 - **Goal:** `ResolvedSetup` → an ordered list of WP-CLI steps → executed with fail-fast.
-- **Changes:** new `src/utils/wp_setup.rs`: `SiteUrl::new(scheme, site)` + `setup_scheme(had_https_before, ssl_outcome)` (D13, pure), `plan_setup` (pure), `run_setup` (prints `✓ <label>` per step; on failure returns `WpSetupError { step, source }`), `is_installed(&WpCli) -> Result<bool, WpCliError>`. Exit 0 → `true`; `Failed` whose stderr has a line starting `Error:` (DB down, PHP fatal: also exit 1) → `Err`; other `Failed` → `false`; `Spawn`/`NotFound` → `Err`. Plain non-empty stderr is not used as a signal (`WP_DEBUG` is on, notices are normal). Not the sole safeguard (step 1 rule).
+- **Changes:** new `src/utils/wp_setup.rs` (types in "Key types"): `SiteUrl::new(Scheme, site)`, `config_has_https(config)` (HTTPS marker), `setup_scheme(had_https_before, SslOutcome) -> Scheme` (D13, pure); `plan_setup(&ResolvedSetup, &SiteUrl) -> Vec<SetupStep>` (pure; each step carries its `Expectation`: `FreshInstall` for core install, `Equals(tz)` for the timezone read-back); `run_setup(&impl RunStep, &[SetupStep]) -> Result<(), WpSetupError>` (prints `✓ <label>` per step, fail-fast); `is_installed(&impl RunStep) -> Result<bool, WpCliError>`: exit 0 → `true`; `Failed` with status 1 and no stderr line starting `Error:` → `false`; everything else → `Err` (fail closed: `core is-installed` only halts 0/1, so 137/255/`Error:` lines mean the check did not complete). Plain non-empty stderr is not used as a signal (`WP_DEBUG` is on, notices are normal). Not the sole safeguard (step 1 rule).
 - **Tests:** full plan for the defaults (exact args + stdin; `--user=test` on every step except `core install`); `core install` stdout "WordPress is already installed." with exit 0 → `AlreadyInstalled`, no further step run; timezone read-back mismatch → error; `is_installed` mapping matrix; locale `en_US` skips the language step, `de_DE` adds it; empty permalink skips it; options appear in sorted order with stdin values; bool → `1`/`0`; URL scheme from fixtures with and without the HTTPS marker; `run_setup` fail-fast through a test-only runner trait (`trait RunStep { fn run(&self, &WpCliStep) -> Result<String, WpCliError> }` implemented by `WpCli`, mocked in tests). `#[ignore]` real run on the QA VM.
-- **Verify on the QA VM (record results in this file):** (a) `--prompt=admin_password` with piped stdin sets the password (log in with it); (b) `option update` from stdin with an empty string. (Already-installed behavior is verified from source: exit 0 + message.)
+- **Verify on the QA VM (record results in this file):** (a) `--prompt=admin_password` with piped stdin sets the password (log in with it); also verify a password with tabs/special chars survives (WP-CLI `--prompt` keeps the line intact; WordPress then stores `trim(wp_slash(pw))`, so the QA test checks `wp_check_password(wp_slash(pw), …)`; browser login matches via magic-quoted `$_POST`); (b) `option update` from stdin with an empty string. (Already-installed behavior is verified from source: exit 0 + message.) Automated by `#[ignore]` `wp_setup::tests::qa_full_setup_password_and_empty_option` (env `E2SP_TEST_SITE_ROOT`, `E2SP_TEST_SITE`: a fresh, not-installed WP site).
+  - Status: **pending** (needs root + QA VM). [ ] a (password incl. tab/specials; manual login) · [ ] b (empty option)
 - **DoD:** suite green; a + b are confirmed, or the design is adjusted and noted here.
 - **Commit:** `feat(setup): plan and run WordPress setup steps through WP-CLI`
 
