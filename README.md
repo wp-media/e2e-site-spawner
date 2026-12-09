@@ -21,19 +21,20 @@ CLI for provisioning and managing WordPress or static sites on the QA LNMP serve
 
 ### System requirements
 
-- Linux host with nginx, PHP-FPM, and systemd (the tool reloads nginx via `systemctl`).
+- Linux host with a running nginx (the tool reloads it with `nginx -s reload`) and PHP-FPM. systemd and `sudo` are only needed for `--ssl`: acme.sh's reload hook runs `sudo systemctl reload nginx`.
 - PHP-FPM: 8.5 is the default version (socket `/var/run/php/php8.5-fpm.sock`); any installed `X.Y` can be chosen with `spawn --php X.Y` or switched later with `update --php X.Y` (socket `/var/run/php/phpX.Y-fpm.sock`). Static (`--no-wp`) sites need it too, because every generated config contains `fastcgi_pass`. `spawn`, `update --php` and `update --ssl` check the socket of the version they write before changing anything and refuse to run (exit 1, listing the installed PHP-FPM versions) when it is missing; a socket only exists while that PHP-FPM version is installed **and running**.
 - Root or sudo privileges. All commands exit early if they are not executed by root.
 - `curl` and `tar` for downloading and unpacking WordPress.
 - `mysql`/`mariadb` server reachable at `localhost` (host constant can be changed) with a root account that can create databases and grant privileges.
+- DB user `'wordpress'@'localhost'` (password `DB_PASSWORD` in `src/constants.rs`): every `wp_<site>` database is granted to it, but the tool never creates it.
 - Writable directories that match the built-in paths:
   - Sites root: `/var/www/html`
   - Nginx configs: `/etc/nginx/conf.d`
-  - SSL certs: `/etc/nginx/ssl`
+  - SSL certs: `/etc/nginx/ssl` (must exist even without SSL: `delete` fails when it is missing)
 
 ### WordPress setup requirements (`--setup`)
 
-- [WP-CLI](https://make.wordpress.org/cli/handbook/guides/installing/) phar at `/usr/local/bin/wp`. It must be a regular file owned by root and not group/world-writable (root hands it to the web server user's PHP); `spawn --setup` checks this before creating anything and prints the install commands when it fails. The tool never installs it:
+- [WP-CLI](https://make.wordpress.org/cli/handbook/guides/installing/) phar at `/usr/local/bin/wp`. It must be a regular file owned by root and not group/world-writable (root hands it to the web server user's PHP); `--setup` checks this before changing anything and prints the install commands when it fails. The tool never installs it:
 
   ```bash
   curl -O https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar
@@ -131,7 +132,7 @@ sudo e2sp --help
 | `delete <site>` | Removes nginx configs, site files, SSL certificates, and the MySQL database. |
 | `deactivate <site>` | Renames the nginx config to `.conf.deactivated` to take the site offline without deleting assets. |
 | `activate <site>` | Reverts the `.deactivated` config back to `.conf` and reloads nginx. |
-| `update <site> [--wp] [--ssl] [--php X.Y]` | Switches an existing site's PHP-FPM version, adds WordPress to a static site and/or enables SSL on an HTTP-only deployment. `--php` has no default (omitted = keep the current version). |
+| `update <site> [--wp] [--ssl] [--php X.Y] [--setup]` | Switches an existing site's PHP-FPM version, adds WordPress to a static site and/or enables SSL on an HTTP-only deployment. `--php` has no default (omitted = keep the current version). `--setup` then finishes a not-yet-installed WordPress (no wizard). |
 | `list` | Displays all configured sites with their status, features, and management information. |
 
 Use `e2sp <command> --help` for command-specific usage text and examples.
@@ -207,7 +208,7 @@ posts_per_page = 20
 | `[…options]` | table | none | Extra `wp option update` values: `name = string \| integer \| bool` (bool → `1`/`0`). Names `^[a-z0-9_]{1,64}$`, values ≤64 KiB; floats, dates, arrays and tables are rejected. Options owned by the fields above (`siteurl`, `home`, `blogname`, `admin_email`, `blog_public`, `timezone_string`, `permalink_structure`, `WPLANG`) are refused |
 
 - **Precedence:** each unset field falls back to the **built-in** default, never to the file's `[profiles.default]` (no inheritance). `{site}` is allowed only in `title` and `admin_email`.
-- **Resolution:** no file → only the built-in `default` (any other `--profile` exits 1). File present → `[profiles.NAME]`, or the built-in `default` when the file does not define it; an unknown name exits 1 listing the available ones.
+- **Resolution:** no file → only the built-in `default` (any other `--profile` exits 1). File present → `[profiles.NAME]`, or the built-in `default` when the file does not define it; an unknown name exits 1 listing the available ones. The file is read by `spawn --setup` only; `update --setup` still uses the built-in `default`.
 - **Strict parsing:** unknown keys, wrong types and invalid profile names are errors (exit 1). Errors show only line/column and the reason: a wrong-typed value is named by its type, never quoted, so no value (including `admin_password` and option values) is printed; key names (e.g. an unknown field) may be.
 - **Permissions** (checked before anything is created; violations exit 1): the file must be a regular file (symlinks refused) owned by root and not group/world-writable; if any profile sets `admin_password` it must not be group/world-readable either. `/etc/e2sp` and `/etc` must be root-owned directories that are not group/world-writable.
 
@@ -230,9 +231,12 @@ Extends an existing site in-place:
 
 - `--wp` – installs WordPress into an existing static site after ensuring no previous installation or database exists.
 - `--php X.Y` – rewrites every `fastcgi_pass` socket in the site's config to `/var/run/php/phpX.Y-fpm.sock` (atomic write, symlinks refused), validates nginx, and restores the original file on failure. Does nothing if the site already uses `X.Y`. Refuses hand-edited configs whose `fastcgi_pass` is not a managed socket (e.g. `127.0.0.1:9000`). Exits 1 before changing anything if the socket is missing.
+- `--setup` – finishes the WordPress install with WP-CLI, like `spawn --setup` (same requirements, built-in `default` profile and login summary). Counts as an update on its own (`update <site> --setup` for a site created without it), or combine it with `--wp` for a static site. Before any step runs it checks the profile, WP-CLI, the PHP CLI (the `--php` target, else the site's detected version; an undetectable version exits 1) and, without `--wp`, that the site has a `wp-config.php` (`✗ not a WordPress site (use --wp --setup)`) and is not installed yet (installed sites are refused, never overwritten). It runs last, only if every other requested step succeeded and nginx was validated and reloaded; otherwise it prints `✗ setup skipped: …` plus the command to re-run (repeating the flags whose change did not stick, e.g. `--ssl --setup`, so the site URL stays right) and the update exits 1. The site URL is `https://<site>` if the site served HTTPS before or `--ssl` succeeded in this run, else `http://<site>`. Nothing is reverted on failure:
+  - `core install` failed → WordPress is not installed; fix the cause and re-run `update <site> --setup`.
+  - a later step failed → WordPress **is** installed, so a re-run is refused. The tool prints the login (URL, user and the generated password, if any: save it, it is not shown again) and the exact sandboxed `wp` command for each step that did not complete (run them as root from `/`; a failed timezone read-back is listed from its write). Public values (timezone, `blog_public`) are piped in literally; custom option values are shown reading `$VALUE` (set it to the profile's value) and are never printed.
 - `--ssl` – generates certificates, backs up the nginx config, appends the HTTPS block, validates nginx, and reverts on failure (restoring the config and removing the new SSL directory). The HTTPS block uses the site's current PHP version (or the `--php` target), so both blocks always match; if the version cannot be detected, `--ssl` exits 1 before issuing a certificate or changing anything (fail closed): pass `--php X.Y` when the `fastcgi_pass` lines name different versions, or fix them by hand when they are missing or not a managed socket (e.g. `127.0.0.1:9000`). Like `--php` (but not `--wp`, which never writes the nginx config), it also refuses a site config that is a symlink or not a regular file, since a failed change could not be rolled back through it. acme.sh still tracks the certificate: re-run `update --ssl` to reuse it, or `e2sp delete` / `acme.sh --remove -d <site>` to stop renewals.
 
-Steps run in the order `--php` → `--wp` → `--ssl`, each even if another failed — except `--ssl`, which is skipped (and counted as failed) when `--php` failed, because its HTTPS block would not match the HTTP block. If a successful step changed the nginx config, the combined result is validated and nginx is reloaded so the change takes effect; if that final validation fails, the config is restored to its pre-update state. If a step's own rollback fails, the update restores the pre-update config (which also undoes earlier successful nginx changes, such as a `--php` switch in the same run), does not reload nginx, and keeps any certificates or WordPress files it created; the exit status is `1`. The command exits with status `1` if any requested step, the validation, or the reload failed.
+Steps run in the order `--php` → `--wp` → `--ssl` (→ `--setup`, see above), each even if another failed — except `--ssl`, which is skipped (and counted as failed) when `--php` failed, because its HTTPS block would not match the HTTP block. If a successful step changed the nginx config, the combined result is validated and nginx is reloaded so the change takes effect; if that final validation fails, the config is restored to its pre-update state. If a step's own rollback fails, the update restores the pre-update config (which also undoes earlier successful nginx changes, such as a `--php` switch in the same run), does not reload nginx, and keeps any certificates or WordPress files it created; the exit status is `1`. The command exits with status `1` if any requested step (including `--setup`), the validation, or the reload failed.
 
 #### `list`
 
@@ -301,7 +305,7 @@ sudo e2sp list
 | PHP-FPM socket | `/var/run/php/php<X.Y>-fpm.sock` | Referenced by every `fastcgi_pass` in the site config (HTTP and HTTPS). `X.Y` is `--php` (default `8.5`); the socket must exist before spawning. `update --php X.Y` switches it later. |
 | SSL material | `/etc/nginx/ssl/<site>/` | Contains `privkey.pem` and `fullchain.pem`. Created only when SSL is requested. |
 | Database | `wp_<site>` | Created through the MySQL root account and granted to the `wordpress` user with password `pleaseadvise` (see `src/constants.rs`). |
-| WordPress install | site DB + site root | Only with `spawn --setup`: admin user, title, URL, locale, timezone, permalinks, search-engine visibility and custom options from the [setup profile](#setup-profiles), applied by WP-CLI as `www-data`. Without it, the install wizard is left to the user. |
+| WordPress install | site DB + site root | Only with `spawn --setup` / `update --setup`: admin user, title, URL, locale, timezone, permalinks, search-engine visibility and custom options from the [setup profile](#setup-profiles), applied by WP-CLI as `www-data`. Without it, the install wizard is left to the user. |
 | WP-CLI state | `/var/cache/e2sp/wp-cli/{home,cache}` | Only with `--setup`. Shared by all sites (parent root-owned `0755`, leaves `www-data` `0700`); created on first use and kept on `delete`/rollback. |
 
 Everything under the site root is owned by the web server user because the tool
@@ -350,6 +354,8 @@ conflicting value inherited from the sample:
 
 Test doubles for nginx/MySQL are not provided—tests interact with the real system. When running without root the tests assert that permission errors are surfaced correctly.
 
+To run the root-only `#[ignore]`d tests safely, use the throwaway Docker e2e stack (nginx + PHP-FPM + MariaDB + WP-CLI in one container): see [`docker/README.md`](docker/README.md).
+
 ### Continuous integration
 
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on every push and pull request against `develop`, weekly on a schedule, and on demand. It never writes to the repository.
@@ -395,6 +401,7 @@ Because the release is assembled as a draft, any failure before the final step l
 - **`WP-CLI is required for --setup`** – install the phar with the commands printed by the tool (or listed under [WordPress setup requirements](#wordpress-setup-requirements---setup)), making sure it is owned by `root` with mode `0755`.
 - **`Cannot load setup profile`** – nothing was created. Fix what the message names: the profile name, the TOML at the given line/column, or the [file permissions](#setup-profiles) (`sudo chown root:root /etc/e2sp/config.toml && sudo chmod 600 /etc/e2sp/config.toml`).
 - **`WordPress setup preflight failed`** – nothing was created. Install the packages named in the message (typically `php<X.Y>-cli php<X.Y>-mysql`) and re-run.
+- **`setup skipped: …`** (`update --setup`) – another requested step or the nginx reload failed, so setup did not run. Fix it and run the printed command.
 - **Nginx validation failures** – inspect `nginx -t` output. The tool cancels the operation if validation fails before or after file changes.
 - **Database errors** – ensure the MySQL root user can create databases without a password or update `src/constants.rs` to match your environment.
 

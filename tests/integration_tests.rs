@@ -699,6 +699,107 @@ mod tests {
         assert_eq!(get("siteurl"), format!("http://{DOMAIN}"));
     }
 
+    // ===== update --setup =====
+
+    #[test]
+    fn test_update_help_documents_setup_flag() {
+        let mut cmd = cmd!();
+        cmd.args(["update", "--help"]);
+        cmd.assert()
+            .success()
+            .stdout(predicate::str::contains("--setup"))
+            .stdout(predicate::str::contains("WP-CLI"))
+            .stdout(predicate::str::contains("--wp --setup"));
+    }
+
+    /// The privilege gate runs before the WP-CLI check, so a non-root user
+    /// gets the privilege message, never WP-CLI install instructions.
+    #[test]
+    fn test_update_setup_requires_privileges_before_wp_cli_check() {
+        if is_running_as_root() {
+            return; // Covered by the #[ignore]d root test below.
+        }
+        let mut cmd = cmd!();
+        cmd.args(["update", TEST_DOMAIN, "--setup"]);
+        cmd.assert()
+            .failure()
+            .code(1)
+            .stdout(predicate::str::contains("ELEVATED PRIVILEGES REQUIRED"))
+            .stderr(predicate::str::contains("WP-CLI").not());
+    }
+
+    /// Turns a static qa7 site into an installed WordPress site with
+    /// `update --wp --setup`, then checks `update --setup` refuses the
+    /// installed site. Also checks `update --setup` refuses the static site
+    /// first (no `wp-config.php`). Run manually as root on a disposable QA VM
+    /// with WP-CLI at /usr/local/bin/wp (root-owned, 0755) and
+    /// php8.5-fpm/-cli/-mysql: `sudo cargo test -- --ignored
+    /// test_update_wp_setup_as_root`. Only ever touches qa7, and refuses to
+    /// run if qa7 already exists.
+    #[test]
+    #[ignore]
+    fn test_update_wp_setup_as_root() {
+        const DOMAIN: &str = "qa7.e2e.rocketlabsqa.ovh";
+        let conf = format!("/etc/nginx/conf.d/{DOMAIN}.conf");
+        let root = format!("/var/www/html/{DOMAIN}");
+        for path in [conf.clone(), format!("{conf}.deactivated"), root.clone()] {
+            assert!(
+                !std::path::Path::new(&path).exists(),
+                "{path} already exists; remove the qa7 site before running this test"
+            );
+        }
+        let spawned = cmd!().args(["spawn", DOMAIN, "--no-wp"]).output().unwrap();
+        assert!(
+            spawned.status.success(),
+            "{}",
+            String::from_utf8_lossy(&spawned.stderr)
+        );
+        let _cleanup = DeleteSiteGuard(DOMAIN);
+
+        let static_site = cmd!().args(["update", DOMAIN, "--setup"]).output().unwrap();
+        assert_eq!(static_site.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&static_site.stderr);
+        assert!(
+            stderr.contains("✗ not a WordPress site (use --wp --setup)"),
+            "{stderr}"
+        );
+
+        let out = cmd!()
+            .args(["update", DOMAIN, "--wp", "--setup"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!stdout.contains("installation wizard"), "{stdout}");
+        assert!(
+            stdout.contains(&format!("Login:    http://{DOMAIN}/wp-admin")),
+            "{stdout}"
+        );
+        assert!(stdout.contains("(generated; shown only once"), "{stdout}");
+        assert!(
+            wp_as_web_user(&root, &["core", "is-installed"])
+                .status
+                .success()
+        );
+        let get = |name: &str| {
+            let o = wp_as_web_user(&root, &["option", "get", name]);
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        assert_eq!(get("blog_public"), "0");
+        assert_eq!(get("permalink_structure"), "/%postname%/");
+        assert_eq!(get("siteurl"), format!("http://{DOMAIN}"));
+
+        let again = cmd!().args(["update", DOMAIN, "--setup"]).output().unwrap();
+        assert_eq!(again.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&again.stderr);
+        assert!(stderr.contains("already installed"), "{stderr}");
+        assert_eq!(get("siteurl"), format!("http://{DOMAIN}"));
+    }
+
     // ===== Helper Functions =====
 
     /// Check if running as root (same logic as main.rs)

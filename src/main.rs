@@ -24,7 +24,7 @@ pub mod utils;
 use crate::constants::{DEFAULT_SETUP_PROFILE, E2SP_CONFIG_PATH, WP_CLI_PATH};
 use crate::utils::php::PhpVersion;
 use crate::utils::setup_config::{ConfigError, load_profile};
-use crate::utils::setup_profile::NamedProfile;
+use crate::utils::setup_profile::{NamedProfile, SetupProfile};
 use crate::utils::wp_cli::{WpCliError, check_phar};
 use cli::commands::{
     activate_site, deactivate_site, delete_site, list_sites, spawn_site, update_site,
@@ -54,7 +54,8 @@ use std::process;
 /// - `delete` - Removes a site and all associated resources
 /// - `deactivate` - Disables a site without removing files
 /// - `activate` - Re-enables a previously deactivated site
-/// - `update` - Switches the PHP-FPM version, adds WordPress and/or SSL to an existing site
+/// - `update` - Switches the PHP-FPM version, adds WordPress and/or SSL to an existing site,
+///   and/or finishes its WordPress install (`--setup`)
 /// - `list` - Lists all configured sites and their status
 ///
 /// # Exit Codes
@@ -109,7 +110,12 @@ fn main() {
             require_acme_sh();
         }
         let php = matches.get_one::<PhpVersion>("php").copied();
-        update_site(site_name, wp, ssl, php);
+        // Built-in default profile until config-file profiles exist.
+        let setup = matches.get_flag("setup").then(SetupProfile::default);
+        if setup.is_some() {
+            require_wp_cli();
+        }
+        update_site(site_name, wp, ssl, php, setup);
     } else if matches.subcommand_matches("list").is_some() {
         require_elevated_privileges();
 
