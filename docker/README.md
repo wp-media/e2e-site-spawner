@@ -33,3 +33,7 @@ docker run --rm -v "$PWD:$PWD" -w "$PWD" e2sp-e2e:nginx \
 - Needs internet: the fixture and every WordPress spawn download `wordpress.org/latest.tar.gz`.
 - Binaries must not need a glibc newer than trixie's (2.41). If they do (`GLIBC_2.4x not found`), build them in `rust:<ver>-slim-trixie` with the same mount path.
 - Service logs: MariaDB `/var/log/e2sp-e2e/mariadb.log`, nginx `/var/log/nginx/`, PHP-FPM `/var/log/phpX.Y-fpm.log`. Startup timeout per service: `-e E2SP_E2E_TIMEOUT=60` (seconds, default 30).
+
+## CI
+
+`.github/workflows/ci.yml` job `E2E (nginx, advisory)` runs the steps above on `ubuntu-24.04` (x64) for every push/PR on `develop`, the weekly schedule and manual dispatch. It is advisory: `continue-on-error` and not in the `CI` gate. Differences from the local commands: the image is built with buildx, cached in the GHA cache (scope `e2e-<server>`) and never pushed; the container runs without `--rm`, so on failure its `/var/log` can be copied out and uploaded as artifact `e2e-logs-<server>` (7 days). New flavours join through its `matrix.server`.
