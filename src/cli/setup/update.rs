@@ -25,7 +25,7 @@ use crate::utils::wp_setup::{
 
 use super::{
     NOTHING_CREATED, PreparedSetup, announce_setup, exit_with_lines, prepare_setup,
-    print_setup_summary, setup_failure_lines, setup_summary_lines,
+    print_setup_summary, profile_flag, setup_failure_lines, setup_summary_lines,
 };
 
 /// File whose presence marks a WordPress site (created by `--wp`/`spawn`).
@@ -251,9 +251,11 @@ fn update_setup_failure_lines(
     }
     if failed == 0 {
         // Every update step and the reload succeeded, so `--setup` alone
-        // re-runs it with the same scheme (HTTPS is now pre-existing).
+        // (plus a non-default profile) re-runs it with the same scheme
+        // (HTTPS is now pre-existing).
         lines.push(format!(
-            "  WordPress was not installed; fix the cause and re-run: sudo e2sp update {site_name} --setup"
+            "  WordPress was not installed; fix the cause and re-run: sudo e2sp update {site_name} --setup{}",
+            profile_flag(&setup.profile_name)
         ));
     } else {
         lines.extend(installed_login_lines(url, setup));
@@ -790,6 +792,21 @@ mod tests {
         assert!(
             lines.iter().all(|l| !l.contains(pw)),
             "not installed: no password"
+        );
+    }
+
+    #[test]
+    fn core_install_rerun_hint_repeats_a_non_default_profile() {
+        let (_, plan) = plan();
+        let error = step_error(&plan, 0, SetupFailure::Command(failed(1, "Error: db")));
+        let setup = PreparedSetup {
+            profile_name: "qa".to_string(),
+            ..prepared()
+        };
+        let lines = update_setup_failure_lines(&error, 0, &plan, &setup, &url(), SITE);
+        assert_eq!(
+            lines[2],
+            "  WordPress was not installed; fix the cause and re-run: sudo e2sp update example.com --setup --profile qa"
         );
     }
 

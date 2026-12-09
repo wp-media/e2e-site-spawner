@@ -728,6 +728,65 @@ mod tests {
             .stderr(predicate::str::contains("WP-CLI").not());
     }
 
+    // ===== update --setup --profile =====
+
+    #[test]
+    fn test_update_profile_requires_setup() {
+        let mut cmd = cmd!();
+        cmd.args(["update", TEST_DOMAIN, "--wp", "--profile", "qa"]);
+        cmd.assert()
+            .failure()
+            .code(2)
+            .stderr(predicate::str::contains("--setup"))
+            .stdout(predicate::str::contains("ELEVATED PRIVILEGES REQUIRED").not());
+    }
+
+    #[test]
+    fn test_update_profile_rejects_invalid_name() {
+        for bad in ["QA", "-x", "a/b", "../etc", ""] {
+            let mut cmd = cmd!();
+            cmd.args([
+                "update",
+                TEST_DOMAIN,
+                "--setup",
+                &format!("--profile={bad}"),
+            ]);
+            cmd.assert()
+                .failure()
+                .code(2)
+                .stderr(predicate::str::contains(
+                    "profile name: must be 1-32 characters",
+                ))
+                .stdout(predicate::str::contains("ELEVATED PRIVILEGES REQUIRED").not());
+        }
+    }
+
+    #[test]
+    fn test_update_help_documents_profile_flag() {
+        let mut cmd = cmd!();
+        cmd.args(["update", "--help"]);
+        cmd.assert()
+            .success()
+            .stdout(predicate::str::contains("--profile <NAME>"))
+            .stdout(predicate::str::contains("/etc/e2sp/config.toml"))
+            .stdout(predicate::str::contains("--setup --profile qa"));
+    }
+
+    /// The privilege gate runs before the config file is read.
+    #[test]
+    fn test_update_profile_requires_privileges_before_loading_config() {
+        if is_running_as_root() {
+            return; // Root reaches the WP-CLI and config checks instead.
+        }
+        let mut cmd = cmd!();
+        cmd.args(["update", TEST_DOMAIN, "--setup", "--profile", "qa"]);
+        cmd.assert()
+            .failure()
+            .code(1)
+            .stdout(predicate::str::contains("ELEVATED PRIVILEGES REQUIRED"))
+            .stderr(predicate::str::contains("setup profile").not());
+    }
+
     /// Turns a static qa7 site into an installed WordPress site with
     /// `update --wp --setup`, then checks `update --setup` refuses the
     /// installed site. Also checks `update --setup` refuses the static site
