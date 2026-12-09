@@ -33,16 +33,17 @@ use crate::cli::setup::{
 };
 use crate::constants::{DB_CHARSET, DB_PASSWORD, DB_USER};
 use crate::constants::{
-    DB_HOST, HTML_DEFAULT_INDEX_FILE, NGINX_CONF_D_PATH, NGINX_HTTPS_CONFIG_MARKER, SITES_PATH,
-    SITES_SSL_PATH, WEB_SERVER_GROUP, WEB_SERVER_USER,
+    DB_HOST, HTML_DEFAULT_INDEX_FILE, NGINX_CONF_D_PATH, NGINX_CONF_PREFIX,
+    NGINX_HTTPS_CONFIG_MARKER, SITES_PATH, SITES_SSL_PATH, WEB_SERVER_GROUP, WEB_SERVER_USER,
 };
 use crate::nginx::conf_scan::{
-    DbDrop, NameConflict, case_variants, config_site_names, db_drop_decision, name_conflict,
+    DbDrop, NameConflict, case_variants, config_references_path, config_site_names,
+    configs_referencing, db_drop_decision, dump_files_referencing, name_conflict, site_may_use_db,
 };
-use crate::nginx::config::validate_nginx_configuration;
+use crate::nginx::config::{dump_nginx_configuration, validate_nginx_configuration};
 use crate::nginx::managed::{
-    ConfigRole, DeleteDecision, RenameDecision, SiteConfigs, UpdateRefusal, delete_decision,
-    rename_decision, update_refusal,
+    ConfigFileState, ConfigRole, DeleteDecision, RenameDecision, SiteConfigs, UpdateRefusal,
+    delete_decision, rename_decision, update_refusal,
 };
 use crate::nginx::php_fpm::{PhpFpmConfigError, detect_php_version, set_php_version};
 use crate::nginx::{
@@ -222,6 +223,9 @@ pub const REMOVE_SSL_DIRECTORY: [SpawnSteps; 2] =
 /// 1. **Validation Phase**
 ///    - Validates Nginx configuration health
 ///    - Validates site name format
+///    - Refuses a name whose site directory, `.conf` or `.conf.deactivated`
+///      already exists, or that clashes with another configured site
+///      (letter case, shared database name)
 ///    - Preflights the chosen PHP-FPM socket (`php`); if it is missing,
 ///      exits 1 listing the installed versions, before anything is written
 ///    - With `setup`: resolves the profile and runs the WP-CLI preflight
@@ -346,6 +350,10 @@ pub fn spawn_site(
             site_name
         );
         process::exit(1);
+    }
+    let configs = SiteConfigs::inspect(&nginx_config.nginx_config_file_path);
+    if let Some(lines) = deactivated_spawn_refusal(site_name, &configs) {
+        refuse(&lines);
     }
     nginx_config.validate().unwrap_or_else(|e| {
         eprintln!("✗ Validation failed: {}", e);
@@ -661,6 +669,38 @@ fn is_acme_not_registered_error(error: &str) -> bool {
     error.contains("is not an issued domain") || error.contains("has already been removed")
 }
 
+/// Message for `spawn` refusing a name whose `<site>.conf.deactivated`
+/// exists (pure): a new `<site>.conf` would leave two configs, so the site
+/// could never be activated again (`activate` refuses to overwrite).
+///
+/// # Arguments
+///
+/// * `site_name` - The site to create.
+/// * `configs` - Its inspected configs.
+///
+/// # Returns
+///
+/// `None` when no deactivated config exists.
+fn deactivated_spawn_refusal(site_name: &str, configs: &SiteConfigs) -> Option<Vec<String>> {
+    let path = configs.path(ConfigRole::Deactivated);
+    let hint = match configs.deactivated {
+        ConfigFileState::Absent => return None,
+        ConfigFileState::Managed => format!(
+            "  Run `e2sp activate {site_name}` to serve it again, or `e2sp delete {site_name}` to remove it first. Nothing was changed."
+        ),
+        ConfigFileState::Unmanaged => {
+            "  It is not managed by e2sp: rename or remove it by hand first. Nothing was changed."
+                .to_string()
+        }
+    };
+    Some(vec![
+        format!(
+            "✗ Site '{site_name}' already exists as a deactivated site ('{path}'). Cannot create site."
+        ),
+        hint,
+    ])
+}
+
 /// What a name-conflict preflight protects ([`exit_on_name_conflict`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NewSiteAction {
@@ -763,11 +803,8 @@ fn exit_unless_leftovers_forced(
     configured: &Result<Vec<String>, String>,
     force: bool,
 ) {
-    if let Ok(names) = configured {
-        let variants = case_variants(site_name, names);
-        if !variants.is_empty() {
-            refuse(&case_variant_refusal(site_name, &variants));
-        }
+    if let Some(lines) = case_variant_lines(site_name, configured) {
+        refuse(&lines);
     }
     let leftovers = find_leftovers(
         site_name,
@@ -786,14 +823,49 @@ fn exit_unless_leftovers_forced(
             process::exit(0);
         }
         NoConfigDelete::Refuse => refuse(&leftovers_refusal(site_name, &leftovers)),
-        NoConfigDelete::CleanLeftovers => println!(
-            "⚠ Site '{site_name}' has no e2sp Nginx config; removing its leftovers (--force)."
-        ),
+        NoConfigDelete::CleanLeftovers => {
+            exit_if_dirs_used_elsewhere(site_name, nginx_config);
+            println!(
+                "⚠ Site '{site_name}' has no e2sp Nginx config; removing its leftovers (--force)."
+            );
+        }
     }
 }
 
-/// Message for `delete` refusing a name whose only config differs in letter
-/// case (a legacy mixed-case site).
+/// Exits `1` with [`case_variant_refusal`] when a config in `conf.d` differs
+/// from `site_name` only in letter case (a legacy mixed-case site). Used where
+/// a command found no config of its own (`deactivate`, `activate`, `update`),
+/// so it names the site the operator most likely meant instead of reporting
+/// "nothing to do" or "does not exist". An unreadable `conf.d` adds no hint
+/// (the command changes nothing either way).
+///
+/// # Arguments
+///
+/// * `site_name` - The (lowercase) site.
+fn exit_on_case_variant(site_name: &str) {
+    if let Some(lines) = case_variant_lines(site_name, &config_site_names(NGINX_CONF_D_PATH)) {
+        refuse(&lines);
+    }
+}
+
+/// [`case_variant_refusal`] when `configured` holds a letter-case variant of
+/// `site_name` (pure).
+///
+/// # Arguments
+///
+/// * `site_name` - The (lowercase) site.
+/// * `configured` - Site names of every config in `conf.d` (an `Err` yields
+///   `None`).
+fn case_variant_lines(
+    site_name: &str,
+    configured: &Result<Vec<String>, String>,
+) -> Option<Vec<String>> {
+    let variants = case_variants(site_name, configured.as_ref().ok()?);
+    (!variants.is_empty()).then(|| case_variant_refusal(site_name, &variants))
+}
+
+/// Message for a command refusing a name whose only config differs in
+/// letter case (a legacy mixed-case site).
 ///
 /// # Arguments
 ///
@@ -970,18 +1042,21 @@ fn unregister_acme_step(site_name: &str) -> Result<StepDone, String> {
 ///
 /// * `ssl_root` - The site's SSL directory, if known.
 fn remove_ssl_dir_step(ssl_root: Option<&str>) -> Result<StepDone, String> {
-    match ssl_root.filter(|p| Path::new(p).exists()) {
-        None => Ok(StepDone::Skipped(
-            "No SSL directory found, skipping removal.".into(),
-        )),
-        Some(dir) => sites::remove_directory(dir)
-            .map(|()| StepDone::Removed)
-            .map_err(|e| format!("Failed to remove SSL directory: {e}")),
+    let absent = || StepDone::Skipped("No SSL directory found, skipping removal.".into());
+    let Some(dir) = ssl_root else {
+        return Ok(absent());
+    };
+    match sites::remove_directory_if_present(dir) {
+        Ok(true) => Ok(StepDone::Removed),
+        Ok(false) => Ok(absent()),
+        Err(e) => Err(format!("Failed to remove SSL directory: {e}")),
     }
 }
 
 /// `delete`'s database step: drops `db_name` unless another configured site
-/// maps to the same name ([`db_drop_decision`]) or that cannot be checked.
+/// that may use a database (not a proven static site, see
+/// [`site_may_use_db`]) maps to the same name ([`db_drop_decision`]) or that
+/// cannot be checked.
 ///
 /// # Arguments
 ///
@@ -993,7 +1068,7 @@ fn drop_database_step(
     db_name: &str,
     configured: &Result<Vec<String>, String>,
 ) -> Result<StepDone, String> {
-    match db_drop_decision(site_name, configured) {
+    match db_drop_decision(site_name, configured, site_may_use_db) {
         DbDrop::Drop => db::drop_database(db_name)
             .map(|()| StepDone::Removed)
             .map_err(|e| format!("Failed to drop database '{db_name}': {e}")),
@@ -1005,6 +1080,142 @@ fn drop_database_step(
             "Database '{db_name}' not dropped: cannot check which sites use it: {e}"
         )),
     }
+}
+
+/// A directory `delete` would remove, and the other configs that use it
+/// ([`dir_users`]; `Err` when that could not be checked).
+type DirUse = (String, Result<Vec<String>, String>);
+
+/// Exits `1` before any change when another config uses the site root or
+/// SSL directory `delete` would remove, or that cannot be checked (fail
+/// closed): removing it would break that config (a missing certificate
+/// fails `nginx -t`) after the database was already dropped. Checks
+/// everything nginx loads (`nginx -T`: includes, `sites-enabled`, paths
+/// relative to `/etc/nginx`) plus the `conf.d` configs, deactivated ones
+/// included.
+///
+/// # Arguments
+///
+/// * `site_name` - The site (its own configs are ignored).
+/// * `nginx_config` - Its paths (root, SSL dir, active config).
+fn exit_if_dirs_used_elsewhere(site_name: &str, nginx_config: &nginx::config::NginxConfig) {
+    let dirs: Vec<&str> = [
+        Some(nginx_config.root.as_str()),
+        nginx_config.ssl_root.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    // Only what exists would be removed (a dangling symlink counts).
+    .filter(|dir| fs::symlink_metadata(dir).is_ok())
+    .collect();
+    if dirs.is_empty() {
+        return;
+    }
+    let dump = dump_nginx_configuration();
+    let own_path = nginx_config.nginx_config_file_path.as_str();
+    // Unreadable or absent: no section is skipped as the site's own.
+    let own_content = fs::read_to_string(own_path).ok();
+    let own = own_content.as_deref().map(|content| (own_path, content));
+    let uses: Vec<DirUse> = dirs
+        .into_iter()
+        .map(|dir| (dir.to_string(), dir_users(site_name, dir, &dump, own)))
+        .collect();
+    if let Some(lines) = dirs_in_use_refusal(site_name, &uses) {
+        refuse(&lines);
+    }
+}
+
+/// The configs that use `dir`: files in the `nginx -T` dump (the site's own
+/// active config skipped) and other sites' configs in `conf.d`, sorted and
+/// deduplicated.
+///
+/// # Arguments
+///
+/// * `site_name` - The site.
+/// * `dir` - The directory about to be removed.
+/// * `dump` - [`dump_nginx_configuration`]'s result.
+/// * `own` - The site's own active config `(path, content)`, if readable.
+///
+/// # Errors
+///
+/// `nginx -T` failed or a `conf.d` config could not be read.
+fn dir_users(
+    site_name: &str,
+    dir: &str,
+    dump: &Result<String, String>,
+    own: Option<(&str, &str)>,
+) -> Result<Vec<String>, String> {
+    let dump = dump.as_ref().map_err(|e| e.replace('\n', " "))?;
+    let mut users = dump_files_referencing(dump, own, dir, NGINX_CONF_PREFIX);
+    users.extend(configs_referencing(
+        NGINX_CONF_D_PATH,
+        site_name,
+        dir,
+        NGINX_CONF_PREFIX,
+    )?);
+    users.sort();
+    users.dedup();
+    Ok(users)
+}
+
+/// Message for [`exit_if_dirs_used_elsewhere`] (pure).
+///
+/// # Arguments
+///
+/// * `site_name` - The site.
+/// * `uses` - Each existing directory and who references it.
+///
+/// # Returns
+///
+/// `None` when no directory is referenced and every check succeeded.
+fn dirs_in_use_refusal(site_name: &str, uses: &[DirUse]) -> Option<Vec<String>> {
+    let details: Vec<String> = uses
+        .iter()
+        .filter_map(|(dir, users)| match users {
+            Ok(configs) if configs.is_empty() => None,
+            Ok(configs) => Some(format!("  - {dir} is used by {}", configs.join(", "))),
+            Err(e) => Some(format!("  - {dir}: cannot check which configs use it: {e}")),
+        })
+        .collect();
+    if details.is_empty() {
+        return None;
+    }
+    let mut lines = vec![format!(
+        "✗ Cannot delete site '{site_name}': another Nginx config uses its files:"
+    )];
+    lines.extend(details);
+    lines.push("  Removing them would break that config; nothing was changed.".to_string());
+    lines.push(format!(
+        "  Point that config elsewhere (or remove it), then re-run `e2sp delete {site_name}`."
+    ));
+    Some(lines)
+}
+
+/// Message for a `delete` whose final `nginx -t` failed (Nginx is not
+/// reloaded).
+///
+/// # Arguments
+///
+/// * `site_name` - The site.
+/// * `nginx_error` - The validation error.
+/// * `step_failed` - A removal step also failed (adds
+///   [`partial_delete_message`]).
+fn invalid_after_delete_lines(
+    site_name: &str,
+    nginx_error: &str,
+    step_failed: bool,
+) -> Vec<String> {
+    let mut lines = vec![
+        format!(
+            "✗ Nginx configuration is invalid after deleting site '{site_name}'; Nginx was not reloaded."
+        ),
+        format!("Nginx error: \n{nginx_error}"),
+        "  Fix the configuration until `nginx -t` passes, then reload Nginx.".to_string(),
+    ];
+    if step_failed {
+        lines.push(partial_delete_message(site_name));
+    }
+    lines
 }
 
 /// Message for a `delete` that finished with failed steps.
@@ -1054,11 +1265,24 @@ impl SiteToggle {
     }
 }
 
+/// Whether neither of the site's own configs exists (pure): only then may a
+/// letter-case variant be the site the operator meant
+/// (`exit_on_case_variant`); an already (de)activated site is not.
+///
+/// # Arguments
+///
+/// * `configs` - The site's inspected configs.
+fn has_no_config(configs: &SiteConfigs) -> bool {
+    configs.active == ConfigFileState::Absent && configs.deactivated == ConfigFileState::Absent
+}
+
 /// Renames a site's config for `toggle` if [`rename_decision`] allows it.
 ///
 /// Exits `0` when there is nothing to rename (unchanged behaviour) and `1`,
 /// before renaming, when the source is not managed by e2sp or the target
-/// already exists (the rename would overwrite it) or the rename fails.
+/// already exists (the rename would overwrite it) or the rename fails. With
+/// neither own config present but a config differing only in letter case (a
+/// legacy site), it exits `1` with a hint (see `exit_on_case_variant`).
 ///
 /// # Arguments
 ///
@@ -1077,6 +1301,9 @@ fn toggle_site_config(site_name: &str, configs: &SiteConfigs, toggle: SiteToggle
     ) {
         RenameDecision::Rename => {}
         RenameDecision::NothingToDo => {
+            if has_no_config(configs) {
+                exit_on_case_variant(site_name);
+            }
             println!("Nothing to {verb} for site '{site_name}'.");
             process::exit(0);
         }
@@ -1117,7 +1344,9 @@ fn toggle_site_config(site_name: &str, configs: &SiteConfigs, toggle: SiteToggle
 ///    `{site_name}.conf.deactivated` exists without e2sp's marker (or cannot
 ///    be read), it refuses and nothing is removed. With no config at all it
 ///    exits `0` if nothing of the site exists, else lists the leftovers and
-///    exits `1` unless `force` (see `exit_unless_leftovers_forced`)
+///    exits `1` unless `force` (see `exit_unless_leftovers_forced`). It
+///    also refuses when another config uses the site root or SSL directory
+///    (see `exit_if_dirs_used_elsewhere`)
 /// 2. **Resource Removal**: Attempts to delete (continues on failure):
 ///    - Site root directory (`/var/www/html/{site_name}`)
 ///    - Every managed Nginx config (`/etc/nginx/conf.d/{site_name}.conf`
@@ -1143,9 +1372,14 @@ fn toggle_site_config(site_name: &str, configs: &SiteConfigs, toggle: SiteToggle
 ///   or a config differing only in letter case exists (nothing is touched)
 /// - Any removal step failed (after the other steps ran and Nginx was
 ///   validated and reloaded). A database another configured site maps to
-///   is never dropped (not a failure); if that cannot be checked, it is kept
+///   is never dropped (not a failure) unless that site is a proven static
+///   e2sp site ([`site_may_use_db`]); if that cannot be checked, it is kept
 ///   and counts as a failure
-/// - Nginx configuration validation fails after deletion
+/// - Another config in `conf.d` references the site root or SSL directory
+///   it would remove, or that cannot be checked (nothing is touched; see
+///   `exit_if_dirs_used_elsewhere`)
+/// - Nginx configuration validation fails after deletion (Nginx is not
+///   reloaded; the partial-delete message is added when a step also failed)
 /// - Nginx reload fails after deletion
 ///
 /// # Safety
@@ -1200,7 +1434,10 @@ pub fn delete_site(site_name: &str, force: bool) {
     // Every site configured in conf.d: guards shared DB names and case variants.
     let configured = config_site_names(NGINX_CONF_D_PATH);
     let managed_configs = match delete_decision(&configs) {
-        DeleteDecision::Proceed(roles) => roles,
+        DeleteDecision::Proceed(roles) => {
+            exit_if_dirs_used_elsewhere(site_name, &nginx_config);
+            roles
+        }
         DeleteDecision::RefuseUnmanaged(role) => {
             refuse(&unmanaged_refusal(site_name, "delete", configs.path(role)))
         }
@@ -1234,13 +1471,14 @@ pub fn delete_site(site_name: &str, force: bool) {
         ),
     ];
 
-    // Validate configuration after changes
-    validate_nginx_configuration().unwrap_or_else(|e| {
-        eprintln!("✗ Nginx configuration validation failed after deletion.");
-        eprintln!("Make sure Nginx configuration is okay before reloading Nginx.");
-        eprintln!("Nginx error: \n{}", e);
-        process::exit(1);
-    });
+    // Validate configuration after changes; never reload an invalid one
+    if let Err(e) = validate_nginx_configuration() {
+        refuse(&invalid_after_delete_lines(
+            site_name,
+            &e,
+            removed.contains(&false),
+        ));
+    }
 
     // Reload Nginx to apply changes
     reload_nginx().unwrap_or_else(|e| {
@@ -1272,7 +1510,8 @@ pub fn delete_site(site_name: &str, force: bool) {
 /// - Renames the configuration file from `.conf` to `.conf.deactivated`
 /// - Reloads Nginx to apply the changes
 /// - Exits gracefully (status 0) if there is no `.conf` (already deactivated
-///   or no such site)
+///   or no such site), unless a config differing only in letter case exists
+///   (a legacy site): then exits 1 with a hint
 ///
 /// # File Operations
 ///
@@ -1370,7 +1609,8 @@ pub fn deactivate_site(site_name: &str) {
 /// - Renames the configuration file from `.conf.deactivated` back to `.conf`
 /// - Reloads Nginx to apply the changes
 /// - Exits gracefully (status 0) if there is no `.conf.deactivated` (already
-///   active or no such site)
+///   active or no such site), unless a config differing only in letter case
+///   exists (a legacy site): then exits 1 with a hint
 ///
 /// # File Operations
 ///
@@ -1664,18 +1904,7 @@ fn ssl_dir_referenced(nginx_config: &nginx::config::NginxConfig) -> bool {
         return false;
     };
     fs::read_to_string(&nginx_config.nginx_config_file_path)
-        .map_or(true, |config| config_references_dir(&config, ssl_root))
-}
-
-/// Whether `config` references a file inside `dir` (pure). Matches
-/// `<dir>/`, so a sibling such as `<dir>.old/` does not count.
-///
-/// # Arguments
-///
-/// * `config` - Nginx config text.
-/// * `dir` - Directory path without a trailing slash.
-fn config_references_dir(config: &str, dir: &str) -> bool {
-    config.contains(&format!("{dir}/"))
+        .map_or(true, |config| config_references_path(&config, ssl_root))
 }
 
 /// Something the operator must do before the printed re-run command can
@@ -1928,6 +2157,10 @@ fn exit_unless_existing_managed_site(nginx_config: &nginx::config::NginxConfig) 
     let configs = SiteConfigs::inspect(&nginx_config.nginx_config_file_path);
     let root_exists = Path::new(&nginx_config.root).exists();
     if let Some(refusal) = update_refusal(&configs, root_exists) {
+        // `Missing` implies neither own config exists (`has_no_config`).
+        if refusal == UpdateRefusal::Missing {
+            exit_on_case_variant(site_name);
+        }
         eprintln!("{}", update_refusal_message(site_name, refusal));
         process::exit(1);
     }
@@ -3752,7 +3985,8 @@ enum SslDirCleanup {
 /// Removes the SSL directory created by `update_with_ssl`, reporting the
 /// outcome.
 ///
-/// Uses [`sites::remove_directory`] (recursive) because after installation the
+/// Shares `delete`'s `remove_ssl_dir_step` (recursive, a symlink is removed,
+/// never followed) because after installation the
 /// directory holds the certificate files, which `std::fs::remove_dir` would
 /// refuse to delete. acme.sh's own certificate state is left intact.
 ///
@@ -3764,17 +3998,17 @@ enum SslDirCleanup {
 ///
 /// Whether the directory was removed, absent, or could not be removed.
 fn remove_ssl_directory(ssl_root: &str) -> SslDirCleanup {
-    if !Path::new(ssl_root).exists() {
-        println!("  No SSL directory to remove at '{}'", ssl_root);
-        return SslDirCleanup::Absent;
-    }
-    match sites::remove_directory(ssl_root) {
-        Ok(()) => {
+    match remove_ssl_dir_step(Some(ssl_root)) {
+        Ok(StepDone::Removed) => {
             println!("✓ SSL directory '{}' removed", ssl_root);
             SslDirCleanup::Removed
         }
+        Ok(StepDone::Skipped(_)) => {
+            println!("  No SSL directory to remove at '{}'", ssl_root);
+            SslDirCleanup::Absent
+        }
         Err(e) => {
-            eprintln!("✗ Failed to remove SSL directory: {}", e);
+            eprintln!("✗ {e}");
             eprintln!("  Remove it manually before retrying `update --ssl`.");
             SslDirCleanup::Failed
         }
@@ -4743,16 +4977,16 @@ mod tests {
     #[test]
     fn test_config_references_dir_needs_a_path_inside_it() {
         let dir = "/etc/nginx/ssl/x.com";
-        assert!(config_references_dir(
+        assert!(config_references_path(
             "ssl_certificate /etc/nginx/ssl/x.com/fullchain.pem;",
             dir
         ));
-        assert!(!config_references_dir("listen 443 ssl;", dir));
-        assert!(!config_references_dir(
+        assert!(!config_references_path("listen 443 ssl;", dir));
+        assert!(!config_references_path(
             "ssl_certificate /etc/nginx/ssl/x.com.old/fullchain.pem;",
             dir
         ));
-        assert!(!config_references_dir("", dir));
+        assert!(!config_references_path("", dir));
     }
 
     #[test]
@@ -5196,6 +5430,121 @@ mod tests {
             )
         );
         assert!(lines[1].contains("Nothing was changed"), "{lines:?}");
+    }
+
+    #[test]
+    fn test_remove_ssl_dir_step_removes_a_dangling_symlink() {
+        let tmp = TempDir::new().unwrap();
+        let link = tmp.path().join("ssl");
+        std::os::unix::fs::symlink(tmp.path().join("gone"), &link).unwrap();
+        let link_str = link.to_str().unwrap();
+        assert_eq!(remove_ssl_dir_step(Some(link_str)), Ok(StepDone::Removed));
+        assert!(fs::symlink_metadata(&link).is_err());
+        assert_eq!(remove_ssl_directory(link_str), SslDirCleanup::Absent);
+    }
+
+    #[test]
+    fn test_dirs_in_use_refusal_lists_users_and_unverifiable_dirs() {
+        let unused: DirUse = ("/w/x".into(), Ok(vec![]));
+        assert_eq!(dirs_in_use_refusal("x", &[]), None);
+        assert_eq!(
+            dirs_in_use_refusal("x", std::slice::from_ref(&unused)),
+            None
+        );
+        let used: DirUse = (
+            "/s/x".into(),
+            Ok(vec!["/c/a.conf".into(), "/c/b.conf".into()]),
+        );
+        let unknown: DirUse = ("/w/x".into(), Err("denied".into()));
+        assert_eq!(
+            dirs_in_use_refusal("x", &[unknown, used, unused]),
+            Some(vec![
+                "✗ Cannot delete site 'x': another Nginx config uses its files:".to_string(),
+                "  - /w/x: cannot check which configs use it: denied".to_string(),
+                "  - /s/x is used by /c/a.conf, /c/b.conf".to_string(),
+                "  Removing them would break that config; nothing was changed.".to_string(),
+                "  Point that config elsewhere (or remove it), then re-run `e2sp delete x`."
+                    .to_string(),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_invalid_after_delete_lines_adds_partial_message_only_on_failure() {
+        let ok = invalid_after_delete_lines("x.com", "boom", false);
+        assert_eq!(
+            ok,
+            [
+                "✗ Nginx configuration is invalid after deleting site 'x.com'; Nginx was not reloaded.",
+                "Nginx error: \nboom",
+                "  Fix the configuration until `nginx -t` passes, then reload Nginx.",
+            ]
+        );
+        let failed = invalid_after_delete_lines("x.com", "boom", true);
+        assert_eq!(failed[..3], ok[..]);
+        assert_eq!(failed[3], partial_delete_message("x.com"));
+        assert_eq!(failed.len(), 4);
+    }
+
+    #[test]
+    fn test_case_variant_lines_only_for_a_variant() {
+        let configured = Ok(vec!["Leg.x".to_string(), "other.x".to_string()]);
+        assert_eq!(
+            case_variant_lines("leg.x", &configured),
+            Some(case_variant_refusal("leg.x", &["Leg.x".to_string()]))
+        );
+        assert_eq!(case_variant_lines("other.x", &configured), None);
+        assert_eq!(case_variant_lines("new.x", &configured), None);
+        assert_eq!(case_variant_lines("leg.x", &Err("denied".into())), None);
+    }
+
+    #[test]
+    fn test_deactivated_spawn_refusal_per_state() {
+        let tmp = TempDir::new().unwrap();
+        let active = tmp.path().join("x.com.conf");
+        let deactivated = tmp.path().join("x.com.conf.deactivated");
+        let active_str = active.to_str().unwrap();
+        assert_eq!(
+            deactivated_spawn_refusal("x.com", &SiteConfigs::inspect(active_str)),
+            None
+        );
+        write_managed(&deactivated);
+        let lines = deactivated_spawn_refusal("x.com", &SiteConfigs::inspect(active_str)).unwrap();
+        assert_eq!(
+            lines[0],
+            format!(
+                "✗ Site 'x.com' already exists as a deactivated site ('{}'). Cannot create site.",
+                deactivated.display()
+            )
+        );
+        assert!(lines[1].contains("e2sp activate x.com"), "{lines:?}");
+        assert!(lines[1].contains("Nothing was changed"), "{lines:?}");
+        fs::write(&deactivated, "server {}").unwrap();
+        let lines = deactivated_spawn_refusal("x.com", &SiteConfigs::inspect(active_str)).unwrap();
+        assert!(lines[1].contains("not managed by e2sp"), "{lines:?}");
+    }
+
+    #[test]
+    fn test_has_no_config_only_when_both_configs_are_absent() {
+        let tmp = TempDir::new().unwrap();
+        let active = tmp.path().join("x.com.conf");
+        let deactivated = tmp.path().join("x.com.conf.deactivated");
+        let inspect = || SiteConfigs::inspect(active.to_str().unwrap());
+        assert!(has_no_config(&inspect()));
+        write_managed(&deactivated);
+        assert!(!has_no_config(&inspect()));
+        fs::remove_file(&deactivated).unwrap();
+        fs::write(&active, "server {}").unwrap();
+        assert!(!has_no_config(&inspect()));
+    }
+
+    #[test]
+    fn test_dir_users_fails_closed_when_the_nginx_dump_failed() {
+        let failed: Result<String, String> = Err("nginx -T failed:\nboom".into());
+        assert_eq!(
+            dir_users("x.com", "/etc/nginx/ssl/x.com", &failed, None),
+            Err("nginx -T failed: boom".into())
+        );
     }
 
     #[test]

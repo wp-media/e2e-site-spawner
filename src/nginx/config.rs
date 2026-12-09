@@ -547,6 +547,29 @@ pub fn validate_nginx_configuration() -> Result<(), String> {
     }
 }
 
+/// Dumps every file nginx loads, as `nginx -T` prints it (`include`s and
+/// `sites-enabled/*` expanded; parsed by
+/// [`crate::nginx::conf_scan::dump_sections`]).
+///
+/// # Returns
+///
+/// `nginx -T`'s standard output (invalid UTF-8 read lossily).
+///
+/// # Errors
+///
+/// nginx could not run, or `nginx -T` failed (its stderr, trimmed).
+pub fn dump_nginx_configuration() -> Result<String, String> {
+    let output = Command::new("nginx")
+        .arg("-T")
+        .output()
+        .map_err(|e| format!("Failed to execute nginx: {e}."))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("nginx -T failed:\n{}", stderr.trim()));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
 /// Validates a specific Nginx configuration file in isolation.
 ///
 /// Creates a temporary Nginx configuration that includes only the
