@@ -849,235 +849,163 @@ mod tests {
     }
 
     // ===== Integration Tests (require MySQL) =====
+    // Root + a live MariaDB/MySQL (e2e image or a disposable QA VM). Each test
+    // holds the root-test lock, uses names no other run can share
+    // ([`unique_test_db_name`]) and drops what it created via [`DropDbs`],
+    // also after a failed assertion. A MySQL error fails the test: it never
+    // passes by skipping.
+
+    use crate::test_support::root_test_lock;
+
+    /// `<prefix>_<pid>_<unix nanos>_<n>`: unique across processes and runs
+    /// (pid + time) and within this process even on a coarse clock (`n`, a
+    /// per-process counter); a valid DB name (≤ 48 chars incl. a `_20`
+    /// retry suffix for the prefixes used here).
+    fn unique_test_db_name(prefix: &str) -> String {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        format!("{prefix}_{}_{nanos}_{n}", std::process::id())
+    }
+
+    /// Drops every listed database on drop (best effort, reported), so a
+    /// failing test leaves nothing behind. Only names the test created.
+    struct DropDbs(Vec<String>);
+
+    impl Drop for DropDbs {
+        /// Drops the databases (`DROP DATABASE IF EXISTS`).
+        fn drop(&mut self) {
+            for name in &self.0 {
+                if let Err(e) = drop_database(name) {
+                    eprintln!("cleanup failed: drop database {name} manually: {e}");
+                }
+            }
+        }
+    }
 
     #[test]
-    #[ignore] // Requires MySQL server
+    fn test_unique_test_db_name_is_valid_and_unique() {
+        // Longest prefix used here; back-to-back calls differ via the counter.
+        let a = unique_test_db_name("wp_test_absent");
+        let b = unique_test_db_name("wp_test_absent");
+        assert_ne!(a, b);
+        assert!(a.starts_with(&format!("wp_test_absent_{}_", std::process::id())));
+        validate_db_name(&format!("{a}_20")).unwrap();
+    }
+
+    #[test]
+    #[ignore] // Requires root + MySQL server
     fn test_database_connection() {
-        let config = DbConfig::default();
-        match create_connection(&config) {
-            Ok(_) => println!("Connection successful"),
-            Err(e) => println!("Expected in test environment: {}", e),
-        }
+        let _root = root_test_lock();
+        create_connection(&DbConfig::default()).unwrap();
     }
 
     #[test]
-    #[ignore] // Requires MySQL server
+    #[ignore] // Requires root + MySQL server
     fn test_create_wordpress_database_without_retry() {
-        let db_name = format!(
-            "wp_test_{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs()
-        );
+        let _root = root_test_lock();
+        let db_name = unique_test_db_name("wp_test");
+        let _cleanup = DropDbs(vec![db_name.clone()]);
 
-        // First creation should succeed
-        match create_wordpress_database(&db_name, false) {
-            Ok(created_name) => {
-                assert_eq!(created_name, db_name);
-                // Clean up
-                let _ = drop_database(&db_name);
-            }
-            Err(e) => {
-                println!("Test skipped - MySQL not available: {}", e);
-            }
-        }
+        assert_eq!(create_wordpress_database(&db_name, false).unwrap(), db_name);
+        assert!(database_exists(&db_name, None).unwrap());
+        // Without retry an existing name is an error, never a suffix.
+        let again = create_wordpress_database(&db_name, false);
+        assert!(
+            matches!(&again, Err(DbError::DatabaseExists(name)) if *name == db_name),
+            "{again:?}"
+        );
     }
 
     #[test]
-    #[ignore] // Requires MySQL server
+    #[ignore] // Requires root + MySQL server
     fn test_create_wordpress_database_with_retry() {
-        let base_name = format!(
-            "wp_test_{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs()
+        let _root = root_test_lock();
+        let base_name = unique_test_db_name("wp_test");
+        let suffixed = format!("{base_name}_1");
+        let _cleanup = DropDbs(vec![base_name.clone(), suffixed.clone()]);
+
+        assert_eq!(
+            create_wordpress_database(&base_name, false).unwrap(),
+            base_name
         );
-
-        // Create first database
-        match create_wordpress_database(&base_name, false) {
-            Ok(_) => {
-                // Try to create again with retry - should add suffix
-                match create_wordpress_database(&base_name, true) {
-                    Ok(created_name) => {
-                        assert_ne!(created_name, base_name);
-                        assert!(created_name.starts_with(&base_name));
-                        assert!(created_name.contains("_1"));
-
-                        // Clean up both
-                        let _ = drop_database(&base_name);
-                        let _ = drop_database(&created_name);
-                    }
-                    Err(e) => panic!("Retry should have succeeded: {}", e),
-                }
-            }
-            Err(e) => {
-                println!("Test skipped - MySQL not available: {}", e);
-            }
-        }
+        // The name is taken: retry adds the first free suffix.
+        assert_eq!(
+            create_wordpress_database(&base_name, true).unwrap(),
+            suffixed
+        );
+        assert!(database_exists(&suffixed, None).unwrap());
     }
 
     #[test]
-    #[ignore] // Requires MySQL server
+    #[ignore] // Requires root + MySQL server
     fn test_database_exists() {
-        let db_name = format!(
-            "wp_test_exists_{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs()
-        );
+        let _root = root_test_lock();
+        let db_name = unique_test_db_name("wp_test_exists");
+        let _cleanup = DropDbs(vec![db_name.clone()]);
 
-        // Check non-existent database
-        match database_exists(&db_name, None) {
-            Ok(exists) => {
-                assert!(!exists, "Database should not exist initially");
-
-                // Create database
-                if create_wordpress_database(&db_name, false).is_ok() {
-                    // Check it now exists
-                    match database_exists(&db_name, None) {
-                        Ok(exists) => {
-                            assert!(exists, "Database should exist after creation");
-                        }
-                        Err(e) => panic!("Failed to check existence: {}", e),
-                    }
-
-                    // Clean up
-                    let _ = drop_database(&db_name);
-
-                    // Check it's gone
-                    match database_exists(&db_name, None) {
-                        Ok(exists) => {
-                            assert!(!exists, "Database should not exist after drop");
-                        }
-                        Err(e) => panic!("Failed to check after drop: {}", e),
-                    }
-                }
-            }
-            Err(e) => {
-                println!("Test skipped - MySQL not available: {}", e);
-            }
-        }
+        assert!(!database_exists(&db_name, None).unwrap());
+        create_wordpress_database(&db_name, false).unwrap();
+        assert!(database_exists(&db_name, None).unwrap());
+        drop_database(&db_name).unwrap();
+        assert!(!database_exists(&db_name, None).unwrap());
     }
 
     #[test]
-    #[ignore] // Requires MySQL server
+    #[ignore] // Requires root + MySQL server
     fn test_database_exists_with_connection_reuse() {
-        let config = DbConfig::default();
-
-        match create_connection(&config) {
-            Ok(mut conn) => {
-                let db_names = vec!["information_schema", "mysql", "performance_schema"];
-
-                for db_name in db_names {
-                    match database_exists(db_name, Some(&mut conn)) {
-                        Ok(exists) => {
-                            println!("System database '{}' exists: {}", db_name, exists);
-                            // These system databases should typically exist
-                        }
-                        Err(e) => {
-                            println!("Failed to check {}: {}", db_name, e);
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                println!("Test skipped - MySQL not available: {}", e);
-            }
+        let _root = root_test_lock();
+        let mut conn = create_connection(&DbConfig::default()).unwrap();
+        // System schemas every MySQL/MariaDB server has.
+        for db_name in ["information_schema", "mysql"] {
+            assert!(
+                database_exists(db_name, Some(&mut conn)).unwrap(),
+                "{db_name}"
+            );
         }
+        let absent = unique_test_db_name("wp_test_absent");
+        assert!(!database_exists(&absent, Some(&mut conn)).unwrap());
     }
 
     #[test]
-    #[ignore] // Requires MySQL server
+    #[ignore] // Requires root + MySQL server
     fn test_drop_database() {
-        let db_name = format!(
-            "wp_test_drop_{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs()
-        );
+        let _root = root_test_lock();
+        let db_name = unique_test_db_name("wp_test_drop");
+        let _cleanup = DropDbs(vec![db_name.clone()]);
 
-        // Create a database first
-        match create_wordpress_database(&db_name, false) {
-            Ok(_) => {
-                // Verify it exists
-                assert!(database_exists(&db_name, None).unwrap_or(false));
-
-                // Drop it
-                match drop_database(&db_name) {
-                    Ok(()) => {
-                        // Verify it's gone
-                        assert!(!database_exists(&db_name, None).unwrap_or(true));
-                    }
-                    Err(e) => panic!("Failed to drop database: {}", e),
-                }
-
-                // Drop again should succeed (IF EXISTS clause)
-                match drop_database(&db_name) {
-                    Ok(()) => {
-                        // Should succeed even though database doesn't exist
-                    }
-                    Err(e) => panic!("Drop non-existent should succeed: {}", e),
-                }
-            }
-            Err(e) => {
-                println!("Test skipped - MySQL not available: {}", e);
-            }
-        }
+        create_wordpress_database(&db_name, false).unwrap();
+        assert!(database_exists(&db_name, None).unwrap());
+        drop_database(&db_name).unwrap();
+        assert!(!database_exists(&db_name, None).unwrap());
+        // `DROP DATABASE IF EXISTS`: dropping again succeeds.
+        drop_database(&db_name).unwrap();
     }
 
     #[test]
-    #[ignore] // Requires MySQL server
+    #[ignore] // Requires root + MySQL server
     fn test_create_database_max_retries() {
-        let base_name = format!(
-            "wp_test_max_{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs()
-        );
+        let _root = root_test_lock();
+        let base_name = unique_test_db_name("wp_test_max");
+        // The base name and every suffix `_1`..`_20` retry may use.
+        let mut taken = vec![base_name.clone()];
+        taken.extend((1..=20).map(|i| format!("{base_name}_{i}")));
+        let _cleanup = DropDbs(taken.clone());
 
-        let config = DbConfig::default();
-        let mut conn = match create_connection(&config) {
-            Ok(c) => c,
-            Err(e) => {
-                println!("Test skipped - MySQL not available: {}", e);
-                return;
+        let mut conn = create_connection(&DbConfig::default()).unwrap();
+        for name in &taken {
+            create_database(&mut conn, name).unwrap();
+        }
+
+        match create_wordpress_database(&base_name, true) {
+            Err(DbError::DatabaseExists(msg)) => {
+                assert!(msg.contains("20"), "{msg}");
+                assert!(msg.contains("variations"), "{msg}");
             }
-        };
-
-        // Create databases with all possible suffixes (0-20)
-        let mut created_dbs = Vec::new();
-
-        // Create base database
-        if create_wordpress_database(&base_name, false).is_ok() {
-            created_dbs.push(base_name.clone());
-
-            // Create _1 through _20
-            for i in 1..=20 {
-                let name = format!("{}_{}", base_name, i);
-                if create_database(&mut conn, &name).is_ok() {
-                    created_dbs.push(name);
-                }
-            }
-
-            // Now try to create with retry - should fail after exhausting retries
-            match create_wordpress_database(&base_name, true) {
-                Ok(_) => panic!("Should have failed after exhausting retries"),
-                Err(DbError::DatabaseExists(msg)) => {
-                    assert!(msg.contains("20"));
-                    assert!(msg.contains("variations"));
-                }
-                Err(e) => panic!("Unexpected error: {}", e),
-            }
-
-            // Clean up all created databases
-            for db in created_dbs {
-                let _ = drop_database(&db);
-            }
+            other => panic!("expected DatabaseExists after 20 retries, got {other:?}"),
         }
     }
 

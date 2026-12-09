@@ -20,6 +20,10 @@
 mod cli;
 pub mod constants;
 pub mod nginx;
+/// Root-test gates shared with `tests/integration_tests.rs` (one copy).
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod test_support;
 pub mod utils;
 use crate::constants::{DEFAULT_SETUP_PROFILE, E2SP_CONFIG_PATH, WP_CLI_PATH};
 use crate::utils::php::PhpVersion;

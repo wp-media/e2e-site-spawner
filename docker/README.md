@@ -19,17 +19,20 @@ From the repo root (needs Docker with BuildKit and `jq`):
 # 1. Image (~130 MB compressed). Context is the repo root; .dockerignore sends only docker/.
 docker build -f docker/nginx/Dockerfile -t e2sp-e2e:nginx .
 
-# 2. Test binaries, built on the host (also builds target/debug/e2sp).
+# 2. Test binaries, built on the host (also builds <target>/debug/e2sp).
+#    `target` honours CARGO_TARGET_DIR / build.target-dir.
+target=$(cargo metadata --no-deps --format-version 1 | jq -r .target_directory)
 bins=$(cargo test --no-run --locked --message-format=json \
   | jq -r 'select(.reason=="compiler-artifact" and .profile.test) | .executable')
 
-# 3. Run them as root in the container. Mount the repo at the SAME path:
-#    integration tests embed the e2sp path at compile time.
-docker run --rm -v "$PWD:$PWD" -w "$PWD" e2sp-e2e:nginx \
-  e2sp-e2e-run-tests --e2sp "$PWD/target/debug/e2sp" $bins
+# 3. Run them as root in the container. Mount the repo and the target dir at
+#    the SAME paths: integration tests embed the e2sp path at compile time.
+docker run --rm -v "$PWD:$PWD" -v "$target:$target" -w "$PWD" e2sp-e2e:nginx \
+  e2sp-e2e-run-tests --e2sp "$target/debug/e2sp" $bins
 ```
 
 - Filter tests: append `-- <name filter>` (passed to every binary), e.g. `-- qa_`.
+- Threads: the runner passes `--test-threads=1` (readable output). Every root test also holds a per-binary lock (`tests/support/mod.rs`; `test_every_ignored_test_takes_the_root_lock` enforces it for `tests/integration_tests.rs`), so running a binary with more threads is safe too.
 - Explore interactively: `docker run --rm -it -v "$PWD:$PWD" -w "$PWD" e2sp-e2e:nginx` (then e.g. `target/debug/e2sp spawn a.test`, `curl -H 'Host: a.test' http://127.0.0.1`).
 - PHP versions: `--build-arg PHP_VERSIONS="…"` (default `8.1 8.3 8.5`). Keep all three for the test suite: `test_spawn_with_php_as_root` uses 8.3, `test_update_php_as_root` switches 8.1 → 8.5, and the `qa_*` tests use the default 8.5. Without 8.1 or 8.3 the two `--php` tests still pass, but only through their "not available" branch.
 - Needs internet: the fixture and every WordPress spawn download `wordpress.org/latest.tar.gz`.
@@ -46,7 +49,7 @@ No public DNS or Let's Encrypt here, so `acme.sh` is emulated. It accepts exactl
 - `--install-cert` saves the install keys (`Le_Real*Path`, base64 `Le_ReloadCmd`), copies key (0600) + fullchain, then runs the reloadcmd in the cert dir (via the shims).
 - `E2SP_FAKE_ACME_LOG=<file>`: append each invocation's argv to the file (tests use it to prove e2sp did not `--issue`).
 - Failure injection: `E2SP_FAKE_ACME_FAIL=issue` (verify error after the conf is saved, no cert) or `install` (files copied, then reload error). Other values → exit 1 for every command except `--version`.
-- `acme.sh --version` prints the marker `e2sp-fake-acme`. Every test that makes e2sp run acme.sh (the `test_ssl_*_as_root` tests on `ssl-*.e2sp.test`, the other `*_as_root` integration tests that `delete`, and the `ssl.rs` unit tests that call `generate_ssl`) is `#[ignore]`d and runs only when it is present; otherwise each prints `SKIPPED (<test>): acme.sh is not the e2sp fake` on stderr and passes, so a QA VM with the real acme.sh never requests certificates. The image sets `E2SP_E2E=1`: there a missing or broken fake makes them fail instead of skip. Rollback tests assert e2sp's artefacts are gone and the domain was unregistered (`<d>.conf.removed`); a failed `update --ssl` keeps a registration that predates it. Real issuance is still checked on the QA VM.
+- `acme.sh --version` prints the marker `e2sp-fake-acme`. Every test that makes e2sp request a certificate (`--issue`: the `test_ssl_*_as_root` tests on `ssl-*.e2sp.test`, `test_ssl_requires_acme_sh_as_root`, the `test_x67_*_as_root` tests, and the `ssl.rs` unit tests that call `generate_ssl`) is `#[ignore]`d and runs only when it is present; otherwise each prints `SKIPPED (<test>): acme.sh is not the e2sp fake` on stderr and passes, so a QA VM with the real acme.sh never requests certificates. Root tests that only `delete` (lifecycle, guard, `root-*` tests) are not gated: `delete` asks acme.sh about (and at most `--remove`s) the test's own `*.e2sp.test` name, whose acme.sh state the test verified absent first. The image sets `E2SP_E2E=1` (only the exact value `1` counts): there a missing or broken fake makes the gated tests fail instead of skip. Rollback tests assert e2sp's artefacts are gone and the domain was unregistered (`<d>.conf.removed`); a failed `update --ssl` keeps a registration that predates it. Real issuance is still checked on the QA VM.
 
 ## Lifecycle tests
 

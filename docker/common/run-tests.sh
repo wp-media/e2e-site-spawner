@@ -101,8 +101,9 @@ spawn_fixture() {
     export E2SP_TEST_SITE_ROOT="$SITES_ROOT/$FIXTURE_SITE"
 }
 
-# run_bins — run every test binary's ignored tests serially (they share
-# system state: the qa9 site, DB names, nginx); return 1 if any failed.
+# run_bins — run every test binary's ignored tests serially (readable
+# output; they share nginx, MariaDB and acme.sh, and also serialize on a
+# per-binary lock); return 1 if any failed.
 run_bins() {
     local failed=0
     for bin in "${bins[@]}"; do

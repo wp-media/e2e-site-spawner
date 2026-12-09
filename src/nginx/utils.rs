@@ -2109,6 +2109,7 @@ mod tests {
     #[test]
     #[ignore] // Requires nginx to be installed
     fn test_reload_nginx_integration() {
+        let _root = crate::test_support::root_test_lock();
         use tempfile::TempDir;
         // This test would only work on systems with nginx installed
         // and proper permissions

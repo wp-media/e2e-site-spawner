@@ -1097,6 +1097,7 @@ mod validation_tests {
     #[test]
     #[ignore] // Requires nginx to be installed
     fn test_validate_nginx_configuration() {
+        let _root = crate::test_support::root_test_lock();
         // This test requires nginx to be installed on the system
         let result = validate_nginx_configuration();
 
@@ -1111,6 +1112,7 @@ mod validation_tests {
     #[test]
     #[ignore] // Requires nginx to be installed
     fn test_validate_nginx_config_file_valid() {
+        let _root = crate::test_support::root_test_lock();
         use std::io::Write;
 
         // Create a temporary valid nginx config
@@ -1147,6 +1149,7 @@ mod validation_tests {
     #[test]
     #[ignore] // Requires nginx to be installed
     fn test_validate_nginx_config_file_invalid() {
+        let _root = crate::test_support::root_test_lock();
         use std::io::Write;
 
         // Create a temporary invalid nginx config
