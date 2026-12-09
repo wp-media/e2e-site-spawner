@@ -82,13 +82,16 @@ jobs:
           cache-to: type=gha,scope=e2e-${{ matrix.server }},mode=max
       - name: Run e2e tests in the container
         id: run
-        # A full run takes ~2 min; 15 min covers a retry with ample headroom.
+        # A full run takes ~2 min; 15 min covers a retry, and exceeds one
+        # worst-case WordPress download (~10 min: e2sp's
+        # WORDPRESS_DOWNLOAD_LIMITS), so curl's own error, and the retry
+        # below, fire before this timeout.
         timeout-minutes: 15
         env:
           SERVER: ${{ matrix.server }}
           # e2sp's WordPress-download error, emitted only for a failed curl run
           # (`utils::sites::download_error`: "Command failed with status exit
-          # status: N:"), which already retried 3 times. N here is a network or
+          # status: N:"), which already retried up to 3 times. N here is a network or
           # server code: resolve, connect, HTTP >= 400 (`--fail`; 5xx/429 are
           # transient), partial file, timeout/stall, TLS connect, empty reply,
           # receive, HTTP/2 stream. The tests' own local curl calls never
