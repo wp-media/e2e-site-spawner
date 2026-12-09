@@ -28,15 +28,22 @@ use crate::cli::setup::update::{
     UpdateSetupContext, prepare_update_setup, run_update_setup, setup_allowed,
 };
 use crate::cli::setup::{
-    PreparedSetup, prepare_setup, print_setup_failure, print_setup_summary, profile_flag,
-    run_spawn_setup, spawn_setup_url,
+    PreparedSetup, SetupCommand, prepare_setup, print_setup_failure, print_setup_summary,
+    run_spawn_setup, spawn_setup_url, update_setup_command,
 };
 use crate::constants::{DB_CHARSET, DB_PASSWORD, DB_USER};
 use crate::constants::{
     DB_HOST, HTML_DEFAULT_INDEX_FILE, NGINX_CONF_D_PATH, NGINX_HTTPS_CONFIG_MARKER, SITES_PATH,
-    WEB_SERVER_GROUP, WEB_SERVER_USER,
+    SITES_SSL_PATH, WEB_SERVER_GROUP, WEB_SERVER_USER,
+};
+use crate::nginx::conf_scan::{
+    DbDrop, NameConflict, case_variants, config_site_names, db_drop_decision, name_conflict,
 };
 use crate::nginx::config::validate_nginx_configuration;
+use crate::nginx::managed::{
+    ConfigRole, DeleteDecision, RenameDecision, SiteConfigs, UpdateRefusal, delete_decision,
+    rename_decision, update_refusal,
+};
 use crate::nginx::php_fpm::{PhpFpmConfigError, detect_php_version, set_php_version};
 use crate::nginx::{
     self, check_if_https_in_nginx_config_file, is_active_site, is_managed_by_this_tool,
@@ -47,6 +54,10 @@ use crate::nginx::{
     get_list_of_sites_nginx_file_paths, overwrite_nginx_file,
 };
 use crate::utils::db;
+use crate::utils::fs_atomic::rename_noreplace;
+use crate::utils::leftovers::{
+    Leftover, NoConfigDelete, find_leftovers, no_config_delete_decision,
+};
 use crate::utils::php::{self, PhpVersion};
 use crate::utils::setup_profile::NamedProfile;
 use crate::utils::sites::{
@@ -340,6 +351,7 @@ pub fn spawn_site(
         eprintln!("✗ Validation failed: {}", e);
         process::exit(1);
     });
+    exit_on_name_conflict(site_name, NewSiteAction::Spawn { wp: !no_wp });
     exit_unless_fpm_available(nginx_config.php_version);
     let setup = setup.map(|profile| prepare_spawn_setup(&profile, site_name, &nginx_config));
 
@@ -573,6 +585,7 @@ fn prepare_spawn_setup(
         site_name,
         Path::new(&nginx_config.root),
         nginx_config.php_version,
+        SetupCommand::Spawn,
     )
 }
 
@@ -609,7 +622,8 @@ fn run_spawn_setup_or_revert(
 /// already unregistered, e.g. by a failed `update --ssl` — is not reported as
 /// a failure. acme.sh's own "not issued" / "already removed" answers are
 /// tolerated too (acme.sh releases without `--info` fall back to a layout
-/// guess that may miss).
+/// guess that may miss). A host without acme.sh (only needed for `--ssl`)
+/// has nothing registered.
 ///
 /// # Arguments
 ///
@@ -618,10 +632,11 @@ fn run_spawn_setup_or_revert(
 /// # Returns
 ///
 /// * `Ok(true)` - The domain was unregistered
-/// * `Ok(false)` - The domain was not registered
-/// * `Err(String)` - acme.sh could not be run, or `--remove` failed
+/// * `Ok(false)` - The domain was not registered (or acme.sh is not installed)
+/// * `Err(String)` - acme.sh could not be run (other than not installed), or
+///   `--remove` failed
 fn unregister_deleted_site_from_acme(site_name: &str) -> Result<bool, String> {
-    if !ssl::is_registered_with_acme(site_name)? {
+    if !ssl::is_registered_with_acme_if_installed(site_name)? {
         return Ok(false);
     }
     match remove_site_from_acme(site_name) {
@@ -646,6 +661,438 @@ fn is_acme_not_registered_error(error: &str) -> bool {
     error.contains("is not an issued domain") || error.contains("has already been removed")
 }
 
+/// What a name-conflict preflight protects ([`exit_on_name_conflict`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NewSiteAction {
+    /// `spawn`; `wp` = it creates a database.
+    Spawn {
+        /// WordPress (and so a database) is installed.
+        wp: bool,
+    },
+    /// `update --wp` (creates the database of an existing site).
+    AddWordPress,
+}
+
+impl NewSiteAction {
+    /// The action, as used in messages.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Spawn { .. } => "create site",
+            Self::AddWordPress => "add WordPress to site",
+        }
+    }
+}
+
+/// Exits `1` before any change when `site_name` clashes with another
+/// configured site ([`name_conflict`]), or `conf.d` cannot be read to check:
+/// `spawn` refuses a legacy config differing only in letter case (nginx
+/// would ignore the new site as a conflicting server name), and both
+/// `spawn` with WordPress and `update --wp` refuse a database name another
+/// site maps to (`.` and `-` both become `_`).
+///
+/// # Arguments
+///
+/// * `site_name` - The site.
+/// * `action` - What is about to happen.
+fn exit_on_name_conflict(site_name: &str, action: NewSiteAction) {
+    let (check_case, needs_db) = match action {
+        NewSiteAction::Spawn { wp } => (true, wp),
+        NewSiteAction::AddWordPress => (false, true),
+    };
+    let configured = config_site_names(NGINX_CONF_D_PATH).unwrap_or_else(|e| {
+        refuse(&[format!(
+            "✗ Cannot {} '{site_name}': cannot check other sites' configs: {e}",
+            action.label()
+        )])
+    });
+    if let Some(conflict) = name_conflict(site_name, &configured, check_case, needs_db) {
+        refuse(&name_conflict_refusal(site_name, action, &conflict));
+    }
+}
+
+/// Message for [`exit_on_name_conflict`].
+///
+/// # Arguments
+///
+/// * `site_name` - The site.
+/// * `action` - What was refused.
+/// * `conflict` - The clash found.
+fn name_conflict_refusal(
+    site_name: &str,
+    action: NewSiteAction,
+    conflict: &NameConflict,
+) -> Vec<String> {
+    let label = action.label();
+    match conflict {
+        NameConflict::CaseVariant(variants) => vec![
+            format!(
+                "✗ Cannot {label} '{site_name}': site '{}' in {NGINX_CONF_D_PATH} differs only in letter case (nginx would ignore the new site as a conflicting server name).",
+                variants.join("', '")
+            ),
+            "  It was created before site names were lowercased; rename or remove it by hand first. Nothing was changed.".to_string(),
+        ],
+        NameConflict::SharedDb(sharers) => vec![
+            format!(
+                "✗ Cannot {label} '{site_name}': its database name '{}' belongs to site '{}' ('.' and '-' both map to '_').",
+                db::create_db_name(site_name),
+                sharers.join("', '")
+            ),
+            "  Nothing was changed; a site whose database name is free is needed.".to_string(),
+        ],
+    }
+}
+
+/// Handles `delete` of a site name with no e2sp config
+/// ([`no_config_delete_decision`]): exits `0` when nothing of it exists,
+/// exits `1` listing its leftovers unless `force`, and returns (so `delete`
+/// removes them) when `force` is set.
+///
+/// # Arguments
+///
+/// * `site_name` - The site.
+/// * `nginx_config` - Its paths (root, SSL dir).
+/// * `configured` - Site names of every config in `conf.d`.
+/// * `force` - `delete --force` was given.
+///
+/// A config whose name differs only in letter case (a site created before
+/// names were lowercased) always refuses, `force` or not: e2sp never acts
+/// on it.
+fn exit_unless_leftovers_forced(
+    site_name: &str,
+    nginx_config: &nginx::config::NginxConfig,
+    configured: &Result<Vec<String>, String>,
+    force: bool,
+) {
+    if let Ok(names) = configured {
+        let variants = case_variants(site_name, names);
+        if !variants.is_empty() {
+            refuse(&case_variant_refusal(site_name, &variants));
+        }
+    }
+    let leftovers = find_leftovers(
+        site_name,
+        &nginx_config.root,
+        nginx_config.ssl_root.as_deref(),
+        &db::create_db_name(site_name),
+        configured,
+    );
+    match no_config_delete_decision(&leftovers, force) {
+        NoConfigDelete::NothingToDelete => {
+            println!("✓ Site '{site_name}' does not exist; nothing to delete.");
+            // Only a database another site maps to can be left: inform, keep it.
+            for leftover in &leftovers {
+                println!("  Note: {leftover}.");
+            }
+            process::exit(0);
+        }
+        NoConfigDelete::Refuse => refuse(&leftovers_refusal(site_name, &leftovers)),
+        NoConfigDelete::CleanLeftovers => println!(
+            "⚠ Site '{site_name}' has no e2sp Nginx config; removing its leftovers (--force)."
+        ),
+    }
+}
+
+/// Message for `delete` refusing a name whose only config differs in letter
+/// case (a legacy mixed-case site).
+///
+/// # Arguments
+///
+/// * `site_name` - The (lowercase) site.
+/// * `variants` - The configured names differing only in case.
+fn case_variant_refusal(site_name: &str, variants: &[String]) -> Vec<String> {
+    vec![
+        format!(
+            "✗ Site '{site_name}' has no e2sp config, but site '{}' in {NGINX_CONF_D_PATH} differs only in letter case.",
+            variants.join("', '")
+        ),
+        "  It was created before site names were lowercased; e2sp never acts on it, nothing was changed.".to_string(),
+        "  Rename or remove its config, site and SSL directories and database by hand.".to_string(),
+    ]
+}
+
+/// Message for `delete` refusing leftovers of a site without an e2sp config.
+///
+/// # Arguments
+///
+/// * `site_name` - The site.
+/// * `leftovers` - What was found (non-empty).
+fn leftovers_refusal(site_name: &str, leftovers: &[Leftover]) -> Vec<String> {
+    let mut lines = vec![format!(
+        "✗ Site '{site_name}' does not exist (no e2sp Nginx config), but leftovers were found:"
+    )];
+    lines.extend(leftovers.iter().map(|l| format!("  - {l}")));
+    lines
+        .push("  They may belong to a site e2sp does not manage; nothing was changed.".to_string());
+    lines.push(format!(
+        "  To remove them anyway: e2sp delete {site_name} --force"
+    ));
+    lines
+}
+
+/// Prints `lines` to stderr and exits with status `1` (a command refused to
+/// act; nothing was changed).
+///
+/// # Arguments
+///
+/// * `lines` - The `✗` message and its hints.
+fn refuse(lines: &[String]) -> ! {
+    for line in lines {
+        eprintln!("{line}");
+    }
+    process::exit(1);
+}
+
+/// Message for a command refusing a config without e2sp's marker.
+///
+/// # Arguments
+///
+/// * `site_name` - The site.
+/// * `verb` - The refused command (`delete`, `activate`, `deactivate`).
+/// * `path` - The unmanaged config file.
+fn unmanaged_refusal(site_name: &str, verb: &str, path: &str) -> Vec<String> {
+    vec![
+        format!("✗ Site '{site_name}' is not managed by e2sp. Cannot {verb}."),
+        format!(
+            "  '{path}' has no e2sp marker (or is not a readable regular file); nothing was changed."
+        ),
+    ]
+}
+
+/// Message for a rename refused because its target already exists.
+///
+/// # Arguments
+///
+/// * `site_name` - The site.
+/// * `verb` - The refused command (`activate`, `deactivate`).
+/// * `source` - The config that would be renamed.
+/// * `target` - The existing config the rename would overwrite.
+fn target_exists_refusal(site_name: &str, verb: &str, source: &str, target: &str) -> Vec<String> {
+    vec![
+        format!(
+            "✗ Site '{site_name}' has both '{source}' and '{target}'. Cannot {verb} without overwriting '{target}'."
+        ),
+        "  Remove or merge one of them by hand; nothing was changed.".to_string(),
+    ]
+}
+
+/// Result of one successful `delete` step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StepDone {
+    /// The resource was removed.
+    Removed,
+    /// Nothing was removed, for the given (`✓`) reason.
+    Skipped(String),
+}
+
+/// Prints `label...` and the step's outcome (`ok` / `failed` plus a `✓`
+/// note or `✗` error), in `delete`'s output style.
+///
+/// # Arguments
+///
+/// * `label` - What the step does, e.g. `Attempting to remove SSL files`.
+/// * `result` - The step's outcome; `Err` holds the `✗` message.
+///
+/// # Returns
+///
+/// `true` when the step succeeded (removed or skipped).
+fn report_delete_step(label: &str, result: Result<StepDone, String>) -> bool {
+    print!("{label}...");
+    match result {
+        Ok(done) => {
+            println!("{}", " ok".bright_green());
+            if let StepDone::Skipped(note) = done {
+                println!("✓ {note}");
+            }
+            true
+        }
+        Err(e) => {
+            println!("{}", " failed".bright_red());
+            eprintln!("✗ {e}");
+            false
+        }
+    }
+}
+
+/// Removes a site's managed config files during `delete` (continues on
+/// failure, like the other `delete` steps).
+///
+/// # Arguments
+///
+/// * `configs` - The site's inspected configs.
+/// * `roles` - The managed configs to remove ([`delete_decision`]); empty
+///   when the site has no config.
+///
+/// # Returns
+///
+/// `true` when every removal succeeded.
+fn remove_site_configs(configs: &SiteConfigs, roles: &[ConfigRole]) -> bool {
+    if roles.is_empty() {
+        return report_delete_step(
+            "Attempting to remove Nginx configuration",
+            Ok(StepDone::Skipped(
+                "No Nginx configuration found, skipping removal.".into(),
+            )),
+        );
+    }
+    let mut ok = true;
+    for &role in roles {
+        let path = configs.path(role);
+        let result = sites::remove_file(path)
+            .map(|()| StepDone::Removed)
+            .map_err(|e| format!("Failed to remove Nginx configuration file: {e}"));
+        ok &= report_delete_step(
+            &format!("Attempting to remove Nginx configuration '{path}'"),
+            result,
+        );
+    }
+    ok
+}
+
+/// `delete`'s acme.sh step: stops renewals (see
+/// [`unregister_deleted_site_from_acme`]).
+///
+/// # Arguments
+///
+/// * `site_name` - The site.
+fn unregister_acme_step(site_name: &str) -> Result<StepDone, String> {
+    match unregister_deleted_site_from_acme(site_name) {
+        Ok(true) => Ok(StepDone::Removed),
+        Ok(false) => Ok(StepDone::Skipped(
+            "Site is not registered with acme, skipping removal.".into(),
+        )),
+        Err(e) => Err(format!("Failed to remove site from acme: {e}")),
+    }
+}
+
+/// `delete`'s SSL step: removes the SSL directory if there is one.
+///
+/// # Arguments
+///
+/// * `ssl_root` - The site's SSL directory, if known.
+fn remove_ssl_dir_step(ssl_root: Option<&str>) -> Result<StepDone, String> {
+    match ssl_root.filter(|p| Path::new(p).exists()) {
+        None => Ok(StepDone::Skipped(
+            "No SSL directory found, skipping removal.".into(),
+        )),
+        Some(dir) => sites::remove_directory(dir)
+            .map(|()| StepDone::Removed)
+            .map_err(|e| format!("Failed to remove SSL directory: {e}")),
+    }
+}
+
+/// `delete`'s database step: drops `db_name` unless another configured site
+/// maps to the same name ([`db_drop_decision`]) or that cannot be checked.
+///
+/// # Arguments
+///
+/// * `site_name` - The site.
+/// * `db_name` - Its database name.
+/// * `configured` - Site names of every config in `conf.d`.
+fn drop_database_step(
+    site_name: &str,
+    db_name: &str,
+    configured: &Result<Vec<String>, String>,
+) -> Result<StepDone, String> {
+    match db_drop_decision(site_name, configured) {
+        DbDrop::Drop => db::drop_database(db_name)
+            .map(|()| StepDone::Removed)
+            .map_err(|e| format!("Failed to drop database '{db_name}': {e}")),
+        DbDrop::KeepShared(sites) => Ok(StepDone::Skipped(format!(
+            "Database '{db_name}' is used by site '{}'; not dropped.",
+            sites.join("', '")
+        ))),
+        DbDrop::KeepUnknown(e) => Err(format!(
+            "Database '{db_name}' not dropped: cannot check which sites use it: {e}"
+        )),
+    }
+}
+
+/// Message for a `delete` that finished with failed steps.
+///
+/// # Arguments
+///
+/// * `site_name` - The site.
+fn partial_delete_message(site_name: &str) -> String {
+    format!(
+        "✗ Site '{site_name}' was only partially deleted: fix the errors above and re-run `e2sp delete {site_name}` (add --force once its config is gone)."
+    )
+}
+
+/// The two config renames: `deactivate` (`.conf` → `.conf.deactivated`) and
+/// `activate` (the reverse).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SiteToggle {
+    /// `e2sp deactivate`.
+    Deactivate,
+    /// `e2sp activate`.
+    Activate,
+}
+
+impl SiteToggle {
+    /// The command name, as used in messages.
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Deactivate => "deactivate",
+            Self::Activate => "activate",
+        }
+    }
+
+    /// The config renamed away from.
+    fn source(self) -> ConfigRole {
+        match self {
+            Self::Deactivate => ConfigRole::Active,
+            Self::Activate => ConfigRole::Deactivated,
+        }
+    }
+
+    /// The config renamed to.
+    fn target(self) -> ConfigRole {
+        match self {
+            Self::Deactivate => ConfigRole::Deactivated,
+            Self::Activate => ConfigRole::Active,
+        }
+    }
+}
+
+/// Renames a site's config for `toggle` if [`rename_decision`] allows it.
+///
+/// Exits `0` when there is nothing to rename (unchanged behaviour) and `1`,
+/// before renaming, when the source is not managed by e2sp or the target
+/// already exists (the rename would overwrite it) or the rename fails.
+///
+/// # Arguments
+///
+/// * `site_name` - The site.
+/// * `configs` - The site's inspected configs.
+/// * `toggle` - Which rename.
+fn toggle_site_config(site_name: &str, configs: &SiteConfigs, toggle: SiteToggle) {
+    let (verb, source, target) = (
+        toggle.verb(),
+        configs.path(toggle.source()),
+        configs.path(toggle.target()),
+    );
+    match rename_decision(
+        configs.state(toggle.source()),
+        configs.state(toggle.target()),
+    ) {
+        RenameDecision::Rename => {}
+        RenameDecision::NothingToDo => {
+            println!("Nothing to {verb} for site '{site_name}'.");
+            process::exit(0);
+        }
+        RenameDecision::RefuseUnmanaged => refuse(&unmanaged_refusal(site_name, verb, source)),
+        RenameDecision::RefuseTargetExists => {
+            refuse(&target_exists_refusal(site_name, verb, source, target))
+        }
+    }
+    // No-overwrite rename: a target created since the check is never clobbered.
+    if let Err(e) = rename_noreplace(Path::new(source), Path::new(target)) {
+        eprintln!("✗ Failed to {verb} site '{site_name}': {e}");
+        process::exit(1);
+    }
+    println!("✓ Site '{site_name}' {verb}d successfully.");
+}
+
 /// Deletes an existing site and all its associated resources.
 ///
 /// This function performs a complete cleanup of a site, including:
@@ -660,13 +1107,21 @@ fn is_acme_not_registered_error(error: &str) -> bool {
 /// # Arguments
 ///
 /// * `site_name` - The name of the site to delete.
+/// * `force` - `--force`: when the site has no e2sp config, remove its
+///   leftovers anyway. Never overrides an unmanaged-config refusal.
 ///
 /// # Process Flow
 ///
-/// 1. **Pre-validation**: Ensures Nginx configuration is valid
+/// 1. **Pre-validation**: Ensures Nginx configuration is valid and the site
+///    is managed by e2sp ([`delete_decision`]): if `{site_name}.conf` or
+///    `{site_name}.conf.deactivated` exists without e2sp's marker (or cannot
+///    be read), it refuses and nothing is removed. With no config at all it
+///    exits `0` if nothing of the site exists, else lists the leftovers and
+///    exits `1` unless `force` (see `exit_unless_leftovers_forced`)
 /// 2. **Resource Removal**: Attempts to delete (continues on failure):
 ///    - Site root directory (`/var/www/html/{site_name}`)
-///    - Nginx configuration (`/etc/nginx/conf.d/{site_name}.conf`)
+///    - Every managed Nginx config (`/etc/nginx/conf.d/{site_name}.conf`
+///      and/or `{site_name}.conf.deactivated`)
 ///    - SSL certificates (`/etc/nginx/ssl/{site_name}`)
 ///    - MySQL database (`wp_{site_name}`)
 /// 3. **Post-validation**: Verifies Nginx configuration remains valid
@@ -676,12 +1131,20 @@ fn is_acme_not_registered_error(error: &str) -> bool {
 ///
 /// Unlike site creation, deletion continues even if individual operations fail.
 /// This ensures maximum cleanup even in error conditions. Failed operations
-/// are logged but don't stop the overall deletion process.
+/// are logged, don't stop the overall deletion process, and make it exit `1`
+/// at the end.
 ///
 /// # Panics
 ///
 /// This function will exit the process with status code 1 if:
 /// - Initial Nginx configuration validation fails
+/// - A config of the site is not managed by e2sp (nothing is touched)
+/// - The site has no e2sp config but leftovers exist and `force` is unset,
+///   or a config differing only in letter case exists (nothing is touched)
+/// - Any removal step failed (after the other steps ran and Nginx was
+///   validated and reloaded). A database another configured site maps to
+///   is never dropped (not a failure); if that cannot be checked, it is kept
+///   and counts as a failure
 /// - Nginx configuration validation fails after deletion
 /// - Nginx reload fails after deletion
 ///
@@ -700,14 +1163,14 @@ fn is_acme_not_registered_error(error: &str) -> bool {
 ///
 /// ```no_run
 /// // Delete a site and all its resources
-/// delete_site("example.local");
+/// delete_site("example.local", false);
 /// ```
 ///
 /// # See Also
 ///
 /// * [`spawn_site`] - To create a new site
 /// * [`deactivate_site`] - To temporarily disable without deletion
-pub fn delete_site(site_name: &str) {
+pub fn delete_site(site_name: &str, force: bool) {
     println!("Preparing to delete site: {}", site_name);
     print!("Validating Nginx configuration...");
 
@@ -732,71 +1195,44 @@ pub fn delete_site(site_name: &str) {
         eprintln!("✗ Validation failed: {}", e);
         process::exit(1);
     });
+    // Decide before removing anything, so a refusal leaves the site intact.
+    let configs = SiteConfigs::inspect(&nginx_config.nginx_config_file_path);
+    // Every site configured in conf.d: guards shared DB names and case variants.
+    let configured = config_site_names(NGINX_CONF_D_PATH);
+    let managed_configs = match delete_decision(&configs) {
+        DeleteDecision::Proceed(roles) => roles,
+        DeleteDecision::RefuseUnmanaged(role) => {
+            refuse(&unmanaged_refusal(site_name, "delete", configs.path(role)))
+        }
+        DeleteDecision::NoConfig => {
+            exit_unless_leftovers_forced(site_name, &nginx_config, &configured, force);
+            Vec::new()
+        }
+    };
 
-    // Attempt to remove all resources (continue on failure)
-    print!("Attempting to delete site resources...");
-
-    // Remove site directory
-    match sites::remove_directory(nginx_config.root.as_str()) {
-        Ok(()) => println!("{}", " ok".bright_green()),
-        Err(e) => {
-            println!("{}", " failed".bright_red());
-            eprintln!("✗ Failed to remove site directory: {}", e)
-        }
-    }
-
-    // Remove Nginx configuration
-    print!("Attempting to remove Nginx configuration...");
-    match sites::remove_file(nginx_config.nginx_config_file_path.as_str()) {
-        Ok(()) => println!("{}", " ok".bright_green()),
-        Err(e) => {
-            println!("{}", " failed".bright_red());
-            eprintln!("✗ Failed to remove Nginx configuration file: {}", e)
-        }
-    }
-    // Remove site from acme (prevent future renewals)
-    print!("Attempting to remove site from acme (Deactivate SSL renewal)...");
-    match unregister_deleted_site_from_acme(site_name) {
-        Ok(true) => println!("{}", " ok".bright_green()),
-        Ok(false) => {
-            println!("{}", " ok".bright_green());
-            println!("✓ Site is not registered with acme, skipping removal.");
-        }
-        Err(e) => {
-            println!("{}", " failed".bright_red());
-            eprintln!("✗ Failed to remove site from acme: {}", e)
-        }
-    }
-    // Remove SSL certificates
-    {
-        // Safe to call unwrap here as ssl_root is Some when ssl is true
-        let ssl_root = &nginx_config.ssl_root.unwrap();
-        let path = Path::new(ssl_root);
-        print!("Attempting to remove SSL files...");
-        if !path.exists() {
-            println!("{}", " ok".bright_green());
-            println!("✓ No SSL directory found, skipping removal.");
-        } else {
-            match sites::remove_directory(ssl_root) {
-                Ok(()) => println!("{}", " ok".bright_green()),
-                Err(e) => {
-                    println!("{}", " failed".bright_red());
-                    eprintln!("✗ Failed to remove SSL directory: {}", e)
-                }
-            };
-        }
-    }
-
-    // Drop database
+    // Attempt to remove all resources (continue on failure, report at the end)
     let db_name = db::create_db_name(site_name);
-    print!("Attempting to drop database '{}'...", db_name);
-    match db::drop_database(&db_name) {
-        Ok(()) => println!("{}", " ok".bright_green()),
-        Err(e) => {
-            println!("{}", " failed".bright_red());
-            eprintln!("✗ Failed to drop database '{}': {}", db_name, e)
-        }
-    }
+    let removed = [
+        report_delete_step(
+            "Attempting to delete site resources",
+            sites::remove_directory(&nginx_config.root)
+                .map(|()| StepDone::Removed)
+                .map_err(|e| format!("Failed to remove site directory: {e}")),
+        ),
+        remove_site_configs(&configs, &managed_configs),
+        report_delete_step(
+            "Attempting to remove site from acme (Deactivate SSL renewal)",
+            unregister_acme_step(site_name),
+        ),
+        report_delete_step(
+            "Attempting to remove SSL files",
+            remove_ssl_dir_step(nginx_config.ssl_root.as_deref()),
+        ),
+        report_delete_step(
+            &format!("Attempting to drop database '{db_name}'"),
+            drop_database_step(site_name, &db_name, &configured),
+        ),
+    ];
 
     // Validate configuration after changes
     validate_nginx_configuration().unwrap_or_else(|e| {
@@ -811,6 +1247,10 @@ pub fn delete_site(site_name: &str) {
         eprintln!("✗ Failed to reload Nginx: {}", e);
         process::exit(1);
     });
+    if removed.contains(&false) {
+        eprintln!("{}", partial_delete_message(site_name));
+        process::exit(1);
+    }
 }
 
 /// Temporarily deactivates a site without deleting its resources.
@@ -827,9 +1267,12 @@ pub fn delete_site(site_name: &str) {
 /// # Behavior
 ///
 /// - Validates Nginx configuration before making changes
+/// - Refuses (exit 1, nothing changed) a `.conf` without e2sp's marker, or
+///   when `.conf.deactivated` already exists (the rename would overwrite it)
 /// - Renames the configuration file from `.conf` to `.conf.deactivated`
 /// - Reloads Nginx to apply the changes
-/// - Exits gracefully if the site is already deactivated
+/// - Exits gracefully (status 0) if there is no `.conf` (already deactivated
+///   or no such site)
 ///
 /// # File Operations
 ///
@@ -857,6 +1300,7 @@ pub fn delete_site(site_name: &str) {
 ///
 /// This function will exit the process with status code 1 if:
 /// - Nginx configuration validation fails
+/// - The config to rename is not managed by e2sp, or its target exists
 /// - The rename operation fails
 /// - Nginx reload fails
 ///
@@ -896,26 +1340,8 @@ pub fn deactivate_site(site_name: &str) {
         process::exit(1);
     });
 
-    // Define source and destination paths
-    let active_path = Path::new(&nginx_config.nginx_config_file_path);
-    let deactivated_path = active_path.with_extension("conf.deactivated");
-
-    // Check if configuration exists
-    if !active_path.exists() {
-        println!("Nothing to deactivate for site '{}'.", site_name);
-        process::exit(0);
-    }
-
-    // Rename configuration file
-    match fs::rename(active_path, &deactivated_path) {
-        Ok(()) => {
-            println!("✓ Site '{}' deactivated successfully.", site_name);
-        }
-        Err(e) => {
-            eprintln!("✗ Failed to deactivate site '{}': {}", site_name, e);
-            process::exit(1);
-        }
-    }
+    let configs = SiteConfigs::inspect(&nginx_config.nginx_config_file_path);
+    toggle_site_config(site_name, &configs, SiteToggle::Deactivate);
 
     // Reload Nginx to apply changes
     reload_nginx().unwrap_or_else(|e| {
@@ -939,9 +1365,12 @@ pub fn deactivate_site(site_name: &str) {
 /// # Behavior
 ///
 /// - Validates Nginx configuration before making changes
+/// - Refuses (exit 1, nothing changed) a `.conf.deactivated` without e2sp's
+///   marker, or when `.conf` already exists (the rename would overwrite it)
 /// - Renames the configuration file from `.conf.deactivated` back to `.conf`
 /// - Reloads Nginx to apply the changes
-/// - Exits gracefully if the site is already active or doesn't exist
+/// - Exits gracefully (status 0) if there is no `.conf.deactivated` (already
+///   active or no such site)
 ///
 /// # File Operations
 ///
@@ -970,6 +1399,7 @@ pub fn deactivate_site(site_name: &str) {
 ///
 /// This function will exit the process with status code 1 if:
 /// - Nginx configuration validation fails
+/// - The config to rename is not managed by e2sp, or its target exists
 /// - The rename operation fails
 /// - Nginx reload fails
 ///
@@ -1008,26 +1438,8 @@ pub fn activate_site(site_name: &str) {
         process::exit(1);
     });
 
-    // Define source and destination paths
-    let active_path = Path::new(&nginx_config.nginx_config_file_path);
-    let deactivated_path = active_path.with_extension("conf.deactivated");
-
-    // Check if deactivated configuration exists
-    if !deactivated_path.exists() {
-        println!("Nothing to activate for site '{}'.", site_name);
-        process::exit(0);
-    }
-
-    // Rename configuration file back to active
-    match fs::rename(&deactivated_path, active_path) {
-        Ok(()) => {
-            println!("✓ Site '{}' activated successfully.", site_name);
-        }
-        Err(e) => {
-            eprintln!("✗ Failed to activate site '{}': {}", site_name, e);
-            process::exit(1);
-        }
-    }
+    let configs = SiteConfigs::inspect(&nginx_config.nginx_config_file_path);
+    toggle_site_config(site_name, &configs, SiteToggle::Activate);
 
     // Reload Nginx to apply changes
     reload_nginx().unwrap_or_else(|e| {
@@ -1054,8 +1466,8 @@ pub fn activate_site(site_name: &str) {
 /// # Behavior
 ///
 /// Exits early (status `0`) if nothing is requested. Otherwise it validates the
-/// site name and the current Nginx configuration, confirms the site exists and
-/// is managed by e2sp and its config is a regular file (not a symlink), backs
+/// site name and the current Nginx configuration, confirms the site exists,
+/// is active and is managed by e2sp and its config is a regular file (not a symlink), backs
 /// up its Nginx config, resolves the PHP version the update writes (`php`,
 /// else the site's detected version; `ssl` or `setup` without `php` exits `1`
 /// when it cannot be detected) and preflights its socket before any mutation.
@@ -1084,7 +1496,8 @@ pub fn activate_site(site_name: &str) {
 ///
 /// `setup` runs last, only if every requested step succeeded and the final
 /// Nginx apply went through (D13); otherwise it is skipped and the update
-/// fails. Its URL is `https` iff the pre-update config served HTTPS or the
+/// fails, printing a re-run command that can succeed as printed (see
+/// `rerun_plan`). Its URL is `https` iff the pre-update config served HTTPS or the
 /// `ssl` step succeeded. A failed setup is never reverted (see
 /// [`crate::cli::setup::update::run_update_setup`]).
 ///
@@ -1092,7 +1505,7 @@ pub fn activate_site(site_name: &str) {
 ///
 /// Never panics; exits the process with status code `1` if the site name is
 /// invalid, the Nginx configuration is invalid or unreadable, the site does
-/// not exist, it is not managed by e2sp, `ssl`/`php` would write a config
+/// not exist, is deactivated or is not managed by e2sp, `ssl`/`php` would write a config
 /// that is a symlink or not a regular file, `ssl` or `setup` needs
 /// an undetectable PHP version, the needed PHP-FPM socket is missing,
 /// WP-CLI or the setup profile fails the setup preflight, `setup` targets a
@@ -1135,6 +1548,9 @@ pub fn update_site(
     }
     let base_config = build_spawn_config(site_name, ssl, PhpVersion::default_version());
     exit_unless_existing_managed_site(&base_config);
+    if wp {
+        exit_on_name_conflict(site_name, NewSiteAction::AddWordPress);
+    }
     if writes_nginx_config(ssl, php) {
         exit_unless_regular_config_file(&base_config);
     }
@@ -1150,12 +1566,13 @@ pub fn update_site(
     let next = WpNextSteps::for_setup(prepared.is_some());
     let outcomes = run_update_steps(&steps, &nginx_config, next);
     let summary = UpdateSummary::from_outcomes(&outcomes);
-    let nginx_applied = finish_update(&nginx_config, &pre_update_config, summary);
+    let apply = finish_update(&nginx_config, &pre_update_config, summary);
     let setup_code = prepared.map_or(0, |prepared| {
-        let after = AfterSteps::collect(&steps, &outcomes, nginx_applied, &pre_update_config);
+        let referenced = ssl_dir_referenced(&nginx_config);
+        let after = AfterSteps::collect(&steps, &outcomes, apply, &pre_update_config, referenced);
         setup_after_update(&nginx_config, prepared, after)
     });
-    let exit_code = summary.final_exit_code(nginx_applied).max(setup_code);
+    let exit_code = summary.final_exit_code(apply).max(setup_code);
     exit_with_update_status(site_name, exit_code);
 }
 
@@ -1197,15 +1614,15 @@ fn prepare_update_setup_for(
 struct AfterSteps {
     /// At least one requested step failed.
     any_step_failed: bool,
-    /// The final Nginx validate/reload (or restore) succeeded.
+    /// The final Nginx apply succeeded or was not needed
+    /// ([`NginxApply::succeeded`]).
     nginx_applied: bool,
     /// The pre-update config already served HTTPS.
     had_https_before: bool,
     /// Outcome of this update's `--ssl` step.
     ssl: SslOutcome,
-    /// Flags to repeat with `--setup` when setup is skipped (see
-    /// [`rerun_flags`]).
-    rerun_flags: Vec<String>,
+    /// How to re-run when setup is skipped (see [`rerun_plan`]).
+    rerun: Rerun,
 }
 
 impl AfterSteps {
@@ -1215,91 +1632,213 @@ impl AfterSteps {
     ///
     /// * `steps` - The requested steps.
     /// * `outcomes` - Their outcomes, in the same order.
-    /// * `nginx_applied` - Result of [`finish_update`].
+    /// * `apply` - Result of [`finish_update`].
     /// * `pre_update_config` - The site's Nginx config before any step ran.
+    /// * `ssl_dir_referenced` - From [`ssl_dir_referenced`].
     fn collect(
         steps: &[UpdateStep],
         outcomes: &[UpdateStepOutcome],
-        nginx_applied: Result<(), ()>,
+        apply: NginxApply,
         pre_update_config: &str,
+        ssl_dir_referenced: bool,
     ) -> Self {
         Self {
             any_step_failed: outcomes.iter().any(Result::is_err),
-            nginx_applied: nginx_applied.is_ok(),
+            nginx_applied: apply.succeeded(),
             had_https_before: config_has_https(pre_update_config),
             ssl: update_ssl_outcome(steps, outcomes),
-            rerun_flags: rerun_flags(steps, outcomes, nginx_applied.is_ok()),
+            rerun: rerun_plan(steps, outcomes, apply, ssl_dir_referenced),
         }
     }
 }
 
-/// The `update` flags to repeat alongside `--setup` after a skipped setup
-/// (pure), so the re-run reaches the intended state, e.g. keeps `--ssl` and
-/// so an `https` site URL.
+/// Whether the site's Nginx config on disk, as the update left it,
+/// references its SSL directory (so its certificates must not be removed).
+/// Fails safe: an unreadable config counts as referencing it.
 ///
-/// A step is repeated if it failed (or was skipped), or if the final Nginx
-/// apply failed and the step changed the config (the restore undid it). A
-/// successful `--wp` is never repeated: its files exist, a re-run would
-/// refuse.
+/// # Arguments
+///
+/// * `nginx_config` - The updated site.
+fn ssl_dir_referenced(nginx_config: &nginx::config::NginxConfig) -> bool {
+    let Some(ssl_root) = &nginx_config.ssl_root else {
+        return false;
+    };
+    fs::read_to_string(&nginx_config.nginx_config_file_path)
+        .map_or(true, |config| config_references_dir(&config, ssl_root))
+}
+
+/// Whether `config` references a file inside `dir` (pure). Matches
+/// `<dir>/`, so a sibling such as `<dir>.old/` does not count.
+///
+/// # Arguments
+///
+/// * `config` - Nginx config text.
+/// * `dir` - Directory path without a trailing slash.
+fn config_references_dir(config: &str, dir: &str) -> bool {
+    config.contains(&format!("{dir}/"))
+}
+
+/// Something the operator must do before the printed re-run command can
+/// succeed, in the order it must be done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum RerunPrerequisite {
+    /// Restoring the pre-update config failed: repair it by hand first.
+    RepairNginxConfig,
+    /// The valid config is on disk but Nginx was not reloaded: reload it,
+    /// which makes this update's Nginx changes live (they are not repeated).
+    ReloadNginx,
+    /// A restore dropped this update's HTTPS block but kept its certificates,
+    /// and `update --ssl` refuses while they exist: remove them first.
+    RemoveSslDirectory,
+    /// Like [`RerunPrerequisite::RemoveSslDirectory`], but the config on
+    /// disk still references the certificates (a failed restore): remove
+    /// them only once it no longer does.
+    RemoveSslDirectoryOnceUnreferenced,
+}
+
+/// How to re-run a skipped `update --setup` (pure data, see [`rerun_plan`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Rerun {
+    /// To do first, sorted and without duplicates.
+    prerequisites: Vec<RerunPrerequisite>,
+    /// Flags to repeat with `--setup`, in step order (e.g. `--php 8.5`).
+    flags: Vec<String>,
+    /// Steps not repeated because their feature already exists
+    /// ([`StepFailure::AlreadyPresent`]).
+    already_present: Vec<UpdateStep>,
+}
+
+/// Plans the re-run of a skipped `update --setup` (pure), so every printed
+/// command can succeed as printed and the site URL ends up right (e.g.
+/// `https` once `--ssl` sticks).
+///
+/// Per step: a step whose feature already exists is never repeated (it would
+/// fail again); another failed or skipped step is repeated; a successful one
+/// is repeated only when a restore of the pre-update config undid it
+/// ([`NginxApply::Restored`] / [`NginxApply::RestoreFailed`]; never `--wp`,
+/// which leaves the config alone and whose files remain). An `--ssl` step
+/// that wrote certificates the restore kept (succeeded, or failed with
+/// [`StepFailure::ConfigLeftModified`]) adds
+/// [`RerunPrerequisite::RemoveSslDirectory`], or
+/// [`RerunPrerequisite::RemoveSslDirectoryOnceUnreferenced`] while the
+/// config still references them. [`NginxApply::ReloadFailed`]
+/// adds [`RerunPrerequisite::ReloadNginx`] (its changes stay on disk, so
+/// nothing is repeated for them); [`NginxApply::RestoreFailed`] adds
+/// [`RerunPrerequisite::RepairNginxConfig`].
 ///
 /// # Arguments
 ///
 /// * `steps` - The requested steps.
 /// * `outcomes` - Their outcomes, in the same order.
-/// * `nginx_applied` - The final Nginx apply succeeded.
-///
-/// # Returns
-///
-/// The flags, in step order (e.g. `["--php 8.5", "--ssl"]`).
-fn rerun_flags(
+/// * `apply` - Result of [`finish_update`].
+/// * `ssl_dir_referenced` - The config on disk references the site's SSL
+///   directory (see [`ssl_dir_referenced`]).
+fn rerun_plan(
     steps: &[UpdateStep],
     outcomes: &[UpdateStepOutcome],
-    nginx_applied: bool,
-) -> Vec<String> {
-    steps
-        .iter()
-        .zip(outcomes)
-        .filter(|(step, outcome)| {
-            outcome.is_err() || (!nginx_applied && step.nginx_change() == NginxChange::Changed)
-        })
-        .map(|(step, _)| match step {
-            UpdateStep::Php(version) => format!("--php {version}"),
-            UpdateStep::WordPress => "--wp".to_string(),
-            UpdateStep::Ssl => "--ssl".to_string(),
-        })
-        .collect()
+    apply: NginxApply,
+    ssl_dir_referenced: bool,
+) -> Rerun {
+    let restored = matches!(apply, NginxApply::Restored | NginxApply::RestoreFailed);
+    let mut rerun = Rerun::default();
+    for (&step, outcome) in steps.iter().zip(outcomes) {
+        if *outcome == Err(StepFailure::AlreadyPresent) {
+            rerun.already_present.push(step);
+            continue;
+        }
+        let undone = restored && *outcome == Ok(NginxChange::Changed);
+        if outcome.is_err() || undone {
+            rerun.flags.push(step.flag());
+        }
+        let certs_kept = undone || *outcome == Err(StepFailure::ConfigLeftModified);
+        if step == UpdateStep::Ssl && restored && certs_kept {
+            rerun.prerequisites.push(if ssl_dir_referenced {
+                RerunPrerequisite::RemoveSslDirectoryOnceUnreferenced
+            } else {
+                RerunPrerequisite::RemoveSslDirectory
+            });
+        }
+    }
+    match apply {
+        NginxApply::ReloadFailed => rerun.prerequisites.push(RerunPrerequisite::ReloadNginx),
+        NginxApply::RestoreFailed => rerun
+            .prerequisites
+            .push(RerunPrerequisite::RepairNginxConfig),
+        _ => {}
+    }
+    rerun.prerequisites.sort_unstable();
+    rerun.prerequisites.dedup();
+    rerun
 }
 
-/// The command that re-runs a skipped setup (pure).
+/// What the operator runs or does for one prerequisite (pure).
+///
+/// # Arguments
+///
+/// * `prerequisite` - The step to describe.
+/// * `site_name` - The updated site (names its SSL directory).
+fn prerequisite_text(prerequisite: RerunPrerequisite, site_name: &str) -> String {
+    match prerequisite {
+        RerunPrerequisite::RepairNginxConfig => format!(
+            "Restore {NGINX_CONF_D_PATH}/{site_name}.conf to its pre-update contents until `sudo nginx -t` passes"
+        ),
+        RerunPrerequisite::ReloadNginx => {
+            "Reload Nginx: sudo nginx -t && sudo systemctl reload nginx".to_string()
+        }
+        RerunPrerequisite::RemoveSslDirectory => format!(
+            "Remove the certificates the restore kept (the re-run installs them again): sudo rm -r {SITES_SSL_PATH}/{site_name}"
+        ),
+        RerunPrerequisite::RemoveSslDirectoryOnceUnreferenced => format!(
+            "The site config still references {SITES_SSL_PATH}/{site_name}: once it no longer does and `sudo nginx -t` passes, remove those certificates (the re-run installs them again)"
+        ),
+    }
+}
+
+/// Why a step is left out of the re-run (pure).
+///
+/// # Arguments
+///
+/// * `step` - A step that failed with [`StepFailure::AlreadyPresent`]
+///   (only `--ssl` and `--wp` do: a `--php` switch to the current version is
+///   an `Ok` no-op, so its arm exists for exhaustiveness only).
+fn already_present_note(step: UpdateStep) -> String {
+    let why = match step {
+        UpdateStep::Ssl => "the site already has an HTTPS block",
+        UpdateStep::WordPress => "the site already has a wp-config.php",
+        UpdateStep::Php(_) => "the site already uses that PHP version",
+    };
+    format!("  {} is not repeated: {why}.", step.flag())
+}
+
+/// The "setup skipped" remedy (pure): a note per flag left out, then the
+/// re-run command from [`update_setup_command`] (with `--profile <name>`
+/// unless the default), preceded by numbered prerequisites when there are
+/// any.
 ///
 /// # Arguments
 ///
 /// * `site_name` - The updated site.
-/// * `flags` - From [`rerun_flags`].
-///
-/// # Returns
-///
-/// `sudo e2sp update <site> [flags…] --setup`.
-fn rerun_command(site_name: &str, flags: &[String]) -> String {
-    let flags: String = flags.iter().map(|f| format!(" {f}")).collect();
-    format!("sudo e2sp update {site_name}{flags} --setup")
-}
-
-/// The "setup skipped" remedy line (pure): [`rerun_command`] plus
-/// `--profile <name>` unless the profile is the default, so the re-run
-/// selects the same profile.
-///
-/// # Arguments
-///
-/// * `site_name` - The updated site.
-/// * `flags` - From [`rerun_flags`].
+/// * `rerun` - From [`rerun_plan`].
 /// * `profile_name` - The profile the setup was prepared with.
-fn skipped_setup_hint(site_name: &str, flags: &[String], profile_name: &str) -> String {
-    format!(
-        "  Fix the cause, then run: {}{}",
-        rerun_command(site_name, flags),
-        profile_flag(profile_name)
-    )
+fn skipped_setup_lines(site_name: &str, rerun: &Rerun, profile_name: &str) -> Vec<String> {
+    let command = update_setup_command(site_name, &rerun.flags, profile_name);
+    let mut lines: Vec<String> = rerun
+        .already_present
+        .iter()
+        .map(|&step| already_present_note(step))
+        .collect();
+    if rerun.prerequisites.is_empty() {
+        lines.push(format!("  Fix the cause, then run: {command}"));
+        return lines;
+    }
+    lines.push("  Fix the cause, then:".to_string());
+    let todo = rerun
+        .prerequisites
+        .iter()
+        .map(|&p| prerequisite_text(p, site_name))
+        .chain(std::iter::once(format!("Run: {command}")));
+    lines.extend(todo.enumerate().map(|(i, t)| format!("    {}. {t}", i + 1)));
+    lines
 }
 
 /// Runs `update --setup` after the update steps, or reports why it is
@@ -1322,14 +1861,13 @@ fn setup_after_update(
 ) -> i32 {
     if let Err(reason) = setup_allowed(after.any_step_failed, after.nginx_applied) {
         eprintln!("✗ setup skipped: {reason}");
-        eprintln!(
-            "{}",
-            skipped_setup_hint(
-                &nginx_config.site_name,
-                &after.rerun_flags,
-                prepared.profile_name()
-            )
-        );
+        skipped_setup_lines(
+            &nginx_config.site_name,
+            &after.rerun,
+            prepared.profile_name(),
+        )
+        .iter()
+        .for_each(|line| eprintln!("{line}"));
         return 1;
     }
     let ctx = UpdateSetupContext {
@@ -1365,7 +1903,8 @@ fn update_ssl_outcome(steps: &[UpdateStep], outcomes: &[UpdateStepOutcome]) -> S
 }
 
 /// Exits with a `✗` error unless `nginx_config` is a valid, existing site
-/// managed by e2sp and Nginx's current configuration passes `nginx -t`.
+/// whose active config is managed by e2sp ([`update_refusal`]; a deactivated
+/// site is named as such) and Nginx's current configuration passes `nginx -t`.
 ///
 /// # Arguments
 ///
@@ -1386,16 +1925,29 @@ fn exit_unless_existing_managed_site(nginx_config: &nginx::config::NginxConfig) 
         eprintln!("Nginx error: \n{}", e);
         process::exit(1);
     });
-    if !check_if_site_exists(nginx_config) {
-        eprintln!("✗ Site '{}' does not exist. Cannot update.", site_name);
+    let configs = SiteConfigs::inspect(&nginx_config.nginx_config_file_path);
+    let root_exists = Path::new(&nginx_config.root).exists();
+    if let Some(refusal) = update_refusal(&configs, root_exists) {
+        eprintln!("{}", update_refusal_message(site_name, refusal));
         process::exit(1);
     }
-    if !is_managed_by_this_tool(&nginx_config.nginx_config_file_path) {
-        eprintln!(
-            "✗ Site '{}' is not managed by e2sp. Cannot update.",
-            site_name
-        );
-        process::exit(1);
+}
+
+/// The `✗` line `update` prints when it refuses a site.
+///
+/// # Arguments
+///
+/// * `site_name` - The site being updated.
+/// * `refusal` - Why [`update_refusal`] refused it.
+fn update_refusal_message(site_name: &str, refusal: UpdateRefusal) -> String {
+    match refusal {
+        UpdateRefusal::Missing => format!("✗ Site '{site_name}' does not exist. Cannot update."),
+        UpdateRefusal::Unmanaged => {
+            format!("✗ Site '{site_name}' is not managed by e2sp. Cannot update.")
+        }
+        UpdateRefusal::Deactivated => format!(
+            "✗ Site '{site_name}' is deactivated. Cannot update: run `e2sp activate {site_name}` first."
+        ),
     }
 }
 
@@ -1654,6 +2206,15 @@ impl UpdateStep {
         php.map(Self::Php).into_iter().chain(rest).collect()
     }
 
+    /// The `update` flag that requests this step (e.g. `--php 8.5`).
+    fn flag(self) -> String {
+        match self {
+            Self::Php(version) => format!("--php {version}"),
+            Self::WordPress => "--wp".to_string(),
+            Self::Ssl => "--ssl".to_string(),
+        }
+    }
+
     /// Whether this step must be skipped because an earlier `--php` step failed.
     ///
     /// The SSL step writes the resolved PHP version into the HTTPS block; if
@@ -1702,9 +2263,12 @@ impl UpdateStep {
     ) -> UpdateStepOutcome {
         let changed = match self {
             Self::Php(version) => update_with_php(nginx_config, version)?,
-            Self::WordPress => update_with_wordpress(nginx_config, next)
-                .map(|()| true)
-                .map_err(|()| StepFailure::ConfigIntact)?,
+            Self::WordPress => {
+                refuse_existing_wordpress(nginx_config)?;
+                update_with_wordpress(nginx_config, next)
+                    .map(|()| true)
+                    .map_err(|()| StepFailure::ConfigIntact)?
+            }
             Self::Ssl => update_with_ssl(nginx_config).map(|()| true)?,
         };
         Ok(if changed {
@@ -1852,6 +2416,9 @@ enum StepFailure {
     /// The step wrote the config and could not restore it; [`finish_update`]
     /// must retry restoring the pre-update config.
     ConfigLeftModified,
+    /// The step's feature already exists (refused before any change, so the
+    /// config is intact); repeating the flag can never succeed.
+    AlreadyPresent,
 }
 
 impl StepFailure {
@@ -1877,6 +2444,42 @@ impl StepFailure {
 /// Result of one `update` sub-step: the Nginx impact on success, or how the
 /// step failed (already reported).
 type UpdateStepOutcome = Result<NginxChange, StepFailure>;
+
+/// Where [`finish_update`] left Nginx.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NginxApply {
+    /// No step changed the config; Nginx was left alone.
+    NotNeeded,
+    /// The combined config passed `nginx -t` and Nginx was reloaded.
+    Reloaded,
+    /// The combined config is valid and on disk, but the reload failed: this
+    /// update's Nginx changes are not live yet.
+    ReloadFailed,
+    /// The pre-update config was written back (not reloaded): every Nginx
+    /// change of this update is undone; files the steps created are kept.
+    Restored,
+    /// Writing the pre-update config back failed (reported as CRITICAL).
+    RestoreFailed,
+}
+
+impl NginxApply {
+    /// Whether this update's Nginx changes (if any) are live as intended.
+    fn succeeded(self) -> bool {
+        matches!(self, Self::NotNeeded | Self::Reloaded)
+    }
+
+    /// Maps a pre-update restore result.
+    ///
+    /// # Arguments
+    ///
+    /// * `restored` - Result of [`restore_pre_update_config`].
+    fn after_restore(restored: Result<(), ()>) -> Self {
+        match restored {
+            Ok(()) => Self::Restored,
+            Err(()) => Self::RestoreFailed,
+        }
+    }
+}
 
 /// What [`finish_update`] does with Nginx once every sub-step ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1951,14 +2554,14 @@ impl UpdateSummary {
     ///
     /// # Arguments
     ///
-    /// * `nginx_applied` - Result of the final validate + reload (`Ok` when it
-    ///   was not needed).
+    /// * `apply` - Result of [`finish_update`].
     ///
     /// # Returns
     ///
-    /// `1` if any step or the final Nginx apply failed, `0` otherwise.
-    fn final_exit_code(&self, nginx_applied: Result<(), ()>) -> i32 {
-        if nginx_applied.is_err() {
+    /// `1` if any step failed or the update's Nginx changes are not live
+    /// ([`NginxApply::succeeded`] is false), `0` otherwise.
+    fn final_exit_code(&self, apply: NginxApply) -> i32 {
+        if !apply.succeeded() {
             1
         } else {
             self.exit_code()
@@ -1979,16 +2582,14 @@ impl UpdateSummary {
 ///
 /// # Returns
 ///
-/// * `Ok(())` - Nothing to do, or the change was applied / the restore
-///   succeeded
-/// * `Err(())` - Validation, reload or restore failed (already reported)
+/// Where Nginx was left (failures already reported).
 fn finish_update(
     nginx_config: &nginx::config::NginxConfig,
     pre_update_config: &str,
     summary: UpdateSummary,
-) -> Result<(), ()> {
+) -> NginxApply {
     match summary.final_action() {
-        FinalNginxAction::Nothing => Ok(()),
+        FinalNginxAction::Nothing => NginxApply::NotNeeded,
         FinalNginxAction::ApplyChanges => apply_nginx_changes(nginx_config, pre_update_config),
         FinalNginxAction::RestorePreUpdate => {
             retry_pre_update_restore(nginx_config, pre_update_config)
@@ -2028,15 +2629,14 @@ fn exit_with_update_status(site_name: &str, exit_code: i32) -> ! {
 ///
 /// # Returns
 ///
-/// * `Ok(())` - The config is back to its pre-update contents
-/// * `Err(())` - The retry failed too (reported as CRITICAL, with recovery
-///   steps)
+/// [`NginxApply::Restored`], or [`NginxApply::RestoreFailed`] when the retry
+/// failed too (reported as CRITICAL, with recovery steps).
 fn retry_pre_update_restore(
     nginx_config: &nginx::config::NginxConfig,
     pre_update_config: &str,
-) -> Result<(), ()> {
+) -> NginxApply {
     eprintln!("✗ A failed step left the Nginx config modified; restoring its pre-update state.");
-    restore_pre_update_config(nginx_config, pre_update_config)
+    NginxApply::after_restore(restore_pre_update_config(nginx_config, pre_update_config))
 }
 
 /// Restores the pre-update config without reloading Nginx and tells the
@@ -2082,28 +2682,31 @@ fn restore_pre_update_config(
 ///
 /// # Returns
 ///
-/// * `Ok(())` - The configuration is valid and Nginx was reloaded
-/// * `Err(())` - Validation or reload failed (already reported)
+/// [`NginxApply::Reloaded`]; [`NginxApply::ReloadFailed`]; or, after a
+/// failed validation, [`NginxApply::Restored`] / [`NginxApply::RestoreFailed`]
+/// (failures already reported).
 fn apply_nginx_changes(
     nginx_config: &nginx::config::NginxConfig,
     pre_update_config: &str,
-) -> Result<(), ()> {
+) -> NginxApply {
     // Each step validates its own edit; this gates the combined result of all steps
     if let Err(e) = validate_nginx_configuration() {
         eprintln!("✗ Nginx configuration validation failed after updating; not reloading.");
         eprintln!("Nginx error: \n{}", e);
         // Reported (with recovery steps) either way; the update fails regardless
-        let _ = restore_pre_update_config(nginx_config, pre_update_config);
-        return Err(());
+        return NginxApply::after_restore(restore_pre_update_config(
+            nginx_config,
+            pre_update_config,
+        ));
     }
     if let Err(e) = reload_nginx() {
         eprintln!("✗ Failed to reload Nginx: {}", e);
         eprintln!("  The config is updated and valid; apply it with:");
         eprintln!("    sudo nginx -t && sudo systemctl reload nginx");
-        return Err(());
+        return NginxApply::ReloadFailed;
     }
     println!("✓ Nginx reloaded successfully");
-    Ok(())
+    NginxApply::Reloaded
 }
 
 /// Labels shown for a site feature in `list` output.
@@ -2407,8 +3010,9 @@ pub fn list_sites() {
 ///
 /// This function transforms a static HTML site into a dynamic WordPress site by
 /// installing WordPress files, creating a database, and generating the necessary
-/// configuration. The function ensures no existing WordPress installation is present
-/// before proceeding with the installation.
+/// configuration. It refuses a site whose WordPress database already exists; an
+/// existing `wp-config.php` is refused before it runs, by
+/// `refuse_existing_wordpress`.
 ///
 /// # Arguments
 ///
@@ -2419,12 +3023,12 @@ pub fn list_sites() {
 /// # Returns
 ///
 /// * `Ok(())` - WordPress was successfully installed on the site
-/// * `Err(())` - Installation failed (WordPress already exists, database issues, etc.)
+/// * `Err(())` - Installation failed (database already exists or other issues)
 ///
 /// # Process Flow
 ///
-/// 1. **Pre-installation Checks**
-///    - Verifies WordPress is not already installed (checks for wp-config.php)
+/// 1. **Pre-installation Checks** (an existing `wp-config.php` is refused
+///    earlier, by `refuse_existing_wordpress`)
 ///    - Confirms database doesn't already exist for the site
 ///    - Ensures site directory exists and is accessible
 ///
@@ -2475,7 +3079,6 @@ pub fn list_sites() {
 /// # Error Conditions
 ///
 /// The function will fail and return `Err(())` if:
-/// - WordPress is already installed (wp-config.php exists)
 /// - Database already exists for the site
 /// - Unable to download or extract WordPress files
 /// - Database creation fails (connection issues, permissions)
@@ -2568,17 +3171,6 @@ fn update_with_wordpress(
     next: WpNextSteps,
 ) -> Result<(), ()> {
     let site_name = &nginx_config.site_name;
-
-    // Pre-installation check: Verify WordPress is not already installed
-    let wp_config_path = format!("{}/wp-config.php", nginx_config.root);
-    if Path::new(&wp_config_path).exists() {
-        eprintln!(
-            "✗ WordPress seems to already exist for site '{}'. Cannot update.",
-            site_name
-        );
-        eprintln!("  Found existing wp-config.php at: {}", wp_config_path);
-        return Err(());
-    }
 
     // Check if database already exists (would indicate partial or previous installation)
     let db_name = db::create_db_name(site_name);
@@ -2693,6 +3285,29 @@ fn update_with_wordpress(
     next.print(site_name);
 
     Ok(())
+}
+
+/// Refuses `update --wp` on a site that already has a `wp-config.php`, before
+/// [`update_with_wordpress`] changes anything.
+///
+/// # Arguments
+///
+/// * `nginx_config` - The site being updated.
+///
+/// # Errors
+///
+/// [`StepFailure::AlreadyPresent`] (already reported) when the file exists.
+fn refuse_existing_wordpress(nginx_config: &nginx::config::NginxConfig) -> Result<(), StepFailure> {
+    let wp_config_path = format!("{}/wp-config.php", nginx_config.root);
+    if !Path::new(&wp_config_path).exists() {
+        return Ok(());
+    }
+    eprintln!(
+        "✗ WordPress seems to already exist for site '{}'. Cannot update.",
+        nginx_config.site_name
+    );
+    eprintln!("  Found existing wp-config.php at: {}", wp_config_path);
+    Err(StepFailure::AlreadyPresent)
 }
 
 /// What the `update --wp` step tells the user to do after installing the
@@ -2828,16 +3443,7 @@ fn update_with_ssl(nginx_config: &nginx::config::NginxConfig) -> Result<(), Step
     // Invariant: update_site builds the config with SSL enabled, so ssl_root is Some
     let ssl_root = nginx_config.ssl_root.as_ref().unwrap();
 
-    // Either certificate files or an HTTPS block mean SSL was (partially) set up
-    if ssl::check_if_ssl_files_exist(ssl_root)
-        || check_if_https_in_nginx_config_file(&nginx_config.nginx_config_file_path)
-    {
-        eprintln!(
-            "✗ SSL seems to already exist for site '{}'. Cannot update.",
-            site_name
-        );
-        return Err(StepFailure::ConfigIntact);
-    }
+    refuse_existing_ssl(nginx_config, ssl_root)?;
 
     println!("Attempting to enable SSL for this site...");
 
@@ -2862,6 +3468,42 @@ fn update_with_ssl(nginx_config: &nginx::config::NginxConfig) -> Result<(), Step
     }
 
     println!("✓ SSL successfully enabled for site '{}'", site_name);
+    Ok(())
+}
+
+/// Refuses `update --ssl` when SSL was (partially) set up already, before
+/// anything is changed.
+///
+/// # Arguments
+///
+/// * `nginx_config` - The site being updated.
+/// * `ssl_root` - The site's SSL directory.
+///
+/// # Errors
+///
+/// Already reported: [`StepFailure::AlreadyPresent`] when the config has an
+/// HTTPS block; [`StepFailure::ConfigIntact`] when only certificate files
+/// exist (e.g. kept by a restore), naming the directory to remove.
+fn refuse_existing_ssl(
+    nginx_config: &nginx::config::NginxConfig,
+    ssl_root: &str,
+) -> Result<(), StepFailure> {
+    let site_name = &nginx_config.site_name;
+    if check_if_https_in_nginx_config_file(&nginx_config.nginx_config_file_path) {
+        eprintln!(
+            "✗ SSL seems to already exist for site '{site_name}' (its config has an HTTPS block). Cannot update."
+        );
+        return Err(StepFailure::AlreadyPresent);
+    }
+    if ssl::check_if_ssl_files_exist(ssl_root) {
+        eprintln!(
+            "✗ SSL seems to already exist for site '{site_name}': certificate files are in '{ssl_root}' but its config has no HTTPS block. Cannot update."
+        );
+        eprintln!(
+            "  If they are left over (e.g. kept by a restored update), remove them, then retry: sudo rm -r {ssl_root}"
+        );
+        return Err(StepFailure::ConfigIntact);
+    }
     Ok(())
 }
 
@@ -3411,20 +4053,35 @@ mod tests {
 
     #[test]
     fn test_final_exit_code_is_zero_only_when_steps_and_nginx_succeed() {
-        assert_eq!(summary(true, false).final_exit_code(Ok(())), 0);
-        assert_eq!(summary(false, false).final_exit_code(Ok(())), 0);
+        assert_eq!(
+            summary(true, false).final_exit_code(NginxApply::Reloaded),
+            0
+        );
+        assert_eq!(
+            summary(false, false).final_exit_code(NginxApply::NotNeeded),
+            0
+        );
     }
 
     #[test]
     fn test_final_exit_code_fails_when_nginx_apply_fails() {
-        assert_eq!(summary(true, false).final_exit_code(Err(())), 1);
-        assert_eq!(summary(true, true).final_exit_code(Err(())), 1);
+        for apply in [
+            NginxApply::ReloadFailed,
+            NginxApply::Restored,
+            NginxApply::RestoreFailed,
+        ] {
+            assert_eq!(summary(true, false).final_exit_code(apply), 1, "{apply:?}");
+            assert_eq!(summary(true, true).final_exit_code(apply), 1, "{apply:?}");
+        }
     }
 
     #[test]
     fn test_final_exit_code_fails_when_a_step_failed() {
-        assert_eq!(summary(true, true).final_exit_code(Ok(())), 1);
-        assert_eq!(summary(false, true).final_exit_code(Ok(())), 1);
+        assert_eq!(summary(true, true).final_exit_code(NginxApply::Reloaded), 1);
+        assert_eq!(
+            summary(false, true).final_exit_code(NginxApply::NotNeeded),
+            1
+        );
     }
 
     #[test]
@@ -3665,8 +4322,8 @@ mod tests {
     fn test_left_modified_step_fails_and_needs_restore() {
         let s = UpdateSummary::from_outcomes(&[LEFT_MODIFIED, UNCHANGED]);
         assert!(s.restore_needed && s.any_failed && !s.needs_reload);
-        assert_eq!(s.final_exit_code(Ok(())), 1);
-        assert_eq!(s.final_exit_code(Err(())), 1);
+        assert_eq!(s.final_exit_code(NginxApply::Restored), 1);
+        assert_eq!(s.final_exit_code(NginxApply::RestoreFailed), 1);
     }
 
     #[test]
@@ -3884,7 +4541,13 @@ mod tests {
     #[test]
     fn test_after_steps_collects_update_state() {
         let ok = Ok(NginxChange::Changed);
-        let after = AfterSteps::collect(&[UpdateStep::Ssl], &[ok], Ok(()), "server {}");
+        let after = AfterSteps::collect(
+            &[UpdateStep::Ssl],
+            &[ok],
+            NginxApply::Reloaded,
+            "server {}",
+            false,
+        );
         assert_eq!(
             after,
             AfterSteps {
@@ -3892,15 +4555,16 @@ mod tests {
                 nginx_applied: true,
                 had_https_before: false,
                 ssl: SslOutcome::Succeeded,
-                rerun_flags: vec![],
+                rerun: Rerun::default(),
             }
         );
         let https = format!("{NGINX_HTTPS_CONFIG_MARKER}\nserver {{}}");
         let after = AfterSteps::collect(
             &[UpdateStep::WordPress],
             &[Err(StepFailure::ConfigIntact)],
-            Err(()),
+            NginxApply::ReloadFailed,
             &https,
+            false,
         );
         assert_eq!(
             after,
@@ -3909,66 +4573,356 @@ mod tests {
                 nginx_applied: false,
                 had_https_before: true,
                 ssl: SslOutcome::NotRequested,
-                rerun_flags: vec!["--wp".to_string()],
+                rerun: Rerun {
+                    prerequisites: vec![RerunPrerequisite::ReloadNginx],
+                    flags: vec!["--wp".to_string()],
+                    already_present: vec![],
+                },
             }
         );
-        let none = AfterSteps::collect(&[], &[], Ok(()), "");
+        let none = AfterSteps::collect(&[], &[], NginxApply::NotNeeded, "", false);
         assert!(!none.any_step_failed && none.nginx_applied);
     }
 
+    /// Outcomes used by the `rerun_plan` tests.
+    const RAN_CHANGED: UpdateStepOutcome = Ok(NginxChange::Changed);
+    const RAN_UNCHANGED: UpdateStepOutcome = Ok(NginxChange::Unchanged);
+    const FAILED_INTACT: UpdateStepOutcome = Err(StepFailure::ConfigIntact);
+    const FAILED_LEFT_MODIFIED: UpdateStepOutcome = Err(StepFailure::ConfigLeftModified);
+    const PRESENT: UpdateStepOutcome = Err(StepFailure::AlreadyPresent);
+
+    /// `--php 8.5 --wp --ssl`, in step order.
+    fn all_steps() -> [UpdateStep; 3] {
+        [
+            UpdateStep::Php(ver("8.5")),
+            UpdateStep::WordPress,
+            UpdateStep::Ssl,
+        ]
+    }
+
+    /// The re-run plan's flags.
+    fn rerun_flags(outcomes: &[UpdateStepOutcome], apply: NginxApply) -> Vec<String> {
+        rerun_plan(&all_steps(), outcomes, apply, false).flags
+    }
+
     #[test]
-    fn test_rerun_flags_repeat_failed_and_undone_steps() {
-        let php = UpdateStep::Php(ver("8.5"));
-        let steps = [php, UpdateStep::WordPress, UpdateStep::Ssl];
-        let changed = Ok(NginxChange::Changed);
-        let unchanged = Ok(NginxChange::Unchanged);
-        let failed = Err(StepFailure::ConfigIntact);
-        // All succeeded and applied: nothing to repeat.
-        assert!(rerun_flags(&steps, &[changed, unchanged, changed], true).is_empty());
-        // SSL failed (or skipped): repeat it, so the URL becomes https.
+    fn test_rerun_plan_is_empty_when_everything_succeeded() {
+        let ok = [RAN_CHANGED, RAN_UNCHANGED, RAN_CHANGED];
         assert_eq!(
-            rerun_flags(&steps, &[changed, unchanged, failed], true),
-            ["--ssl"]
+            rerun_plan(&all_steps(), &ok, NginxApply::Reloaded, false),
+            Rerun::default()
         );
-        // Apply failed: the restore undid --php and --ssl; --wp files remain.
         assert_eq!(
-            rerun_flags(&steps, &[changed, unchanged, changed], false),
+            rerun_plan(
+                &[UpdateStep::WordPress],
+                &[RAN_UNCHANGED],
+                NginxApply::NotNeeded,
+                false
+            ),
+            Rerun::default()
+        );
+    }
+
+    #[test]
+    fn test_rerun_plan_repeats_failed_and_skipped_steps() {
+        // A failed (or skipped) --ssl is repeated, so the URL becomes https.
+        let outcomes = [RAN_CHANGED, RAN_UNCHANGED, FAILED_INTACT];
+        assert_eq!(rerun_flags(&outcomes, NginxApply::Reloaded), ["--ssl"]);
+        let outcomes = [RAN_CHANGED, FAILED_INTACT, RAN_CHANGED];
+        assert_eq!(rerun_flags(&outcomes, NginxApply::Reloaded), ["--wp"]);
+        let outcomes = [FAILED_INTACT, RAN_UNCHANGED, FAILED_INTACT];
+        assert_eq!(
+            rerun_flags(&outcomes, NginxApply::NotNeeded),
             ["--php 8.5", "--ssl"]
         );
-        // A failed --wp is repeated.
+    }
+
+    #[test]
+    fn test_rerun_plan_never_repeats_a_step_left_live_after_a_failed_reload() {
+        // The config is valid and on disk: reloading makes --php/--ssl live,
+        // and `update --ssl` would refuse the HTTPS block it finds.
+        let plan = rerun_plan(
+            &all_steps(),
+            &[RAN_CHANGED, RAN_UNCHANGED, RAN_CHANGED],
+            NginxApply::ReloadFailed,
+            false,
+        );
         assert_eq!(
-            rerun_flags(&steps, &[changed, failed, changed], true),
-            ["--wp"]
+            plan,
+            Rerun {
+                prerequisites: vec![RerunPrerequisite::ReloadNginx],
+                flags: vec![],
+                already_present: vec![],
+            }
         );
     }
 
     #[test]
-    fn test_rerun_command_echoes_flags_before_setup() {
-        assert_eq!(
-            rerun_command("x.com", &[]),
-            "sudo e2sp update x.com --setup"
+    fn test_rerun_plan_repeats_restored_steps_and_removes_kept_certificates() {
+        // Restore after a failed final validation: --php and --ssl are
+        // undone, --wp files remain; the certificates were kept, so they
+        // must go before `--ssl` can run again.
+        let plan = rerun_plan(
+            &all_steps(),
+            &[RAN_CHANGED, RAN_UNCHANGED, RAN_CHANGED],
+            NginxApply::Restored,
+            false,
         );
-        let flags = ["--php 8.5".to_string(), "--ssl".to_string()];
+        assert_eq!(plan.flags, ["--php 8.5", "--ssl"]);
+        assert_eq!(plan.prerequisites, [RerunPrerequisite::RemoveSslDirectory]);
+        // An unchanged (no-op) --php needs no repeat.
+        let plan = rerun_plan(
+            &all_steps(),
+            &[RAN_UNCHANGED, RAN_UNCHANGED, RAN_CHANGED],
+            NginxApply::Restored,
+            false,
+        );
+        assert_eq!(plan.flags, ["--ssl"]);
+    }
+
+    #[test]
+    fn test_rerun_plan_after_a_step_left_the_config_modified() {
+        // --ssl left the config modified (certs kept); the pre-update
+        // restore also undid the successful --php.
+        let outcomes = [RAN_CHANGED, RAN_UNCHANGED, FAILED_LEFT_MODIFIED];
+        let plan = rerun_plan(&all_steps(), &outcomes, NginxApply::Restored, false);
+        assert_eq!(plan.flags, ["--php 8.5", "--ssl"]);
+        assert_eq!(plan.prerequisites, [RerunPrerequisite::RemoveSslDirectory]);
+        // A failed --php restore keeps no certificates.
+        let outcomes = [FAILED_LEFT_MODIFIED, RAN_UNCHANGED, FAILED_INTACT];
+        let plan = rerun_plan(&all_steps(), &outcomes, NginxApply::Restored, false);
+        assert_eq!(plan.flags, ["--php 8.5", "--ssl"]);
+        assert!(plan.prerequisites.is_empty());
+        // The retry failed too: repair first, then remove the certificates.
+        let outcomes = [RAN_CHANGED, RAN_UNCHANGED, FAILED_LEFT_MODIFIED];
+        let plan = rerun_plan(&all_steps(), &outcomes, NginxApply::RestoreFailed, false);
         assert_eq!(
-            rerun_command("x.com", &flags),
-            "sudo e2sp update x.com --php 8.5 --ssl --setup"
+            plan.prerequisites,
+            [
+                RerunPrerequisite::RepairNginxConfig,
+                RerunPrerequisite::RemoveSslDirectory
+            ]
         );
     }
 
     #[test]
-    fn test_skipped_setup_hint_repeats_only_a_non_default_profile() {
-        let flags = ["--ssl".to_string()];
+    fn test_rerun_plan_never_suggests_removing_referenced_certificates() {
+        // A failed restore may leave the HTTPS block pointing at the certs.
+        let outcomes = [RAN_CHANGED, RAN_UNCHANGED, FAILED_LEFT_MODIFIED];
+        let plan = rerun_plan(&all_steps(), &outcomes, NginxApply::RestoreFailed, true);
         assert_eq!(
-            skipped_setup_hint("x.com", &flags, "qa"),
-            "  Fix the cause, then run: sudo e2sp update x.com --ssl --setup --profile qa"
+            plan.prerequisites,
+            [
+                RerunPrerequisite::RepairNginxConfig,
+                RerunPrerequisite::RemoveSslDirectoryOnceUnreferenced
+            ]
+        );
+        let ok = [RAN_CHANGED, RAN_UNCHANGED, RAN_CHANGED];
+        let plan = rerun_plan(&all_steps(), &ok, NginxApply::Restored, true);
+        assert_eq!(
+            plan.prerequisites,
+            [RerunPrerequisite::RemoveSslDirectoryOnceUnreferenced]
+        );
+        let text = prerequisite_text(
+            RerunPrerequisite::RemoveSslDirectoryOnceUnreferenced,
+            "x.com",
+        );
+        assert!(
+            text.contains("still references /etc/nginx/ssl/x.com"),
+            "{text}"
+        );
+        assert!(!text.contains("rm -r"), "{text}");
+        // Without a restore nothing was kept, referenced or not.
+        assert!(
+            rerun_plan(&all_steps(), &ok, NginxApply::Reloaded, true)
+                .prerequisites
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_config_references_dir_needs_a_path_inside_it() {
+        let dir = "/etc/nginx/ssl/x.com";
+        assert!(config_references_dir(
+            "ssl_certificate /etc/nginx/ssl/x.com/fullchain.pem;",
+            dir
+        ));
+        assert!(!config_references_dir("listen 443 ssl;", dir));
+        assert!(!config_references_dir(
+            "ssl_certificate /etc/nginx/ssl/x.com.old/fullchain.pem;",
+            dir
+        ));
+        assert!(!config_references_dir("", dir));
+    }
+
+    #[test]
+    fn test_ssl_dir_referenced_reads_the_config_and_fails_safe() {
+        let tmp = TempDir::new().unwrap();
+        let config = config_in(tmp.path());
+        let ssl_root = config.ssl_root.clone().unwrap();
+        // Missing (unreadable) config: assume referenced.
+        assert!(ssl_dir_referenced(&config));
+        fs::write(&config.nginx_config_file_path, "server { listen 80; }").unwrap();
+        assert!(!ssl_dir_referenced(&config));
+        let https = format!("server {{ ssl_certificate {ssl_root}/fullchain.pem; }}");
+        fs::write(&config.nginx_config_file_path, https).unwrap();
+        assert!(ssl_dir_referenced(&config));
+        let http_only = build_spawn_config("x.com", false, ver("8.5"));
+        assert!(!ssl_dir_referenced(&http_only));
+    }
+
+    #[test]
+    fn test_rerun_plan_omits_features_that_already_exist() {
+        let plan = rerun_plan(
+            &[UpdateStep::WordPress, UpdateStep::Ssl],
+            &[PRESENT, PRESENT],
+            NginxApply::NotNeeded,
+            false,
+        );
+        assert!(plan.flags.is_empty() && plan.prerequisites.is_empty());
+        assert_eq!(
+            plan.already_present,
+            [UpdateStep::WordPress, UpdateStep::Ssl]
+        );
+        // Mixed with a failure that can be retried.
+        let plan = rerun_plan(
+            &all_steps(),
+            &[FAILED_INTACT, PRESENT, FAILED_INTACT],
+            NginxApply::NotNeeded,
+            false,
+        );
+        assert_eq!(plan.flags, ["--php 8.5", "--ssl"]);
+        assert_eq!(plan.already_present, [UpdateStep::WordPress]);
+    }
+
+    #[test]
+    fn test_update_step_flag() {
+        let flags: Vec<String> = all_steps().iter().map(|s| s.flag()).collect();
+        assert_eq!(flags, ["--php 8.5", "--wp", "--ssl"]);
+    }
+
+    #[test]
+    fn test_skipped_setup_lines_single_line_without_prerequisites() {
+        let rerun = Rerun {
+            flags: vec!["--ssl".to_string()],
+            ..Rerun::default()
+        };
+        assert_eq!(
+            skipped_setup_lines("x.com", &rerun, "qa"),
+            ["  Fix the cause, then run: sudo e2sp update x.com --ssl --setup --profile qa"]
         );
         assert_eq!(
-            skipped_setup_hint("x.com", &flags, "default"),
-            "  Fix the cause, then run: sudo e2sp update x.com --ssl --setup"
+            skipped_setup_lines("x.com", &rerun, "default"),
+            ["  Fix the cause, then run: sudo e2sp update x.com --ssl --setup"]
         );
         assert_eq!(
-            skipped_setup_hint("x.com", &[], "rocket"),
-            "  Fix the cause, then run: sudo e2sp update x.com --setup --profile rocket"
+            skipped_setup_lines("x.com", &Rerun::default(), "rocket"),
+            ["  Fix the cause, then run: sudo e2sp update x.com --setup --profile rocket"]
+        );
+    }
+
+    #[test]
+    fn test_skipped_setup_lines_number_prerequisites_before_the_command() {
+        let reload = Rerun {
+            prerequisites: vec![RerunPrerequisite::ReloadNginx],
+            ..Rerun::default()
+        };
+        assert_eq!(
+            skipped_setup_lines("x.com", &reload, "default"),
+            [
+                "  Fix the cause, then:",
+                "    1. Reload Nginx: sudo nginx -t && sudo systemctl reload nginx",
+                "    2. Run: sudo e2sp update x.com --setup",
+            ]
+        );
+        let restored = Rerun {
+            prerequisites: vec![
+                RerunPrerequisite::RepairNginxConfig,
+                RerunPrerequisite::RemoveSslDirectory,
+            ],
+            flags: vec!["--ssl".to_string()],
+            already_present: vec![],
+        };
+        assert_eq!(
+            skipped_setup_lines("x.com", &restored, "default"),
+            [
+                "  Fix the cause, then:",
+                "    1. Restore /etc/nginx/conf.d/x.com.conf to its pre-update contents until `sudo nginx -t` passes",
+                "    2. Remove the certificates the restore kept (the re-run installs them again): sudo rm -r /etc/nginx/ssl/x.com",
+                "    3. Run: sudo e2sp update x.com --ssl --setup",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_skipped_setup_lines_explain_omitted_flags() {
+        let rerun = Rerun {
+            already_present: vec![UpdateStep::WordPress, UpdateStep::Ssl],
+            ..Rerun::default()
+        };
+        assert_eq!(
+            skipped_setup_lines("x.com", &rerun, "default"),
+            [
+                "  --wp is not repeated: the site already has a wp-config.php.",
+                "  --ssl is not repeated: the site already has an HTTPS block.",
+                "  Fix the cause, then run: sudo e2sp update x.com --setup",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_nginx_apply_success_and_restore_mapping() {
+        assert!(NginxApply::NotNeeded.succeeded() && NginxApply::Reloaded.succeeded());
+        for apply in [
+            NginxApply::ReloadFailed,
+            NginxApply::Restored,
+            NginxApply::RestoreFailed,
+        ] {
+            assert!(!apply.succeeded(), "{apply:?}");
+        }
+        assert_eq!(NginxApply::after_restore(Ok(())), NginxApply::Restored);
+        assert_eq!(
+            NginxApply::after_restore(Err(())),
+            NginxApply::RestoreFailed
+        );
+    }
+
+    #[test]
+    fn test_refuse_existing_wordpress_only_with_wp_config() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = build_spawn_config("x.com", false, ver("8.5"));
+        config.root = tmp.path().to_string_lossy().into_owned();
+        assert_eq!(refuse_existing_wordpress(&config), Ok(()));
+        fs::write(tmp.path().join("wp-config.php"), "<?php").unwrap();
+        assert_eq!(
+            refuse_existing_wordpress(&config),
+            Err(StepFailure::AlreadyPresent)
+        );
+    }
+
+    #[test]
+    fn test_refuse_existing_ssl_distinguishes_https_block_from_leftover_files() {
+        let tmp = TempDir::new().unwrap();
+        let config = config_in(tmp.path());
+        let ssl_root = make_ssl_dir(&tmp).to_string_lossy().into_owned();
+        let empty_dir = tmp.path().join("no-ssl").to_string_lossy().into_owned();
+        fs::write(&config.nginx_config_file_path, "server {}").unwrap();
+        assert_eq!(refuse_existing_ssl(&config, &empty_dir), Ok(()));
+        assert_eq!(
+            refuse_existing_ssl(&config, &ssl_root),
+            Err(StepFailure::ConfigIntact)
+        );
+        // What `check_if_https_in_nginx_config_file` looks for.
+        let https = "server {}\nserver { listen 443 ssl; ssl_certificate /x/fullchain.pem; }";
+        fs::write(&config.nginx_config_file_path, https).unwrap();
+        assert_eq!(
+            refuse_existing_ssl(&config, &empty_dir),
+            Err(StepFailure::AlreadyPresent)
+        );
+        // Block and files: the block wins (SSL is set up).
+        assert_eq!(
+            refuse_existing_ssl(&config, &ssl_root),
+            Err(StepFailure::AlreadyPresent)
         );
     }
 
@@ -3977,11 +4931,12 @@ mod tests {
         let after = AfterSteps::collect(
             &[UpdateStep::Ssl],
             &[Ok(NginxChange::Changed)],
-            Err(()),
+            NginxApply::Restored,
             "server {}",
+            false,
         );
         assert_eq!(after.ssl, SslOutcome::Succeeded);
-        assert_eq!(after.rerun_flags, ["--ssl"]);
+        assert_eq!(after.rerun.flags, ["--ssl"]);
         let config = build_spawn_config("x.com", true, ver("8.5"));
         // The skip path returns before any WP-CLI call (none could run here).
         assert_eq!(
@@ -4022,5 +4977,232 @@ mod tests {
         let lines = WpNextSteps::AutomaticSetup.lines("x.com");
         assert!(lines.iter().all(|l| !l.contains("wizard")), "{lines:?}");
         assert!(lines[0].contains("--setup"), "{lines:?}");
+    }
+
+    /// Writes a managed (HTTP-marker) config at `path`.
+    fn write_managed(path: &std::path::Path) {
+        fs::write(
+            path,
+            format!("# {}\n", crate::constants::NGINX_HTTP_CONFIG_MARKER),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn test_update_refusal_message_per_reason() {
+        assert_eq!(
+            update_refusal_message("x.com", UpdateRefusal::Missing),
+            "✗ Site 'x.com' does not exist. Cannot update."
+        );
+        assert_eq!(
+            update_refusal_message("x.com", UpdateRefusal::Unmanaged),
+            "✗ Site 'x.com' is not managed by e2sp. Cannot update."
+        );
+        assert_eq!(
+            update_refusal_message("x.com", UpdateRefusal::Deactivated),
+            "✗ Site 'x.com' is deactivated. Cannot update: run `e2sp activate x.com` first."
+        );
+    }
+
+    #[test]
+    fn test_unmanaged_refusal_names_site_verb_and_file() {
+        let lines = unmanaged_refusal("x.com", "delete", "/c/x.com.conf");
+        assert_eq!(
+            lines[0],
+            "✗ Site 'x.com' is not managed by e2sp. Cannot delete."
+        );
+        assert!(lines[1].contains("'/c/x.com.conf'"), "{lines:?}");
+        assert!(lines[1].contains("nothing was changed"), "{lines:?}");
+    }
+
+    #[test]
+    fn test_target_exists_refusal_names_both_files() {
+        let lines = target_exists_refusal("x.com", "activate", "/c/a.deactivated", "/c/a");
+        assert_eq!(
+            lines[0],
+            "✗ Site 'x.com' has both '/c/a.deactivated' and '/c/a'. Cannot activate without overwriting '/c/a'."
+        );
+        assert!(lines[1].contains("nothing was changed"), "{lines:?}");
+    }
+
+    #[test]
+    fn test_site_toggle_roles_are_mirrored() {
+        use ConfigRole::{Active, Deactivated};
+        let d = SiteToggle::Deactivate;
+        let a = SiteToggle::Activate;
+        assert_eq!(
+            (d.verb(), d.source(), d.target()),
+            ("deactivate", Active, Deactivated)
+        );
+        assert_eq!(
+            (a.verb(), a.source(), a.target()),
+            ("activate", Deactivated, Active)
+        );
+    }
+
+    #[test]
+    fn test_toggle_site_config_renames_a_managed_config_both_ways() {
+        let tmp = TempDir::new().unwrap();
+        let active = tmp.path().join("x.com.conf");
+        let deactivated = tmp.path().join("x.com.conf.deactivated");
+        write_managed(&active);
+        let content = fs::read(&active).unwrap();
+        let active_str = active.to_str().unwrap();
+
+        toggle_site_config(
+            "x.com",
+            &SiteConfigs::inspect(active_str),
+            SiteToggle::Deactivate,
+        );
+        assert!(!active.exists());
+        assert_eq!(fs::read(&deactivated).unwrap(), content);
+
+        toggle_site_config(
+            "x.com",
+            &SiteConfigs::inspect(active_str),
+            SiteToggle::Activate,
+        );
+        assert!(!deactivated.exists());
+        assert_eq!(fs::read(&active).unwrap(), content);
+    }
+
+    #[test]
+    fn test_remove_site_configs_removes_only_the_given_roles() {
+        let tmp = TempDir::new().unwrap();
+        let active = tmp.path().join("x.com.conf");
+        let deactivated = tmp.path().join("x.com.conf.deactivated");
+        write_managed(&active);
+        write_managed(&deactivated);
+        let configs = SiteConfigs::inspect(active.to_str().unwrap());
+
+        assert!(remove_site_configs(&configs, &[ConfigRole::Deactivated]));
+        assert!(active.exists());
+        assert!(!deactivated.exists());
+
+        // An already-missing file counts as removed.
+        assert!(remove_site_configs(
+            &configs,
+            &[ConfigRole::Active, ConfigRole::Deactivated]
+        ));
+        assert!(!active.exists());
+
+        // No configs: nothing to remove, must not fail or create anything.
+        assert!(remove_site_configs(&configs, &[]));
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn test_leftovers_refusal_lists_each_leftover_and_the_force_hint() {
+        let leftovers = [
+            Leftover::SiteDir("/w/x.com".into()),
+            Leftover::Database("wp_x_com".into()),
+        ];
+        assert_eq!(
+            leftovers_refusal("x.com", &leftovers),
+            [
+                "✗ Site 'x.com' does not exist (no e2sp Nginx config), but leftovers were found:",
+                "  - site directory /w/x.com",
+                "  - database wp_x_com",
+                "  They may belong to a site e2sp does not manage; nothing was changed.",
+                "  To remove them anyway: e2sp delete x.com --force",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_remove_site_configs_reports_a_failed_removal() {
+        let tmp = TempDir::new().unwrap();
+        let active = tmp.path().join("x.com.conf");
+        fs::create_dir(&active).unwrap(); // remove_file fails on a directory
+        let configs = SiteConfigs::inspect(active.to_str().unwrap());
+        assert!(!remove_site_configs(&configs, &[ConfigRole::Active]));
+        assert!(active.exists());
+    }
+
+    #[test]
+    fn test_report_delete_step_is_true_only_on_success() {
+        assert!(report_delete_step("a", Ok(StepDone::Removed)));
+        assert!(report_delete_step("b", Ok(StepDone::Skipped("why".into()))));
+        assert!(!report_delete_step("c", Err("boom".into())));
+    }
+
+    #[test]
+    fn test_remove_ssl_dir_step_skips_missing_and_removes_existing() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("ssl");
+        let dir_str = dir.to_str().unwrap();
+        assert!(matches!(
+            remove_ssl_dir_step(None),
+            Ok(StepDone::Skipped(_))
+        ));
+        assert!(matches!(
+            remove_ssl_dir_step(Some(dir_str)),
+            Ok(StepDone::Skipped(_))
+        ));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("k.pem"), "k").unwrap();
+        assert_eq!(remove_ssl_dir_step(Some(dir_str)), Ok(StepDone::Removed));
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn test_drop_database_step_never_drops_shared_or_unverifiable_db() {
+        let configured = Ok(vec!["col-a.x".to_string(), "col.a.x".to_string()]);
+        assert_eq!(
+            drop_database_step("col.a.x", "wp_col_a_x", &configured),
+            Ok(StepDone::Skipped(
+                "Database 'wp_col_a_x' is used by site 'col-a.x'; not dropped.".into()
+            ))
+        );
+        let err = drop_database_step("solo.x", "wp_solo_x", &Err("denied".into())).unwrap_err();
+        assert_eq!(
+            err,
+            "Database 'wp_solo_x' not dropped: cannot check which sites use it: denied"
+        );
+    }
+
+    #[test]
+    fn test_case_variant_refusal_names_the_variant_and_promises_no_change() {
+        let lines = case_variant_refusal("leg.x", &["Leg.x".to_string()]);
+        assert_eq!(
+            lines[0],
+            format!(
+                "✗ Site 'leg.x' has no e2sp config, but site 'Leg.x' in {NGINX_CONF_D_PATH} differs only in letter case."
+            )
+        );
+        assert!(lines[1].contains("nothing was changed"), "{lines:?}");
+    }
+
+    #[test]
+    fn test_name_conflict_refusal_per_action_and_conflict() {
+        let spawn = NewSiteAction::Spawn { wp: true };
+        let shared = NameConflict::SharedDb(vec!["col-a.x".into()]);
+        assert_eq!(
+            name_conflict_refusal("col.a.x", spawn, &shared)[0],
+            "✗ Cannot create site 'col.a.x': its database name 'wp_col_a_x' belongs to site 'col-a.x' ('.' and '-' both map to '_')."
+        );
+        let lines = name_conflict_refusal("col.a.x", NewSiteAction::AddWordPress, &shared);
+        assert!(
+            lines[0].starts_with("✗ Cannot add WordPress to site 'col.a.x': its database name"),
+            "{lines:?}"
+        );
+        assert!(lines[1].contains("Nothing was changed"), "{lines:?}");
+        let case = NameConflict::CaseVariant(vec!["Leg.x".into()]);
+        let lines = name_conflict_refusal("leg.x", spawn, &case);
+        assert_eq!(
+            lines[0],
+            format!(
+                "✗ Cannot create site 'leg.x': site 'Leg.x' in {NGINX_CONF_D_PATH} differs only in letter case (nginx would ignore the new site as a conflicting server name)."
+            )
+        );
+        assert!(lines[1].contains("Nothing was changed"), "{lines:?}");
+    }
+
+    #[test]
+    fn test_partial_delete_message_suggests_a_rerun() {
+        assert_eq!(
+            partial_delete_message("x.com"),
+            "✗ Site 'x.com' was only partially deleted: fix the errors above and re-run `e2sp delete x.com` (add --force once its config is gone)."
+        );
     }
 }

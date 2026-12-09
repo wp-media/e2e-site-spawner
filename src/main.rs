@@ -92,7 +92,7 @@ fn main() {
         require_elevated_privileges();
 
         let site_name = matches.get_one::<String>("site_name").unwrap();
-        delete_site(site_name);
+        delete_site(site_name, matches.get_flag("force"));
     } else if let Some(matches) = matches.subcommand_matches("deactivate") {
         require_elevated_privileges();
 

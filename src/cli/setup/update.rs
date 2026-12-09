@@ -24,8 +24,8 @@ use crate::utils::wp_setup::{
 };
 
 use super::{
-    NOTHING_CREATED, PreparedSetup, announce_setup, exit_with_lines, prepare_setup,
-    print_setup_summary, profile_flag, setup_failure_lines, setup_summary_lines,
+    PreparedSetup, SetupCommand, announce_setup, exit_with_lines, prepare_setup,
+    print_setup_summary, setup_failure_lines, setup_summary_lines, update_setup_command,
 };
 
 /// File whose presence marks a WordPress site (created by `--wp`/`spawn`).
@@ -52,9 +52,11 @@ pub struct UpdateSetupContext {
 }
 
 /// `update --setup` preflight, before any update step: resolves the profile,
-/// runs the WP-CLI preflight and, unless `--wp` will create WordPress in this
-/// run, checks the site is a WordPress site that is not installed yet. On
-/// failure prints the reason and exits 1 with nothing changed.
+/// runs the WP-CLI preflight and checks the site is a WordPress site that is
+/// not installed yet (see [`target_check_needed`]; with `--wp` only when a
+/// `wp-config.php` already exists, so an installed site is refused here
+/// instead of after a skipped `--wp`). On failure prints the reason and
+/// exits 1 with nothing changed.
 ///
 /// # Arguments
 ///
@@ -77,13 +79,30 @@ pub fn prepare_update_setup(
     php: PhpVersion,
     wp_requested: bool,
 ) -> PreparedSetup {
-    let prepared = prepare_setup(profile, profile_name, site_name, site_root, php);
-    if !wp_requested
-        && let Err(reason) = check_setup_target(&prepared.cli, has_wp_config(site_root))
+    let command = SetupCommand::Update;
+    let prepared = prepare_setup(profile, profile_name, site_name, site_root, php, command);
+    let has_config = has_wp_config(site_root);
+    if target_check_needed(wp_requested, has_config)
+        && let Err(reason) = check_setup_target(&prepared.cli, has_config)
     {
-        exit_with_lines(&[format!("✗ {reason}"), NOTHING_CREATED.to_string()]);
+        exit_with_lines(&[format!("✗ {reason}"), command.nothing_done().to_string()]);
     }
     prepared
+}
+
+/// Whether the `update --setup` preflight must check the target (pure).
+///
+/// Without `--wp` always. With `--wp` only when `wp-config.php` exists:
+/// `--wp` then fails as already present, and setup would run on that
+/// existing WordPress, so an installed one must be refused up front (a
+/// missing config is what `--wp` creates).
+///
+/// # Arguments
+///
+/// * `wp_requested` - `--wp` was passed.
+/// * `has_wp_config` - The site root holds `wp-config.php`.
+fn target_check_needed(wp_requested: bool, has_wp_config: bool) -> bool {
+    !wp_requested || has_wp_config
 }
 
 /// Whether the site root holds `wp-config.php`.
@@ -254,8 +273,8 @@ fn update_setup_failure_lines(
         // (plus a non-default profile) re-runs it with the same scheme
         // (HTTPS is now pre-existing).
         lines.push(format!(
-            "  WordPress was not installed; fix the cause and re-run: sudo e2sp update {site_name} --setup{}",
-            profile_flag(&setup.profile_name)
+            "  WordPress was not installed; fix the cause and re-run: {}",
+            update_setup_command(site_name, &[], &setup.profile_name)
         ));
     } else {
         lines.extend(installed_login_lines(url, setup));
@@ -508,6 +527,16 @@ mod tests {
         );
         assert_eq!(setup_precondition(true, false), Ok(()));
         assert_eq!(NOT_WORDPRESS, "not a WordPress site (use --wp --setup)");
+    }
+
+    #[test]
+    fn target_check_needed_matrix() {
+        assert!(target_check_needed(false, false));
+        assert!(target_check_needed(false, true));
+        // `--wp` on an existing WordPress: an installed site must be refused.
+        assert!(target_check_needed(true, true));
+        // `--wp` creates the config: nothing to check yet.
+        assert!(!target_check_needed(true, false));
     }
 
     #[test]

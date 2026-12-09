@@ -878,9 +878,12 @@ pub fn get_list_of_sites_nginx_file_paths() -> Result<Vec<String>, String> {
 ///
 /// This function works in conjunction with:
 /// - [`crate::cli::commands::spawn_site`]: Adds markers when creating configurations
-/// - [`crate::cli::commands::delete_site`]: Only deletes managed configurations
+/// - [`crate::nginx::managed`]: Classifies a site's `.conf` /
+///   `.conf.deactivated` with it, so [`crate::cli::commands::delete_site`],
+///   [`crate::cli::commands::deactivate_site`],
+///   [`crate::cli::commands::activate_site`] and
+///   [`crate::cli::commands::update_site`] refuse unmanaged configs
 /// - [`crate::cli::commands::list_sites`]: Shows management status for all sites
-/// - [`crate::cli::commands::update_site`]: Only updates managed sites
 ///
 /// # Related Functions
 ///
