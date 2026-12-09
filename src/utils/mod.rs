@@ -20,5 +20,8 @@ pub mod validators;
 /// PHP version parsing and PHP-FPM socket discovery.
 pub mod php;
 
+/// Sandboxed WP-CLI runner (runs `wp` and PHP checks as the web server user).
+pub mod wp_cli;
+
 /// WordPress setup profile model: defaults, `{site}` rendering, validation.
 pub mod setup_profile;

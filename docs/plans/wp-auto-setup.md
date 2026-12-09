@@ -71,13 +71,15 @@ pub struct Secret(String) // Debug/Display print "***"; never logged
 /usr/sbin/runuser -u www-data -- /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin
   HOME=<WP_CLI_STATE_DIR>/home WP_CLI_CACHE_DIR=<WP_CLI_STATE_DIR>/cache
   WP_CLI_CONFIG_PATH=/dev/null WP_CLI_DISABLE_AUTO_CHECK_UPDATE=1 WP_CLI_FORCE_USER_LOGIN=1
-  <php_bin> <WP_CLI_PATH> --path=<site_root> <step.args…>          (cwd = /)
+  WP_CLI_PACKAGES_DIR=/dev/null/packages
+  <php_bin> <WP_CLI_PATH> --path=<site_root> --skip-packages <step.args…>   (cwd = /)
 ```
 - `env -i` clears the inherited root environment (no `SUDO_*`, no root `HOME`).
 - Absolute binaries (`RUNUSER_BIN=/usr/sbin/runuser`, `ENV_BIN=/usr/bin/env`): no PATH lookup as root. The phar must be a regular file owned by root, not group/world-writable.
 - D14 (cwd `/`, no global/project config).
+- No WP-CLI packages: `--skip-packages` (the only bootstrap loader, `IncludePackageAutoloader`, honours it) + `WP_CLI_PACKAGES_DIR` pointing to a path that can never exist. `HOME` is shared and `www-data`-writable, so a planted `~/.wp-cli/packages` could otherwise run during `core install` and read the password from stdin.
 - State dir: new **idempotent** helper `ensure_wp_cli_state_dir()` (the existing `create_directory_if_not_exists` errors when the dir exists, and `chown`/`exists` follow symlinks, so it cannot be reused). Parent `/var/cache/e2sp` root-owned 0755; leaves `home/`, `cache/` www-data 0700. Each path checked with `symlink_metadata` (symlink → error); existing leaf must be a dir owned by www-data (mode re-applied); new leaf via `DirBuilder` mode 0700 + `lchown`. Outside spawn rollback on purpose (shared, harmless).
-- Executor: stdin is **always** piped (`Stdio::null()` when `step.stdin` is `None`; an inherited TTY would make `option update` block). Stdin is written from a helper thread (no pipe deadlock), `BrokenPipe` ignored, then `wait_with_output`; non-zero exit → `WpCliError::Failed{status, stderr}` (the real cause is kept). Signal exit → status `-1`. stderr is shown; **stdin content never is**.
+- Executor: stdin is **always** piped (`Stdio::null()` when `step.stdin` is `None`; an inherited TTY would make `option update` block). Stdin is written from a helper thread (no pipe deadlock), `BrokenPipe` ignored, then `wait_with_output`; non-zero exit → `WpCliError::Failed{status, stderr}` (the real cause is kept). A command killed by a signal is relayed by `runuser` as exit `128+N` (e.g. 137 + "Killed"); status `-1` only if `runuser` itself is killed by a signal. stderr is shown; **stdin content never is**.
 
 ### Setup plan (`plan_setup`, in order)
 Steps 2+ (including P6 plugin steps) get `--user=<admin_user>` appended by the planner (D15). Step 1 never does.
