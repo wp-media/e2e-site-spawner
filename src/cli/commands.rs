@@ -28,10 +28,9 @@ use crate::cli::setup::update::{
     UpdateSetupContext, prepare_update_setup, run_update_setup, setup_allowed,
 };
 use crate::cli::setup::{
-    PreparedSetup, prepare_setup, print_setup_failure, print_setup_summary, run_spawn_setup,
-    spawn_setup_url,
+    PreparedSetup, prepare_setup, print_setup_failure, print_setup_summary, profile_flag,
+    run_spawn_setup, spawn_setup_url,
 };
-use crate::constants::DEFAULT_SETUP_PROFILE;
 use crate::constants::{DB_CHARSET, DB_PASSWORD, DB_USER};
 use crate::constants::{
     DB_HOST, HTML_DEFAULT_INDEX_FILE, NGINX_CONF_D_PATH, NGINX_HTTPS_CONFIG_MARKER, SITES_PATH,
@@ -49,7 +48,7 @@ use crate::nginx::{
 };
 use crate::utils::db;
 use crate::utils::php::{self, PhpVersion};
-use crate::utils::setup_profile::SetupProfile;
+use crate::utils::setup_profile::NamedProfile;
 use crate::utils::sites::{
     self, check_if_site_exists, create_file_with_content_if_not_exists, get_sudo_user,
     put_wordpress_in_site_directory, revert_site_spawn,
@@ -190,8 +189,9 @@ pub const REMOVE_SSL_DIRECTORY: [SpawnSteps; 2] =
 /// * `ssl` - If `true`, generates SSL certificates and configures HTTPS.
 /// * `no_wp` - If `true`, creates a static site without WordPress installation.
 /// * `php` - PHP-FPM version written into `fastcgi_pass`; its socket must exist.
-/// * `setup` - `Some(profile)` (`--setup`) also installs and configures
-///   WordPress through WP-CLI; `None` leaves the install wizard to the user.
+/// * `setup` - `Some(profile)` (`--setup`, loaded by `main` from the config
+///   file or the built-ins) also installs and configures WordPress through
+///   WP-CLI; `None` leaves the install wizard to the user.
 ///   Never `Some` together with `no_wp` (clap enforces it).
 ///
 /// # Process Flow
@@ -282,7 +282,8 @@ pub const REMOVE_SSL_DIRECTORY: [SpawnSteps; 2] =
 /// spawn_site("static.local", false, true, php, None);
 ///
 /// // Create a fully installed WordPress site (no wizard)
-/// spawn_site("wp.local", false, false, php, Some(SetupProfile::default()));
+/// let setup = NamedProfile { name: "default".into(), profile: SetupProfile::default() };
+/// spawn_site("wp.local", false, false, php, Some(setup));
 /// ```
 ///
 /// # See Also
@@ -294,7 +295,7 @@ pub fn spawn_site(
     ssl: bool,
     no_wp: bool,
     php: PhpVersion,
-    setup: Option<SetupProfile>,
+    setup: Option<NamedProfile>,
 ) {
     println!("Preparing to create site: {}", site_name);
     println!();
@@ -530,24 +531,24 @@ pub fn spawn_site(
     }
 }
 
-/// `spawn --setup` preflight, before any mutation: resolves `profile` (the
-/// built-in `default` profile for now) for the site and checks WP-CLI with
+/// `spawn --setup` preflight, before any mutation: resolves `profile` for
+/// the site and checks WP-CLI with
 /// the site's PHP version. Exits 1 on failure (see
 /// [`crate::cli::setup::prepare_setup`]).
 ///
 /// # Arguments
 ///
-/// * `profile` - Raw setup profile.
+/// * `profile` - Raw setup profile and its name.
 /// * `site_name` - Validated site name.
 /// * `nginx_config` - The spawn's config (site root and PHP version).
 fn prepare_spawn_setup(
-    profile: &SetupProfile,
+    profile: &NamedProfile,
     site_name: &str,
     nginx_config: &nginx::config::NginxConfig,
 ) -> PreparedSetup {
     prepare_setup(
-        profile,
-        DEFAULT_SETUP_PROFILE,
+        &profile.profile,
+        &profile.name,
         site_name,
         Path::new(&nginx_config.root),
         nginx_config.php_version,
@@ -983,7 +984,8 @@ pub fn activate_site(site_name: &str) {
 /// * `wp` - If `true`, installs WordPress on an existing static site.
 /// * `ssl` - If `true`, generates SSL certificates and enables HTTPS.
 /// * `php` - If `Some`, rewrites every `fastcgi_pass` to that PHP-FPM version.
-/// * `setup` - `Some(profile)` (`--setup`) installs and configures WordPress
+/// * `setup` - `Some(profile)` (`--setup`, loaded by `main` from `--profile`
+///   / the config file or the built-ins) installs and configures WordPress
 ///   with WP-CLI after the other steps (see below).
 ///
 /// # Behavior
@@ -1050,14 +1052,15 @@ pub fn activate_site(site_name: &str) {
 /// update_site("legacy.example.com", false, false, PhpVersion::parse("8.5").ok(), None);
 ///
 /// // Add WordPress to a static site and install it (no wizard)
-/// update_site("static.example.com", true, false, None, Some(SetupProfile::default()));
+/// let setup = NamedProfile { name: "default".into(), profile: SetupProfile::default() };
+/// update_site("static.example.com", true, false, None, Some(setup));
 /// ```
 pub fn update_site(
     site_name: &str,
     wp: bool,
     ssl: bool,
     php: Option<PhpVersion>,
-    setup: Option<SetupProfile>,
+    setup: Option<NamedProfile>,
 ) {
     if !update_requested(wp, ssl, php, setup.is_some()) {
         println!("No updates specified for site '{}'. Exiting.", site_name);
@@ -1102,23 +1105,23 @@ fn update_requested(wp: bool, ssl: bool, php: Option<PhpVersion>, setup: bool) -
     wp || ssl || php.is_some() || setup
 }
 
-/// `update --setup` preflight for `nginx_config` with the built-in `default`
-/// profile name (see [`crate::cli::setup::update::prepare_update_setup`];
-/// exits 1 on failure, before any step).
+/// `update --setup` preflight for `nginx_config` (see
+/// [`crate::cli::setup::update::prepare_update_setup`]; exits 1 on failure,
+/// before any step).
 ///
 /// # Arguments
 ///
-/// * `profile` - Raw setup profile.
+/// * `profile` - Raw setup profile and its name.
 /// * `nginx_config` - The update's config (site, root, resolved PHP version).
 /// * `wp` - `--wp` was passed.
 fn prepare_update_setup_for(
-    profile: &SetupProfile,
+    profile: &NamedProfile,
     nginx_config: &nginx::config::NginxConfig,
     wp: bool,
 ) -> PreparedSetup {
     prepare_update_setup(
-        profile,
-        DEFAULT_SETUP_PROFILE,
+        &profile.profile,
+        &profile.name,
         &nginx_config.site_name,
         Path::new(&nginx_config.root),
         nginx_config.php_version,
@@ -1219,6 +1222,23 @@ fn rerun_command(site_name: &str, flags: &[String]) -> String {
     format!("sudo e2sp update {site_name}{flags} --setup")
 }
 
+/// The "setup skipped" remedy line (pure): [`rerun_command`] plus
+/// `--profile <name>` unless the profile is the default, so the re-run
+/// selects the same profile.
+///
+/// # Arguments
+///
+/// * `site_name` - The updated site.
+/// * `flags` - From [`rerun_flags`].
+/// * `profile_name` - The profile the setup was prepared with.
+fn skipped_setup_hint(site_name: &str, flags: &[String], profile_name: &str) -> String {
+    format!(
+        "  Fix the cause, then run: {}{}",
+        rerun_command(site_name, flags),
+        profile_flag(profile_name)
+    )
+}
+
 /// Runs `update --setup` after the update steps, or reports why it is
 /// skipped.
 ///
@@ -1240,8 +1260,12 @@ fn setup_after_update(
     if let Err(reason) = setup_allowed(after.any_step_failed, after.nginx_applied) {
         eprintln!("✗ setup skipped: {reason}");
         eprintln!(
-            "  Fix the cause, then run: {}",
-            rerun_command(&nginx_config.site_name, &after.rerun_flags)
+            "{}",
+            skipped_setup_hint(
+                &nginx_config.site_name,
+                &after.rerun_flags,
+                prepared.profile_name()
+            )
         );
         return 1;
     }
@@ -3819,6 +3843,23 @@ mod tests {
         assert_eq!(
             rerun_command("x.com", &flags),
             "sudo e2sp update x.com --php 8.5 --ssl --setup"
+        );
+    }
+
+    #[test]
+    fn test_skipped_setup_hint_repeats_only_a_non_default_profile() {
+        let flags = ["--ssl".to_string()];
+        assert_eq!(
+            skipped_setup_hint("x.com", &flags, "qa"),
+            "  Fix the cause, then run: sudo e2sp update x.com --ssl --setup --profile qa"
+        );
+        assert_eq!(
+            skipped_setup_hint("x.com", &flags, "default"),
+            "  Fix the cause, then run: sudo e2sp update x.com --ssl --setup"
+        );
+        assert_eq!(
+            skipped_setup_hint("x.com", &[], "rocket"),
+            "  Fix the cause, then run: sudo e2sp update x.com --setup --profile rocket"
         );
     }
 
