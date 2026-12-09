@@ -1,0 +1,5 @@
+# Docker builds use the repo root as context (docker build -f docker/<flavour>/Dockerfile .).
+# Allowlist: send only the image inputs, never target/ or sources.
+*
+!docker/common/
+!docker/nginx/

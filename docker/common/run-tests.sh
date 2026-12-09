@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# Runs e2sp's system-dependent (`#[ignore]`d) tests as root inside the e2e
+# container. Test binaries are built OUTSIDE the container and mounted at the
+# same absolute path (integration tests embed CARGO_BIN_EXE_e2sp at compile time).
+#
+# Usage: see usage() below (or run with --help).
+set -euo pipefail
+
+readonly FIXTURE_SITE="qa-fixture.e2sp.test"
+readonly FIXTURE_DB="wp_qa_fixture_e2sp_test" # e2sp's create_db_name(FIXTURE_SITE)
+readonly SITES_ROOT="/var/www/html"
+readonly CONF_D="/etc/nginx/conf.d"
+
+e2sp=""
+bins=()
+extra=()
+
+# log MSG... — progress line on stderr.
+log() { printf '[e2sp-e2e] %s\n' "$*" >&2; }
+
+# usage — print the usage text on stdout.
+usage() {
+    cat <<EOF
+Usage: e2sp-e2e-run-tests --e2sp PATH TEST_BIN... [-- LIBTEST_ARG...]
+  --e2sp PATH   e2sp binary used to spawn/delete the WordPress fixture site
+  TEST_BIN      libtest executables from 'cargo test --no-run'
+  LIBTEST_ARG   extra args for every binary (e.g. a test-name filter)
+  -h, --help    show this help
+
+Spawns a fresh, NOT installed WordPress site ($FIXTURE_SITE), exported as
+E2SP_TEST_SITE / E2SP_TEST_SITE_ROOT for the qa_* WP-CLI/setup tests, and
+deletes it on exit. If a fixture leftover exists or the spawn fails, the run
+aborts (exit 1) before any test. Every binary then runs its ignored tests
+(--ignored --test-threads=1), even after an earlier failure.
+Exit: 0 all passed, 1 a test or the fixture failed, 2 usage error.
+EOF
+}
+
+# usage_error MSG — print MSG + usage on stderr, exit 2.
+usage_error() {
+    log "ERROR: $1"
+    usage >&2
+    exit 2
+}
+
+# parse_args ARG... — fill $e2sp, $bins and $extra.
+parse_args() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -h|--help) usage; exit 0 ;;
+            --e2sp) [ $# -ge 2 ] || usage_error "--e2sp needs a path"; e2sp="$2"; shift 2 ;;
+            --) shift; extra=("$@"); break ;;
+            -*) usage_error "unknown option $1" ;;
+            *) bins+=("$1"); shift ;;
+        esac
+    done
+    [ -n "$e2sp" ] || usage_error "--e2sp is required"
+    [ -x "$e2sp" ] || usage_error "not executable: $e2sp"
+    [ ${#bins[@]} -gt 0 ] || usage_error "no test binaries given"
+    for bin in "${bins[@]}"; do
+        [ -x "$bin" ] || usage_error "not executable: $bin"
+    done
+}
+
+# delete_fixture — best-effort removal of the fixture site (EXIT trap).
+delete_fixture() {
+    "$e2sp" delete "$FIXTURE_SITE" >/dev/null 2>&1 \
+        || log "WARNING: fixture cleanup failed; run: e2sp delete $FIXTURE_SITE"
+}
+
+# fixture_leftover — print the first leftover of an earlier fixture (site
+# dir, active/deactivated conf, DB). Return 0 = found, 1 = none, 2 = the DB
+# could not be queried (callers fail closed).
+fixture_leftover() {
+    local path db
+    for path in "$SITES_ROOT/$FIXTURE_SITE" "$CONF_D/$FIXTURE_SITE.conf" \
+        "$CONF_D/$FIXTURE_SITE.conf.deactivated"; do
+        [ -e "$path" ] && { echo "$path"; return 0; }
+    done
+    db=$(mariadb -N -e "SELECT 1 FROM information_schema.schemata WHERE schema_name = '$FIXTURE_DB'") \
+        || return 2
+    [ -n "$db" ] && { echo "database $FIXTURE_DB"; return 0; }
+    return 1
+}
+
+# spawn_fixture — create the not-installed WP site the `qa_*` tests need.
+# Refuses to reuse leftovers: a stale (maybe installed) site would fail them.
+# The cleanup trap is armed only after a successful spawn (e2sp reverts a
+# failed spawn itself), so a refused or failed run never deletes anything.
+spawn_fixture() {
+    local leftover rc=0
+    leftover=$(fixture_leftover) || rc=$?
+    case "$rc" in
+        0) log "ERROR: fixture leftover found ($leftover); run: e2sp delete $FIXTURE_SITE"; exit 1 ;;
+        2) log "ERROR: cannot query MariaDB for a leftover fixture DB"; exit 1 ;;
+    esac
+    log "spawning WordPress fixture $FIXTURE_SITE (downloads wordpress.org)"
+    "$e2sp" spawn "$FIXTURE_SITE" >/dev/null || { log "ERROR: fixture spawn failed"; exit 1; }
+    trap delete_fixture EXIT
+    export E2SP_TEST_SITE="$FIXTURE_SITE"
+    export E2SP_TEST_SITE_ROOT="$SITES_ROOT/$FIXTURE_SITE"
+}
+
+# run_bins — run every test binary's ignored tests serially (they share
+# system state: the qa9 site, DB names, nginx); return 1 if any failed.
+run_bins() {
+    local failed=0
+    for bin in "${bins[@]}"; do
+        log "running ignored tests: $bin"
+        "$bin" --ignored --test-threads=1 "${extra[@]}" || { failed=1; log "FAILED: $bin"; }
+    done
+    return "$failed"
+}
+
+parse_args "$@"
+[ "$(id -u)" -eq 0 ] || { log "ERROR: must run as root"; exit 1; }
+spawn_fixture
+run_bins
