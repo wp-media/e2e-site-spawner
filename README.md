@@ -184,7 +184,7 @@ Flags:
 `--setup` takes its values from a profile. Without a config file only the built-in `default` (table above) exists. The optional file `/etc/e2sp/config.toml` overrides `default` and adds named profiles for `--profile NAME`:
 
 ```toml
-# /etc/e2sp/config.toml   (root:root, 0600 when it holds a password)
+# /etc/e2sp/config.toml   (root:root, 0600 when it holds a password or options)
 [profiles.default]            # overrides the built-in default profile
 admin_user = "qa"
 admin_password = "…"          # omit → generated and printed once
@@ -214,7 +214,7 @@ posts_per_page = 20
 - **Precedence:** each unset field falls back to the **built-in** default, never to the file's `[profiles.default]` (no inheritance). `{site}` is allowed only in `title` and `admin_email`.
 - **Resolution:** no file → only the built-in `default` (any other `--profile` exits 1). File present → `[profiles.NAME]`, or the built-in `default` when the file does not define it; an unknown name exits 1 listing the available ones.
 - **Strict parsing:** unknown keys, wrong types and invalid profile names are errors (exit 1). Errors show only line/column and the reason: a wrong-typed value is named by its type, never quoted, so no value (including `admin_password` and option values) is printed; key names (e.g. an unknown field) may be.
-- **Permissions** (checked before anything is created; violations exit 1): the file must be a regular file (symlinks refused) owned by root and not group/world-writable; if any profile sets `admin_password` it must not be group/world-readable either. `/etc/e2sp` and `/etc` must be root-owned directories that are not group/world-writable.
+- **Permissions** (checked before anything is created; violations exit 1): the file must be a regular file (symlinks refused) owned by root and not group/world-writable; if any profile sets `admin_password` or a non-empty `[…options]` table (values may be license keys) it must not be group/world-readable either (0644 is refused; use 0600). An empty `[…options]` table does not count. `/etc/e2sp` and `/etc` must be root-owned directories that are not group/world-writable.
 
   ```bash
   sudo install -d -o root -g root -m 0755 /etc/e2sp
