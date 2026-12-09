@@ -17,9 +17,10 @@ site follows the same hardened baseline.
 
 - Single binary crate: entry point is `src/main.rs`, binary name `e2sp` (see
   `Cargo.toml`). There is **no library crate and no workspace** — modules are
-  declared `pub mod` in `main.rs` and referenced via `crate::`.
+  declared in `main.rs` and referenced via `crate::`.
 - Edition 2024. Runtime deps: `clap` (builder API), `mysql`, `colored`, `libc`,
-  `nix`, `rand`, `walkdir`. Dev deps: `assert_cmd`, `predicates`, `tempfile`.
+  `nix`, `rand`, `walkdir`, `serde` + `toml` (setup profiles). Dev deps:
+  `assert_cmd`, `predicates`, `tempfile`.
 - Every lifecycle command requires **root/sudo** and is enforced at runtime via
   `libc::geteuid() == 0`.
 - Paths, users, DB credentials, and service assumptions are hard-coded for the
@@ -38,7 +39,7 @@ thin command layer that calls small, focused, mostly-pure helpers.
 
 ```text
 src/
-├── main.rs                  # Entry point: clap dispatch + privilege gate
+├── main.rs                  # Entry point: clap dispatch, privilege gate, acme.sh / WP-CLI / profile prechecks
 ├── constants.rs             # All paths, DB settings, templates, markers
 ├── assets/                  # Templates embedded at compile time (include_str!)
 │   ├── http.conf.template   #   placeholders: !{{site_name}}!, !{{site_path}}!, !{{php_fpm_socket}}!
@@ -46,16 +47,35 @@ src/
 │   └── default-index.html   #   static-site landing page (--no-wp)
 ├── cli/
 │   ├── args.rs              # CLI definition (subcommands, flags, help, styling)
-│   └── commands.rs          # spawn / delete / deactivate / activate / update / list
+│   ├── commands.rs          # spawn / delete / deactivate / activate / update / list
+│   ├── setup.rs             # --setup preflight, spawn setup run, summary, failure hints
+│   └── setup/update.rs      # update --setup: context, guards, manual-finish commands
 ├── nginx/
 │   ├── config.rs            # NginxConfig, NginxProtocol, config generation & `nginx -t`
+│   ├── conf_scan.rs         # cross-site checks: shared DB names, letter-case variants, `nginx -T` dump / path references
+│   ├── managed.rs           # managed-marker state + rename/delete/update decisions (fail closed)
+│   ├── php_fpm.rs           # detect/rewrite a config's PHP-FPM version
 │   └── utils.rs             # create/append config files, reload, managed-marker checks
 └── utils/
     ├── db.rs                # MySQL create/drop/exists (DbError), db-name derivation
+    ├── fs_atomic.rs         # rename_noreplace (atomic, never overwrites)
+    ├── leftovers.rs         # leftovers of a name without e2sp config (delete --force)
+    ├── php.rs               # PhpVersion, PHP-FPM socket helpers
+    ├── setup_config.rs      # /etc/e2sp/config.toml: trust checks, parsing, profile selection
+    ├── setup_profile.rs     # setup profile model, defaults, validation (pure)
     ├── sites.rs             # filesystem ops, WordPress install, wp-config, rollback
-    ├── ssl.rs               # acme.sh issuance/install/removal (String errors)
-    └── validators.rs        # RFC-1035 domain (site-name) validation
+    ├── ssl.rs               # acme.sh issuance/install/removal, registration rollback/restore
+    ├── toml_safe.rs         # type-only serde visitors: config values never echoed in errors
+    ├── validators.rs        # RFC-1035 domain (site-name) validation
+    ├── wp_cli.rs            # sandboxed WP-CLI runner (as www-data, env -i, cwd /)
+    └── wp_setup.rs          # setup plan (pure) + fail-fast executor, is_installed
+tests/
+├── integration_tests.rs     # CLI tests + #[ignore] root e2e tests
+└── support/mod.rs           # root-test safety gates, shared with unit tests (crate::test_support)
+docker/                      # Docker e2e stack (see docker/README.md)
 ```
+
+Design and decisions of `--setup`: `docs/plans/wp-auto-setup.md`.
 
 ### Key patterns to preserve
 
@@ -69,9 +89,13 @@ src/
   (`nginx -t`) *before* and *after* writing config, and only then
   `reload_nginx()`. On post-change failure, revert.
 - **Managed-marker convention.** Generated configs embed
-  `NGINX_HTTP_CONFIG_MARKER` / `NGINX_HTTPS_CONFIG_MARKER`. Commands must use
-  `is_managed_by_this_tool()` before mutating a site so hand-written/third-party
-  configs are never touched.
+  `NGINX_HTTP_CONFIG_MARKER` / `NGINX_HTTPS_CONFIG_MARKER`. Commands decide
+  whether they may mutate a site through `nginx::managed`
+  (`SiteConfigs::inspect` / `config_file_state`, then `rename_decision` /
+  `delete_decision` / `update_refusal`), never by calling
+  `is_managed_by_this_tool()` directly: classification fails closed (symlink,
+  non-regular, unreadable or marker-less → `Unmanaged`), so hand-written or
+  third-party configs are never touched.
 - **Activate/deactivate by rename.** `.conf` ⇄ `.conf.deactivated`; no file
   contents change. `is_active_site()` reads the extension.
 - **Template substitution.** `NginxConfig::generate_config` fills the
@@ -118,13 +142,13 @@ src/
 
 The codebase uses a deliberate two-layer strategy — follow it:
 
-- **Helper / "library" layer** (`nginx`, `utils::{db,sites,ssl,validators}`):
+- **Helper / "library" layer** (`nginx::*`, `utils::*`):
   return `Result`/`Option` and **must not panic**. Model domain failures with
   error enums that implement `Display` + `std::error::Error` (`DbError`,
   `FileCreationError`) or `Result<_, String>` for thin system-command wrappers
   (nginx/ssl), and propagate with `?` / `map_err`. Do **not** introduce
   `unwrap`/`expect`/`panic!` here.
-- **CLI / command layer** (`main.rs`, `cli::commands`): this is the process's
+- **CLI / command layer** (`main.rs`, `cli::commands`, `cli::setup`): this is the process's
   error boundary. Report a clear, user-facing message using the existing
   `✓`/`✗` + `colored` style, then `process::exit(1)` — or invoke
   `revert_site_spawn` for a partially-completed spawn. Panics must never reach
@@ -142,8 +166,10 @@ The codebase uses a deliberate two-layer strategy — follow it:
   command functions should read like a table of contents (as `spawn_site` does).
 - Follow the existing module boundaries: filesystem → `utils::sites`, DB →
   `utils::db`, SSL → `utils::ssl`, Nginx files → `nginx::utils`, Nginx config
-  model → `nginx::config`, input validation → `utils::validators`, shared config
-  → `constants`.
+  model → `nginx::config`, managed/cross-site decisions → `nginx::{managed,conf_scan}`,
+  input validation → `utils::validators`, WP-CLI → `utils::wp_cli`, setup
+  profiles/plan → `utils::{setup_profile,setup_config,wp_setup}` (CLI glue in
+  `cli::setup`), shared config → `constants`.
 
 ### Documentation Standards
 
@@ -189,11 +215,24 @@ All new code MUST be tested and MUST NOT break existing passing tests.
   cover. **Integration/CLI tests** live in `tests/integration_tests.rs` and
   drive the built `e2sp` binary via `assert_cmd` + `predicates`.
 - Tests that require **root**, a live **Nginx**/**MySQL**, **network** (the
-  WordPress download), or **acme.sh** are marked `#[ignore]` and run manually on
-  a disposable LNMP box. Preserve this convention: pure logic must be
-  unit-testable without root or system services.
+  WordPress download), **WP-CLI** or **acme.sh** are marked `#[ignore]`. Preserve
+  this convention: pure logic must be unit-testable without root or system
+  services; non-ignored tests never mutate system state, even as root.
 - Prefer `tempfile::TempDir` for filesystem tests; never write test artifacts
   into real system paths.
+- **Docker e2e stack** ([`docker/README.md`](docker/README.md)): throwaway
+  nginx + PHP-FPM 8.1/8.3/8.5 + MariaDB + WP-CLI container that runs every
+  `#[ignore]` test as root (`e2sp-e2e-run-tests`, `--test-threads=1`); advisory
+  CI job `E2E (nginx, advisory)`. Use it for root tests by default.
+- **Root-test rules** (`tests/support/mod.rs`): every root test starts with
+  `let _root = root_test_lock();` (a meta-test enforces it for
+  `tests/integration_tests.rs`), uses dedicated names (`*.e2sp.test` sites
+  checked absent first, unique `wp_test_*` DBs) and cleans up via drop
+  guards. Tests that make e2sp `--issue` must call
+  `fake_acme_or_skip` (real acme.sh → `SKIPPED`); tests that write host-global
+  files (e.g. `/etc/e2sp/config.toml`) must call `e2e_image_or_skip`.
+  `E2SP_E2E=1` (set in the image) turns those skips into failures. Running root tests on a disposable
+  QA VM: README "Development".
 
 ## Validation Suite
 
@@ -202,19 +241,21 @@ execution:
 
 ```bash
 echo -e "\n=== CARGO FMT ==="; cargo fmt --check; \
-echo -e "\n=== CARGO CLIPPY ==="; cargo clippy --all-targets --all-features -- -D warnings; \
-echo -e "\n=== CARGO TEST ==="; cargo test; \
-echo -e "\n=== CARGO DOC ==="; cargo doc --no-deps
+echo -e "\n=== CARGO CLIPPY ==="; cargo clippy --all-targets --all-features --locked -- -D warnings; \
+echo -e "\n=== CARGO TEST ==="; cargo test --locked; \
+echo -e "\n=== CARGO DOC ==="; RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
 ```
+
+Same flags as CI (`--locked`, rustdoc warnings are errors). After adding a
+dependency, run once without `--locked` to update `Cargo.lock`.
 
 ### Current baseline (verified green)
 
-As of this commit (rustc 1.97.1, edition 2024) the whole suite is clean, with
-**zero warnings**: `cargo fmt --check`, `cargo clippy --all-targets
---all-features -- -D warnings`, `cargo test` (287 pass; 19 are `#[ignore]`d
-because they need root / Nginx / MySQL / network), `cargo build`, and
-`cargo doc --no-deps` all exit 0. **Keep it green — do not introduce new
-fmt/clippy violations, test failures, or rustdoc warnings.**
+As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
+**zero warnings**. `cargo test --locked`: 611 unit + 47 integration pass; 69
+are `#[ignore]`d (22 unit + 47 integration: root / Nginx / MySQL / WP-CLI /
+network / acme.sh), all green in the Docker e2e stack. **Keep it green — do
+not introduce new fmt/clippy violations, test failures, or rustdoc warnings.**
 
 Notes for keeping docs warning-free:
 
@@ -230,12 +271,15 @@ Notes for keeping docs warning-free:
 - Build locally with `cargo build`; the release binary is installed to
   `/usr/local/bin/e2sp` (see `README.md`).
 - Running `e2sp` for real requires **root** plus a configured Nginx + MySQL
-  stack, and (for SSL) `acme.sh` installed as root and symlinked so `sudo
-  acme.sh …` resolves. Do this only on a disposable/QA VM.
+  stack, (for SSL) `acme.sh` installed as root and symlinked so `sudo
+  acme.sh …` resolves, and (for `--setup`) the WP-CLI phar + `php<X.Y>-cli`/
+  `-mysql`. Do this only on a disposable/QA VM, or in the Docker e2e image
+  (`docker run --rm -it …`, see `docker/README.md`).
 - **Never run destructive commands (`delete`, and `spawn`/`update` that mutate
   real state) against a production or shared server.** There are no test doubles
   for Nginx/MySQL — non-ignored tests are the pure-logic + privilege-error
-  checks; system-touching tests are `#[ignore]`d for this reason.
+  checks; system-touching tests are `#[ignore]`d and run in the Docker e2e
+  stack (see [Testing](#testing)).
 - When not root, commands exit early with an "ELEVATED PRIVILEGES REQUIRED"
   message — the integration tests assert this path, so it must keep working.
 
