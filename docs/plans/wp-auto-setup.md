@@ -7,7 +7,8 @@
 - Values come from a **profile**. A built-in `default` profile works with zero config. Optional root-owned `/etc/e2sp/config.toml` overrides it and adds named profiles (`--profile qa`).
 - WP-CLI runs as `www-data` (never as root), with the PHP CLI matching the site's PHP-FPM version. Secrets and option values go through STDIN, never argv.
 - Everything (WP-CLI, PHP `mysqli`, timezone, profile, site-name length) is checked **before** anything is created. A failed setup during `spawn` reverts the whole site (existing rollback). `update --setup` runs only after nginx changes were applied successfully, and refuses already-installed sites.
-- Plugins (P6.x) are **approval-gated**: they are implemented only after you approve and send the plugin list.
+- A throwaway all-in-one **Docker e2e stack** (P6: nginx + PHP-FPM 8.1/8.3/8.5 + MariaDB + WP-CLI on Debian trixie-slim) runs the root-only `#[ignore]` tests and full CLI flows for the **whole tool**, locally and in an advisory CI job. Layout leaves room for an Apache flavour.
+- Plugins (P7.x) are **approval-gated**: they are implemented only after you approve and send the plugin list.
 
 ---
 
@@ -43,6 +44,11 @@ Rust 2024 (rustc 1.97.1), existing `clap` 4.x builder API, `rand`, `tempfile`. *
 - `toml` (latest 1.x, `default-features = false, features = ["std", "serde", "parse"]`; 1.2.3, MSRV 1.85). We only parse, so `display` is not needed.
 
 Re-check both versions with `cargo search` when implementing. External: WP-CLI ≥ 2.x phar, `runuser` (util-linux), `php<X.Y>-cli` + `php<X.Y>-mysql` on the host.
+
+**P6 (Docker e2e)**, verified 2026-12-09 — re-check when implementing each sub-phase:
+- Docker Engine with BuildKit (Dockerfile frontend `docker/dockerfile:1`; `ADD --checksum` needs ≥ 1.6). Lint: hadolint ≥ 2.13 (2.12.0 rejects `ADD --checksum`; 2.13.1/2.14.0/2.16.0 verified), shellcheck. Base `debian:trixie-20261123-slim` (latest dated trixie-slim tag).
+- Packages (`--no-install-recommends`): nginx 1.26.3 (Debian), MariaDB 11.8.9 (Debian), PHP 8.1/8.3/8.5 from `packages.sury.org/php` (key fingerprint `15058500A0235D97F5D10063B188E2B695BD4743`, expires 2028-02-04; file pinned by sha256), WP-CLI phar 3.0.1 (sha256 from the release asset).
+- CI (P6.2): `docker/setup-buildx-action@v4` (v4.4.1), `docker/build-push-action@v7` (v7.4.0), existing `Swatinem/rust-cache@v2`.
 
 ## Design
 
@@ -91,14 +97,14 @@ pub enum SetupFailure { Command(WpCliError), AlreadyInstalled, Mismatch { expect
 - Executor: stdin is **always** piped (`Stdio::null()` when `step.stdin` is `None`; an inherited TTY would make `option update` block). Stdin is written from a helper thread (no pipe deadlock), `BrokenPipe` ignored, then `wait_with_output`; non-zero exit → `WpCliError::Failed{status, stderr}` (the real cause is kept). A command killed by a signal is relayed by `runuser` as exit `128+N` (e.g. 137 + "Killed"); status `-1` only if `runuser` itself is killed by a signal. stderr is shown; **stdin content never is**.
 
 ### Setup plan (`plan_setup`, in order)
-Steps 2+ (including P6 plugin steps) get `--user=<admin_user>` appended by the planner (D15). Step 1 never does.
+Steps 2+ (including P7 plugin steps) get `--user=<admin_user>` appended by the planner (D15). Step 1 never does.
 1. `core install --url=<scheme>://<site> --title=<title> --admin_user=<u> --admin_email=<e> --skip-email --prompt=admin_password` (stdin = password + `\n`). WP-CLI exits **0** with stdout `WordPress is already installed.` when it is (verified in core-command `Core_Command::install`): `run_setup` treats that output as a failure (`AlreadyInstalled`) and stops before any option step. This is the real D11 safeguard.
 2. If locale ≠ `en_US`: `language core install <locale> --activate`.
 3. `option update timezone_string` (stdin = timezone). WP's `sanitize_option` rejects names not in `timezone_identifiers_list(DateTimeZone::ALL_WITH_BC)` and WP-CLI then reports "value … is unchanged" with exit 0 (silent no-op). So the preflight validates the timezone with the site's PHP CLI (P0 `php_check`), and step 3 is followed by `option get timezone_string`, which must equal the value.
 4. If permalink set: `rewrite structure <structure>`. Validation guarantees it starts with `/`, so it can never be parsed as a flag.
 5. `option update blog_public` (stdin = `1`/`0`).
 6. For each custom option (sorted): `option update <name>` (stdin = value).
-7. (P6) plugins.
+7. (P7) plugins.
 
 ### Validation (`ResolvedSetup::validate`, all errors collected, not just the first)
 - profile name `^[a-z0-9][a-z0-9_-]{0,31}$`.
@@ -218,17 +224,67 @@ Effort: xs < 1h · s ≈ half day · m ≈ 1 day. Difficulty: low / med / high. 
 - **DoD:** suite green; QA VM: a named profile changes title/locale/options.
 - **Commit:** `feat(setup): load setup profiles from /etc/e2sp/config.toml`
 
-### P6 — Plugins ⛔ **approval-gated: do not start until the user approves and provides the plugin list**
-- **P6.1 — Plugin model + install step** · **Depends:** P5 · **Effort/difficulty:** s / med
+### P6 — Docker e2e test stack
+Tests the **whole tool** (every lifecycle command), not only `--setup`, in a throwaway all-in-one container laid out like a QA LNMP host. Needs nothing from P3–P5 for the general tool; the `--setup` e2e tests added by P3/P4 run through the same runner unchanged. Decisions (user): Debian `trixie-slim` + sury PHP (8.1/8.3/8.5 side by side); one container (nginx + PHP-FPM + MariaDB + WP-CLI + `runuser`), plain shell entrypoint, no systemd/supervisor; e2e tests stay Rust `#[ignore]` tests run as root in the container; CI job advisory first, x64 only.
+
+```text
+docker/
+├── common/  entrypoint.sh · db-init.sql · run-tests.sh (P6.1) · fake-acme.sh · shims/{sudo,systemctl} (P6.3)
+├── nginx/   Dockerfile · start-web.sh          → image e2sp-e2e:nginx
+└── apache/  (future, not built) same contract  → e2sp-e2e:apache; needs e2sp Apache support first
+```
+- **Contract** (every flavour): entrypoint starts MariaDB, every `php-fpmX.Y`, then the flavour's `/usr/local/lib/e2sp-e2e/start-web` (returns 0 once serving), waits for sockets, `exec "$@"`. Debian `tini` is the image's PID 1 (`ENTRYPOINT [tini, -g, --, entrypoint]`): reaps the daemons and forwards signals, so no `docker run --init`. Build context = repo root; root `.dockerignore` is an allowlist (`docker/common/`, `docker/<flavour>/`), so `target/` is never sent.
+- **Test binaries are built outside the image** (runner / host `cargo test --no-run`) and mounted at the **same absolute path**: `cargo_bin_cmd!` embeds `CARGO_BIN_EXE_e2sp` at compile time. They must need glibc ≤ 2.41 (trixie).
+
+#### P6.1 — Image, entrypoint and in-container test runner
+- **Depends:** — · **Parallel with:** P3–P5 · **Effort/difficulty:** s / med
+- **Goal:** one command builds `e2sp-e2e:nginx`; one command runs the whole existing `--ignored` suite as root inside it, including the P0/P2 `qa_*` checks.
+- **Changes:**
+  - `docker/nginx/Dockerfile`: `FROM debian:trixie-<date>-slim` (dated tag); sury keyring via `ADD --checksum` (`signed-by`), WP-CLI phar via `ADD --checksum --chmod=0755` to `/usr/local/bin/wp` (root-owned); one `RUN`: `apt-get update --error-on=any`, `ca-certificates` first (sury is HTTPS-only), then `--no-install-recommends` `curl openssl nginx mariadb-server systemd-standalone-tmpfiles tini` + `php<v>-{fpm,cli,mysql}` per `ARG PHP_VERSIONS="8.1 8.3 8.5"` (all three needed: `test_spawn_with_php_as_root` uses 8.3, `test_update_php_as_root` 8.1 → 8.5; without them those tests only take their "not available" branch); clean apt lists/caches; create `/etc/nginx/ssl`. `systemd-standalone-tmpfiles` satisfies php-fpm's `systemd | systemd-tmpfiles` (avoids full systemd); perl stays (hard dep of `mariadb-server`).
+  - `docker/common/entrypoint.sh` (POSIX sh): root check; `mariadbd --user=mysql &` → wait socket (fail fast if the process dies) → `db-init.sql`; each `/usr/sbin/php-fpm*` `--daemonize` → wait `/run/php/phpX.Y-fpm.sock`; `start-web`; `exec "$@"`. Timeout `E2SP_E2E_TIMEOUT` (default 30 s; must be a positive integer ≤ 3600, else `die`). Logs: MariaDB `/var/log/e2sp-e2e/mariadb.log`, nginx `/var/log/nginx/`, PHP-FPM `/var/log/phpX.Y-fpm.log` (Debian defaults).
+  - `docker/common/db-init.sql`: `CREATE USER IF NOT EXISTS 'wordpress'@'localhost' IDENTIFIED BY 'pleaseadvise'` (e2sp grants to it but never creates it).
+  - `docker/nginx/start-web.sh`: `nginx -t -q`, `nginx`, wait for `/run/nginx.pid` (e2sp reloads via `nginx -s reload`).
+  - `docker/common/run-tests.sh` → `e2sp-e2e-run-tests --e2sp PATH TEST_BIN… [-- LIBTEST_ARG…]`: `-h/--help`; root check; refuses any fixture leftover (site dir, `.conf`, `.conf.deactivated`, DB `wp_qa_fixture_e2sp_test`; DB query error → refuse); spawns a fresh **not installed** WP fixture `qa-fixture.e2sp.test` (a spawn failure aborts the run before any test; e2sp reverts it), exports `E2SP_TEST_SITE{,_ROOT}` for the `qa_*` tests; the delete trap is armed only after a successful spawn; runs each binary with `--ignored --test-threads=1` (tests share qa9, DB names, nginx); runs all binaries even after a failure; exit 1 if any failed, 2 on usage errors.
+  - `.dockerignore`, `docker/README.md` (exact build/run commands), README: link it from "Development"; host requirements `/etc/nginx/ssl` (needed even by `delete`) and the `wordpress` DB user.
+- **Edge cases:** sury index fetch failure must fail the build (default apt only warns); service that dies before its socket → immediate error, not a 30 s wait; leftover fixture → refuse (a stale installed site would fail `qa_full_setup…`); non-root container user → entrypoint refuses.
+- **Tests:** shellcheck + hadolint (≥ 2.13: 2.12.0 rejects `ADD --checksum`) clean; build; full `--ignored` suite in the container; failure paths (missing `--e2sp`, a failing binary → rc 1 while later binaries still run, non-root → refuse, invalid timeout, each fixture leftover kind, fixture spawn failure → nothing deleted); `docker stop` fast and orphans reaped; after a run no fixture conf/dir/`wp_*` DB remains.
+- **DoD:** all ignored tests pass in the container (each failure explained with evidence, no test weakened); image size and component versions recorded here.
+- **Commit:** `test(docker): add all-in-one nginx e2e image and in-container test runner`
+
+#### P6.2 — Advisory CI job
+- **Depends:** P6.1 · **Parallel with:** P6.3, P6.4 · **Effort/difficulty:** xs / low
+- **Goal:** every PR to / push on `develop` (+ `workflow_dispatch`) runs the container suite; it never blocks a merge.
+- **Changes:** `.github/workflows/ci.yml` job `e2e` "E2E (${{ matrix.server }}, advisory)": `matrix.server: [nginx]`, `ubuntu-24.04` (x64 only), `timeout-minutes: 25`, `continue-on-error: true`, **not** in the `ci` gate's `needs`. Steps: checkout (`persist-credentials: false`), `dtolnay/rust-toolchain@stable`, `Swatinem/rust-cache@v2`; `cargo test --no-run --locked --message-format=json | jq -r 'select(.reason=="compiler-artifact" and .profile.test) | .executable'` → bins (this also builds `target/debug/e2sp`); `docker/setup-buildx-action@v4`; `docker/build-push-action@v7` (`context: .`, `file: docker/${{ matrix.server }}/Dockerfile`, `load: true`, `tags: e2sp-e2e:${{ matrix.server }}`, `cache-from/to: type=gha,scope=e2e-${{ matrix.server }}` (`mode=max` on `to`)); `docker run --rm -v "$PWD:$PWD" -w "$PWD" e2sp-e2e:<server> e2sp-e2e-run-tests --e2sp "$PWD/target/debug/e2sp" $bins`. README CI table row.
+- **Edge cases:** no image push/registry (image stays on the runner); empty bin list → fail the step; keep `permissions: contents: read` (the GHA cache uses the runtime token, verify on the first run); re-check action majors before implementing. If the job lints the Dockerfile, pin hadolint ≥ 2.13 (2.12.0 cannot parse `ADD --checksum`; latest v2.16.1).
+- **Tests/DoD:** job green on a PR; cold and warm durations recorded here. Promote to the `ci` gate only after it is stable (separate change, user decision).
+- **Commit:** `ci: add advisory Docker e2e job for the nginx stack`
+
+#### P6.3 — Offline SSL: fake `acme.sh` + shims
+- **Depends:** P6.1 · **Parallel with:** P6.2 · **Effort/difficulty:** m / med (emulator + shims + 4–5 root tests + rollback injection)
+- **Goal:** exercise e2sp's SSL orchestration (`spawn --ssl`, `update --ssl`, `delete`, rollback) without public DNS or Let's Encrypt (`--server letsencrypt` is hard-coded, so Pebble needs a code change).
+- **Changes:** `docker/common/fake-acme.sh` → `/usr/local/bin/acme.sh`. Emulates exactly the argv shapes in `src/utils/ssl.rs` (read them; do not guess): `--version` (prints a marker line `e2sp-fake-acme`), `--issue … -d <d> … [--force]` (openssl self-signed key + fullchain into `/root/.acme.sh/<d>_ecc/`), `--info -d <d>` (`DOMAIN_CONF=…`), `--install-cert` (copy to `--key-file`/`--fullchain-file`, then `sh -c` the `--reloadcmd`), `--remove`. Any other argv → exit 1 with the argv on stderr (drift shows up loudly). Failure injection: `E2SP_FAKE_ACME_FAIL=issue|install`. Shims `/usr/local/bin/sudo` (`exec "$@"`) and `/usr/local/bin/systemctl` (`reload nginx` → `nginx -s reload`, else exit 1). Dockerfile copies them.
+- **Tests:** new `#[ignore]` integration tests (dedicated domain, refuse if it exists, delete guard like qa9): `spawn --ssl` static → conf has the HTTPS marker, `curl -k https://<d>` (resolve to 127.0.0.1) 200; `update --ssl` on an HTTP site; `delete` removes the cert dir; injected issue/install failure → full rollback (no conf, dir, DB). **Safety:** each test first checks that `acme.sh --version` contains `e2sp-fake-acme`; otherwise it prints a visible `SKIPPED (<test>): acme.sh is not the e2sp fake` line on stderr and returns, so a QA VM never requests real certificates and the skip is never silent (libtest has no runtime skip).
+- **DoD:** suite green locally and in the container.
+- **Commit:** `test(docker): emulate acme.sh offline to exercise SSL flows`
+
+#### P6.4 — Lifecycle e2e tests
+- **Depends:** P6.1, P6.3 (sequential: both edit `tests/integration_tests.rs`) · **Parallel with:** P6.2 · **Effort/difficulty:** s / med
+- **Goal:** cover every command end to end, not only `--php`.
+- **Changes:** `#[ignore]` tests in `tests/integration_tests.rs` (dedicated `*.e2sp.test` domains, refuse if present, delete guard): `spawn` WP → `curl` 302 to `/wp-admin/install.php`, `wp_<site>` DB exists; `spawn --no-wp` → 200 + default index; `list` shows both; `deactivate` → `.conf.deactivated`, site no longer served; `activate` reverses; `update --wp` on a static site; `delete` → conf, dir and DB gone; unmanaged (hand-written) conf → every mutating command refuses. Host-header requests via `curl -H 'Host: <d>' http://127.0.0.1`.
+- **Tests/DoD:** all pass in the container; failure paths assert nothing is left behind.
+- **Commit:** `test(e2e): cover the full site lifecycle in the Docker stack`
+
+### P7 — Plugins ⛔ **approval-gated: do not start until the user approves and provides the plugin list**
+- **P7.1 — Plugin model + install step** · **Depends:** P5 · **Effort/difficulty:** s / med
   - Profile field `plugins = [{ source = "<slug|https URL|/abs/path.zip>", version = "x.y" (slugs only), activate = true, optional = false }]`. Validation: slug `^[a-z0-9-]{1,100}$`; a URL must be `https://`; a path must be absolute, `.zip`, a root-owned regular file, readable by `www-data` (or copied to a temp location it can read). `version` is only allowed with a slug.
   - Step: `plugin install <source> [--version=…] [--activate]`, after the core/options steps. A failure of an `optional` plugin → `⚠` warning, and setup continues; otherwise the whole setup fails (spawn → revert).
   - The built-in default profile gets the user's list (or stays empty if they want it only in the config file).
-- **P6.2 — Optional extras (only if the user wants them):** remove bundled plugins/themes (`hello`, `akismet`, old default themes); `wp config set` constants for license keys (e.g. paid plugins), with values via stdin or the root-only config; `update --plugins` to apply a profile's plugin list to an already-installed site.
-- **Open questions for approval:** the plugin list and sources (wordpress.org slugs vs private zips/URLs, e.g. for paid WP Media plugins); whether plugin failures should fail the spawn by default; the built-in list vs the config-file-only list; whether you want P6.2 items.
+- **P7.2 — Optional extras (only if the user wants them):** remove bundled plugins/themes (`hello`, `akismet`, old default themes); `wp config set` constants for license keys (e.g. paid plugins), with values via stdin or the root-only config; `update --plugins` to apply a profile's plugin list to an already-installed site.
+- **Open questions for approval:** the plugin list and sources (wordpress.org slugs vs private zips/URLs, e.g. for paid WP Media plugins); whether plugin failures should fail the spawn by default; the built-in list vs the config-file-only list; whether you want P7.2 items.
 
-### P7 — Wrap-up
-- **Depends:** P3–P5 (and P6 if approved) · **Effort/difficulty:** xs / low
-- Update CLAUDE.md (module tree, "Current baseline" test count) and trim implemented-phase details from this plan (per your rules). Suggest a `chore: bump version` (0.1.2 → 0.2.0).
+### P8 — Wrap-up
+- **Depends:** P3–P6 (and P7 if approved) · **Effort/difficulty:** xs / low
+- Update CLAUDE.md (module tree, "Current baseline" test count, the Docker e2e stack under "Testing") and trim implemented-phase details from this plan (per your rules). Suggest a `chore: bump version` (0.1.2 → 0.2.0).
 
 ---
 
@@ -240,19 +296,26 @@ Effort: xs < 1h · s ≈ half day · m ≈ 1 day. Difficulty: low / med / high. 
 | Running WordPress/plugin PHP as root | D5: always `runuser -u www-data`, with a cleared env. Root is never passed to `wp` (`--allow-root` is never used). |
 | Secrets leaking (ps, logs, errors) | D7/D8 stdin; `Secret` type with redacted Debug/Display; errors never include stdin; a generated password is printed once and never written to disk. |
 | Argv injection via profile values | Values go via stdin; positional args (locale, permalink) are validated so they can't start with `-`; `Command` argv, no shell. |
-| Tampered config driving root actions | D12 (O_NOFOLLOW + fstat on the read fd + parent dirs); `deny_unknown_fields`; plugin sources validated (P6). |
+| Tampered config driving root actions | D12 (O_NOFOLLOW + fstat on the read fd + parent dirs); `deny_unknown_fields`; plugin sources validated (P7). |
 | Local user hijacking WP-CLI via `wp-cli.yml` in the 777 site root | D14: cwd `/`, `WP_CLI_CONFIG_PATH=/dev/null`. |
 | PHP CLI ≠ PHP-FPM version or missing `php-mysql` for CLI | D6 matching binary; preflight `php_check` (`mysqli` loaded) before mutation. `core install` errors are surfaced verbatim with a hint to install `php<X.Y>-cli php<X.Y>-mysql`. |
 | Network hang (language packs/plugins) | Existing behavior for `curl` has no timeout either. Noted; if it shows up on QA, wrap the call with coreutils `timeout` (a small follow-up, not in scope). |
 | `spawn` revert after setup failure loses nothing of value | The site is brand new, so revert is correct. `update --setup` never reverts (D11 + P4 edge case). |
 | Unverified WP-CLI behaviors | Verified from WP-CLI/WP source where possible (already-installed exit 0, timezone sanitizing, stdin option values); the rest is in P2's QA-VM checklist before P3 builds on it. |
 | `https` siteurl on HTTP-only nginx after an update rollback | D13: `update` setup runs only after a successful `finish_update`. |
+| P6: e2e runs depend on wordpress.org (`LATEST_WORDPRESS_URL` is a constant; the fixture and every WP spawn download it) | CI job advisory (P6.2) until stable; failures name the download step. A configurable/mirrored URL is a code change (out of scope). |
+| P6: third-party sury repo (supply chain, availability) | Keyring pinned by sha256 + scoped with `signed-by`; build fails loudly on fetch errors (`--error-on=any`); GHA layer cache avoids refetching. Fallback: trixie's PHP 8.4 only (tests would need `--php 8.4`). |
+| P6: image drifts from the QA servers (versions, config) | Drift is unbounded: the apt sources (Debian, sury) are live, so every uncached rebuild installs the newest packages; the dated base tag only fixes the base layer. CI stability comes from the GHA layer cache; versions are recorded in Stack and the base tag is bumped deliberately; stock Debian layout (no shims except P6.3's SSL fakes). The QA VM stays the source of truth for the QA-VM checklists. |
+| P6: host-built test binaries need a newer glibc than trixie (2.41) | Measured on an Ubuntu 26.04 (glibc 2.43) host: binaries need at most `GLIBC_2.39`; the CI runner (ubuntu-24.04) has glibc 2.39 itself. If a newer symbol appears, build the tests in `rust:<ver>-slim-trixie`. |
+| P6: root tests mutate system state | Only inside the throwaway `--rm` container; tests use dedicated domains and refuse existing ones. P6.3 tests refuse to run unless `acme.sh` is the fake. |
+| P6.3: fake `acme.sh` diverges from the real one | Emulate only the argv shapes in `ssl.rs`, reject anything else loudly; real issuance is still checked on the QA VM. |
 
 ## Out of scope (noted)
 - `update --ssl` on an **already-installed** WP site leaves `siteurl`/`home` on `http://` (this happens today too). Possible follow-up: `wp search-replace` / `option update` when SSL is added.
 - Making setup the default (e.g. config `setup_by_default = true` + `--no-setup`): easy follow-up if wanted.
 - CLI overrides of individual profile fields (`--admin-user`, …): YAGNI, since profiles cover it. A `--admin-password` flag is deliberately excluded because it would leak via argv.
 - Replacing the curl download with `wp core download`.
+- P6: the four weak `#[ignore]` tests (`ssl::test_ask_for_ssl_confirmation_{yes,no}` have empty bodies; `ssl::test_generate_ssl_integration` and `sites::test_put_wordpress_in_site_directory` only print on `Err`) are not rewritten; they run in the container but prove little. `main::try_acme_sh_installation` passes `"|", "sh"` as curl args (cannot work) and has no caller. Also out: real ACME/Pebble, arm64 CI, the Apache image, compose.
 
 ## Critical files
-`src/utils/{wp_cli,setup_profile,wp_setup}.rs` (new), `src/utils/mod.rs`, `src/constants.rs`, `src/cli/{args,commands}.rs`, `src/main.rs`, `Cargo.toml`/`Cargo.lock` (P5), `README.md`, `tests/integration_tests.rs`, `CLAUDE.md` (P7).
+`src/utils/{wp_cli,setup_profile,wp_setup}.rs` (new), `src/utils/mod.rs`, `src/constants.rs`, `src/cli/{args,commands}.rs`, `src/main.rs`, `Cargo.toml`/`Cargo.lock` (P5), `README.md`, `tests/integration_tests.rs`, `CLAUDE.md` (P8); P6: `docker/**`, `.dockerignore`, `.github/workflows/ci.yml`.
