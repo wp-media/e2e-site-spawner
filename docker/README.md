@@ -50,17 +50,23 @@ No public DNS or Let's Encrypt here, so `acme.sh` is emulated. It accepts exactl
 
 ## Lifecycle tests
 
-`test_lifecycle_*_as_root` (`tests/integration_tests.rs`, block `P6.4`; domains `life-*.e2sp.test`, each refused if any of its state exists, cleaned up by drop guards) cover every command. HTTP checks use `curl -H 'Host: <d>' http://127.0.0.1`.
+`test_lifecycle_*_as_root` (`tests/integration_tests.rs`, block `P6.4`; domains `life-*.e2sp.test`) and the managed-marker guard tests `test_guard_*_as_root` (block `P6.6`; domains `guard-*.e2sp.test`) cover every command; each test is refused if any state of its domains exists and is cleaned up by drop guards. HTTP checks use `curl -H 'Host: <d>' http://127.0.0.1`.
 
 | Test | Covers |
 | --- | --- |
 | `spawn_list_delete` | WP spawn (302 to `/wp-admin/install.php`, DB) + `--no-wp` (200 landing page, no DB); `list` lines of both; `delete` leaves no conf, dir or DB |
-| `deactivate_activate_update_delete` | `deactivate` (renamed conf, files kept, not served, listed deactivated; second run no-op; `update --wp` refused) → `activate` → `update --wp` on the static site → `delete` |
-| `delete_deactivated_site` | `delete` of a deactivated site drops dir + DB |
-| `unmanaged_config_untouched` | hand-written conf (no marker) + dir + SSL dir + DB with a table: listed as unmanaged; `update --wp/--php/--setup/--ssl` refused with conf bytes, recursive dir listings (size + mtime) and table list unchanged |
+| `deactivate_activate_update_delete` | `deactivate` (renamed conf, files kept, not served, listed deactivated; second run no-op; `update --wp` refused as "is deactivated") → `activate` → `update --wp` on the static site → `delete` |
+| `delete_deactivated_site` | `delete` of a deactivated site drops dir + DB and its `.conf.deactivated` |
+| `unmanaged_config_untouched` | hand-written conf (no marker) + dir + SSL dir + DB with a table: listed as unmanaged; `update --wp/--php/--setup/--ssl`, `deactivate`, `activate` (on the test-renamed conf) and `delete` (± `--force`) all refused with conf bytes, recursive dir listings (size + mtime) and table list unchanged |
 | `named_profile` | root 0600 `/etc/e2sp/config.toml` with a named profile, applied by `spawn --setup --profile` and `update --wp --setup --profile`. Runs only with `E2SP_E2E=1` (else `SKIPPED`), refuses an existing config file, removes its own |
-
-Known product gaps, asserted as today's behaviour (flip the constant with the fix): `deactivate`/`activate` rename unmanaged sites' confs (`RENAME_REFUSES_UNMANAGED`) and `delete` wipes their conf, files, SSL dir, acme.sh registration and DB (`DELETE_REFUSES_UNMANAGED`); `delete` leaves a deactivated site's `.conf.deactivated` (`DELETE_REMOVES_DEACTIVATED_CONF`).
+| `guard_unmanaged_deactivated_config_untouched` | hand-written `.conf.deactivated` alone: `activate`, `delete` (± `--force`), `update --wp` refused, everything unchanged; `deactivate` no-op |
+| `guard_managed_and_hand_written_pair` | managed deactivated site + hand-written `.conf`: `activate` refused ("has both"), `deactivate`/`delete` (± `--force`) refused (unmanaged); after removing the hand-written file `delete` leaves nothing |
+| `guard_delete_removes_both_managed_configs` | two managed copies: `deactivate` (uppercase name) / `activate` refused ("has both"), site still served; `delete` removes both |
+| `guard_no_config_leftovers_refused_then_forced` | hand-written site served by `<d>-custom.conf` + e2sp-named dir, SSL dir, DB: `delete` refused ("does not exist", leftovers listed), nothing changed, still served; `delete --force` removes the leftovers, never the custom conf; next `delete` exits 0 |
+| `guard_symlinked_config_refused` | `<b>.conf` and `<c>.conf.deactivated` symlinks to site A's managed conf: `delete` (± `--force`), `deactivate`, `activate`, `update --wp` refused; links, A's conf bytes and A's service unchanged |
+| `guard_shared_database_name` | `guard-col-a` and `guard.col.a` share `wp_guard_col_a_e2sp_test`: WP `spawn` of the second refused up front; its `delete` (± `--force`) exits 0, only noting the DB as used by `guard-col-a`; `update --wp` of a static `guard.col.a` refused up front; its managed delete keeps the DB; deleting `guard-col-a` drops it |
+| `guard_legacy_mixed_case_site_refused` | `Guard-Leg.e2sp.test.conf` + dir: `spawn guard-leg…` (WP / static) and `delete guard-leg…` (± `--force`) refused with a letter-case hint, both untouched |
+| `guard_delete_without_acme_sh` | acme.sh hidden from `PATH`: `delete` of a static site exits 0 and leaves nothing; `delete` of a never-existing name exits 0 |
 
 ## CI
 
