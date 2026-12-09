@@ -272,13 +272,14 @@ jobs:
         timeout-minutes: 15
         env:
           SERVER: ${{ matrix.server }}
-          # e2sp's WordPress-download error (`put_wordpress_in_site_directory`:
-          # "Command failed with status exit status: N:"). `sh -c 'curl && tar
-          # && rm'` exits with curl's code; these are curl's network codes
-          # (resolve, connect, partial file, timeout, TLS connect, empty reply,
-          # receive, HTTP/2 stream); tar/rm exit 1-2. The tests' own local
-          # curl calls never produce this text, so it cannot mask them.
-          WP_DOWNLOAD_NET_ERROR: "Command failed with status exit status: (6|7|18|28|35|52|56|92):"
+          # e2sp's WordPress-download error, emitted only for a failed curl run
+          # (`utils::sites::download_error`: "Command failed with status exit
+          # status: N:"), which already retried 3 times. N here is a network or
+          # server code: resolve, connect, HTTP >= 400 (`--fail`; 5xx/429 are
+          # transient), partial file, timeout/stall, TLS connect, empty reply,
+          # receive, HTTP/2 stream. The tests' own local curl calls never
+          # produce this text, so it cannot mask them.
+          WP_DOWNLOAD_NET_ERROR: "Command failed with status exit status: (6|7|18|22|28|35|52|56|92):"
         # No --rm: on failure the stopped containers' logs are copied out
         # below; the runner VM is discarded after the job anyway. A slower
         # shared runner gets 60 s (default 30) per service to come up.

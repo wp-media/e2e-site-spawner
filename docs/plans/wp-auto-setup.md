@@ -270,10 +270,10 @@ Tests the **whole tool** in a throwaway all-in-one container laid out like a QA 
 | Tampered config driving root actions | D12; `deny_unknown_fields`; plugin sources validated (P7). |
 | Local user hijacking WP-CLI (`wp-cli.yml` in the 777 site root, planted packages) | D14 + `--skip-packages` / unreachable packages dir. |
 | PHP CLI ≠ PHP-FPM version or missing `php-mysql` for CLI | D6; preflight `php_check` before mutation; scoped `php<X.Y>-cli php<X.Y>-mysql` hint. |
-| Network hang (language packs/plugins) | Like the existing `curl` download, no timeout. If it shows up on QA, wrap with coreutils `timeout` (follow-up). |
+| Network hang (language packs/plugins) | No timeout (unlike the WordPress `curl` download, now bounded with retries). If it shows up on QA, wrap with coreutils `timeout` (follow-up). |
 | WP-CLI / real acme.sh behaviour differs from source reading and the container | Verified from upstream source where possible; [QA-VM checklist](#qa-vm-checklist) before release. |
 | `https` siteurl on HTTP-only nginx after an update rollback | D13. |
-| e2e runs depend on wordpress.org (`LATEST_WORDPRESS_URL`; fixture + every WP spawn download it) | E2E is a required check, so a flake blocks a merge: the job retries the whole run once only on that download's curl network error (never in CI so far; locally `curl: (92)`/`(56)` twice, green on re-run); a second failure fails the job. Retry/mirror in e2sp is a follow-up. |
+| e2e runs depend on wordpress.org (`LATEST_WORDPRESS_URL`; fixture + every WP spawn download it) | E2E is a required check, so a flake blocks a merge: the job retries the whole run once only on that download's curl network error (never in CI so far; locally `curl: (92)`/`(56)` twice, green on re-run); a second failure fails the job. e2sp's download itself has timeouts + 3 retries (`--retry-all-errors`). Mirror is a follow-up. |
 | Third-party sury repo (supply chain, availability) | Keyring pinned by sha256 + `signed-by`; build fails on fetch errors (`--error-on=any`); GHA layer cache. Fallback: trixie's PHP 8.4 only (tests would need `--php 8.4`). |
 | Image drifts from the QA servers | apt sources are live, so uncached rebuilds take the newest packages; base tag bumped deliberately; stock Debian layout (only P6.3's SSL fakes). The QA VM stays the source of truth. |
 | Host-built test binaries need a newer glibc than trixie (2.41) | Measured: at most `GLIBC_2.39` (CI runner ubuntu-24.04 = 2.39). Else build in `rust:<ver>-slim-trixie`. |
@@ -297,7 +297,7 @@ Tests the **whole tool** in a throwaway all-in-one container laid out like a QA 
 - `list` skips symlinked configs (`get_list_of_sites_nginx_file_paths` keeps only `file_type().is_file()`); show them (e.g. as unmanaged) instead of hiding them.
 - `acme.sh` missing from root's `PATH` (e.g. installed only in `~/.acme.sh`) → `delete` treats registrations as not registered and leaves them renewing; consider also probing `/root/.acme.sh/acme.sh`.
 - D12: a file with only `[…options]` (possibly license keys) may be world-readable; require 0600 for options too? (user decision).
-- wordpress.org download flakes in e2e: retry in `put_wordpress_in_site_directory` / the fixture, or a configurable mirror.
+- wordpress.org download: a configurable mirror (timeouts + retries done).
 - arm64 E2E leg; Apache flavour (needs e2sp Apache support first).
 - Network timeout for language-pack/plugin downloads (Risks).
 - Run the QA-VM checklist below.
