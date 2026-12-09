@@ -126,12 +126,16 @@ All lifecycle commands require elevated privileges:
 sudo e2sp --help
 ```
 
+Site names are case-insensitive and stored lowercase (`Example.COM` is `example.com`). A site created with uppercase letters before this change is not reachable by its lowercased name: `delete` and `spawn` refuse the lowercased name with a letter-case hint and never act on the old site; rename or remove it by hand.
+
+Database names fold `.` and `-` to `_` (`wp_<site>`), so `a-b.example.com` and `a.b.example.com` would share `wp_a_b_example_com`: `spawn` of a WordPress site and `update --wp` refuse a name whose database name belongs to another configured site (before any change), and `delete` never drops a database that another configured site maps to (it prints `✓ Database '<db>' is used by site '<other>'; not dropped.`).
+
 | Command | Description |
 | --- | --- |
 | `spawn <site> [--ssl] [--no-wp] [--php X.Y] [--setup [--profile NAME]]` | Creates a new site, sets up nginx, filesystem, default WordPress install, optional SSL. `--php` picks the PHP-FPM version (default `8.5`). `--setup` finishes the WordPress install (no wizard), with values from a [setup profile](#setup-profiles). |
-| `delete <site>` | Removes nginx configs, site files, SSL certificates, and the MySQL database. |
-| `deactivate <site>` | Renames the nginx config to `.conf.deactivated` to take the site offline without deleting assets. |
-| `activate <site>` | Reverts the `.deactivated` config back to `.conf` and reloads nginx. |
+| `delete <site> [--force]` | Removes nginx configs (`.conf` and/or `.conf.deactivated`), site files, SSL certificates, and the MySQL database. Refuses sites not managed by e2sp; `--force` only cleans leftovers of a site with no e2sp config. |
+| `deactivate <site>` | Renames the nginx config to `.conf.deactivated` to take the site offline without deleting assets. Refuses sites not managed by e2sp. |
+| `activate <site>` | Reverts the `.deactivated` config back to `.conf` and reloads nginx. Refuses sites not managed by e2sp. |
 | `update <site> [--wp] [--ssl] [--php X.Y] [--setup [--profile NAME]]` | Switches an existing site's PHP-FPM version, adds WordPress to a static site and/or enables SSL on an HTTP-only deployment. `--php` has no default (omitted = keep the current version). `--setup` then finishes a not-yet-installed WordPress (no wizard), with values from a [setup profile](#setup-profiles). |
 | `list` | Displays all configured sites with their status, features, and management information. |
 
@@ -219,15 +223,21 @@ posts_per_page = 20
 
 #### `delete`
 
-Destroys everything created by `spawn`, including SSL directories and databases, then reloads nginx. This command is destructive and cannot be undone.
+Destroys everything created by `spawn`, including SSL directories and databases, then reloads nginx. This command is destructive and cannot be undone. It removes the site's nginx config whether it is active (`.conf`) or deactivated (`.conf.deactivated`).
+
+Like `deactivate`, `activate` and `update`, it only acts on sites managed by e2sp: if `<site>.conf` or `<site>.conf.deactivated` exists without e2sp's marker comment (a hand-written config) or cannot be read, it exits 1 with `✗ Site '<site>' is not managed by e2sp. Cannot delete.` and changes nothing (files, SSL, acme.sh and database included). A symlinked config counts as unmanaged (e2sp never creates one).
+
+When neither config exists, e2sp cannot tell whose the name's remaining resources are (e.g. a site served by a differently named config). If nothing exists (site dir, SSL dir, database `wp_<site>`, acme.sh registration) it prints `✓ Site '<site>' does not exist; nothing to delete.` and exits 0; a database that belongs to another site is only noted (`Note: database … is used by site …`). On a host without acme.sh (it is only needed for `--ssl`), nothing counts as registered with it. Otherwise it exits 1 with `✗ Site '<site>' does not exist (no e2sp Nginx config), but leftovers were found:`, one line per leftover (a check that could not run, e.g. MySQL down, is listed as `(could not check: …)`), and changes nothing. `e2sp delete <site> --force` removes those leftovers anyway; it never removes or overrides a config not managed by e2sp, nor a database used by another site, nor a config differing only in letter case.
+
+`delete` keeps going when a step fails (e.g. MySQL is down) so it cleans as much as it can, but then exits 1 with `✗ Site '<site>' was only partially deleted: …`; re-run it (with `--force` once the config is gone).
 
 #### `deactivate` / `activate`
 
-Toggle site availability by renaming the nginx configuration (`example.conf` ↔ `example.conf.deactivated`). Site files, SSL assets, and databases remain untouched.
+Toggle site availability by renaming the nginx configuration (`example.conf` ↔ `example.conf.deactivated`). Site files, SSL assets, and databases remain untouched. Nothing to rename (already in that state, or no such site) prints `Nothing to deactivate/activate …` and exits 0. Both exit 1 without renaming when the config is not managed by e2sp (a symlink included), or when the other name already exists (the rename is atomic and never overwrites it).
 
 #### `update`
 
-Extends an existing site in-place:
+Extends an existing site in-place. Only active sites managed by e2sp: a hand-written config exits 1 (`not managed by e2sp`), a deactivated site exits 1 asking to `e2sp activate <site>` first. Options:
 
 - `--wp` – installs WordPress into an existing static site after ensuring no previous installation or database exists.
 - `--php X.Y` – rewrites every `fastcgi_pass` socket in the site's config to `/var/run/php/phpX.Y-fpm.sock` (atomic write, symlinks refused), validates nginx, and restores the original file on failure. Does nothing if the site already uses `X.Y`. Refuses hand-edited configs whose `fastcgi_pass` is not a managed socket (e.g. `127.0.0.1:9000`). Exits 1 before changing anything if the socket is missing.

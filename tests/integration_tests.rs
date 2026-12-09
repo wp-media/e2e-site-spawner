@@ -123,6 +123,32 @@ mod tests {
         }
     }
 
+    /// Uppercase site names and `delete --force` parse (clap exits 2 on a
+    /// parse error) and reach the privilege gate. Root: the real flows run
+    /// as the P6.6 `test_guard_*_as_root` container tests.
+    #[test]
+    fn test_uppercase_site_name_and_delete_force_reach_privilege_gate() {
+        if is_running_as_root() {
+            root_branch_moved("test_uppercase_site_name_and_delete_force_reach_privilege_gate");
+            return;
+        }
+        for args in [
+            &["delete", "Example.COM"][..],
+            &["delete", "Example.COM", "--force"],
+            &["deactivate", "EXAMPLE.com"],
+            &["activate", "EXAMPLE.com"],
+            &["update", "Example.Com", "--wp"],
+            &["spawn", "Example.Com", "--no-wp"],
+        ] {
+            cmd!()
+                .args(args)
+                .assert()
+                .failure()
+                .code(1)
+                .stdout(predicate::str::contains("ELEVATED PRIVILEGES REQUIRED"));
+        }
+    }
+
     #[test]
     fn test_delete_site_behavior() {
         let mut cmd = cmd!();
@@ -288,10 +314,11 @@ mod tests {
     struct DeleteSiteGuard(&'static str);
 
     impl Drop for DeleteSiteGuard {
-        /// Runs `e2sp delete <site>` (non-interactive; no confirmation prompt).
+        /// Runs `e2sp delete <site> --force` (non-interactive; `--force` so
+        /// leftovers of a half-deleted test site are removed too).
         fn drop(&mut self) {
             let ok = cmd!()
-                .args(["delete", self.0])
+                .args(["delete", self.0, "--force"])
                 .output()
                 .map(|o| o.status.success())
                 .unwrap_or(false);
@@ -950,8 +977,9 @@ mod tests {
         /// Deletes the site (if armed), then the domain's acme.sh state.
         fn drop(&mut self) {
             if self.delete_site {
+                // `--force`: also clean leftovers if the config is already gone.
                 let ok = cmd!()
-                    .args(["delete", self.site.0])
+                    .args(["delete", self.site.0, "--force"])
                     .output()
                     .map(|o| o.status.success())
                     .unwrap_or(false);
@@ -1261,21 +1289,21 @@ mod tests {
     const DEFAULT_PHP_LABEL: &str = "php 8.5";
 
     /// Whether `deactivate` and `activate` refuse sites without e2sp's
-    /// managed marker, as `update` does. `false` today (known product gap):
-    /// they rename a hand-written site's config. Flip with the fix; the
-    /// unmanaged test then requires refusals.
-    const RENAME_REFUSES_UNMANAGED: bool = false;
+    /// managed marker, as `update` does. `true` since P6.6 (before, they
+    /// renamed a hand-written site's config); the unmanaged test requires
+    /// refusals.
+    const RENAME_REFUSES_UNMANAGED: bool = true;
 
-    /// Whether `delete` refuses sites without e2sp's managed marker. `false`
-    /// today (known product gap): it removes a hand-written site's config,
-    /// files, SSL dir, acme.sh registration and database. Flip with the fix.
-    const DELETE_REFUSES_UNMANAGED: bool = false;
+    /// Whether `delete` refuses sites without e2sp's managed marker. `true`
+    /// since P6.6 (before, it removed a hand-written site's config, files,
+    /// SSL dir, acme.sh registration and database).
+    const DELETE_REFUSES_UNMANAGED: bool = true;
 
     /// Whether `delete` also removes a deactivated site's
-    /// `<site>.conf.deactivated`. `false` today (known product gap): `delete`
-    /// only removes `<site>.conf`, so the deactivated config survives (and a
-    /// later `activate` would serve a site whose files and DB are gone).
-    const DELETE_REMOVES_DEACTIVATED_CONF: bool = false;
+    /// `<site>.conf.deactivated`. `true` since P6.6 (before, only
+    /// `<site>.conf` was removed, so a later `activate` served a site whose
+    /// files and DB were gone).
+    const DELETE_REMOVES_DEACTIVATED_CONF: bool = true;
 
     /// Runs `e2sp <args>` and returns its output.
     fn e2sp(args: &[&str]) -> std::process::Output {
@@ -1383,10 +1411,10 @@ mod tests {
     }
 
     /// Cleans up a lifecycle test site on drop (also after a panic). Built
-    /// only after [`SslTestSite::assert_fresh`]: runs `e2sp delete` once
-    /// `delete_site` is armed (after a successful spawn), then removes a
-    /// `.conf.deactivated` the test left (see
-    /// [`DELETE_REMOVES_DEACTIVATED_CONF`]).
+    /// only after [`SslTestSite::assert_fresh`]: runs `e2sp delete --force`
+    /// once `delete_site` is armed (after a successful spawn), then removes a
+    /// `.conf.deactivated` the test itself left (e.g. a copy, or one whose
+    /// delete failed; `delete` removes a managed one since P6.6).
     struct LifecycleCleanup {
         site: SslTestSite,
         delete_site: bool,
@@ -1428,8 +1456,8 @@ mod tests {
             self.delete_site = false;
         }
 
-        /// `<site>.conf.deactivated` (left behind by `delete`, see
-        /// [`DELETE_REMOVES_DEACTIVATED_CONF`]).
+        /// Path of `<site>.conf.deactivated` (removed by `delete` since P6.6,
+        /// see [`DELETE_REMOVES_DEACTIVATED_CONF`]).
         fn deactivated_conf(&self) -> String {
             format!("{}.deactivated", self.site.conf())
         }
@@ -1438,7 +1466,8 @@ mod tests {
     impl Drop for LifecycleCleanup {
         /// Deletes the site (if armed), then a leftover deactivated config.
         fn drop(&mut self) {
-            if self.delete_site && !e2sp(&["delete", self.site.0]).status.success() {
+            // `--force`: also clean leftovers if the config is already gone.
+            if self.delete_site && !e2sp(&["delete", self.site.0, "--force"]).status.success() {
                 eprintln!("cleanup failed: run `e2sp delete {}` manually", self.site.0);
             }
             remove_test_path(&self.deactivated_conf());
@@ -1534,7 +1563,8 @@ mod tests {
         assert!(out.contains("Nothing to deactivate"), "{out}");
         assert!(std::path::Path::new(&life.deactivated_conf()).is_file());
 
-        e2sp_refused(&["update", site, "--wp"]);
+        let stderr = e2sp_refused(&["update", site, "--wp"]);
+        assert!(stderr.contains("is deactivated"), "{stderr}");
         assert!(!std::path::Path::new(&wp_config).exists());
         assert!(!database_exists(&life.site.db_name()));
         assert!(!std::path::Path::new(&life.site.conf()).exists());
@@ -1798,9 +1828,10 @@ mod tests {
     /// A hand-written config (no e2sp marker) is listed as unmanaged, and
     /// every `update` variant refuses it with config, files, SSL dir and DB
     /// untouched ([`HandWrittenState`]). `deactivate`/`activate` follow
-    /// [`RENAME_REFUSES_UNMANAGED`], `delete` [`DELETE_REFUSES_UNMANAGED`]:
-    /// today they act on it (a rename keeps everything else; `delete` wipes
-    /// config, files, SSL dir and DB).
+    /// [`RENAME_REFUSES_UNMANAGED`], `delete` [`DELETE_REFUSES_UNMANAGED`]
+    /// (both `true` since P6.6: refused, everything byte-for-byte untouched;
+    /// before, a rename kept everything else and `delete` wiped config,
+    /// files, SSL dir and DB).
     #[test]
     #[ignore]
     fn test_lifecycle_unmanaged_config_untouched_as_root() {
@@ -1847,6 +1878,9 @@ mod tests {
         if rename {
             fixture.rename(".deactivated", "");
         }
+        // `--force` only applies to a site without config: still refused.
+        assert_refuses_unmanaged(&["delete", site, "--force"]);
+        assert_eq!(fixture.state(), original, "after delete --force");
         expect_unmanaged_outcome(
             &fixture,
             &["delete", site],
@@ -2494,6 +2528,404 @@ posts_per_page = 7
     }
 
     // ===== END P6.5 =====
+
+    // ===== BEGIN P6.6: managed-marker guard for delete/deactivate/activate =====
+    // Root-only `#[ignore]` tests (e2e image or a disposable QA VM), reusing
+    // the P6.4 helpers. Each uses its own `guard-*.e2sp.test` domain, refuses
+    // to start if any state of it exists, and removes only what it created.
+
+    /// Hand-written config content: valid nginx, no e2sp marker, no server
+    /// block (so it never conflicts with the managed site's `server_name`).
+    const HAND_WRITTEN_CONF: &str = "# Hand-written config (e2sp test fixture, no e2sp markers).\n";
+
+    /// Removes a test-made file on drop (also after a panic). Declare it
+    /// after the [`LifecycleCleanup`] so it is dropped first: `e2sp delete`
+    /// refuses while a hand-written config exists.
+    struct RemoveOnDrop(String);
+
+    impl Drop for RemoveOnDrop {
+        /// Removes the file (best effort, reported).
+        fn drop(&mut self) {
+            remove_test_path(&self.0);
+        }
+    }
+
+    /// Reads `path`'s bytes (`None` if it does not exist).
+    fn file_bytes(path: &str) -> Option<Vec<u8>> {
+        std::fs::read(path).ok()
+    }
+
+    /// A hand-written `<site>.conf.deactivated` alone (unmanaged): `activate`
+    /// and `delete` refuse it and `update` calls it unmanaged (not
+    /// "deactivated"), all leaving config, files, SSL dir and DB untouched;
+    /// `deactivate` has nothing to do (exit 0, untouched).
+    #[test]
+    #[ignore]
+    fn test_guard_unmanaged_deactivated_config_untouched_as_root() {
+        let fixture = HandWrittenSite::create("guard-hand.e2sp.test");
+        let site = fixture.0.0;
+        fixture.rename("", ".deactivated");
+        let before = fixture.state();
+        assert!(before.conf.is_none() && before.deactivated_conf.is_some());
+
+        for args in [
+            &["activate", site][..],
+            &["delete", site],
+            &["delete", site, "--force"],
+        ] {
+            assert_refuses_unmanaged(args);
+            assert_eq!(fixture.state(), before, "after {args:?}");
+        }
+        assert_refuses_unmanaged(&["update", site, "--wp"]);
+        assert_eq!(fixture.state(), before, "after update --wp");
+        let out = e2sp_ok(&["deactivate", site]);
+        assert!(out.contains("Nothing to deactivate"), "{out}");
+        assert_eq!(fixture.state(), before, "after deactivate");
+    }
+
+    /// A managed deactivated site plus a hand-written `<site>.conf`:
+    /// `activate` refuses (it would overwrite the hand-written file),
+    /// `deactivate` and `delete` refuse the unmanaged `.conf`; both configs
+    /// and the site dir are untouched. Once the hand-written file is gone,
+    /// `delete` removes everything, the deactivated config included.
+    #[test]
+    #[ignore]
+    fn test_guard_managed_and_hand_written_pair_as_root() {
+        let mut life = LifecycleCleanup::fresh("guard-pair.e2sp.test");
+        let site = life.site.0;
+        let conf = life.site.conf();
+        life.spawn(&["--no-wp"]);
+        e2sp_ok(&["deactivate", site]);
+        std::fs::write(&conf, HAND_WRITTEN_CONF).unwrap();
+        let hand = RemoveOnDrop(conf.clone());
+        let managed = file_bytes(&life.deactivated_conf());
+        let root_tree = tree_listing(&life.site.root());
+        let unchanged = |what: &str| {
+            assert_eq!(
+                file_bytes(&conf).as_deref(),
+                Some(HAND_WRITTEN_CONF.as_bytes()),
+                "{what}"
+            );
+            assert_eq!(file_bytes(&life.deactivated_conf()), managed, "{what}");
+            assert_eq!(tree_listing(&life.site.root()), root_tree, "{what}");
+        };
+
+        let stderr = e2sp_refused(&["activate", site]);
+        assert!(stderr.contains("has both"), "{stderr}");
+        unchanged("after activate");
+        for args in [
+            &["deactivate", site][..],
+            &["delete", site],
+            &["delete", site, "--force"],
+        ] {
+            assert_refuses_unmanaged(args);
+            unchanged(&format!("after {args:?}"));
+        }
+
+        drop(hand);
+        life.delete();
+        assert_eq!(life.site.site_leftovers(), Vec::<String>::new());
+    }
+
+    /// Both configs managed (a copy of `<site>.conf` as
+    /// `<site>.conf.deactivated`): `deactivate` and `activate` refuse to
+    /// overwrite the other file (both unchanged); `delete` removes both.
+    #[test]
+    #[ignore]
+    fn test_guard_delete_removes_both_managed_configs_as_root() {
+        let mut life = LifecycleCleanup::fresh("guard-both.e2sp.test");
+        let site = life.site.0;
+        let conf = life.site.conf();
+        life.spawn(&["--no-wp"]);
+        std::fs::copy(&conf, life.deactivated_conf()).unwrap();
+        let bytes = file_bytes(&conf);
+        assert!(bytes.is_some());
+
+        // Uppercase proves the name is lowercased before any path is built.
+        let upper = site.to_ascii_uppercase();
+        for args in [["deactivate", upper.as_str()], ["activate", site]] {
+            let stderr = e2sp_refused(&args);
+            assert!(stderr.contains("has both"), "{args:?}: {stderr}");
+            assert_eq!(file_bytes(&conf), bytes, "after {args:?}");
+            assert_eq!(
+                file_bytes(&life.deactivated_conf()),
+                bytes,
+                "after {args:?}"
+            );
+        }
+        assert_serves_static_index(site);
+
+        life.delete();
+        assert_eq!(life.site.site_leftovers(), Vec::<String>::new());
+    }
+
+    /// The auditor's I1 repro: a hand-written site served by a config with
+    /// another name (`<site>-custom.conf`) plus e2sp-named site dir, SSL dir
+    /// and DB. `delete` has no e2sp config to trust: it refuses, lists the
+    /// leftovers and changes nothing (site still served). `delete --force`
+    /// removes them but never the custom config; a further `delete` finds
+    /// nothing (exit 0).
+    #[test]
+    #[ignore]
+    fn test_guard_no_config_leftovers_refused_then_forced_as_root() {
+        let fixture = HandWrittenSite::create("guard-left.e2sp.test");
+        let site = fixture.0.0;
+        let custom = format!(
+            "{}/guard-left-custom.conf",
+            std::path::Path::new(&fixture.0.conf())
+                .parent()
+                .unwrap()
+                .display()
+        );
+        assert!(!std::path::Path::new(&custom).exists(), "{custom} exists");
+        std::fs::rename(fixture.0.conf(), &custom).unwrap();
+        let custom_guard = RemoveOnDrop(custom.clone());
+        let custom_bytes = file_bytes(&custom);
+        assert!(
+            std::process::Command::new("nginx")
+                .args(["-s", "reload"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let served = |what: &str| {
+            http_until(site, what, |status, response| {
+                status == 200 && response.contains("hand-written site")
+            });
+        };
+        served("served the hand-written site");
+        let before = fixture.state();
+
+        let stderr = e2sp_refused(&["delete", site]);
+        for expected in [
+            "does not exist",
+            "site directory",
+            "SSL directory",
+            "database",
+            "--force",
+        ] {
+            assert!(stderr.contains(expected), "{expected}: {stderr}");
+        }
+        assert_eq!(fixture.state(), before, "after delete");
+        assert_eq!(file_bytes(&custom), custom_bytes);
+        served("still served after the refused delete");
+
+        e2sp_ok(&["delete", site, "--force"]);
+        let after = fixture.state();
+        assert_eq!((&after.index, &after.tables), (&None, &None));
+        assert!(
+            after.root_tree.is_empty() && after.ssl_tree.is_empty(),
+            "{after:?}"
+        );
+        assert_eq!(file_bytes(&custom), custom_bytes, "custom config touched");
+        let out = e2sp_ok(&["delete", site]);
+        assert!(out.contains("nothing to delete"), "{out}");
+        drop(custom_guard);
+    }
+
+    /// Symlinks to site A's managed config are not trusted: a `<b>.conf`
+    /// link is refused by `delete` (with and without `--force`),
+    /// `deactivate` and `update`; a `<c>.conf.deactivated` link by
+    /// `activate` and `delete` (with and without `--force`). The links, A's
+    /// config bytes and A's service stay untouched.
+    #[test]
+    #[ignore]
+    fn test_guard_symlinked_config_refused_as_root() {
+        let link_b = SslTestSite("guard-link-b.e2sp.test");
+        let link_c = SslTestSite("guard-link-c.e2sp.test");
+        link_b.assert_fresh();
+        link_c.assert_fresh();
+        let mut life = LifecycleCleanup::fresh("guard-link-a.e2sp.test");
+        life.spawn(&["--no-wp"]);
+        let link_c_conf = format!("{}.deactivated", link_c.conf());
+        std::os::unix::fs::symlink(life.site.conf(), link_b.conf()).unwrap();
+        let b_guard = RemoveOnDrop(link_b.conf());
+        std::os::unix::fs::symlink(life.site.conf(), &link_c_conf).unwrap();
+        let c_guard = RemoveOnDrop(link_c_conf.clone());
+        let a_bytes = file_bytes(&life.site.conf());
+        let untouched = |args: &[&str]| {
+            for link in [link_b.conf(), link_c_conf.clone()] {
+                let target = std::fs::read_link(&link).unwrap();
+                assert_eq!(target, std::path::Path::new(&life.site.conf()), "{args:?}");
+            }
+            assert_eq!(file_bytes(&life.site.conf()), a_bytes, "{args:?}");
+        };
+
+        for args in [
+            &["delete", link_b.0][..],
+            &["delete", link_b.0, "--force"],
+            &["deactivate", link_b.0],
+            &["update", link_b.0, "--wp"],
+            &["activate", link_c.0],
+            &["delete", link_c.0],
+            &["delete", link_c.0, "--force"],
+        ] {
+            assert_refuses_unmanaged(args);
+            untouched(args);
+        }
+        assert!(!std::path::Path::new(&format!("{}.deactivated", link_b.conf())).exists());
+        assert!(!std::path::Path::new(&link_c.conf()).exists());
+        assert_serves_static_index(life.site.0);
+        drop((b_guard, c_guard));
+    }
+
+    /// `guard-col-a` and `guard.col.a` map to the same database
+    /// (`wp_guard_col_a_e2sp_test`, owned by the managed `guard-col-a`):
+    /// a WordPress `spawn` of the other name is refused before any change;
+    /// `delete` of the unconfigured name (with or without `--force`) has
+    /// nothing of its own to delete (exit 0) and only notes the DB as used
+    /// by `guard-col-a`; `update --wp` of a static `guard.col.a` is refused
+    /// before any change; its managed `delete` never drops the DB; deleting
+    /// `guard-col-a` (now the only site with that DB name) does.
+    #[test]
+    #[ignore]
+    fn test_guard_shared_database_name_as_root() {
+        let mut owner = LifecycleCleanup::fresh("guard-col-a.e2sp.test");
+        let mut other = LifecycleCleanup::fresh("guard.col.a.e2sp.test");
+        let db = owner.site.db_name();
+        assert_eq!(db, other.site.db_name());
+        owner.spawn(&["--no-wp"]);
+        assert!(mariadb_exec(&format!(
+            "CREATE DATABASE `{db}`; CREATE TABLE `{db}`.`owned` (id INT)"
+        )));
+        let tables = database_tables(&db);
+        let db_intact = |what: &str| assert_eq!(database_tables(&db), tables, "{what}");
+
+        let stderr = e2sp_refused(&["spawn", other.site.0]);
+        assert!(
+            stderr.contains("belongs to site 'guard-col-a.e2sp.test'"),
+            "{stderr}"
+        );
+        assert!(!std::path::Path::new(&other.site.conf()).exists());
+        assert!(!std::path::Path::new(&other.site.root()).exists());
+        db_intact("after spawn");
+
+        for args in [
+            &["delete", other.site.0][..],
+            &["delete", other.site.0, "--force"],
+        ] {
+            let out = e2sp_ok(args);
+            assert!(out.contains("does not exist; nothing to delete"), "{out}");
+            assert!(
+                out.contains(
+                    "Note: database wp_guard_col_a_e2sp_test is used by site guard-col-a.e2sp.test"
+                ),
+                "{out}"
+            );
+            db_intact(&format!("after {args:?}"));
+        }
+
+        other.spawn(&["--no-wp"]);
+        let root_tree = tree_listing(&other.site.root());
+        let stderr = e2sp_refused(&["update", other.site.0, "--wp"]);
+        assert!(
+            stderr.contains("Cannot add WordPress to site 'guard.col.a.e2sp.test'"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("belongs to site 'guard-col-a.e2sp.test'"),
+            "{stderr}"
+        );
+        assert_eq!(tree_listing(&other.site.root()), root_tree, "update --wp");
+        db_intact("after update --wp");
+
+        let out = e2sp_ok(&["delete", other.site.0]);
+        other.delete_site = false;
+        assert!(out.contains("not dropped"), "{out}");
+        db_intact("after the managed delete of the other site");
+
+        owner.delete();
+        assert!(!database_exists(&db));
+    }
+
+    /// A legacy mixed-case site (`Guard-Leg.e2sp.test.conf`, managed marker,
+    /// plus its dir) is never acted on through the lowercased name: `spawn`
+    /// (WP or static) refuses before creating anything, and `delete` with
+    /// and without `--force` refuses with a letter-case hint; config and dir
+    /// stay untouched.
+    #[test]
+    #[ignore]
+    fn test_guard_legacy_mixed_case_site_refused_as_root() {
+        let lower = SslTestSite("guard-leg.e2sp.test");
+        lower.assert_fresh();
+        let conf = lower.conf().replace("guard-leg", "Guard-Leg");
+        let root = lower.root().replace("guard-leg", "Guard-Leg");
+        for path in [&conf, &root] {
+            assert!(std::fs::symlink_metadata(path).is_err(), "{path} exists");
+        }
+        let content = "# ######E2SP-HTTP-CONFIGURATION######\n";
+        std::fs::write(&conf, content).unwrap();
+        let conf_guard = RemoveOnDrop(conf.clone());
+        std::fs::create_dir(&root).unwrap();
+        let root_guard = RemoveOnDrop(root.clone());
+        let root_tree = tree_listing(&root);
+
+        for args in [&["spawn", lower.0][..], &["spawn", lower.0, "--no-wp"]] {
+            let stderr = e2sp_refused(args);
+            assert!(stderr.contains("Cannot create site"), "{args:?}: {stderr}");
+            assert!(stderr.contains("differs only in letter case"), "{stderr}");
+            assert!(std::fs::symlink_metadata(lower.conf()).is_err(), "{args:?}");
+            assert!(std::fs::symlink_metadata(lower.root()).is_err(), "{args:?}");
+            assert_eq!(file_bytes(&conf).as_deref(), Some(content.as_bytes()));
+        }
+        for args in [&["delete", lower.0][..], &["delete", lower.0, "--force"]] {
+            let stderr = e2sp_refused(args);
+            assert!(
+                stderr.contains("differs only in letter case"),
+                "{args:?}: {stderr}"
+            );
+            assert!(stderr.contains("Guard-Leg.e2sp.test"), "{stderr}");
+            assert_eq!(file_bytes(&conf).as_deref(), Some(content.as_bytes()));
+            assert_eq!(tree_listing(&root), root_tree, "{args:?}");
+        }
+        drop((conf_guard, root_guard));
+    }
+
+    /// On a host without acme.sh (only needed for `--ssl`), `delete` still
+    /// works: a static site is deleted with exit 0 and leaves nothing, and a
+    /// name that never existed exits 0 ("nothing to delete"). acme.sh is
+    /// hidden by running e2sp with a `PATH` without `/usr/local/bin` (where
+    /// the image installs the fake); in the image that must hide it.
+    #[test]
+    #[ignore]
+    fn test_guard_delete_without_acme_sh_as_root() {
+        const NO_ACME_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
+        let never = SslTestSite("guard-never.e2sp.test");
+        never.assert_fresh();
+        let mut life = LifecycleCleanup::fresh("guard-noacme.e2sp.test");
+        let hidden = std::process::Command::new("sh")
+            .args(["-c", "command -v acme.sh"])
+            .env("PATH", NO_ACME_PATH)
+            .output()
+            .unwrap();
+        if std::env::var(E2E_IMAGE_ENV).as_deref() == Ok("1") {
+            assert!(!hidden.status.success(), "acme.sh still on {NO_ACME_PATH}");
+        }
+        life.spawn(&["--no-wp"]);
+
+        let delete = |site: &str| {
+            let out = cmd!()
+                .args(["delete", site])
+                .env("PATH", NO_ACME_PATH)
+                .output()
+                .unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(out.status.success(), "delete {site}:\n{text}");
+            text
+        };
+        let out = delete(life.site.0);
+        life.delete_site = false;
+        assert!(!out.contains("failed"), "{out}");
+        assert_eq!(life.site.site_leftovers(), Vec::<String>::new());
+        let out = delete(never.0);
+        assert!(out.contains("does not exist; nothing to delete"), "{out}");
+    }
+
+    // ===== END P6.6 =====
 
     // ===== BEGIN P6.7: --setup with --ssl, re-run hints, setup rollback =====
     // Uses the P6.3 (`SslTestSite`, `SslCleanup`, fake acme), P6.4

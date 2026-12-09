@@ -93,17 +93,21 @@ const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "\n", env!("CARGO_PKG_A
 /// #### `delete`
 /// Completely removes sites:
 /// - **Required**: Site name to delete
-/// - **Removes**: Files, database, nginx config, SSL certs
+/// - **Removes**: Files, database, nginx config (active and/or deactivated),
+///   SSL certs; refuses sites not managed by e2sp
+/// - **Options**: `--force` (no e2sp config: remove leftovers instead of
+///   refusing)
 ///
 /// #### `deactivate`
 /// Temporarily disables sites:
 /// - **Required**: Site name to deactivate
-/// - **Preserves**: All data and configuration
+/// - **Preserves**: All data and configuration; refuses sites not managed by
+///   e2sp
 ///
 /// #### `activate`
 /// Re-enables deactivated sites:
 /// - **Required**: Site name to activate
-/// - **Restores**: Full site access
+/// - **Restores**: Full site access; refuses sites not managed by e2sp
 ///
 /// #### `update`
 /// Modifies an existing managed site:
@@ -187,11 +191,7 @@ pub fn build_cli() -> Command {
                     e2sp spawn example.e2e.rocketlabsqa.ovh --setup       # Create a fully installed WordPress site (no wizard)\n    \
                     e2sp spawn example.e2e.rocketlabsqa.ovh --setup --profile qa # Same, with the 'qa' profile from the config file")
                 .arg(
-                    Arg::new("site_name")
-                        .help("The name of the site to create (e.g., example.e2e.rocketlabsqa.ovh)")
-                        .required(true)
-                        .value_name("SITE_NAME")
-                        .index(1),
+                    site_name_arg("The name of the site to create"),
                 )
                 .arg(
                     Arg::new("ssl")
@@ -230,43 +230,36 @@ pub fn build_cli() -> Command {
         .subcommand(
             Command::new("delete")
                 .about("Completely removes a site and all associated resources")
-                .long_about("Completely removes a site including: site files, database, Nginx configuration, and SSL certificates (if present)")
+                .long_about("Completely removes a site including: site files, database, Nginx configuration (active or deactivated), and SSL certificates (if present). Refuses (exit 1, nothing removed) a site whose Nginx config is not managed by e2sp. When the site has no e2sp config, exits 0 if nothing of it exists, otherwise lists the leftovers (site dir, SSL dir, database, acme.sh registration) and exits 1 unless --force. A database another configured site maps to ('.' and '-' both become '_') is never dropped. Exits 1 if any removal step failed")
                 .after_help("EXAMPLES:\n    \
-                    e2sp delete example.e2e.rocketlabsqa.ovh  # Delete site and all associated resources")
+                    e2sp delete example.e2e.rocketlabsqa.ovh          # Delete site and all associated resources\n    \
+                    e2sp delete example.e2e.rocketlabsqa.ovh --force  # No e2sp config left: remove its leftovers anyway")
+                .arg(site_name_arg("The name of the site to delete"))
                 .arg(
-                    Arg::new("site_name")
-                        .help("The name of the site to delete (e.g., example.e2e.rocketlabsqa.ovh)")
-                        .required(true)
-                        .value_name("SITE_NAME")
-                        .index(1),
+                    Arg::new("force")
+                        .long("force")
+                        .help("Only when the site has no e2sp Nginx config: remove its leftovers (site dir, SSL dir, database, acme.sh registration) instead of refusing. Never overrides the refusal of a config not managed by e2sp (or differing only in letter case) and never drops a database another configured site maps to")
+                        .action(clap::ArgAction::SetTrue),
                 ),
         )
         .subcommand(
             Command::new("deactivate")
                 .about("Temporarily disables site access without data loss")
-                .long_about("Deactivates the site (making it inaccessible) while preserving all data including files, database, SSL certificates, and Nginx configuration")
+                .long_about("Deactivates the site (making it inaccessible) while preserving all data including files, database, SSL certificates, and Nginx configuration. Refuses (exit 1, nothing changed) a site whose Nginx config is not managed by e2sp")
                 .after_help("EXAMPLES:\n    \
                     e2sp deactivate example.e2e.rocketlabsqa.ovh  # Temporarily disable site access")
                 .arg(
-                    Arg::new("site_name")
-                        .help("The name of the site to deactivate (e.g., example.e2e.rocketlabsqa.ovh)")
-                        .required(true)
-                        .value_name("SITE_NAME")
-                        .index(1),
+                    site_name_arg("The name of the site to deactivate"),
                 ),
         )
         .subcommand(
             Command::new("activate")
                 .about("Re-enables a previously deactivated site")
-                .long_about("Reactivates a previously deactivated site, restoring access while keeping all existing data, configuration, and SSL certificates intact")
+                .long_about("Reactivates a previously deactivated site, restoring access while keeping all existing data, configuration, and SSL certificates intact. Refuses (exit 1, nothing changed) a site whose Nginx config is not managed by e2sp")
                 .after_help("EXAMPLES:\n    \
                     e2sp activate example.e2e.rocketlabsqa.ovh  # Re-enable site access")
                 .arg(
-                    Arg::new("site_name")
-                        .help("The name of the site to activate (e.g., example.e2e.rocketlabsqa.ovh)")
-                        .required(true)
-                        .value_name("SITE_NAME")
-                        .index(1),
+                    site_name_arg("The name of the site to activate"),
                 ),
         )
         .subcommand(
@@ -283,11 +276,7 @@ pub fn build_cli() -> Command {
                     e2sp update example.e2e.rocketlabsqa.ovh --setup         # Finish the install of an existing WordPress site\n    \
                     e2sp update example.e2e.rocketlabsqa.ovh --setup --profile qa # Same, with the 'qa' profile from the config file")
                 .arg(
-                    Arg::new("site_name")
-                        .help("The name of the site to update (e.g., example.e2e.rocketlabsqa.ovh)")
-                        .required(true)
-                        .value_name("SITE_NAME")
-                        .index(1),
+                    site_name_arg("The name of the site to update"),
                 )
                 .arg(
                     Arg::new("wp")
@@ -339,6 +328,41 @@ pub fn build_cli() -> Command {
                     NOTES:\n    \
                     Sites are detected by scanning Nginx configuration files in /etc/nginx/conf.d/")
         )
+}
+
+/// The required positional `SITE_NAME` shared by every site command.
+///
+/// Values go through [`normalize_site_name`], so the rest of the tool only
+/// ever sees lowercase names.
+///
+/// # Arguments
+///
+/// * `purpose` - Start of the help line, e.g. `"The name of the site to create"`.
+fn site_name_arg(purpose: &'static str) -> Arg {
+    Arg::new("site_name")
+        .help(format!(
+            "{purpose} (e.g., example.e2e.rocketlabsqa.ovh; case-insensitive, stored lowercase)"
+        ))
+        .required(true)
+        .value_name("SITE_NAME")
+        .value_parser(normalize_site_name)
+        .index(1)
+}
+
+/// `SITE_NAME` value parser: lowercases ASCII letters, so `Example.COM` and
+/// `example.com` name the same site (DNS names are case-insensitive) and map
+/// to the same config, directory and database.
+///
+/// Only ASCII is folded: Unicode lowercasing could turn a non-ASCII
+/// character into an ASCII one (e.g. the Kelvin sign `K` → `k`), letting it
+/// slip past the RFC-1035 validation; non-ASCII input stays as is and is
+/// rejected there.
+///
+/// # Errors
+///
+/// Never fails (`Infallible`); validation happens later.
+pub fn normalize_site_name(name: &str) -> Result<String, std::convert::Infallible> {
+    Ok(name.to_ascii_lowercase())
 }
 
 /// `--profile <NAME>` shared by `spawn` and `update`: validated by
@@ -777,5 +801,42 @@ mod tests {
         ])
         .expect_err("repeated flag");
         assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn test_normalize_site_name_lowercases_ascii_only() {
+        assert_eq!(normalize_site_name("Example.COM"), Ok("example.com".into()));
+        assert_eq!(normalize_site_name("a-1.b.c"), Ok("a-1.b.c".into()));
+        // Kelvin sign stays non-ASCII (so validation rejects it); never `k`.
+        assert_eq!(
+            normalize_site_name("\u{212A}.com"),
+            Ok("\u{212A}.com".into())
+        );
+        assert_eq!(normalize_site_name("ÉX.com"), Ok("Éx.com".into()));
+    }
+
+    #[test]
+    fn test_every_site_command_lowercases_its_site_name() {
+        for command in ["spawn", "delete", "deactivate", "activate", "update"] {
+            let matches = parse(&[command, "MiXeD.Example.COM"]).expect("parses");
+            let sub = matches.subcommand_matches(command).expect(command);
+            assert_eq!(
+                sub.get_one::<String>("site_name").map(String::as_str),
+                Some("mixed.example.com"),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_delete_force_flag_defaults_off() {
+        for (args, expected) in [
+            (&["delete", "x.com"][..], false),
+            (&["delete", "x.com", "--force"][..], true),
+        ] {
+            let matches = parse(args).expect("parses");
+            let delete = matches.subcommand_matches("delete").expect("delete");
+            assert_eq!(delete.get_flag("force"), expected, "{args:?}");
+        }
     }
 }

@@ -8,6 +8,12 @@
 /// Database helpers for creating/dropping MySQL databases and validating names.
 pub mod db;
 
+/// Atomic no-overwrite renames (`renameat2(RENAME_NOREPLACE)`).
+pub mod fs_atomic;
+
+/// Leftovers of a site name without an e2sp config (`delete` guard).
+pub mod leftovers;
+
 /// Filesystem helpers for site directories, file creation, and revert logic.
 pub mod sites;
 
