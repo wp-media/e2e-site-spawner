@@ -458,3 +458,33 @@ pub const DEFAULT_PHP_VERSION: &str = "8.5";
 /// # Default Value
 /// `/var/run/php`
 pub const PHP_FPM_SOCKET_DIR: &str = "/var/run/php";
+
+// ===== WordPress setup profile defaults (`--setup`, built-in `default` profile) =====
+//
+// Used by `crate::utils::setup_profile::resolve` for every field a profile
+// leaves unset. `{site}` is rendered to the site name, and only in the title
+// and admin email templates.
+
+/// Name of the built-in setup profile used when `--profile` is not given.
+pub const DEFAULT_SETUP_PROFILE: &str = "default";
+
+/// Default site title template (`blogname`); `{site}` becomes the site name.
+pub const DEFAULT_SETUP_TITLE: &str = "{site}";
+
+/// Default WordPress administrator login.
+pub const DEFAULT_SETUP_ADMIN_USER: &str = "test";
+
+/// Default administrator email template; `{site}` becomes the site name.
+pub const DEFAULT_SETUP_ADMIN_EMAIL: &str = "admin@{site}";
+
+/// Default WordPress locale (`en_US` is bundled, so no language pack is installed).
+pub const DEFAULT_SETUP_LOCALE: &str = "en_US";
+
+/// Default WordPress timezone (`timezone_string`).
+pub const DEFAULT_SETUP_TIMEZONE: &str = "UTC";
+
+/// Default permalink structure; works with the generated `try_files … /index.php?$args`.
+pub const DEFAULT_SETUP_PERMALINK_STRUCTURE: &str = "/%postname%/";
+
+/// Default search-engine visibility (`blog_public`); QA sites must not be indexed.
+pub const DEFAULT_SETUP_BLOG_PUBLIC: bool = false;
