@@ -28,3 +28,9 @@ pub mod setup_profile;
 
 /// WordPress setup: plans WP-CLI steps from a resolved profile and runs them.
 pub mod wp_setup;
+
+/// Loads setup profiles from the root-owned config file (trust checks + TOML).
+pub mod setup_config;
+
+/// Type-only TOML visitors: config errors name types, never quote values.
+pub mod toml_safe;

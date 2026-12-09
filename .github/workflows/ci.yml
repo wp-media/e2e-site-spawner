@@ -203,12 +203,100 @@ jobs:
           tool: cargo-audit
       - run: cargo audit
 
+  # ── Docker e2e (advisory) ────────────────────────────────────────────────
+  # Runs the root-only `#[ignore]`d tests as root inside a throwaway LNMP
+  # container (docker/README.md). Advisory and NOT part of the CI gate until it
+  # has proven stable: every run downloads WordPress from wordpress.org, and an
+  # uncached image rebuild pulls live Debian/sury packages.
+  # x64 only: the image is arch-neutral, an arm64 leg would only double cost.
+  e2e:
+    name: E2E (${{ matrix.server }}, advisory)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    continue-on-error: true
+    # Deliberately no `needs: [check]`: starts in parallel for faster feedback.
+    permissions:
+      contents: read
+      # Read-only: lets the buildx GHA cache list existing entries through the
+      # REST API (its `ghtoken`, auto-set to GITHUB_TOKEN) instead of probing
+      # each layer. Cache reads/writes themselves use the runner's
+      # ACTIONS_RUNTIME_TOKEN, which needs no GITHUB_TOKEN permission.
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # One entry per docker/<server>/ flavour (a future `apache` joins here).
+        server: [nginx]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build test binaries
+        # Built on the runner, not in the image: the integration tests embed
+        # the absolute e2sp path at compile time, so the repo is mounted at the
+        # same path below. Also builds target/debug/e2sp. ubuntu-24.04's glibc
+        # (2.39) is older than the image's (trixie, 2.41), so the binaries run.
+        run: |
+          cargo test --no-run --locked --message-format=json \
+            | jq -r 'select(.reason=="compiler-artifact" and .profile.test) | .executable' \
+            > "$RUNNER_TEMP/e2e-bins"
+          if [ ! -s "$RUNNER_TEMP/e2e-bins" ]; then
+            echo "::error::cargo test --no-run produced no test binaries."
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/e2e-bins"
+      - uses: docker/setup-buildx-action@v4
+      - name: Build image
+        uses: docker/build-push-action@v7
+        env:
+          # Skip the per-run build-record artifact (.dockerbuild); the job
+          # summary still shows the build, and nobody imports the record.
+          DOCKER_BUILD_RECORD_UPLOAD: false
+        with:
+          # Path context: the root .dockerignore allowlist sends only docker/.
+          context: .
+          file: docker/${{ matrix.server }}/Dockerfile
+          tags: e2sp-e2e:${{ matrix.server }}
+          # Into the runner's Docker for `docker run`; never pushed anywhere.
+          load: true
+          # One scope per flavour, or each build would overwrite the other's
+          # cache. mode=max keeps intermediate stages too, should the
+          # Dockerfile ever become multi-stage.
+          cache-from: type=gha,scope=e2e-${{ matrix.server }}
+          cache-to: type=gha,scope=e2e-${{ matrix.server }},mode=max
+      - name: Run e2e tests in the container
+        timeout-minutes: 15
+        env:
+          SERVER: ${{ matrix.server }}
+        # No --rm: on failure the stopped container's logs are copied out
+        # below; the runner VM is discarded after the job anyway. A slower
+        # shared runner gets 60 s (default 30) per service to come up.
+        run: |
+          readarray -t bins < "$RUNNER_TEMP/e2e-bins"
+          docker run --name e2sp-e2e -e E2SP_E2E_TIMEOUT=60 \
+            -v "$PWD:$PWD" -w "$PWD" "e2sp-e2e:$SERVER" \
+            e2sp-e2e-run-tests --e2sp "$PWD/target/debug/e2sp" "${bins[@]}"
+      - name: Collect service logs
+        if: failure()
+        # MariaDB, nginx and PHP-FPM all log under /var/log (docker/README.md).
+        # `|| true`: if the run never started there is no container to copy.
+        run: docker cp e2sp-e2e:/var/log "$RUNNER_TEMP/e2e-logs" || true
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: e2e-logs-${{ matrix.server }}
+          path: ${{ runner.temp }}/e2e-logs
+          if-no-files-found: ignore
+          retention-days: 7
+
   # ── CI gate ──────────────────────────────────────────────────────────────
   # Single required check for branch protection. Matrix job names are dynamic
   # ("Test (linux-arm64)", "Build (aarch64-unknown-linux-gnu)"), so this job
   # provides one stable name — "CI" — to configure as the required status
   # check; matrix changes then never break the protection rule.
-  # `test-beta` and `audit` are advisory and intentionally excluded.
+  # `test-beta`, `audit` and `e2e` are advisory and intentionally excluded.
   ci:
     name: CI
     if: always()

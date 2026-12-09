@@ -1,5 +1,7 @@
 //! WordPress setup profile: raw model, built-in defaults, `{site}` rendering,
-//! password generation and validation. Pure: no I/O.
+//! password generation and validation. Pure: no I/O (the config file is read
+//! by [`crate::utils::setup_config`]; this module only defines how a profile
+//! deserializes).
 //!
 //! A [`SetupProfile`](crate::utils::setup_profile::SetupProfile) is what a user configures (every field optional). It is
 //! turned into a [`ResolvedSetup`](crate::utils::setup_profile::ResolvedSetup) by [`resolve`](crate::utils::setup_profile::resolve), which fills unset fields
@@ -17,6 +19,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use rand::Rng;
+use serde::de::{self, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 
 use crate::constants::{
     DEFAULT_SETUP_ADMIN_EMAIL, DEFAULT_SETUP_ADMIN_USER, DEFAULT_SETUP_BLOG_PUBLIC,
@@ -24,6 +28,9 @@ use crate::constants::{
     DEFAULT_SETUP_TITLE,
 };
 use crate::utils::db::{create_db_name, validate_db_name};
+use crate::utils::toml_safe::{
+    OUT_OF_RANGE_INTEGER, TomlKind, read_kind, refuse_non_tables, type_error,
+};
 
 /// Placeholder replaced by the site name in `title` and `admin_email`.
 pub const SITE_PLACEHOLDER: &str = "{site}";
@@ -109,6 +116,37 @@ impl fmt::Display for Secret {
     }
 }
 
+impl<'de> Deserialize<'de> for Secret {
+    /// Accepts only a TOML string; a wrong type is reported by type name
+    /// only (see [`crate::utils::toml_safe`]).
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match read_kind(deserializer)? {
+            TomlKind::Str(s) => Ok(Self(s)),
+            other => Err(type_error("admin_password: expected a string", &other)),
+        }
+    }
+}
+
+/// Deserializes an optional string field without quoting a wrong-typed value.
+fn deserialize_opt_string<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    match read_kind(deserializer)? {
+        TomlKind::Str(s) => Ok(Some(s)),
+        other => Err(type_error("expected a string", &other)),
+    }
+}
+
+/// Deserializes an optional bool field without quoting a wrong-typed value.
+fn deserialize_opt_bool<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<bool>, D::Error> {
+    match read_kind(deserializer)? {
+        TomlKind::Bool(b) => Ok(Some(b)),
+        other => Err(type_error("expected a boolean", &other)),
+    }
+}
+
 /// A custom WordPress option value as written in a profile.
 ///
 /// Mirrors the TOML scalar types a profile accepts (string, integer, bool);
@@ -127,6 +165,30 @@ pub enum OptionValue {
 }
 
 impl OptionValue {
+    /// Converts a value from a profile's `options` table.
+    ///
+    /// # Errors
+    /// A reason naming the TOML type (never the value) for floats,
+    /// out-of-range integers, datetimes, arrays and tables, which WordPress
+    /// options cannot take unambiguously from a profile.
+    pub(crate) fn from_kind(value: TomlKind) -> Result<Self, String> {
+        match value {
+            TomlKind::Str(s) => Ok(Self::Str(s)),
+            TomlKind::Int(i) => Ok(Self::Int(i)),
+            TomlKind::Bool(b) => Ok(Self::Bool(b)),
+            // Floats would be re-printed lossily (`1e3`, `0.1`): ask for a string.
+            TomlKind::Other("float") => {
+                Err("floats are not supported; quote the value as a string".to_string())
+            }
+            TomlKind::Other(OUT_OF_RANGE_INTEGER) => {
+                Err("integers must fit in 64 bits; quote the value as a string".to_string())
+            }
+            TomlKind::Other(name) => Err(format!(
+                "{name} values are not supported; use a string, integer or boolean"
+            )),
+        }
+    }
+
     /// Returns the string WP-CLI receives for this value (bool → `1`/`0`).
     pub fn to_wp_value(&self) -> String {
         match self {
@@ -163,27 +225,89 @@ impl<V> fmt::Debug for RedactedValues<'_, V> {
 
 /// Raw setup profile: every field optional; unset fields fall back to the
 /// built-in defaults (field by field, no inheritance between profiles).
-#[derive(Debug, Clone, Default)]
+///
+/// Deserializes from a `[profiles.<name>]` table; unknown keys are errors
+/// so a typo never silently falls back to a default. Wrong-typed values are
+/// reported by type only, never quoted (see [`crate::utils::toml_safe`]).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SetupProfile {
     /// Site title template (`{site}` allowed).
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
     pub title: Option<String>,
     /// Admin login.
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
     pub admin_user: Option<String>,
     /// Admin email template (`{site}` allowed).
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
     pub admin_email: Option<String>,
     /// Admin password; generated when unset.
     pub admin_password: Option<Secret>,
     /// WordPress locale, e.g. `de_DE_formal`.
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
     pub locale: Option<String>,
     /// PHP timezone identifier, e.g. `Europe/Paris`.
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
     pub timezone: Option<String>,
     /// Permalink structure; `""` keeps WordPress' plain default.
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
     pub permalink_structure: Option<String>,
     /// Search-engine visibility.
+    #[serde(default, deserialize_with = "deserialize_opt_bool")]
     pub blog_public: Option<bool>,
     /// Extra options (`wp option update <name>`). An empty map means none;
     /// a map rather than `Option<map>` because both mean the same thing.
+    #[serde(default, deserialize_with = "deserialize_options")]
     pub options: BTreeMap<String, OptionValue>,
+}
+
+/// A [`SetupProfile`] together with the name it was selected by (shown in
+/// messages and the setup summary).
+#[derive(Debug, Clone)]
+pub struct NamedProfile {
+    /// Profile name (`--profile`, or [`crate::constants::DEFAULT_SETUP_PROFILE`]).
+    pub name: String,
+    /// The raw profile.
+    pub profile: SetupProfile,
+}
+
+/// Deserializes the `options` table through [`OptionValue::from_kind`], so
+/// an unsupported value yields a clear `options.<name>: …` error naming its
+/// type, never its value; a non-table `options` is refused by type too.
+/// Errors point at the options table, not the entry (see [`OptionsVisitor`]).
+fn deserialize_options<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, OptionValue>, D::Error> {
+    deserializer.deserialize_any(OptionsVisitor)
+}
+
+/// Visitor for the `options` table (see [`deserialize_options`]).
+struct OptionsVisitor;
+
+impl<'de> Visitor<'de> for OptionsVisitor {
+    type Value = BTreeMap<String, OptionValue>;
+
+    /// Used only by serde's own errors (none reachable for TOML input).
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a table of options")
+    }
+
+    /// Converts each entry; the first unsupported value is an error. toml
+    /// attaches it to the options table's position (the
+    /// `[profiles.<name>.options]` header or `options =` key), not to the
+    /// entry's line; the message names the option.
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut options = BTreeMap::new();
+        while let Some((name, kind)) = map.next_entry::<String, TomlKind>()? {
+            let value = OptionValue::from_kind(kind).map_err(|reason| {
+                de::Error::custom(format!("{}: {reason}", SetupField::Option(name.clone())))
+            })?;
+            options.insert(name, value);
+        }
+        Ok(options)
+    }
+
+    refuse_non_tables!("options");
 }
 
 /// A profile field, used to tell the user which value is invalid.
@@ -1416,5 +1540,230 @@ mod tests {
     fn default_templates_use_the_placeholder() {
         assert!(DEFAULT_SETUP_TITLE.contains(SITE_PLACEHOLDER));
         assert!(DEFAULT_SETUP_ADMIN_EMAIL.contains(SITE_PLACEHOLDER));
+    }
+
+    // ===== Deserialization (config-file profiles) =====
+
+    /// Parses `toml` as a single profile table.
+    fn parse_profile(toml: &str) -> Result<SetupProfile, toml::de::Error> {
+        toml::from_str(toml)
+    }
+
+    #[test]
+    fn full_profile_deserializes_every_field() {
+        let p = parse_profile(
+            r#"
+            title = "Rocket QA {site}"
+            admin_user = "qa"
+            admin_email = "qa@{site}"
+            admin_password = "s3cret-pass"
+            locale = "fr_FR"
+            timezone = "Europe/Paris"
+            permalink_structure = ""
+            blog_public = true
+            [options]
+            date_format = "Y-m-d"
+            posts_per_page = 20
+            show_avatars = false
+            "#,
+        )
+        .expect("valid profile");
+        assert_eq!(p.title.as_deref(), Some("Rocket QA {site}"));
+        assert_eq!(p.admin_user.as_deref(), Some("qa"));
+        assert_eq!(p.admin_email.as_deref(), Some("qa@{site}"));
+        assert_eq!(
+            p.admin_password.as_ref().map(Secret::expose),
+            Some("s3cret-pass")
+        );
+        assert_eq!(p.locale.as_deref(), Some("fr_FR"));
+        assert_eq!(p.timezone.as_deref(), Some("Europe/Paris"));
+        assert_eq!(p.permalink_structure.as_deref(), Some(""));
+        assert_eq!(p.blog_public, Some(true));
+        let expected = BTreeMap::from([
+            ("date_format".to_string(), OptionValue::Str("Y-m-d".into())),
+            ("posts_per_page".to_string(), OptionValue::Int(20)),
+            ("show_avatars".to_string(), OptionValue::Bool(false)),
+        ]);
+        assert_eq!(p.options, expected);
+    }
+
+    #[test]
+    fn empty_profile_deserializes_to_all_unset() {
+        let p = parse_profile("").expect("empty profile");
+        assert!(p.title.is_none() && p.admin_password.is_none() && p.blog_public.is_none());
+        assert!(p.options.is_empty());
+    }
+
+    #[test]
+    fn unknown_profile_field_is_rejected() {
+        let err = parse_profile("admin_usr = \"qa\"").expect_err("typo");
+        assert!(
+            err.message().contains("unknown field `admin_usr`"),
+            "{}",
+            err.message()
+        );
+    }
+
+    #[test]
+    fn wrong_field_types_are_rejected() {
+        for toml in [
+            "title = 5",
+            "blog_public = \"yes\"",
+            "locale = [\"fr_FR\"]",
+            "options = \"x\"",
+        ] {
+            assert!(parse_profile(toml).is_err(), "{toml}");
+        }
+    }
+
+    #[test]
+    fn non_string_password_is_rejected_without_quoting_it() {
+        for (toml, kind) in [
+            ("admin_password = 98765432123", "integer"),
+            ("admin_password = 98765432.123", "float"),
+            ("admin_password = true", "boolean"),
+            ("admin_password = [\"98765432123\"]", "array"),
+            ("admin_password = 1987-06-05T04:03:02Z", "datetime"),
+            ("admin_password = { x = \"98765432123\" }", "table"),
+        ] {
+            let msg = parse_profile(toml).expect_err(toml).message().to_string();
+            assert_eq!(
+                msg,
+                format!("admin_password: expected a string, got {kind}")
+            );
+            for leak in ["98765432", "1987", "true"] {
+                assert!(!msg.contains(leak), "{toml}: {msg}");
+            }
+        }
+    }
+
+    #[test]
+    fn wrong_typed_values_are_reported_by_type_never_quoted() {
+        const PW: &str = "Pw-like-Zq9-secret";
+        let string_fields = [
+            "title",
+            "admin_user",
+            "admin_email",
+            "locale",
+            "timezone",
+            "permalink_structure",
+        ];
+        let mut cases: Vec<(String, String)> = Vec::new();
+        for field in string_fields {
+            cases.push((
+                format!("{field} = [\"{PW}\"]"),
+                "expected a string, got array".into(),
+            ));
+            cases.push((
+                format!("{field} = {{ x = \"{PW}\" }}"),
+                "expected a string, got table".into(),
+            ));
+        }
+        cases.extend([
+            (
+                format!("blog_public = \"{PW}\""),
+                "expected a boolean, got string".to_string(),
+            ),
+            (
+                format!("blog_public = [\"{PW}\"]"),
+                "expected a boolean, got array".to_string(),
+            ),
+            (
+                format!("admin_password = [\"{PW}\"]"),
+                "admin_password: expected a string, got array".to_string(),
+            ),
+            (
+                format!("options = \"{PW}\""),
+                "options must be a table, got string".to_string(),
+            ),
+            (
+                format!("options = [\"{PW}\"]"),
+                "options must be a table, got array".to_string(),
+            ),
+            (
+                format!("[options]\nk = [\"{PW}\"]"),
+                "options.k: array values are not supported; use a string, integer or boolean"
+                    .to_string(),
+            ),
+            (
+                format!("[options]\nk = {{ v = \"{PW}\" }}"),
+                "options.k: table values are not supported; use a string, integer or boolean"
+                    .to_string(),
+            ),
+        ]);
+        for (toml, expected) in cases {
+            let err = parse_profile(&toml).expect_err(&toml);
+            assert_eq!(err.message(), expected, "{toml}");
+            // `message()` only: toml's `Display` adds the source snippet,
+            // which `setup_config` never prints.
+            assert!(!err.message().contains(PW), "{toml}: {}", err.message());
+        }
+    }
+
+    #[test]
+    fn unsupported_option_values_are_rejected_with_a_clear_reason() {
+        for (toml, reason) in [
+            (
+                "ratio = 1.5",
+                "floats are not supported; quote the value as a string",
+            ),
+            (
+                "when = 1979-05-27T07:32:00Z",
+                "datetime values are not supported; use a string, integer or boolean",
+            ),
+            (
+                "day = 1979-05-27",
+                "datetime values are not supported; use a string, integer or boolean",
+            ),
+            (
+                "list = [1, 2]",
+                "array values are not supported; use a string, integer or boolean",
+            ),
+            (
+                "nested = { a = 1 }",
+                "table values are not supported; use a string, integer or boolean",
+            ),
+        ] {
+            let err = parse_profile(&format!("[options]\n{toml}")).expect_err(toml);
+            let name = toml.split(' ').next().expect("name");
+            assert_eq!(err.message(), format!("options.{name}: {reason}"), "{toml}");
+        }
+    }
+
+    #[test]
+    fn option_value_from_kind_maps_scalars_and_names_other_types() {
+        assert_eq!(
+            OptionValue::from_kind(TomlKind::Str("a".into())),
+            Ok(OptionValue::Str("a".into()))
+        );
+        assert_eq!(
+            OptionValue::from_kind(TomlKind::Int(-7)),
+            Ok(OptionValue::Int(-7))
+        );
+        assert_eq!(
+            OptionValue::from_kind(TomlKind::Bool(true)),
+            Ok(OptionValue::Bool(true))
+        );
+        assert_eq!(
+            OptionValue::from_kind(TomlKind::Other(OUT_OF_RANGE_INTEGER)),
+            Err("integers must fit in 64 bits; quote the value as a string".to_string())
+        );
+        for other in ["float", "array", "table", "datetime"] {
+            assert!(
+                OptionValue::from_kind(TomlKind::Other(other)).is_err(),
+                "{other}"
+            );
+        }
+    }
+
+    #[test]
+    fn option_error_escapes_control_characters_in_the_name() {
+        let err = parse_profile("[options]\n\"a\\u001b[31m\" = 1.0").expect_err("float");
+        assert!(!err.message().contains('\u{1b}'), "{:?}", err.message());
+        assert!(
+            err.message().starts_with("options.a\\u{1b}[31m: "),
+            "{:?}",
+            err.message()
+        );
     }
 }

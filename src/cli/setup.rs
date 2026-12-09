@@ -23,6 +23,7 @@ use std::process;
 
 use colored::Colorize;
 
+use crate::constants::DEFAULT_SETUP_PROFILE;
 use crate::utils::php::PhpVersion;
 use crate::utils::setup_profile::{ResolvedSetup, SetupError, SetupProfile, resolve};
 use crate::utils::wp_cli::{PhpCliChoice, RunStep, WpCli, WpCliError, ensure_wp_cli_state_dir};
@@ -48,6 +49,23 @@ pub struct PreparedSetup {
     profile_name: String,
     /// The site's PHP-FPM version (named in remediation hints).
     php: PhpVersion,
+}
+
+impl PreparedSetup {
+    /// Name of the profile the values came from.
+    pub fn profile_name(&self) -> &str {
+        &self.profile_name
+    }
+}
+
+/// The `--profile` argument that re-selects `profile_name` in a printed
+/// re-run command (pure): empty for [`DEFAULT_SETUP_PROFILE`] (implied by
+/// `--setup`), otherwise ` --profile <name>`.
+pub fn profile_flag(profile_name: &str) -> String {
+    if profile_name == DEFAULT_SETUP_PROFILE {
+        return String::new();
+    }
+    format!(" --profile {profile_name}")
 }
 
 #[cfg(test)]
@@ -891,5 +909,17 @@ mod tests {
         ] {
             assert_eq!(setup_failure_lines(&err(source), php).len(), 1);
         }
+    }
+
+    #[test]
+    fn profile_flag_is_empty_for_default_and_explicit_otherwise() {
+        assert_eq!(profile_flag(DEFAULT_SETUP_PROFILE), "");
+        assert_eq!(profile_flag("qa"), " --profile qa");
+        assert_eq!(profile_flag("rocket-2_x"), " --profile rocket-2_x");
+    }
+
+    #[test]
+    fn prepared_setup_exposes_its_profile_name() {
+        assert_eq!(PreparedSetup::for_tests().profile_name(), "default");
     }
 }
