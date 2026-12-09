@@ -19,3 +19,6 @@ pub mod validators;
 
 /// PHP version parsing and PHP-FPM socket discovery.
 pub mod php;
+
+/// WordPress setup profile model: defaults, `{site}` rendering, validation.
+pub mod setup_profile;
