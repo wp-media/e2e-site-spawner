@@ -6,6 +6,14 @@
 /// Public Nginx configuration primitives (structs, enums, helpers).
 pub mod config;
 
+/// Cross-site checks over `conf.d` (database-name collisions, letter-case
+/// variants of legacy sites).
+pub mod conf_scan;
+
+/// Managed-marker guard deciding what lifecycle commands may do to a site's
+/// config files.
+pub mod managed;
+
 /// Detection and rewriting of the PHP-FPM version in existing site configs.
 pub mod php_fpm;
 

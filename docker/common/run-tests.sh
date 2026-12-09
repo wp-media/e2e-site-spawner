@@ -91,7 +91,7 @@ spawn_fixture() {
     local leftover rc=0
     leftover=$(fixture_leftover) || rc=$?
     case "$rc" in
-        0) log "ERROR: fixture leftover found ($leftover); run: e2sp delete $FIXTURE_SITE"; exit 1 ;;
+        0) log "ERROR: fixture leftover found ($leftover); run: e2sp delete $FIXTURE_SITE (add --force when no config is left)"; exit 1 ;;
         2) log "ERROR: cannot query MariaDB for a leftover fixture DB"; exit 1 ;;
     esac
     log "spawning WordPress fixture $FIXTURE_SITE (downloads wordpress.org)"
