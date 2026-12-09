@@ -24,6 +24,11 @@
 //! and will exit the process if critical errors occur to prevent
 //! system instability.
 
+use crate::cli::setup::{
+    PreparedSetup, prepare_setup, print_setup_failure, print_setup_summary, run_spawn_setup,
+    spawn_setup_url,
+};
+use crate::constants::DEFAULT_SETUP_PROFILE;
 use crate::constants::{DB_CHARSET, DB_PASSWORD, DB_USER};
 use crate::constants::{
     DB_HOST, HTML_DEFAULT_INDEX_FILE, NGINX_CONF_D_PATH, NGINX_HTTPS_CONFIG_MARKER, SITES_PATH,
@@ -41,6 +46,7 @@ use crate::nginx::{
 };
 use crate::utils::db;
 use crate::utils::php::{self, PhpVersion};
+use crate::utils::setup_profile::SetupProfile;
 use crate::utils::sites::{
     self, check_if_site_exists, create_file_with_content_if_not_exists, get_sudo_user,
     put_wordpress_in_site_directory, revert_site_spawn,
@@ -180,6 +186,9 @@ pub const REMOVE_SSL_DIRECTORY: [SpawnSteps; 2] =
 /// * `ssl` - If `true`, generates SSL certificates and configures HTTPS.
 /// * `no_wp` - If `true`, creates a static site without WordPress installation.
 /// * `php` - PHP-FPM version written into `fastcgi_pass`; its socket must exist.
+/// * `setup` - `Some(profile)` (`--setup`) also installs and configures
+///   WordPress through WP-CLI; `None` leaves the install wizard to the user.
+///   Never `Some` together with `no_wp` (clap enforces it).
 ///
 /// # Process Flow
 ///
@@ -188,6 +197,10 @@ pub const REMOVE_SSL_DIRECTORY: [SpawnSteps; 2] =
 ///    - Validates site name format
 ///    - Preflights the chosen PHP-FPM socket (`php`); if it is missing,
 ///      exits 1 listing the installed versions, before anything is written
+///    - With `setup`: resolves the profile and runs the WP-CLI preflight
+///      (`wp cli version`, PHP `mysqli`, timezone) as `www-data`; before
+///      anything is created, exits 1 listing every profile error or the
+///      first failed check (only the shared WP-CLI state dir may be created)
 ///    - Displays SSL warnings if applicable
 ///
 /// 2. **Nginx Setup**
@@ -211,8 +224,10 @@ pub const REMOVE_SSL_DIRECTORY: [SpawnSteps; 2] =
 ///
 /// 6. **Finalization**
 ///    - Re-applies web server ownership to every file just written
+///    - With `setup`: runs `wp core install` and the profile's options as
+///      `www-data` (URL `https://` iff `ssl`); a failure reverts the spawn
 ///    - Reloads Nginx service
-///    - Reports success
+///    - With `setup`: prints the login URL, user and (if generated) password
 ///
 /// # Rollback Behavior
 ///
@@ -255,19 +270,28 @@ pub const REMOVE_SSL_DIRECTORY: [SpawnSteps; 2] =
 ///
 /// ```no_run
 /// // Create a WordPress site with SSL
-/// spawn_site("example.local", true, false, PhpVersion::default_version());
+/// spawn_site("example.local", true, false, PhpVersion::default_version(), None);
 ///
 /// // Create a static site without SSL or WordPress, served by PHP-FPM 8.3
 /// // (static sites still need a live PHP-FPM socket)
 /// let php = PhpVersion::parse("8.3").expect("8.3 is a valid PHP version");
-/// spawn_site("static.local", false, true, php);
+/// spawn_site("static.local", false, true, php, None);
+///
+/// // Create a fully installed WordPress site (no wizard)
+/// spawn_site("wp.local", false, false, php, Some(SetupProfile::default()));
 /// ```
 ///
 /// # See Also
 ///
 /// * [`delete_site`] - To remove a created site
 /// * [`deactivate_site`] - To temporarily disable a site
-pub fn spawn_site(site_name: &str, ssl: bool, no_wp: bool, php: PhpVersion) {
+pub fn spawn_site(
+    site_name: &str,
+    ssl: bool,
+    no_wp: bool,
+    php: PhpVersion,
+    setup: Option<SetupProfile>,
+) {
     println!("Preparing to create site: {}", site_name);
     println!();
     // Phase 1: Pre-validation
@@ -300,6 +324,7 @@ pub fn spawn_site(site_name: &str, ssl: bool, no_wp: bool, php: PhpVersion) {
         process::exit(1);
     });
     exit_unless_fpm_available(nginx_config.php_version);
+    let setup = setup.map(|profile| prepare_spawn_setup(&profile, site_name, &nginx_config));
 
     if ssl {
         ssl::print_ssl_warning(site_name);
@@ -486,11 +511,70 @@ pub fn spawn_site(site_name: &str, ssl: bool, no_wp: bool, php: PhpVersion) {
     }
     println!("✓ Site files ownership set to {}", WEB_SERVER_USER);
 
+    // Setup needs the DB, wp-config.php and www-data ownership, all done above.
+    let setup_url = setup
+        .as_ref()
+        .map(|prepared| run_spawn_setup_or_revert(prepared, ssl, &steps_completed, &nginx_config));
+
     // Phase 6: Reload Nginx to apply changes
     reload_nginx().unwrap_or_else(|e| {
         eprintln!("✗ Failed to reload Nginx: {}", e);
         revert_site_spawn(site_name, &steps_completed, &nginx_config);
     });
+    if let (Some(prepared), Some(url)) = (&setup, &setup_url) {
+        print_setup_summary(prepared, url);
+    }
+}
+
+/// `spawn --setup` preflight, before any mutation: resolves `profile` (the
+/// built-in `default` profile for now) for the site and checks WP-CLI with
+/// the site's PHP version. Exits 1 on failure (see
+/// [`crate::cli::setup::prepare_setup`]).
+///
+/// # Arguments
+///
+/// * `profile` - Raw setup profile.
+/// * `site_name` - Validated site name.
+/// * `nginx_config` - The spawn's config (site root and PHP version).
+fn prepare_spawn_setup(
+    profile: &SetupProfile,
+    site_name: &str,
+    nginx_config: &nginx::config::NginxConfig,
+) -> PreparedSetup {
+    prepare_setup(
+        profile,
+        DEFAULT_SETUP_PROFILE,
+        site_name,
+        Path::new(&nginx_config.root),
+        nginx_config.php_version,
+    )
+}
+
+/// Runs the WordPress setup of a spawn; on failure prints the failed step
+/// and its cause, then reverts the whole spawn (which exits 1).
+///
+/// # Arguments
+///
+/// * `prepared` - From [`prepare_spawn_setup`].
+/// * `ssl` - Whether `--ssl` was used (it succeeded if we got here).
+/// * `steps` - Spawn steps completed so far, for the rollback.
+/// * `nginx_config` - The spawn's config, for the rollback.
+///
+/// # Returns
+///
+/// The URL WordPress was installed with.
+fn run_spawn_setup_or_revert(
+    prepared: &PreparedSetup,
+    ssl: bool,
+    steps: &[SpawnSteps],
+    nginx_config: &nginx::config::NginxConfig,
+) -> crate::utils::wp_setup::SiteUrl {
+    let url = spawn_setup_url(&nginx_config.site_name, ssl);
+    if let Err(e) = run_spawn_setup(prepared, &url) {
+        print_setup_failure(prepared, &e);
+        revert_site_spawn(&nginx_config.site_name, steps, nginx_config);
+    }
+    url
 }
 
 /// Deletes an existing site and all its associated resources.

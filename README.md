@@ -8,7 +8,7 @@ CLI for provisioning and managing WordPress or static sites on the QA LNMP serve
 
 - **End-to-end lifecycle** – `spawn`, `delete`, `deactivate`, `activate`, `update`, and `list` commands cover the entire site lifecycle.
 - **Safe automation** – every provisioning step is tracked so the tool can roll back partial work automatically when failures occur.
-- **WordPress aware** – downloads the latest WordPress build, creates a dedicated database, and generates a salted `wp-config.php` file.
+- **WordPress aware** – downloads the latest WordPress build, creates a dedicated database, and generates a salted `wp-config.php` file. With `--setup` it also finishes the install through WP-CLI (admin user, title, permalinks, …), so no setup wizard is needed.
 - **HTTPS ready** – integrates with [`acme.sh`](https://github.com/acmesh-official/acme.sh) to request and install Let's Encrypt certificates, then appends the HTTPS server block to nginx.
 - **Static sites supported** – `--no-wp` produces a static site skeleton backed by the bundled `default-index.html` template.
 - **Site inventory** – `list` command provides a comprehensive overview of all configured sites with their status and features.
@@ -30,6 +30,21 @@ CLI for provisioning and managing WordPress or static sites on the QA LNMP serve
   - Sites root: `/var/www/html`
   - Nginx configs: `/etc/nginx/conf.d`
   - SSL certs: `/etc/nginx/ssl`
+
+### WordPress setup requirements (`--setup`)
+
+- [WP-CLI](https://make.wordpress.org/cli/handbook/guides/installing/) phar at `/usr/local/bin/wp`. It must be a regular file owned by root and not group/world-writable (root hands it to the web server user's PHP); `spawn --setup` checks this before creating anything and prints the install commands when it fails. The tool never installs it:
+
+  ```bash
+  curl -O https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar
+  php wp-cli.phar --info
+  chmod +x wp-cli.phar
+  sudo mv wp-cli.phar /usr/local/bin/wp
+  sudo chown root:root /usr/local/bin/wp && sudo chmod 755 /usr/local/bin/wp
+  ```
+
+- `php<X.Y>-cli` and `php<X.Y>-mysql` for the site's PHP-FPM version (`/usr/bin/php<X.Y>`). If that binary is missing, `php` from `PATH` is used with a `⚠` warning; a PHP CLI without `mysqli` is refused before anything is created.
+- `runuser` (util-linux): WP-CLI always runs as `www-data`, never as root.
 
 ### SSL requirements
 
@@ -112,7 +127,7 @@ sudo e2sp --help
 
 | Command | Description |
 | --- | --- |
-| `spawn <site> [--ssl] [--no-wp] [--php X.Y]` | Creates a new site, sets up nginx, filesystem, default WordPress install, optional SSL. `--php` picks the PHP-FPM version (default `8.5`). |
+| `spawn <site> [--ssl] [--no-wp] [--php X.Y] [--setup]` | Creates a new site, sets up nginx, filesystem, default WordPress install, optional SSL. `--php` picks the PHP-FPM version (default `8.5`). `--setup` finishes the WordPress install (no wizard). |
 | `delete <site>` | Removes nginx configs, site files, SSL certificates, and the MySQL database. |
 | `deactivate <site>` | Renames the nginx config to `.conf.deactivated` to take the site offline without deleting assets. |
 | `activate <site>` | Reverts the `.deactivated` config back to `.conf` and reloads nginx. |
@@ -136,6 +151,26 @@ Flags:
 - `--ssl` – triggers certificate issuance via acme.sh and appends the HTTPS server block.
 - `--no-wp` – skips the WordPress install and drops in the default static `index.html`. The site still needs a live PHP-FPM socket (see `--php`): the generated config always contains `fastcgi_pass`.
 - `--php X.Y` – PHP-FPM version the nginx config passes PHP requests to (default `8.5`). Must be `X.Y` with 1–2 digits per part (e.g. `8.3`); anything else is rejected with exit code 2. If `/var/run/php/phpX.Y-fpm.sock` does not exist, `spawn` exits 1 before creating anything and lists the installed versions (this applies to `--no-wp` sites too), e.g. `sudo e2sp spawn example.com --php 8.3`.
+- `--setup` – installs and configures WordPress with WP-CLI as `www-data` (see [WordPress setup requirements](#wordpress-setup-requirements---setup)), so the site is ready to log in to. Conflicts with `--no-wp` (exit 2). Built-in `default` profile:
+
+  | Setting | Value |
+  | --- | --- |
+  | Title | `<site>` |
+  | Admin user / email | `test` / `admin@<site>` |
+  | Admin password | 24 random alphanumeric characters, printed **once** at the end (never stored, never in argv) |
+  | Locale / timezone | `en_US` / `UTC` |
+  | Permalinks | `/%postname%/` |
+  | Search engine visibility | discouraged (`blog_public = 0`) |
+  | Site URL | `https://<site>` with `--ssl`, otherwise `http://<site>` |
+
+  Before creating anything it checks the profile, the site name (database name length), WP-CLI, the PHP CLI's `mysqli` extension and the timezone; any failure exits 1 with nothing created (except the shared WP-CLI state directory). A setup step that fails after the site was created reverts the whole spawn. On success it prints:
+
+  ```text
+  ✓ WordPress is installed and configured:
+    Login:    http://example.com/wp-admin
+    User:     test
+    Password: <generated>  (generated; shown only once, save it now)
+  ```
 
 #### `delete`
 
@@ -222,6 +257,8 @@ sudo e2sp list
 | PHP-FPM socket | `/var/run/php/php<X.Y>-fpm.sock` | Referenced by every `fastcgi_pass` in the site config (HTTP and HTTPS). `X.Y` is `--php` (default `8.5`); the socket must exist before spawning. `update --php X.Y` switches it later. |
 | SSL material | `/etc/nginx/ssl/<site>/` | Contains `privkey.pem` and `fullchain.pem`. Created only when SSL is requested. |
 | Database | `wp_<site>` | Created through the MySQL root account and granted to the `wordpress` user with password `pleaseadvise` (see `src/constants.rs`). |
+| WordPress install | site DB + site root | Only with `spawn --setup`: admin user, title, URL, locale, timezone, permalinks and search-engine visibility, applied by WP-CLI as `www-data`. Without it, the install wizard is left to the user. |
+| WP-CLI state | `/var/cache/e2sp/wp-cli/{home,cache}` | Only with `--setup`. Shared by all sites (parent root-owned `0755`, leaves `www-data` `0700`); created on first use and kept on `delete`/rollback. |
 
 Everything under the site root is owned by the web server user because the tool
 runs as root: without that handover PHP-FPM cannot write, and WordPress falls
@@ -311,6 +348,8 @@ Because the release is assembled as a draft, any failure before the final step l
 - **"ELEVATED PRIVILEGES REQUIRED"** – rerun the command with `sudo` (or as root). The CLI prints the exact command to copy/paste.
 - **`acme.sh` missing** – install it from <https://github.com/acmesh-official/acme.sh> as root / sudo or omit `--ssl`. And make sure create a symlink to be accesible globaly by all users, so, `sudo acme.sh..` work. You can do it with: `sudo ln -sf "/root/acme.sh" /usr/local/bin/acme.sh`
 - **`acme.sh did not issue a certificate` / domain verification failed** – the domain is not resolving to this server yet, or port 80 is blocked. Nothing is installed in that case, and the `spawn` is fully reverted. Point the DNS record and re-run the same command: leftover acme.sh state from the failed attempt is detected and overwritten automatically.
+- **`WP-CLI is required for --setup`** – install the phar with the commands printed by the tool (or listed under [WordPress setup requirements](#wordpress-setup-requirements---setup)), making sure it is owned by `root` with mode `0755`.
+- **`WordPress setup preflight failed`** – nothing was created. Install the packages named in the message (typically `php<X.Y>-cli php<X.Y>-mysql`) and re-run.
 - **Nginx validation failures** – inspect `nginx -t` output. The tool cancels the operation if validation fails before or after file changes.
 - **Database errors** – ensure the MySQL root user can create databases without a password or update `src/constants.rs` to match your environment.
 

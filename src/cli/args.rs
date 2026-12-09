@@ -23,7 +23,7 @@
 use clap::builder::styling::{AnsiColor, Effects, Styles};
 use clap::{Arg, ArgMatches, ColorChoice, Command};
 
-use crate::constants::DEFAULT_PHP_VERSION;
+use crate::constants::{DEFAULT_PHP_VERSION, WP_CLI_PATH};
 use crate::utils::php::PhpVersion;
 
 /// Application version string compiled from Cargo metadata.
@@ -83,6 +83,8 @@ const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "\n", env!("CARGO_PKG_A
 ///     [`crate::constants::DEFAULT_PHP_VERSION`]), parsed into a
 ///     [`PhpVersion`] by [`PhpVersion::parse_cli`] (invalid values exit 2
 ///     before any privilege check)
+///   - `--setup`: install and configure WordPress via WP-CLI (built-in
+///     `default` profile); conflicts with `--no-wp` (exit 2)
 ///
 /// #### `delete`
 /// Completely removes sites:
@@ -124,6 +126,9 @@ const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "\n", env!("CARGO_PKG_A
 /// # Create a WordPress site served by PHP-FPM 8.3
 /// e2sp spawn example.com --php 8.3
 ///
+/// # Create a fully installed WordPress site (no setup wizard)
+/// e2sp spawn example.com --setup
+///
 /// # Switch an existing site to PHP-FPM 8.5
 /// e2sp update example.com --php 8.5
 ///
@@ -161,7 +166,8 @@ pub fn build_cli() -> Command {
                     e2sp spawn example.e2e.rocketlabsqa.ovh --ssl         # Create a WordPress site with SSL\n    \
                     e2sp spawn example.e2e.rocketlabsqa.ovh --no-wp       # Create a static site without WordPress\n    \
                     e2sp spawn example.e2e.rocketlabsqa.ovh --no-wp --ssl # Create a static site with SSL\n    \
-                    e2sp spawn example.e2e.rocketlabsqa.ovh --php 8.3     # Create a WordPress site using PHP-FPM 8.3")
+                    e2sp spawn example.e2e.rocketlabsqa.ovh --php 8.3     # Create a WordPress site using PHP-FPM 8.3\n    \
+                    e2sp spawn example.e2e.rocketlabsqa.ovh --setup       # Create a fully installed WordPress site (no wizard)")
                 .arg(
                     Arg::new("site_name")
                         .help("The name of the site to create (e.g., example.e2e.rocketlabsqa.ovh)")
@@ -180,6 +186,13 @@ pub fn build_cli() -> Command {
                         .long("no-wp")
                         .help("Create the site without WordPress installation (still needs a live PHP-FPM socket, see --php)")
                         .action(clap::ArgAction::SetTrue),
+                )
+                .arg(
+                    Arg::new("setup")
+                        .long("setup")
+                        .help(format!("Install and configure WordPress with WP-CLI (admin user, title, permalinks, ...) so no setup wizard is needed; requires WP-CLI at {WP_CLI_PATH}"))
+                        .action(clap::ArgAction::SetTrue)
+                        .conflicts_with("no-wp"),
                 )
                 .arg(
                     Arg::new("php")
@@ -442,6 +455,56 @@ mod tests {
         let err =
             parse(&["update", "x.com", "--php", "8.3", "--php", "8.4"]).expect_err("repeated flag");
         assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+    }
+
+    /// Returns the `--setup` flag of a successfully parsed `spawn` invocation.
+    fn spawn_setup(args: &[&str]) -> bool {
+        let matches = parse(args).expect("spawn should parse");
+        matches
+            .subcommand_matches("spawn")
+            .expect("spawn subcommand")
+            .get_flag("setup")
+    }
+
+    #[test]
+    fn test_spawn_setup_defaults_to_false() {
+        assert!(!spawn_setup(&["spawn", "x.com"]));
+    }
+
+    #[test]
+    fn test_spawn_setup_combines_with_ssl_and_php_in_any_position() {
+        assert!(spawn_setup(&[
+            "spawn", "x.com", "--setup", "--ssl", "--php", "8.3"
+        ]));
+        assert!(spawn_setup(&["spawn", "--setup", "x.com"]));
+    }
+
+    #[test]
+    fn test_spawn_setup_conflicts_with_no_wp() {
+        for args in [
+            ["spawn", "x.com", "--setup", "--no-wp"],
+            ["spawn", "x.com", "--no-wp", "--setup"],
+        ] {
+            let err = parse(&args).expect_err("conflict");
+            assert_eq!(err.kind(), ErrorKind::ArgumentConflict, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn test_spawn_setup_help_names_wp_cli_path() {
+        let mut cmd = build_cli();
+        let spawn = cmd.find_subcommand_mut("spawn").expect("spawn");
+        let setup = spawn
+            .get_arguments()
+            .find(|a| a.get_id() == "setup")
+            .expect("--setup");
+        let help = setup.get_help().expect("help").to_string();
+        assert!(help.contains(WP_CLI_PATH), "{help}");
+    }
+
+    #[test]
+    fn test_spawn_setup_takes_no_value() {
+        assert!(parse(&["spawn", "x.com", "--setup=qa"]).is_err());
     }
 
     #[test]
