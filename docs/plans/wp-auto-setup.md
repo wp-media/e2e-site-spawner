@@ -312,4 +312,4 @@ On a disposable QA VM with real WP-CLI, PHP, MariaDB, acme.sh and public DNS:
 6. Root test suite via `docker/common/run-tests.sh` (README "Development"): green, nothing left behind, no real `--issue`.
 
 ## Critical files
-`src/utils/{wp_cli,setup_profile,wp_setup,setup_config,toml_safe,leftovers,fs_atomic,ssl,sites,db,mod}.rs`, `src/nginx/{managed,conf_scan,utils,mod}.rs`, `src/cli/{args,commands,setup,mod}.rs`, `src/cli/setup/update.rs`, `src/constants.rs`, `src/main.rs`, `Cargo.toml`/`Cargo.lock`, `README.md`, `CLAUDE.md`, `tests/integration_tests.rs`, `tests/support/mod.rs`, `docker/**`, `.dockerignore`, `.github/workflows/ci.yml`.
+`src/utils/{wp_cli,setup_profile,wp_setup,setup_config,toml_safe,leftovers,fs_atomic,ssl,sites,db,mod}.rs`, `src/nginx/{managed,conf_scan,utils,mod}.rs`, `src/cli/{args,commands,setup,mod}.rs`, `src/cli/setup/update.rs`, `src/constants.rs`, `src/main.rs`, `Cargo.toml`/`Cargo.lock`, `README.md`, `CLAUDE.md`, `tests/integration_tests.rs`, `tests/support/mod.rs`, `docker/**`, `.dockerignore`, `.github/workflows/{ci,e2e,release-cli}.yml`.
