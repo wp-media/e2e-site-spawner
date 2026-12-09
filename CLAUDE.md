@@ -223,7 +223,8 @@ All new code MUST be tested and MUST NOT break existing passing tests.
 - **Docker e2e stack** ([`docker/README.md`](docker/README.md)): throwaway
   nginx + PHP-FPM 8.1/8.3/8.5 + MariaDB + WP-CLI container that runs every
   `#[ignore]` test as root (`e2sp-e2e-run-tests`, `--test-threads=1`); required
-  CI job `E2E (nginx)` (part of the `CI` gate). Use it for root tests by default.
+  CI job `E2E (nginx)` (`.github/workflows/e2e.yml`: in the `CI` gate, and run
+  before every release). Use it for root tests by default.
 - **Root-test rules** (`tests/support/mod.rs`): every root test starts with
   `let _root = root_test_lock();` (a meta-test enforces it for
   `tests/integration_tests.rs`), uses dedicated names (`*.e2sp.test` sites

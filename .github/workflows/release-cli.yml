@@ -95,6 +95,18 @@ jobs:
       - name: Test
         run: cargo test --locked
 
+  # ── E2E ──────────────────────────────────────────────────────────────────
+  # The same Docker e2e suite CI runs (reusable e2e.yml), so a release can
+  # never skip the root-only tests. After `verify`: a mismatched tag fails
+  # before the image is built. Reuses CI's GHA caches; it ships nothing.
+  e2e:
+    needs: verify
+    uses: ./.github/workflows/e2e.yml
+    # A called workflow gets at most its caller's permissions; see e2e.yml.
+    permissions:
+      contents: read
+      actions: read
+
   # ── Build ────────────────────────────────────────────────────────────────
   # Native per architecture (`flate2` pulls in `libz-sys`, which compiles C, so
   # native runners avoid a cross toolchain) and uncached on purpose: a release
@@ -160,7 +172,7 @@ jobs:
   # ── Publish ──────────────────────────────────────────────────────────────
   publish:
     name: Publish
-    needs: [verify, build]
+    needs: [verify, build, e2e]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
