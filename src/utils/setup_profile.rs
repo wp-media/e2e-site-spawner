@@ -630,8 +630,13 @@ fn is_email_domain_label(label: &str) -> bool {
         && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
+/// Characters PHP's `trim()` strips by default.
+const PHP_TRIM_CHARS: [char; 6] = [' ', '\t', '\n', '\r', '\0', '\x0B'];
+
 /// Profile password: 8-128 characters, no `\n`/`\r` (it is sent as one STDIN
-/// line, so a newline would truncate it).
+/// line, so a newline would truncate it), and no leading/trailing
+/// [`PHP_TRIM_CHARS`]: `wp_install()` `trim()`s the password before hashing,
+/// so the stored login would silently differ from the configured one.
 fn check_password(password: &str) -> Result<(), String> {
     check_no_placeholder(password)?;
     let len = password.chars().count();
@@ -642,6 +647,9 @@ fn check_password(password: &str) -> Result<(), String> {
     }
     if password.contains(['\n', '\r']) {
         return Err("must not contain line breaks".to_string());
+    }
+    if password.trim_matches(PHP_TRIM_CHARS.as_slice()) != password {
+        return Err("must not start or end with whitespace".to_string());
     }
     Ok(())
 }
@@ -1096,6 +1104,29 @@ mod tests {
                 vec![SetupField::AdminPassword]
             );
         }
+    }
+
+    #[test]
+    fn password_rejects_leading_or_trailing_php_trim_chars() {
+        for c in PHP_TRIM_CHARS {
+            for p in [format!("{c}password"), format!("password{c}")] {
+                assert_eq!(
+                    failed_fields(&with_password(&p)),
+                    vec![SetupField::AdminPassword],
+                    "{p:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn password_allows_inner_whitespace_and_other_edge_chars() {
+        // Inner spaces/tabs survive trim(); NBSP and other Unicode spaces are
+        // not in PHP's default trim set.
+        ok(&with_password("pass word"));
+        ok(&with_password("pass\tword"));
+        ok(&with_password("\u{a0}password\u{a0}"));
+        ok(&with_password("p'\"\\$word"));
     }
 
     #[test]
