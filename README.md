@@ -21,15 +21,16 @@ CLI for provisioning and managing WordPress or static sites on the QA LNMP serve
 
 ### System requirements
 
-- Linux host with nginx, PHP-FPM, and systemd (the tool reloads nginx via `systemctl`).
+- Linux host with a running nginx (the tool reloads it with `nginx -s reload`) and PHP-FPM. systemd and `sudo` are only needed for `--ssl`: acme.sh's reload hook runs `sudo systemctl reload nginx`.
 - PHP-FPM: 8.5 is the default version (socket `/var/run/php/php8.5-fpm.sock`); any installed `X.Y` can be chosen with `spawn --php X.Y` or switched later with `update --php X.Y` (socket `/var/run/php/phpX.Y-fpm.sock`). Static (`--no-wp`) sites need it too, because every generated config contains `fastcgi_pass`. `spawn`, `update --php` and `update --ssl` check the socket of the version they write before changing anything and refuse to run (exit 1, listing the installed PHP-FPM versions) when it is missing; a socket only exists while that PHP-FPM version is installed **and running**.
 - Root or sudo privileges. All commands exit early if they are not executed by root.
 - `curl` and `tar` for downloading and unpacking WordPress.
 - `mysql`/`mariadb` server reachable at `localhost` (host constant can be changed) with a root account that can create databases and grant privileges.
+- DB user `'wordpress'@'localhost'` (password `DB_PASSWORD` in `src/constants.rs`): every `wp_<site>` database is granted to it, but the tool never creates it.
 - Writable directories that match the built-in paths:
   - Sites root: `/var/www/html`
   - Nginx configs: `/etc/nginx/conf.d`
-  - SSL certs: `/etc/nginx/ssl`
+  - SSL certs: `/etc/nginx/ssl` (must exist even without SSL: `delete` fails when it is missing)
 
 ### SSL requirements
 
@@ -268,6 +269,8 @@ conflicting value inherited from the sample:
   ```
 
 Test doubles for nginx/MySQL are not provided—tests interact with the real system. When running without root the tests assert that permission errors are surfaced correctly.
+
+To run the root-only `#[ignore]`d tests safely, use the throwaway Docker e2e stack (nginx + PHP-FPM + MariaDB + WP-CLI in one container): see [`docker/README.md`](docker/README.md).
 
 ### Continuous integration
 
