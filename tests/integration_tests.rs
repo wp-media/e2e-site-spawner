@@ -134,24 +134,8 @@ mod tests {
                 .code(1)
                 .stdout(predicate::str::contains("ELEVATED PRIVILEGES REQUIRED"));
         } else {
-            // With root: might fail if site doesn't exist
-            let result = cmd.output().unwrap();
-
-            if !result.status.success() {
-                let stderr = String::from_utf8_lossy(&result.stderr);
-                let stdout = String::from_utf8_lossy(&result.stdout);
-
-                // Should not be privilege error
-                assert!(!stdout.contains("ELEVATED PRIVILEGES REQUIRED"));
-
-                // Likely "site not found" or similar
-                assert!(
-                    stderr.contains("not found")
-                        || stderr.contains("does not exist")
-                        || stdout.contains("not found")
-                        || stdout.contains("does not exist")
-                );
-            }
+            // `delete` reaches acme.sh: see test_delete_site_behavior_as_root.
+            root_branch_moved("test_delete_site_behavior");
         }
     }
 
@@ -206,46 +190,8 @@ mod tests {
                 .code(1)
                 .stdout(predicate::str::contains("ELEVATED PRIVILEGES REQUIRED"));
         } else {
-            // With root: actually test the lifecycle
-            println!("Running lifecycle test with root privileges");
-
-            // 1. Spawn the site
-            let mut spawn_cmd = cmd!();
-            spawn_cmd.arg("spawn").arg(&test_site).arg("--no-wp");
-
-            let spawn_result = spawn_cmd.output().unwrap();
-            if !spawn_result.status.success() {
-                // Print why it failed for debugging
-                eprintln!(
-                    "Spawn failed: {}",
-                    String::from_utf8_lossy(&spawn_result.stderr)
-                );
-                eprintln!("Stdout: {}", String::from_utf8_lossy(&spawn_result.stdout));
-
-                // Common acceptable failures:
-                let stderr = String::from_utf8_lossy(&spawn_result.stderr);
-                assert!(
-                    stderr.contains("nginx") || // Nginx not installed
-                    stderr.contains("WordPress") || // WordPress issues
-                    stderr.contains("already exists") // Site exists
-                );
-                return; // Skip rest of test if spawn failed for valid reasons
-            }
-
-            // 2. Deactivate the site
-            let mut deactivate_cmd = cmd!();
-            deactivate_cmd.arg("deactivate").arg(&test_site);
-            assert!(deactivate_cmd.output().unwrap().status.success());
-
-            // 3. Activate the site
-            let mut activate_cmd = cmd!();
-            activate_cmd.arg("activate").arg(&test_site);
-            assert!(activate_cmd.output().unwrap().status.success());
-
-            // 4. Delete the site
-            let mut delete_cmd = cmd!();
-            delete_cmd.arg("delete").arg(&test_site);
-            assert!(delete_cmd.output().unwrap().status.success());
+            // `delete` reaches acme.sh: see test_complete_lifecycle_as_root.
+            root_branch_moved("test_complete_lifecycle");
         }
     }
 
@@ -267,18 +213,8 @@ mod tests {
                 .failure()
                 .stdout(predicate::str::contains("acme.sh"));
         } else {
-            // With root and acme.sh: might succeed or fail for other reasons
-            let result = cmd.output().unwrap();
-            if !result.status.success() {
-                let output = String::from_utf8_lossy(&result.stdout);
-                let stderr = String::from_utf8_lossy(&result.stderr);
-
-                // Should not be privilege error
-                assert!(!output.contains("ELEVATED PRIVILEGES REQUIRED"));
-
-                // Might fail for SSL-specific reasons
-                println!("SSL spawn failed (expected): {}", stderr);
-            }
+            // Would request a real cert: see test_ssl_requires_acme_sh_as_root.
+            root_branch_moved("test_ssl_requires_acme_sh");
         }
     }
 
@@ -948,7 +884,8 @@ mod tests {
         }
 
         /// Every e2sp artefact of this site that exists (files, dirs, DB).
-        /// acme.sh's state is excluded: e2sp's rollback does not touch it.
+        /// acme.sh's state is excluded: e2sp only unregisters the domain
+        /// (checked separately), it never deletes acme.sh's files.
         fn site_leftovers(&self) -> Vec<String> {
             let conf = self.conf();
             let mut found: Vec<String> = [
@@ -1089,14 +1026,14 @@ mod tests {
     }
 
     /// Whether e2sp's spawn rollback also removes the acme.sh registration
-    /// (`<d>_ecc/<d>.conf`). `false` today: a known product gap (acme.sh would
-    /// keep renewing the removed site). Flip to `true` with the product fix;
-    /// [`assert_rolled_back`] then requires the registration to be gone.
-    const ROLLBACK_REMOVES_ACME_REGISTRATION: bool = false;
+    /// (`<d>_ecc/<d>.conf`). `true` since P6.5 (before, acme.sh kept renewing
+    /// the removed site); [`assert_rolled_back`] requires it to be gone.
+    const ROLLBACK_REMOVES_ACME_REGISTRATION: bool = true;
 
     /// Asserts a failed spawn left none of e2sp's artefacts (config, site
     /// dir, SSL dir, DB) and that the acme.sh registration matches
-    /// [`ROLLBACK_REMOVES_ACME_REGISTRATION`].
+    /// [`ROLLBACK_REMOVES_ACME_REGISTRATION`] (when removed, by
+    /// `acme.sh --remove`: `<d>.conf.removed` exists).
     fn assert_rolled_back(site: &SslTestSite) {
         assert_eq!(site.site_leftovers(), Vec::<String>::new());
         let registered = std::path::Path::new(&site.acme_conf()).exists();
@@ -1106,6 +1043,11 @@ mod tests {
             "acme.sh registration {} (ROLLBACK_REMOVES_ACME_REGISTRATION = {ROLLBACK_REMOVES_ACME_REGISTRATION})",
             site.acme_conf()
         );
+        if ROLLBACK_REMOVES_ACME_REGISTRATION {
+            // Removed by `acme.sh --remove`, not never written.
+            let removed = format!("{}.removed", site.acme_conf());
+            assert!(std::path::Path::new(&removed).is_file(), "{removed}");
+        }
     }
 
     /// Runs `e2sp spawn <site> <args>` with the fake's failure mode
@@ -1252,7 +1194,8 @@ mod tests {
     /// A failed issuance (injected `Verify error`) reverts the spawn: no
     /// config, site dir or SSL dir is left. SSL runs before WordPress, so no
     /// DB is ever created (checked anyway). Like real acme.sh, the fake has
-    /// already registered the domain (see [`assert_rolled_back`]).
+    /// already registered the domain, so the rollback must unregister it (see
+    /// [`assert_rolled_back`]).
     #[test]
     #[ignore]
     fn test_ssl_spawn_rollback_on_issue_failure_as_root() {
@@ -1300,6 +1243,458 @@ mod tests {
     }
 
     // ===== END P6.3 =====
+
+    // ===== BEGIN P6.5: acme.sh rollback + container-only root branches =====
+    // Uses the P6.3 helpers above. Root branches of older tests that reach
+    // acme.sh (`delete` runs `acme.sh --remove`, `spawn --ssl` runs
+    // `--issue`) live here, `#[ignore]`d and gated on the fake, so a QA VM's
+    // real acme.sh (and its real sites) are never touched by `cargo test`.
+
+    /// Called by a non-ignored test when running as root: its root branch
+    /// moved to `<test>_as_root` (ignored, fake-gated). Prints a visible
+    /// `SKIPPED` line (raw stderr handle: libtest captures `eprintln!`).
+    fn root_branch_moved(test: &str) {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED ({test}): root branch runs as {test}_as_root (e2e image only)"
+        );
+    }
+
+    /// Root branch of `test_delete_site_behavior`.
+    #[test]
+    #[ignore]
+    fn test_delete_site_behavior_as_root() {
+        if !fake_acme_or_skip("test_delete_site_behavior_as_root") {
+            return;
+        }
+        assert!(is_running_as_root(), "the e2e image runs tests as root");
+        let mut cmd = cmd!();
+        cmd.arg("delete").arg(TEST_DOMAIN);
+        {
+            // With root: might fail if site doesn't exist
+            let result = cmd.output().unwrap();
+
+            if !result.status.success() {
+                let stderr = String::from_utf8_lossy(&result.stderr);
+                let stdout = String::from_utf8_lossy(&result.stdout);
+
+                // Should not be privilege error
+                assert!(!stdout.contains("ELEVATED PRIVILEGES REQUIRED"));
+
+                // Likely "site not found" or similar
+                assert!(
+                    stderr.contains("not found")
+                        || stderr.contains("does not exist")
+                        || stdout.contains("not found")
+                        || stdout.contains("does not exist")
+                );
+            }
+        }
+    }
+
+    /// Root branch of `test_complete_lifecycle`.
+    #[test]
+    #[ignore]
+    fn test_complete_lifecycle_as_root() {
+        if !fake_acme_or_skip("test_complete_lifecycle_as_root") {
+            return;
+        }
+        assert!(is_running_as_root(), "the e2e image runs tests as root");
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        let test_site = format!("test-{}.e2e.rocketlabsqa.ovh", timestamp);
+        {
+            // With root: actually test the lifecycle
+            println!("Running lifecycle test with root privileges");
+
+            // 1. Spawn the site
+            let mut spawn_cmd = cmd!();
+            spawn_cmd.arg("spawn").arg(&test_site).arg("--no-wp");
+
+            let spawn_result = spawn_cmd.output().unwrap();
+            if !spawn_result.status.success() {
+                // Print why it failed for debugging
+                eprintln!(
+                    "Spawn failed: {}",
+                    String::from_utf8_lossy(&spawn_result.stderr)
+                );
+                eprintln!("Stdout: {}", String::from_utf8_lossy(&spawn_result.stdout));
+
+                // Common acceptable failures:
+                let stderr = String::from_utf8_lossy(&spawn_result.stderr);
+                assert!(
+                    stderr.contains("nginx") || // Nginx not installed
+                stderr.contains("WordPress") || // WordPress issues
+                stderr.contains("already exists") // Site exists
+                );
+                return; // Skip rest of test if spawn failed for valid reasons
+            }
+
+            // 2. Deactivate the site
+            let mut deactivate_cmd = cmd!();
+            deactivate_cmd.arg("deactivate").arg(&test_site);
+            assert!(deactivate_cmd.output().unwrap().status.success());
+
+            // 3. Activate the site
+            let mut activate_cmd = cmd!();
+            activate_cmd.arg("activate").arg(&test_site);
+            assert!(activate_cmd.output().unwrap().status.success());
+
+            // 4. Delete the site
+            let mut delete_cmd = cmd!();
+            delete_cmd.arg("delete").arg(&test_site);
+            assert!(delete_cmd.output().unwrap().status.success());
+        }
+    }
+
+    /// Root + acme.sh branch of `test_ssl_requires_acme_sh`. Added: refuses a
+    /// pre-existing site and deletes the site if the spawn succeeds (it does
+    /// with the fake), so later tests are unaffected.
+    #[test]
+    #[ignore]
+    fn test_ssl_requires_acme_sh_as_root() {
+        if !fake_acme_or_skip("test_ssl_requires_acme_sh_as_root") {
+            return;
+        }
+        assert!(is_running_as_root(), "the e2e image runs tests as root");
+        let site = SslTestSite(TEST_DOMAIN);
+        site.assert_fresh();
+        let mut cleanup = SslCleanup {
+            site: SslTestSite(TEST_DOMAIN),
+            delete_site: false,
+        };
+        let mut cmd = cmd!();
+        cmd.arg("spawn").arg(TEST_DOMAIN).arg("--ssl");
+
+        // With root and acme.sh: might succeed or fail for other reasons
+        let result = cmd.output().unwrap();
+        cleanup.delete_site = result.status.success();
+        if !result.status.success() {
+            let output = String::from_utf8_lossy(&result.stdout);
+            let stderr = String::from_utf8_lossy(&result.stderr);
+
+            // Should not be privilege error
+            assert!(!output.contains("ELEVATED PRIVILEGES REQUIRED"));
+
+            // Might fail for SSL-specific reasons
+            println!("SSL spawn failed (expected): {}", stderr);
+        }
+    }
+
+    /// Spawns `site` as a static HTTP-only site and arms `cleanup`.
+    fn spawn_static_http_site(site: &SslTestSite, cleanup: &mut SslCleanup) {
+        let out = cmd!().args(["spawn", site.0, "--no-wp"]).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        cleanup.delete_site = true;
+    }
+
+    /// Runs `e2sp update <site> --ssl` with the fake's install step failing;
+    /// asserts exit 1, the install error, an untouched config and no SSL dir.
+    /// Returns stderr.
+    fn failed_ssl_update(site: &SslTestSite) -> String {
+        let before = std::fs::read_to_string(site.conf()).unwrap();
+        let out = cmd!()
+            .args(["update", site.0, "--ssl"])
+            .env(FAKE_ACME_FAIL_ENV, "install")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains("Failed to install SSL certificate"),
+            "{stderr}"
+        );
+        assert_eq!(std::fs::read_to_string(site.conf()).unwrap(), before);
+        assert!(!std::path::Path::new(&site.ssl_root()).exists());
+        stderr
+    }
+
+    /// A failed `update --ssl` unregisters the domain it registered.
+    #[test]
+    #[ignore]
+    fn test_ssl_update_failure_unregisters_new_registration_as_root() {
+        if !fake_acme_or_skip("test_ssl_update_failure_unregisters_new_registration_as_root") {
+            return;
+        }
+        let site = SslTestSite("ssl-update-fail.e2sp.test");
+        site.assert_fresh();
+        let mut cleanup = SslCleanup {
+            site: SslTestSite(site.0),
+            delete_site: false,
+        };
+        spawn_static_http_site(&site, &mut cleanup);
+
+        let stderr = failed_ssl_update(&site);
+        assert!(!stderr.contains("acme.sh still tracks"), "{stderr}");
+        assert!(!std::path::Path::new(&site.acme_conf()).exists());
+        assert!(std::path::Path::new(&format!("{}.removed", site.acme_conf())).is_file());
+
+        // A later delete must not report the already-removed domain as a failure.
+        let deleted = cmd!().args(["delete", site.0]).output().unwrap();
+        cleanup.delete_site = !deleted.status.success();
+        let out = format!(
+            "{}{}",
+            String::from_utf8_lossy(&deleted.stdout),
+            String::from_utf8_lossy(&deleted.stderr)
+        );
+        assert!(deleted.status.success(), "{out}");
+        assert!(!out.contains("Failed to remove site from acme"), "{out}");
+        assert!(out.contains("not registered with acme"), "{out}");
+    }
+
+    /// Env var making the fake log each invocation's argv to a file.
+    const FAKE_ACME_LOG_ENV: &str = "E2SP_FAKE_ACME_LOG";
+
+    /// A per-test log of the fake's invocations ([`FAKE_ACME_LOG_ENV`]),
+    /// removed on drop.
+    struct AcmeCallLog(std::path::PathBuf);
+
+    impl AcmeCallLog {
+        /// Starts an empty log for `site`'s test.
+        fn new(site: &SslTestSite) -> Self {
+            let path = std::env::temp_dir().join(format!("e2sp-fake-acme-{}.log", site.0));
+            let _ = std::fs::remove_file(&path);
+            Self(path)
+        }
+
+        /// The logged argv lines (empty if acme.sh was never run).
+        fn calls(&self) -> String {
+            std::fs::read_to_string(&self.0).unwrap_or_default()
+        }
+    }
+
+    impl Drop for AcmeCallLog {
+        /// Removes the log file.
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// Runs `e2sp <args>` with the fake logging to `log`; asserts success and
+    /// returns stdout. `cleanup` is armed first if `args` is a spawn.
+    fn e2sp_ssl_ok(args: &[&str], log: &AcmeCallLog, cleanup: &mut SslCleanup) -> String {
+        let out = cmd!()
+            .args(args)
+            .env(FAKE_ACME_LOG_ENV, &log.0)
+            .output()
+            .unwrap();
+        if args.first() == Some(&"spawn") {
+            cleanup.delete_site |= out.status.success();
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(
+            out.status.success(),
+            "{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        stdout
+    }
+
+    /// Asserts the certificate is installed and acme.sh's domain conf is a
+    /// renewable one for this site (`--install-cert` alone would leave a bare
+    /// conf without `Le_Webroot`, which acme.sh can never renew).
+    fn assert_renewable_registration(site: &SslTestSite) {
+        assert_ssl_installed(site);
+        let conf = std::fs::read_to_string(site.acme_conf()).unwrap();
+        assert!(conf.contains(&format!("Le_Domain='{}'", site.0)), "{conf}");
+        assert!(
+            conf.contains(&format!("Le_Webroot='{}'", site.root())),
+            "{conf}"
+        );
+    }
+
+    /// Asserts a spawn reused the kept certificate by restoring its removed
+    /// registration: no new issuance (Let's Encrypt duplicate-cert limit).
+    fn assert_registration_restored(site: &SslTestSite, stdout: &str, log: &AcmeCallLog) {
+        assert!(
+            stdout.contains("restored its acme.sh registration"),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("re-issuing"), "{stdout}");
+        let calls = log.calls();
+        assert!(!calls.contains("'--issue'"), "{calls}");
+        assert!(calls.contains("'--install-cert'"), "{calls}");
+        assert!(!std::path::Path::new(&format!("{}.removed", site.acme_conf())).exists());
+        assert_renewable_registration(site);
+    }
+
+    /// Spawns `site` (`--ssl --no-wp`), deletes it, and checks acme.sh kept
+    /// the cert with the registration removed (`<d>.conf.removed`).
+    fn spawn_ssl_then_delete(site: &SslTestSite, cleanup: &mut SslCleanup) {
+        let log = AcmeCallLog::new(site);
+        e2sp_ssl_ok(&["spawn", site.0, "--ssl", "--no-wp"], &log, cleanup);
+        let deleted = cmd!().args(["delete", site.0]).output().unwrap();
+        assert!(
+            deleted.status.success(),
+            "{}",
+            String::from_utf8_lossy(&deleted.stderr)
+        );
+        cleanup.delete_site = false;
+        assert!(std::path::Path::new(&format!("{}.removed", site.acme_conf())).is_file());
+    }
+
+    /// After a rollback that unregistered an already-issued cert (install
+    /// failure: key + cert kept, conf renamed `.removed`), re-running the
+    /// spawn restores the registration `--issue` saved, without re-issuing.
+    #[test]
+    #[ignore]
+    fn test_ssl_spawn_rerun_after_rollback_restores_registration_as_root() {
+        if !fake_acme_or_skip("test_ssl_spawn_rerun_after_rollback_restores_registration_as_root") {
+            return;
+        }
+        let site = SslTestSite("ssl-rerun.e2sp.test");
+        site.assert_fresh();
+        let mut cleanup = SslCleanup {
+            site: SslTestSite(site.0),
+            delete_site: false,
+        };
+
+        spawn_expecting_failure(&mut cleanup, &["--ssl", "--no-wp"], "install");
+        assert_rolled_back(&site);
+        let key = format!("{}/{}.key", site.acme_dir(), site.0);
+        assert!(std::path::Path::new(&key).is_file(), "{key}");
+
+        let log = AcmeCallLog::new(&site);
+        let stdout = e2sp_ssl_ok(&["spawn", site.0, "--ssl", "--no-wp"], &log, &mut cleanup);
+        assert_registration_restored(&site, &stdout, &log);
+    }
+
+    /// `delete` unregisters the domain but acme.sh keeps its key + cert; a
+    /// re-spawn of the same name restores that registration (no re-issue).
+    #[test]
+    #[ignore]
+    fn test_ssl_respawn_after_delete_restores_registration_as_root() {
+        if !fake_acme_or_skip("test_ssl_respawn_after_delete_restores_registration_as_root") {
+            return;
+        }
+        let site = SslTestSite("ssl-respawn.e2sp.test");
+        site.assert_fresh();
+        let mut cleanup = SslCleanup {
+            site: SslTestSite(site.0),
+            delete_site: false,
+        };
+        spawn_ssl_then_delete(&site, &mut cleanup);
+
+        let log = AcmeCallLog::new(&site);
+        let stdout = e2sp_ssl_ok(&["spawn", site.0, "--ssl", "--no-wp"], &log, &mut cleanup);
+        assert_registration_restored(&site, &stdout, &log);
+    }
+
+    /// A removed registration that names another webroot is not restored:
+    /// the re-spawn re-issues (`--issue --force`) and saves this site's one.
+    #[test]
+    #[ignore]
+    fn test_ssl_respawn_with_foreign_removed_registration_reissues_as_root() {
+        if !fake_acme_or_skip("test_ssl_respawn_with_foreign_removed_registration_reissues_as_root")
+        {
+            return;
+        }
+        let site = SslTestSite("ssl-foreign.e2sp.test");
+        site.assert_fresh();
+        let mut cleanup = SslCleanup {
+            site: SslTestSite(site.0),
+            delete_site: false,
+        };
+        spawn_ssl_then_delete(&site, &mut cleanup);
+        let removed = format!("{}.removed", site.acme_conf());
+        let conf = std::fs::read_to_string(&removed).unwrap();
+        let foreign = conf.replace(
+            &format!("Le_Webroot='{}'", site.root()),
+            "Le_Webroot='/srv/elsewhere'",
+        );
+        assert_ne!(conf, foreign, "{conf}");
+        std::fs::write(&removed, foreign).unwrap();
+
+        let log = AcmeCallLog::new(&site);
+        let stdout = e2sp_ssl_ok(&["spawn", site.0, "--ssl", "--no-wp"], &log, &mut cleanup);
+        assert!(stdout.contains("re-issuing"), "{stdout}");
+        let calls = log.calls();
+        assert!(
+            calls.contains("'--issue'") && calls.contains("'--force'"),
+            "{calls}"
+        );
+        assert_renewable_registration(&site);
+    }
+
+    /// `update --ssl` on a site whose domain acme.sh already tracks with a
+    /// valid cert reuses it: no "re-issuing", no `--issue` call.
+    #[test]
+    #[ignore]
+    fn test_ssl_update_reuses_healthy_registration_as_root() {
+        if !fake_acme_or_skip("test_ssl_update_reuses_healthy_registration_as_root") {
+            return;
+        }
+        let site = SslTestSite("ssl-update-healthy.e2sp.test");
+        site.assert_fresh();
+        let mut cleanup = SslCleanup {
+            site: SslTestSite(site.0),
+            delete_site: false,
+        };
+        spawn_static_http_site(&site, &mut cleanup);
+        // Healthy registration made outside e2sp (nginx serves the webroot).
+        let issued = std::process::Command::new("acme.sh")
+            .args(["--issue", "-d", site.0, "--webroot", &site.root()])
+            .args(["--server", "letsencrypt"])
+            .output()
+            .unwrap();
+        assert!(
+            issued.status.success(),
+            "{}",
+            String::from_utf8_lossy(&issued.stderr)
+        );
+
+        let log = AcmeCallLog::new(&site);
+        let stdout = e2sp_ssl_ok(&["update", site.0, "--ssl"], &log, &mut cleanup);
+        assert!(stdout.contains("skipping issuance"), "{stdout}");
+        assert!(!stdout.contains("re-issuing"), "{stdout}");
+        let calls = log.calls();
+        assert!(!calls.contains("'--issue'"), "{calls}");
+        assert_renewable_registration(&site);
+        let response = https_get(&site, 200);
+        assert!(response.contains("Welcome to Your New Site!"), "{response}");
+    }
+
+    /// A failed `update --ssl` keeps a registration that predates it (here a
+    /// leftover failed issuance) and says acme.sh still tracks it.
+    #[test]
+    #[ignore]
+    fn test_ssl_update_failure_keeps_pre_existing_registration_as_root() {
+        if !fake_acme_or_skip("test_ssl_update_failure_keeps_pre_existing_registration_as_root") {
+            return;
+        }
+        let site = SslTestSite("ssl-update-keep.e2sp.test");
+        site.assert_fresh();
+        let mut cleanup = SslCleanup {
+            site: SslTestSite(site.0),
+            delete_site: false,
+        };
+        spawn_static_http_site(&site, &mut cleanup);
+        // Register the domain outside e2sp: an issuance that fails after
+        // acme.sh saved the domain conf (like acme.sh 3.x).
+        std::process::Command::new("acme.sh")
+            .args(["--issue", "-d", site.0, "--webroot", &site.root()])
+            .args(["--server", "letsencrypt"])
+            .env(FAKE_ACME_FAIL_ENV, "issue")
+            .output()
+            .unwrap();
+        assert!(std::path::Path::new(&site.acme_conf()).is_file());
+
+        let stderr = failed_ssl_update(&site);
+        assert!(stderr.contains("acme.sh still tracks"), "{stderr}");
+        assert!(std::path::Path::new(&site.acme_conf()).is_file());
+    }
+
+    // ===== END P6.5 =====
 
     // ===== Helper Functions =====
 

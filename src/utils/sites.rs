@@ -33,6 +33,7 @@ use crate::constants::{
 use crate::nginx;
 use crate::utils::db;
 use crate::utils::sites;
+use crate::utils::ssl;
 use nix::unistd::{Gid, Group, Uid};
 use rand::Rng;
 use std::env;
@@ -208,6 +209,10 @@ pub fn revert_site_spawn(
                 });
                 reverted_steps_completed.push(SpawnSteps::CreateSSLDirectory);
             }
+            SpawnSteps::AcmeRegistration { registered_before } => {
+                revert_acme_registration(site_name, *registered_before);
+                reverted_steps_completed.push(step.clone());
+            }
             SpawnSteps::CreateSSL => {
                 println!("Reverting: Deleting SSL directory for site: {}", site_name);
                 remove_directory(nginx_config.ssl_root.as_ref().unwrap()).unwrap_or_else(|e| {
@@ -249,6 +254,23 @@ pub fn revert_site_spawn(
     }
     println!("Site creation process reverted for site: {}", site_name);
     process::exit(1);
+}
+
+/// Reverts [`SpawnSteps::AcmeRegistration`]: unregisters the domain from
+/// acme.sh if this spawn registered it, best effort (a failure is reported and
+/// the rollback goes on).
+///
+/// # Arguments
+///
+/// * `site_name` - Name of the site being reverted
+/// * `registered_before` - acme.sh already tracked the domain before the spawn
+fn revert_acme_registration(site_name: &str, registered_before: bool) {
+    println!("Reverting: acme.sh registration for site: {}", site_name);
+    if ssl::rollback_acme_registration_best_effort(site_name, registered_before)
+        == Some(ssl::AcmeRollbackAction::KeepPreExisting)
+    {
+        ssl::print_acme_tracking_note(site_name, "spawn");
+    }
 }
 
 /// Downloads and extracts WordPress into the specified site directory.
@@ -1863,6 +1885,21 @@ define('NONCE_SALT',       'put your unique phrase here');
         assert!(!is_step_group_reverted(&db1, &reverted));
         reverted.push(db1.clone());
         assert!(is_step_group_reverted(&db2, &reverted));
+    }
+
+    #[test]
+    fn test_acme_registration_step_is_never_skipped_as_grouped() {
+        // Its own rollback (acme.sh --remove) is not covered by removing the
+        // SSL directory, so reverting SSL steps must not skip it.
+        let step = SpawnSteps::AcmeRegistration {
+            registered_before: false,
+        };
+        let reverted = vec![
+            SpawnSteps::CreateSSL,
+            SpawnSteps::CreateSSLDirectory,
+            SpawnSteps::CreateNginxConfigWithSSL,
+        ];
+        assert!(!is_step_group_reverted(&step, &reverted));
     }
 
     // ===== Error Display Tests =====
