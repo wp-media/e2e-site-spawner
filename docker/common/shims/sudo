@@ -1,0 +1,10 @@
+#!/bin/sh
+# Minimal `sudo` for the e2sp e2e image, which has no sudo: everything already
+# runs as root. Exists only for the acme.sh reloadcmd e2sp installs
+# ("sudo systemctl reload nginx && ..."). Runs its argv unchanged; refuses
+# non-root callers and any sudo option, so a new sudo usage fails loudly.
+set -eu
+die() { printf 'sudo (e2sp-e2e shim): %s\n' "$*" >&2; exit 1; }
+[ "$(id -u)" -eq 0 ] || die "caller must already be root"
+case "${1:-}" in '' | -*) die "unsupported argv: $*" ;; esac
+exec "$@"

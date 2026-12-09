@@ -746,6 +746,448 @@ mod tests {
         assert_eq!(get("siteurl"), format!("http://{DOMAIN}"));
     }
 
+    // ===== BEGIN P6.3: SSL flows against the fake acme.sh (Docker e2e) =====
+    // Self-contained block (helpers + tests): keep additions from other phases
+    // outside it. The tests need the e2sp e2e image (docker/README.md), where
+    // /usr/local/bin/acme.sh is docker/common/fake-acme.sh: it issues
+    // self-signed certs offline. Anywhere else (e.g. a QA VM with the real
+    // acme.sh) they print a SKIPPED line and return, so they never request a
+    // real certificate. Inside the image (`E2SP_E2E=1`) a missing or broken
+    // fake fails them instead, so the suite cannot pass by skipping.
+
+    /// Marker the fake prints in `acme.sh --version`.
+    const FAKE_ACME_MARKER: &str = "e2sp-fake-acme";
+
+    /// Where acme.sh (and the fake) keep per-domain state for root.
+    const ACME_HOME: &str = "/root/.acme.sh";
+
+    /// Env var the fake reads to inject a failure (`issue` or `install`).
+    const FAKE_ACME_FAIL_ENV: &str = "E2SP_FAKE_ACME_FAIL";
+
+    /// Env var the e2e image sets (`ENV E2SP_E2E=1`): the fake must be there.
+    const E2E_IMAGE_ENV: &str = "E2SP_E2E";
+
+    /// Returns `true` when `acme.sh` is the e2sp fake. Otherwise prints
+    /// `SKIPPED (<test>): acme.sh is not the e2sp fake` on stderr and returns
+    /// `false`. libtest has no runtime skip and captures `eprintln!` of
+    /// passing tests, so the line goes straight to the stderr handle (not
+    /// captured) to keep the skip visible.
+    ///
+    /// # Panics
+    /// When [`E2E_IMAGE_ENV`] is set (non-empty) and `acme.sh` is not the
+    /// working fake: inside the e2e image a skip would hide a broken fake.
+    fn fake_acme_or_skip(test: &str) -> bool {
+        use std::io::Write;
+        let is_fake = std::process::Command::new("acme.sh")
+            .arg("--version")
+            .output()
+            .map(|o| {
+                o.status.success() && String::from_utf8_lossy(&o.stdout).contains(FAKE_ACME_MARKER)
+            })
+            .unwrap_or(false);
+        let in_e2e_image = std::env::var_os(E2E_IMAGE_ENV).is_some_and(|v| !v.is_empty());
+        assert!(
+            is_fake || !in_e2e_image,
+            "{test}: {E2E_IMAGE_ENV} is set but `acme.sh --version` is not the working e2sp fake"
+        );
+        if !is_fake {
+            // Best effort: a closed stderr must not fail the (skipped) test.
+            let _ = writeln!(
+                std::io::stderr(),
+                "SKIPPED ({test}): acme.sh is not the e2sp fake"
+            );
+        }
+        is_fake
+    }
+
+    /// Paths and names e2sp (and acme.sh) derive from an SSL test domain.
+    struct SslTestSite(&'static str);
+
+    impl SslTestSite {
+        /// Active nginx config file.
+        fn conf(&self) -> String {
+            format!("/etc/nginx/conf.d/{}.conf", self.0)
+        }
+
+        /// Site root (document root, HTTP-01 webroot).
+        fn root(&self) -> String {
+            format!("/var/www/html/{}", self.0)
+        }
+
+        /// Directory acme.sh installs the key/fullchain into.
+        fn ssl_root(&self) -> String {
+            format!("/etc/nginx/ssl/{}", self.0)
+        }
+
+        /// acme.sh's own state directory (ECC layout).
+        fn acme_dir(&self) -> String {
+            format!("{ACME_HOME}/{}_ecc", self.0)
+        }
+
+        /// acme.sh's domain conf: present while the cert is tracked for renewal.
+        fn acme_conf(&self) -> String {
+            format!("{}/{}.conf", self.acme_dir(), self.0)
+        }
+
+        /// e2sp's database name (`create_db_name`).
+        fn db_name(&self) -> String {
+            format!("wp_{}", self.0.replace(['.', '-'], "_"))
+        }
+
+        /// Every e2sp artefact of this site that exists (files, dirs, DB).
+        /// acme.sh's state is excluded: e2sp's rollback does not touch it.
+        fn site_leftovers(&self) -> Vec<String> {
+            let conf = self.conf();
+            let mut found: Vec<String> = [
+                conf.clone(),
+                format!("{conf}.deactivated"),
+                self.root(),
+                self.ssl_root(),
+            ]
+            .into_iter()
+            .filter(|p| std::path::Path::new(p).exists())
+            .collect();
+            if database_exists(&self.db_name()) {
+                found.push(format!("database {}", self.db_name()));
+            }
+            found
+        }
+
+        /// Panics unless nothing of this site exists yet, acme.sh state
+        /// included, so a test never adopts (and later deletes) foreign state.
+        fn assert_fresh(&self) {
+            let mut found = self.site_leftovers();
+            if std::path::Path::new(&self.acme_dir()).exists() {
+                found.push(self.acme_dir());
+            }
+            assert!(
+                found.is_empty(),
+                "{found:?} already exist; run `e2sp delete {0}` and remove {1} first",
+                self.0,
+                self.acme_dir()
+            );
+        }
+    }
+
+    /// Returns whether database `name` exists (asks MariaDB over the socket).
+    /// Panics if MariaDB cannot be queried, so "absent" is never assumed.
+    fn database_exists(name: &str) -> bool {
+        let out = std::process::Command::new("mariadb")
+            .args(["-N", "-e"])
+            .arg(format!(
+                "SELECT 1 FROM information_schema.schemata WHERE schema_name = '{name}'"
+            ))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        !out.stdout.is_empty()
+    }
+
+    /// Cleans up an SSL test on drop (also after a panic). Built only after
+    /// [`SslTestSite::assert_fresh`], so it removes only what the test made:
+    /// `e2sp delete` once `delete_site` is set (after a successful spawn),
+    /// then acme.sh's state dir for the domain.
+    struct SslCleanup {
+        site: SslTestSite,
+        delete_site: bool,
+    }
+
+    impl Drop for SslCleanup {
+        /// Deletes the site (if armed), then the domain's acme.sh state.
+        fn drop(&mut self) {
+            if self.delete_site {
+                let ok = cmd!()
+                    .args(["delete", self.site.0])
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false);
+                if !ok {
+                    eprintln!("cleanup failed: run `e2sp delete {}` manually", self.site.0);
+                }
+            }
+            match std::fs::remove_dir_all(self.site.acme_dir()) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    eprintln!(
+                        "cleanup failed: remove {} manually: {e}",
+                        self.site.acme_dir()
+                    )
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Fetches `https://<domain>/` from the local nginx, trusting only the
+    /// certificate e2sp installed for the domain (proves nginx serves exactly
+    /// that cert, for that name). Retries for up to ~5 s while the status
+    /// differs from `expected` (`nginx -s reload` is asynchronous). Returns
+    /// the response headers + body; panics with the last response otherwise.
+    fn https_get(site: &SslTestSite, expected: u16) -> String {
+        let mut last = String::new();
+        for _ in 0..25 {
+            let out = std::process::Command::new("curl")
+                .args(["-sS", "-i", "--max-time", "5", "--cacert"])
+                .arg(format!("{}/fullchain.pem", site.ssl_root()))
+                .arg("--resolve")
+                .arg(format!("{}:443:127.0.0.1", site.0))
+                .arg(format!("https://{}/", site.0))
+                .output()
+                .unwrap();
+            last = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            // Status line is `HTTP/<version> <code> ...` (the template enables HTTP/2).
+            let status = last
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1));
+            if out.status.success() && status == Some(expected.to_string().as_str()) {
+                return last;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        panic!("https://{} never answered {expected}:\n{last}", site.0);
+    }
+
+    /// Asserts the spawn/update installed a working certificate: an HTTPS
+    /// block in the config, key (0600) + fullchain in the SSL dir, and the
+    /// domain tracked by acme.sh for renewal.
+    fn assert_ssl_installed(site: &SslTestSite) {
+        use std::os::unix::fs::PermissionsExt;
+        let content = std::fs::read_to_string(site.conf()).unwrap();
+        assert!(
+            content.contains("######E2SP-HTTP-CONFIGURATION######"),
+            "{content}"
+        );
+        assert!(
+            content.contains("######E2SP-HTTPS-CONFIGURATION######"),
+            "{content}"
+        );
+        let key = std::fs::metadata(format!("{}/privkey.pem", site.ssl_root())).unwrap();
+        assert_eq!(key.permissions().mode() & 0o777, 0o600);
+        assert!(std::path::Path::new(&format!("{}/fullchain.pem", site.ssl_root())).is_file());
+        assert!(std::path::Path::new(&site.acme_conf()).is_file());
+    }
+
+    /// Whether e2sp's spawn rollback also removes the acme.sh registration
+    /// (`<d>_ecc/<d>.conf`). `false` today: a known product gap (acme.sh would
+    /// keep renewing the removed site). Flip to `true` with the product fix;
+    /// [`assert_rolled_back`] then requires the registration to be gone.
+    const ROLLBACK_REMOVES_ACME_REGISTRATION: bool = false;
+
+    /// Asserts a failed spawn left none of e2sp's artefacts (config, site
+    /// dir, SSL dir, DB) and that the acme.sh registration matches
+    /// [`ROLLBACK_REMOVES_ACME_REGISTRATION`].
+    fn assert_rolled_back(site: &SslTestSite) {
+        assert_eq!(site.site_leftovers(), Vec::<String>::new());
+        let registered = std::path::Path::new(&site.acme_conf()).exists();
+        assert_eq!(
+            registered,
+            !ROLLBACK_REMOVES_ACME_REGISTRATION,
+            "acme.sh registration {} (ROLLBACK_REMOVES_ACME_REGISTRATION = {ROLLBACK_REMOVES_ACME_REGISTRATION})",
+            site.acme_conf()
+        );
+    }
+
+    /// Runs `e2sp spawn <site> <args>` with the fake's failure mode
+    /// `fail_mode`, asserts it failed with exit 1 and returns its stderr. If
+    /// the spawn unexpectedly succeeds, arms `cleanup` to delete the site
+    /// before panicking.
+    fn spawn_expecting_failure(cleanup: &mut SslCleanup, args: &[&str], fail_mode: &str) -> String {
+        let out = cmd!()
+            .args(["spawn", cleanup.site.0])
+            .args(args)
+            .env(FAKE_ACME_FAIL_ENV, fail_mode)
+            .output()
+            .unwrap();
+        cleanup.delete_site = out.status.success();
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    }
+
+    /// `spawn --ssl --no-wp` serves the static index over HTTPS with the
+    /// installed cert; `delete` then removes the certs and stops renewal.
+    #[test]
+    #[ignore]
+    fn test_ssl_spawn_static_then_delete_as_root() {
+        if !fake_acme_or_skip("test_ssl_spawn_static_then_delete_as_root") {
+            return;
+        }
+        let site = SslTestSite("ssl-static.e2sp.test");
+        site.assert_fresh();
+        let mut cleanup = SslCleanup {
+            site: SslTestSite(site.0),
+            delete_site: false,
+        };
+
+        let out = cmd!()
+            .args(["spawn", site.0, "--ssl", "--no-wp"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        cleanup.delete_site = true;
+        assert_ssl_installed(&site);
+        let response = https_get(&site, 200);
+        assert!(response.contains("Welcome to Your New Site!"), "{response}");
+
+        let deleted = cmd!().args(["delete", site.0]).output().unwrap();
+        assert!(
+            deleted.status.success(),
+            "{}",
+            String::from_utf8_lossy(&deleted.stderr)
+        );
+        cleanup.delete_site = false;
+        assert_eq!(site.site_leftovers(), Vec::<String>::new());
+        // acme.sh keeps the files but no longer renews the domain.
+        assert!(!std::path::Path::new(&site.acme_conf()).exists());
+        assert!(std::path::Path::new(&format!("{}.removed", site.acme_conf())).is_file());
+    }
+
+    /// `spawn --ssl` of a WordPress site: HTTPS reaches WordPress, which
+    /// redirects to its (https) install wizard. Downloads wordpress.org.
+    #[test]
+    #[ignore]
+    fn test_ssl_spawn_wordpress_as_root() {
+        if !fake_acme_or_skip("test_ssl_spawn_wordpress_as_root") {
+            return;
+        }
+        let site = SslTestSite("ssl-wp.e2sp.test");
+        site.assert_fresh();
+        let mut cleanup = SslCleanup {
+            site: SslTestSite(site.0),
+            delete_site: false,
+        };
+
+        let out = cmd!().args(["spawn", site.0, "--ssl"]).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        cleanup.delete_site = true;
+        assert_ssl_installed(&site);
+        assert!(database_exists(&site.db_name()));
+        let response = https_get(&site, 302);
+        let location = format!("https://{}/wp-admin/install.php", site.0);
+        assert!(
+            response
+                .to_lowercase()
+                .contains(&format!("location: {location}")),
+            "{response}"
+        );
+    }
+
+    /// `update --ssl` turns an HTTP-only site into an HTTPS one; a second
+    /// `update --ssl` refuses and leaves the config untouched.
+    #[test]
+    #[ignore]
+    fn test_ssl_update_enables_https_as_root() {
+        if !fake_acme_or_skip("test_ssl_update_enables_https_as_root") {
+            return;
+        }
+        let site = SslTestSite("ssl-update.e2sp.test");
+        site.assert_fresh();
+        let mut cleanup = SslCleanup {
+            site: SslTestSite(site.0),
+            delete_site: false,
+        };
+
+        let out = cmd!().args(["spawn", site.0, "--no-wp"]).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        cleanup.delete_site = true;
+        let http_only = std::fs::read_to_string(site.conf()).unwrap();
+        assert!(!http_only.contains("######E2SP-HTTPS-CONFIGURATION######"));
+        assert!(!std::path::Path::new(&site.ssl_root()).exists());
+
+        let updated = cmd!().args(["update", site.0, "--ssl"]).output().unwrap();
+        assert!(
+            updated.status.success(),
+            "{}",
+            String::from_utf8_lossy(&updated.stderr)
+        );
+        assert_ssl_installed(&site);
+        let response = https_get(&site, 200);
+        assert!(response.contains("Welcome to Your New Site!"), "{response}");
+
+        let with_https = std::fs::read_to_string(site.conf()).unwrap();
+        let again = cmd!().args(["update", site.0, "--ssl"]).output().unwrap();
+        assert_eq!(again.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&again.stderr);
+        assert!(stderr.contains("SSL seems to already exist"), "{stderr}");
+        assert_eq!(std::fs::read_to_string(site.conf()).unwrap(), with_https);
+    }
+
+    /// A failed issuance (injected `Verify error`) reverts the spawn: no
+    /// config, site dir or SSL dir is left. SSL runs before WordPress, so no
+    /// DB is ever created (checked anyway). Like real acme.sh, the fake has
+    /// already registered the domain (see [`assert_rolled_back`]).
+    #[test]
+    #[ignore]
+    fn test_ssl_spawn_rollback_on_issue_failure_as_root() {
+        if !fake_acme_or_skip("test_ssl_spawn_rollback_on_issue_failure_as_root") {
+            return;
+        }
+        let site = SslTestSite("ssl-fail-issue.e2sp.test");
+        site.assert_fresh();
+        let mut cleanup = SslCleanup {
+            site: SslTestSite(site.0),
+            delete_site: false,
+        };
+
+        let stderr = spawn_expecting_failure(&mut cleanup, &["--ssl"], "issue");
+        assert!(stderr.contains("Domain verification failed"), "{stderr}");
+        assert!(stderr.contains("reverting changes"), "{stderr}");
+        assert_rolled_back(&site);
+        assert!(!std::path::Path::new(&format!("{}/fullchain.cer", site.acme_dir())).exists());
+    }
+
+    /// A failed install (cert issued, then injected reload error) reverts
+    /// the spawn: no config, site dir or SSL dir (with the copied key) is
+    /// left. SSL runs before WordPress, so no DB is ever created (checked
+    /// anyway). acme.sh registration: see [`assert_rolled_back`].
+    #[test]
+    #[ignore]
+    fn test_ssl_spawn_rollback_on_install_failure_as_root() {
+        if !fake_acme_or_skip("test_ssl_spawn_rollback_on_install_failure_as_root") {
+            return;
+        }
+        let site = SslTestSite("ssl-fail-install.e2sp.test");
+        site.assert_fresh();
+        let mut cleanup = SslCleanup {
+            site: SslTestSite(site.0),
+            delete_site: false,
+        };
+
+        let stderr = spawn_expecting_failure(&mut cleanup, &["--ssl"], "install");
+        assert!(
+            stderr.contains("Failed to install SSL certificate"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("reverting changes"), "{stderr}");
+        assert_rolled_back(&site);
+    }
+
+    // ===== END P6.3 =====
+
     // ===== Helper Functions =====
 
     /// Check if running as root (same logic as main.rs)

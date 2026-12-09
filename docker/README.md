@@ -7,6 +7,8 @@ Throwaway all-in-one container laid out like a QA LNMP host (Debian trixie-slim:
 | `common/entrypoint.sh` | Runs under `tini` (PID 1: reaps daemons, forwards signals). Starts MariaDB (+ `db-init.sql`), every `php-fpmX.Y`, then the flavour's `start-web`; waits for sockets; `exec "$@"`. |
 | `common/db-init.sql` | Creates the `wordpress` DB user e2sp grants to (it never creates it). |
 | `common/run-tests.sh` | `e2sp-e2e-run-tests` (`--help`): spawns a WordPress fixture for the `qa_*` tests (aborts the run if that fails), runs each test binary with `--ignored --test-threads=1`, deletes the fixture. |
+| `common/fake-acme.sh` | Installed as `/usr/local/bin/acme.sh`: offline acme.sh for the SSL tests (details below). |
+| `common/shims/{sudo,systemctl}` | Only for the reloadcmd e2sp gives acme.sh (`sudo systemctl reload nginx && chown …`): `sudo` runs its argv as root (no options), `systemctl` supports only `reload nginx` (→ `nginx -s reload`). Anything else exits 1. Neither exists in the image otherwise. |
 | `nginx/` | `Dockerfile` + `start-web.sh` → image `e2sp-e2e:nginx`. A future `apache/` flavour provides the same two files. |
 
 ## Run locally
@@ -33,3 +35,14 @@ docker run --rm -v "$PWD:$PWD" -w "$PWD" e2sp-e2e:nginx \
 - Needs internet: the fixture and every WordPress spawn download `wordpress.org/latest.tar.gz`.
 - Binaries must not need a glibc newer than trixie's (2.41). If they do (`GLIBC_2.4x not found`), build them in `rust:<ver>-slim-trixie` with the same mount path.
 - Service logs: MariaDB `/var/log/e2sp-e2e/mariadb.log`, nginx `/var/log/nginx/`, PHP-FPM `/var/log/phpX.Y-fpm.log`. Startup timeout per service: `-e E2SP_E2E_TIMEOUT=60` (seconds, default 30).
+
+## Offline SSL (fake `acme.sh`)
+
+No public DNS or Let's Encrypt here, so `acme.sh` is emulated. It accepts exactly the argv shapes in `src/utils/ssl.rs` / `src/main.rs` (`--version`, `--info`, `--issue`, `--install-cert`, `--remove`; any order, each option once, `--server letsencrypt` only) and rejects anything else with exit 1 + the argv on stderr, so argv drift in e2sp fails the tests loudly.
+
+- Argv errors print each argument single-quoted.
+- State: acme.sh 3.x ECC layout, `/root/.acme.sh/<d>_ecc/` (`<d>.conf`, `<d>.key`, `<d>.cer`, `ca.cer`, `fullchain.cer`); `--remove` renames `<d>.conf` to `.removed` and keeps the files, like the real one.
+- `--issue` first creates `<d>_ecc/` and saves `<d>.conf` (like acme.sh, which keeps them when verification fails), then does HTTP-01 locally: writes a token under `<webroot>/.well-known/acme-challenge/`, fetches it from nginx (`127.0.0.1:80`, Host `<d>`, up to 5 tries 1 s apart for the async reload), then issues a self-signed ECC P-256 cert (90 days, SAN `<d>`). A domain nginx does not serve fails with `Verify error`. Stricter than real: a missing webroot is an error.
+- `--install-cert` saves the install keys (`Le_Real*Path`, base64 `Le_ReloadCmd`), copies key (0600) + fullchain, then runs the reloadcmd in the cert dir (via the shims).
+- Failure injection: `E2SP_FAKE_ACME_FAIL=issue` (verify error after the conf is saved, no cert) or `install` (files copied, then reload error). Other values → exit 1 for every command except `--version`.
+- `acme.sh --version` prints the marker `e2sp-fake-acme`. The `test_ssl_*_as_root` tests (domains `ssl-*.e2sp.test`) run only when it is present; otherwise each prints `SKIPPED (<test>): acme.sh is not the e2sp fake` on stderr and passes, so a QA VM with the real acme.sh never requests certificates. The image sets `E2SP_E2E=1`: there a missing or broken fake makes them fail instead of skip. Rollback tests assert e2sp's artefacts are gone and that acme.sh still tracks the domain (known product gap; flip `ROLLBACK_REMOVES_ACME_REGISTRATION` with the fix). Real issuance is still checked on the QA VM.
