@@ -24,6 +24,9 @@
 //! and will exit the process if critical errors occur to prevent
 //! system instability.
 
+use crate::cli::setup::update::{
+    UpdateSetupContext, prepare_update_setup, run_update_setup, setup_allowed,
+};
 use crate::cli::setup::{
     PreparedSetup, prepare_setup, print_setup_failure, print_setup_summary, run_spawn_setup,
     spawn_setup_url,
@@ -53,6 +56,7 @@ use crate::utils::sites::{
 };
 use crate::utils::ssl::{self, remove_site_from_acme};
 use crate::utils::validators::validate_site_name;
+use crate::utils::wp_setup::{SslOutcome, config_has_https, setup_scheme};
 use colored::*;
 use std::path::Path;
 use std::{fs, process};
@@ -979,6 +983,8 @@ pub fn activate_site(site_name: &str) {
 /// * `wp` - If `true`, installs WordPress on an existing static site.
 /// * `ssl` - If `true`, generates SSL certificates and enables HTTPS.
 /// * `php` - If `Some`, rewrites every `fastcgi_pass` to that PHP-FPM version.
+/// * `setup` - `Some(profile)` (`--setup`) installs and configures WordPress
+///   with WP-CLI after the other steps (see below).
 ///
 /// # Behavior
 ///
@@ -986,9 +992,12 @@ pub fn activate_site(site_name: &str) {
 /// site name and the current Nginx configuration, confirms the site exists and
 /// is managed by e2sp and its config is a regular file (not a symlink), backs
 /// up its Nginx config, resolves the PHP version the update writes (`php`,
-/// else the site's detected version; `ssl` without `php` exits `1` when it
-/// cannot be detected) and preflights its socket before any mutation. Then it
-/// runs the requested steps in order PHP → WordPress → SSL:
+/// else the site's detected version; `ssl` or `setup` without `php` exits `1`
+/// when it cannot be detected) and preflights its socket before any mutation.
+/// With `setup` it also resolves the profile and runs the WP-CLI preflight
+/// (PHP CLI of the resolved version) and, without `wp`, refuses a site that
+/// has no `wp-config.php` or is already installed — all before any step.
+/// Then it runs the requested steps in order PHP → WordPress → SSL:
 ///
 /// - `php` → `update_with_php` rewrites the config's socket paths (skipped when
 ///   the site already uses that version), validates it and reverts on failure.
@@ -1008,31 +1017,49 @@ pub fn activate_site(site_name: &str) {
 /// or a failed step could not restore its own change, the config is restored
 /// to the backup taken before any step ran, and Nginx is not reloaded.
 ///
+/// `setup` runs last, only if every requested step succeeded and the final
+/// Nginx apply went through (D13); otherwise it is skipped and the update
+/// fails. Its URL is `https` iff the pre-update config served HTTPS or the
+/// `ssl` step succeeded. A failed setup is never reverted (see
+/// [`crate::cli::setup::update::run_update_setup`]).
+///
 /// # Panics
 ///
 /// Never panics; exits the process with status code `1` if the site name is
 /// invalid, the Nginx configuration is invalid or unreadable, the site does
 /// not exist, it is not managed by e2sp, `ssl`/`php` would write a config
-/// that is a symlink or not a regular file, `ssl` needs
+/// that is a symlink or not a regular file, `ssl` or `setup` needs
 /// an undetectable PHP version, the needed PHP-FPM socket is missing,
-/// any requested sub-step failed, or the final Nginx validation/reload failed.
-/// Exits with `0` only when every requested step succeeded and any needed
-/// reload went through.
+/// WP-CLI or the setup profile fails the setup preflight, `setup` targets a
+/// site without `wp-config.php` (and no `wp`) or an installed one,
+/// any requested sub-step failed, the final Nginx validation/reload failed,
+/// setup was skipped (a step or the reload failed), or a setup step failed
+/// (nothing is reverted). Exits with `0` only when every requested step (setup included)
+/// succeeded and any needed reload went through.
 ///
 /// # Example
 ///
 /// ```no_run
 /// // Add WordPress to a static site
-/// update_site("static.example.com", true, false, None);
+/// update_site("static.example.com", true, false, None, None);
 ///
 /// // Enable SSL on an HTTP-only site, keeping its PHP version
-/// update_site("http-only.example.com", false, true, None);
+/// update_site("http-only.example.com", false, true, None, None);
 ///
 /// // Move a site to PHP-FPM 8.5
-/// update_site("legacy.example.com", false, false, PhpVersion::parse("8.5").ok());
+/// update_site("legacy.example.com", false, false, PhpVersion::parse("8.5").ok(), None);
+///
+/// // Add WordPress to a static site and install it (no wizard)
+/// update_site("static.example.com", true, false, None, Some(SetupProfile::default()));
 /// ```
-pub fn update_site(site_name: &str, wp: bool, ssl: bool, php: Option<PhpVersion>) {
-    if !wp && !ssl && php.is_none() {
+pub fn update_site(
+    site_name: &str,
+    wp: bool,
+    ssl: bool,
+    php: Option<PhpVersion>,
+    setup: Option<SetupProfile>,
+) {
+    if !update_requested(wp, ssl, php, setup.is_some()) {
         println!("No updates specified for site '{}'. Exiting.", site_name);
         process::exit(0);
     }
@@ -1048,13 +1075,206 @@ pub fn update_site(site_name: &str, wp: bool, ssl: bool, php: Option<PhpVersion>
     // Taken before any step runs, so the final gate can undo the combined result
     let pre_update_config =
         read_nginx_config_backup(&base_config).unwrap_or_else(|()| process::exit(1));
-    let target = resolve_update_php(php, ssl, &pre_update_config);
+    let target = resolve_update_php(php, ssl, setup.is_some(), &pre_update_config);
     let nginx_config = build_spawn_config(site_name, ssl, target);
+    let prepared = setup.map(|profile| prepare_update_setup_for(&profile, &nginx_config, wp));
     println!("Preparing to update site: {}", site_name);
     // Phase 2: Apply every requested sub-step, then reload and report once
-    let outcomes = run_update_steps(&UpdateStep::requested(wp, ssl, php), &nginx_config);
+    let steps = UpdateStep::requested(wp, ssl, php);
+    let next = WpNextSteps::for_setup(prepared.is_some());
+    let outcomes = run_update_steps(&steps, &nginx_config, next);
     let summary = UpdateSummary::from_outcomes(&outcomes);
-    finish_update(&nginx_config, &pre_update_config, summary);
+    let nginx_applied = finish_update(&nginx_config, &pre_update_config, summary);
+    let setup_code = prepared.map_or(0, |prepared| {
+        let after = AfterSteps::collect(&steps, &outcomes, nginx_applied, &pre_update_config);
+        setup_after_update(&nginx_config, prepared, after)
+    });
+    let exit_code = summary.final_exit_code(nginx_applied).max(setup_code);
+    exit_with_update_status(site_name, exit_code);
+}
+
+/// Whether `update` was asked to do anything (pure); `--setup` alone counts.
+///
+/// # Arguments
+///
+/// * `wp`, `ssl`, `php`, `setup` - The `update` flags.
+fn update_requested(wp: bool, ssl: bool, php: Option<PhpVersion>, setup: bool) -> bool {
+    wp || ssl || php.is_some() || setup
+}
+
+/// `update --setup` preflight for `nginx_config` with the built-in `default`
+/// profile name (see [`crate::cli::setup::update::prepare_update_setup`];
+/// exits 1 on failure, before any step).
+///
+/// # Arguments
+///
+/// * `profile` - Raw setup profile.
+/// * `nginx_config` - The update's config (site, root, resolved PHP version).
+/// * `wp` - `--wp` was passed.
+fn prepare_update_setup_for(
+    profile: &SetupProfile,
+    nginx_config: &nginx::config::NginxConfig,
+    wp: bool,
+) -> PreparedSetup {
+    prepare_update_setup(
+        profile,
+        DEFAULT_SETUP_PROFILE,
+        &nginx_config.site_name,
+        Path::new(&nginx_config.root),
+        nginx_config.php_version,
+        wp,
+    )
+}
+
+/// What the update steps left behind, as far as `--setup` cares (D13).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AfterSteps {
+    /// At least one requested step failed.
+    any_step_failed: bool,
+    /// The final Nginx validate/reload (or restore) succeeded.
+    nginx_applied: bool,
+    /// The pre-update config already served HTTPS.
+    had_https_before: bool,
+    /// Outcome of this update's `--ssl` step.
+    ssl: SslOutcome,
+    /// Flags to repeat with `--setup` when setup is skipped (see
+    /// [`rerun_flags`]).
+    rerun_flags: Vec<String>,
+}
+
+impl AfterSteps {
+    /// Collects the state from the update's results (pure).
+    ///
+    /// # Arguments
+    ///
+    /// * `steps` - The requested steps.
+    /// * `outcomes` - Their outcomes, in the same order.
+    /// * `nginx_applied` - Result of [`finish_update`].
+    /// * `pre_update_config` - The site's Nginx config before any step ran.
+    fn collect(
+        steps: &[UpdateStep],
+        outcomes: &[UpdateStepOutcome],
+        nginx_applied: Result<(), ()>,
+        pre_update_config: &str,
+    ) -> Self {
+        Self {
+            any_step_failed: outcomes.iter().any(Result::is_err),
+            nginx_applied: nginx_applied.is_ok(),
+            had_https_before: config_has_https(pre_update_config),
+            ssl: update_ssl_outcome(steps, outcomes),
+            rerun_flags: rerun_flags(steps, outcomes, nginx_applied.is_ok()),
+        }
+    }
+}
+
+/// The `update` flags to repeat alongside `--setup` after a skipped setup
+/// (pure), so the re-run reaches the intended state, e.g. keeps `--ssl` and
+/// so an `https` site URL.
+///
+/// A step is repeated if it failed (or was skipped), or if the final Nginx
+/// apply failed and the step changed the config (the restore undid it). A
+/// successful `--wp` is never repeated: its files exist, a re-run would
+/// refuse.
+///
+/// # Arguments
+///
+/// * `steps` - The requested steps.
+/// * `outcomes` - Their outcomes, in the same order.
+/// * `nginx_applied` - The final Nginx apply succeeded.
+///
+/// # Returns
+///
+/// The flags, in step order (e.g. `["--php 8.5", "--ssl"]`).
+fn rerun_flags(
+    steps: &[UpdateStep],
+    outcomes: &[UpdateStepOutcome],
+    nginx_applied: bool,
+) -> Vec<String> {
+    steps
+        .iter()
+        .zip(outcomes)
+        .filter(|(step, outcome)| {
+            outcome.is_err() || (!nginx_applied && step.nginx_change() == NginxChange::Changed)
+        })
+        .map(|(step, _)| match step {
+            UpdateStep::Php(version) => format!("--php {version}"),
+            UpdateStep::WordPress => "--wp".to_string(),
+            UpdateStep::Ssl => "--ssl".to_string(),
+        })
+        .collect()
+}
+
+/// The command that re-runs a skipped setup (pure).
+///
+/// # Arguments
+///
+/// * `site_name` - The updated site.
+/// * `flags` - From [`rerun_flags`].
+///
+/// # Returns
+///
+/// `sudo e2sp update <site> [flags…] --setup`.
+fn rerun_command(site_name: &str, flags: &[String]) -> String {
+    let flags: String = flags.iter().map(|f| format!(" {f}")).collect();
+    format!("sudo e2sp update {site_name}{flags} --setup")
+}
+
+/// Runs `update --setup` after the update steps, or reports why it is
+/// skipped.
+///
+/// # Arguments
+///
+/// * `nginx_config` - The updated site.
+/// * `prepared` - From [`prepare_update_setup_for`].
+/// * `after` - State left by the update steps.
+///
+/// # Returns
+///
+/// The setup's exit status: `0` on success, `1` if skipped or failed
+/// (already reported).
+fn setup_after_update(
+    nginx_config: &nginx::config::NginxConfig,
+    prepared: PreparedSetup,
+    after: AfterSteps,
+) -> i32 {
+    if let Err(reason) = setup_allowed(after.any_step_failed, after.nginx_applied) {
+        eprintln!("✗ setup skipped: {reason}");
+        eprintln!(
+            "  Fix the cause, then run: {}",
+            rerun_command(&nginx_config.site_name, &after.rerun_flags)
+        );
+        return 1;
+    }
+    let ctx = UpdateSetupContext {
+        setup: prepared,
+        scheme: setup_scheme(after.had_https_before, after.ssl),
+    };
+    i32::from(run_update_setup(nginx_config, &ctx).is_err())
+}
+
+/// Outcome of the `--ssl` step of an update (pure).
+///
+/// # Arguments
+///
+/// * `steps` - The requested steps.
+/// * `outcomes` - Their outcomes, in the same order.
+///
+/// # Returns
+///
+/// [`SslOutcome::NotRequested`] without an SSL step, else whether it
+/// returned `Ok`.
+fn update_ssl_outcome(steps: &[UpdateStep], outcomes: &[UpdateStepOutcome]) -> SslOutcome {
+    steps
+        .iter()
+        .zip(outcomes)
+        .find(|(step, _)| **step == UpdateStep::Ssl)
+        .map_or(SslOutcome::NotRequested, |(_, outcome)| {
+            if outcome.is_ok() {
+                SslOutcome::Succeeded
+            } else {
+                SslOutcome::Failed
+            }
+        })
 }
 
 /// Exits with a `✗` error unless `nginx_config` is a valid, existing site
@@ -1134,14 +1354,16 @@ fn exit_unless_regular_config_file(nginx_config: &nginx::config::NginxConfig) {
 /// Resolves the PHP version an `update` writes and preflights its socket.
 ///
 /// Exits (status `1`) before any mutation or certificate issuance when
-/// `--ssl` needs the site's version but it cannot be detected (see
-/// [`resolve_php_version`]), or when a version that will be written has no
-/// live PHP-FPM socket.
+/// `--ssl` or `--setup` needs the site's version but it cannot be detected
+/// (see [`resolve_php_version`]), or when a version that will be written has
+/// no live PHP-FPM socket.
 ///
 /// # Arguments
 ///
 /// * `requested` - The `--php` value, if any.
 /// * `ssl` - `--ssl` was passed (its HTTPS block uses the resolved version).
+/// * `setup` - `--setup` was passed (WP-CLI runs with that version's PHP
+///   CLI; it writes no socket, so it adds no FPM preflight).
 /// * `current_config` - The site's current Nginx config text.
 ///
 /// # Returns
@@ -1150,10 +1372,11 @@ fn exit_unless_regular_config_file(nginx_config: &nginx::config::NginxConfig) {
 fn resolve_update_php(
     requested: Option<PhpVersion>,
     ssl: bool,
+    setup: bool,
     current_config: &str,
 ) -> PhpVersion {
     let detected = detect_php_version(current_config);
-    let target = resolve_php_version(requested, &detected, ssl).unwrap_or_else(|e| {
+    let target = resolve_php_version(requested, &detected, ssl || setup).unwrap_or_else(|e| {
         eprintln!("✗ {}", e);
         process::exit(1);
     });
@@ -1165,39 +1388,41 @@ fn resolve_update_php(
 
 /// Picks the PHP version an `update` writes (pure; no I/O).
 ///
-/// Fails closed: `--ssl` without `--php` on a site whose version cannot be
-/// detected is refused instead of guessing a default, because the HTTPS block
-/// would be appended to a live config and a real certificate issued.
+/// Fails closed: `--ssl` or `--setup` without `--php` on a site whose
+/// version cannot be detected is refused instead of guessing a default,
+/// because the HTTPS block would be appended to a live config and a real
+/// certificate issued, or WP-CLI would run with a mismatched PHP CLI.
 ///
 /// # Arguments
 ///
 /// * `requested` - The `--php` value, if any; always wins.
 /// * `detected` - The version detected in the site's current config.
-/// * `ssl` - `--ssl` was passed, so the version is written into a new block.
+/// * `required` - The version is used (`--ssl` writes it into a new block,
+///   `--setup` runs that PHP CLI), so it must not be guessed.
 ///
 /// # Returns
 ///
-/// The version to use. Without `--ssl` and `--php` nothing writes it, so an
-/// undetectable version resolves to [`PhpVersion::default_version`].
+/// The version to use. When nothing uses it, an undetectable version
+/// resolves to [`PhpVersion::default_version`].
 ///
 /// # Errors
 ///
-/// The user-facing reason (see [`undetectable_php_message`]) when `--ssl`
-/// needs the detected version and detection failed.
+/// The user-facing reason (see [`undetectable_php_message`]) when the
+/// version is `required` and detection failed.
 fn resolve_php_version(
     requested: Option<PhpVersion>,
     detected: &Result<PhpVersion, PhpFpmConfigError>,
-    ssl: bool,
+    required: bool,
 ) -> Result<PhpVersion, String> {
     match (requested, detected) {
         (Some(version), _) => Ok(version),
         (None, Ok(version)) => Ok(*version),
-        (None, Err(_)) if !ssl => Ok(PhpVersion::default_version()),
+        (None, Err(_)) if !required => Ok(PhpVersion::default_version()),
         (None, Err(e)) => Err(undetectable_php_message(e)),
     }
 }
 
-/// Explains why `--ssl` cannot pick the site's PHP version, with a remedy
+/// Explains why `--ssl` / `--setup` cannot pick the site's PHP version, with a remedy
 /// that actually works for that failure (pure).
 ///
 /// `--php X.Y` helps only for [`PhpFpmConfigError::Inconsistent`]:
@@ -1378,14 +1603,19 @@ impl UpdateStep {
     ///
     /// * `nginx_config` - The site being updated (built with SSL for `Ssl`,
     ///   and with the resolved PHP version).
+    /// * `next` - What the `WordPress` step tells the user to do next.
     ///
     /// # Returns
     ///
     /// The step's Nginx impact on success, or how it failed (already reported).
-    fn run(self, nginx_config: &nginx::config::NginxConfig) -> UpdateStepOutcome {
+    fn run(
+        self,
+        nginx_config: &nginx::config::NginxConfig,
+        next: WpNextSteps,
+    ) -> UpdateStepOutcome {
         let changed = match self {
             Self::Php(version) => update_with_php(nginx_config, version)?,
-            Self::WordPress => update_with_wordpress(nginx_config)
+            Self::WordPress => update_with_wordpress(nginx_config, next)
                 .map(|()| true)
                 .map_err(|()| StepFailure::ConfigIntact)?,
             Self::Ssl => update_with_ssl(nginx_config).map(|()| true)?,
@@ -1405,6 +1635,7 @@ impl UpdateStep {
 ///
 /// * `steps` - The requested steps, from [`UpdateStep::requested`].
 /// * `nginx_config` - The site being updated.
+/// * `next` - Passed to the `WordPress` step (see [`WpNextSteps`]).
 ///
 /// # Returns
 ///
@@ -1412,10 +1643,11 @@ impl UpdateStep {
 fn run_update_steps(
     steps: &[UpdateStep],
     nginx_config: &nginx::config::NginxConfig,
+    next: WpNextSteps,
 ) -> Vec<UpdateStepOutcome> {
     fold_step_outcomes(
         steps,
-        |step| step.run(nginx_config),
+        |step| step.run(nginx_config, next),
         || {
             eprintln!(
                 "✗ Skipping SSL: the PHP version switch failed, so the HTTPS block would not match."
@@ -1647,8 +1879,7 @@ impl UpdateSummary {
     }
 }
 
-/// Applies pending Nginx changes, prints the final summary, and exits with
-/// the update's status.
+/// Applies pending Nginx changes once every sub-step ran.
 ///
 /// Reloads (after `nginx -t`) whenever a successful step changed the config,
 /// even if another step failed, so completed work is not left inactive.
@@ -1659,30 +1890,40 @@ impl UpdateSummary {
 /// * `pre_update_config` - The site's Nginx config before any step ran.
 /// * `summary` - The summarized sub-step outcomes.
 ///
-/// # Panics
+/// # Returns
 ///
-/// Never panics; always terminates the process: status `1` if validation,
-/// reload, or any sub-step failed, `0` otherwise.
+/// * `Ok(())` - Nothing to do, or the change was applied / the restore
+///   succeeded
+/// * `Err(())` - Validation, reload or restore failed (already reported)
 fn finish_update(
     nginx_config: &nginx::config::NginxConfig,
     pre_update_config: &str,
     summary: UpdateSummary,
-) -> ! {
-    let nginx_applied = match summary.final_action() {
+) -> Result<(), ()> {
+    match summary.final_action() {
         FinalNginxAction::Nothing => Ok(()),
         FinalNginxAction::ApplyChanges => apply_nginx_changes(nginx_config, pre_update_config),
         FinalNginxAction::RestorePreUpdate => {
             retry_pre_update_restore(nginx_config, pre_update_config)
         }
-    };
-    let exit_code = summary.final_exit_code(nginx_applied);
+    }
+}
+
+/// Prints the update's final status line and exits with `exit_code`.
+///
+/// # Arguments
+///
+/// * `site_name` - The updated site.
+/// * `exit_code` - `0` if everything succeeded, `1` otherwise.
+///
+/// # Returns
+///
+/// Never returns: the process exits with `exit_code`.
+fn exit_with_update_status(site_name: &str, exit_code: i32) -> ! {
     if exit_code == 0 {
-        println!("✓ Site '{}' updated successfully", nginx_config.site_name);
+        println!("✓ Site '{}' updated successfully", site_name);
     } else {
-        eprintln!(
-            "✗ Update of site '{}' finished with errors.",
-            nginx_config.site_name
-        );
+        eprintln!("✗ Update of site '{}' finished with errors.", site_name);
     }
     process::exit(exit_code);
 }
@@ -2085,6 +2326,8 @@ pub fn list_sites() {
 /// # Arguments
 ///
 /// * `nginx_config` - The Nginx configuration object containing site details and paths.
+/// * `next` - Hint printed on success: the browser wizard, or (with
+///   `--setup`) a note that WP-CLI finishes the install after the update.
 ///
 /// # Returns
 ///
@@ -2178,7 +2421,7 @@ pub fn list_sites() {
 ///     false,  // SSL configuration
 /// );
 ///
-/// match update_with_wordpress(&nginx_config) {
+/// match update_with_wordpress(&nginx_config, WpNextSteps::Wizard) {
 ///     Ok(()) => println!("WordPress installed successfully"),
 ///     Err(()) => eprintln!("Failed to install WordPress"),
 /// }
@@ -2195,7 +2438,8 @@ pub fn list_sites() {
 ///
 /// # Post-Installation Requirements
 ///
-/// After successful installation:
+/// After successful installation (without `--setup`, which does this via
+/// WP-CLI):
 /// - Navigate to site URL to complete WordPress setup wizard
 /// - Configure site title, admin user, and password
 /// - Choose initial theme and plugins
@@ -2232,7 +2476,10 @@ pub fn list_sites() {
 /// * [`crate::utils::db::create_wordpress_database`] - Database creation with retry logic
 /// * [`crate::utils::sites::create_wp_config_file`] - Configuration file generation
 /// * [`spawn_site`] - Creates new sites with WordPress from scratch
-fn update_with_wordpress(nginx_config: &nginx::config::NginxConfig) -> Result<(), ()> {
+fn update_with_wordpress(
+    nginx_config: &nginx::config::NginxConfig,
+    next: WpNextSteps,
+) -> Result<(), ()> {
     let site_name = &nginx_config.site_name;
 
     // Pre-installation check: Verify WordPress is not already installed
@@ -2356,16 +2603,63 @@ fn update_with_wordpress(nginx_config: &nginx::config::NginxConfig) -> Result<()
     println!("✓ Site files ownership set to {}", WEB_SERVER_USER);
 
     println!("✓ WordPress successfully installed on site '{}'", site_name);
-    println!();
-    println!("  Next steps:");
-    println!(
-        "  1. Navigate to http://{} to complete WordPress setup",
-        site_name
-    );
-    println!("  2. Follow the installation wizard to set up your admin account");
-    println!("  3. Configure your site settings and install themes/plugins as needed");
+    next.print(site_name);
 
     Ok(())
+}
+
+/// What the `update --wp` step tells the user to do after installing the
+/// WordPress files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WpNextSteps {
+    /// No `--setup`: finish the install in the browser wizard.
+    Wizard,
+    /// `--setup`: WP-CLI finishes it after the update; the login summary
+    /// replaces the wizard hint.
+    AutomaticSetup,
+}
+
+impl WpNextSteps {
+    /// Picks the variant for `update`.
+    ///
+    /// # Arguments
+    ///
+    /// * `setup` - `--setup` was passed.
+    fn for_setup(setup: bool) -> Self {
+        if setup {
+            Self::AutomaticSetup
+        } else {
+            Self::Wizard
+        }
+    }
+
+    /// Lines printed after the WordPress files are installed (pure).
+    ///
+    /// # Arguments
+    ///
+    /// * `site_name` - The updated site.
+    fn lines(self, site_name: &str) -> Vec<String> {
+        match self {
+            Self::Wizard => vec![
+                String::new(),
+                "  Next steps:".to_string(),
+                format!("  1. Navigate to http://{site_name} to complete WordPress setup"),
+                "  2. Follow the installation wizard to set up your admin account".to_string(),
+                "  3. Configure your site settings and install themes/plugins as needed"
+                    .to_string(),
+            ],
+            Self::AutomaticSetup => {
+                vec!["  WordPress setup (--setup) runs once the update is applied.".to_string()]
+            }
+        }
+    }
+
+    /// Prints [`WpNextSteps::lines`].
+    fn print(self, site_name: &str) {
+        self.lines(site_name)
+            .iter()
+            .for_each(|line| println!("{line}"));
+    }
 }
 
 /// Adds SSL/HTTPS support to an existing HTTP-only site.
@@ -3417,5 +3711,166 @@ mod tests {
 
         assert_eq!(append_https_block(&config), Err(()));
         assert!(!Path::new(&config.nginx_config_file_path).exists());
+    }
+
+    // ===== update --setup =====
+
+    #[test]
+    fn test_update_requested_counts_setup_alone() {
+        assert!(!update_requested(false, false, None, false));
+        assert!(update_requested(false, false, None, true));
+        assert!(update_requested(true, false, None, false));
+        assert!(update_requested(false, true, None, false));
+        assert!(update_requested(false, false, Some(ver("8.3")), false));
+    }
+
+    #[test]
+    fn test_update_ssl_outcome_follows_the_ssl_step() {
+        let php = UpdateStep::Php(ver("8.3"));
+        let ok = Ok(NginxChange::Changed);
+        let failed = Err(StepFailure::ConfigIntact);
+        assert_eq!(update_ssl_outcome(&[], &[]), SslOutcome::NotRequested);
+        assert_eq!(
+            update_ssl_outcome(&[php, UpdateStep::WordPress], &[ok, failed]),
+            SslOutcome::NotRequested
+        );
+        assert_eq!(
+            update_ssl_outcome(&[php, UpdateStep::Ssl], &[failed, ok]),
+            SslOutcome::Succeeded
+        );
+        assert_eq!(
+            update_ssl_outcome(&[php, UpdateStep::Ssl], &[ok, failed]),
+            SslOutcome::Failed
+        );
+        assert_eq!(
+            update_ssl_outcome(&[UpdateStep::Ssl], &[Err(StepFailure::ConfigLeftModified)]),
+            SslOutcome::Failed
+        );
+    }
+
+    #[test]
+    fn test_after_steps_collects_update_state() {
+        let ok = Ok(NginxChange::Changed);
+        let after = AfterSteps::collect(&[UpdateStep::Ssl], &[ok], Ok(()), "server {}");
+        assert_eq!(
+            after,
+            AfterSteps {
+                any_step_failed: false,
+                nginx_applied: true,
+                had_https_before: false,
+                ssl: SslOutcome::Succeeded,
+                rerun_flags: vec![],
+            }
+        );
+        let https = format!("{NGINX_HTTPS_CONFIG_MARKER}\nserver {{}}");
+        let after = AfterSteps::collect(
+            &[UpdateStep::WordPress],
+            &[Err(StepFailure::ConfigIntact)],
+            Err(()),
+            &https,
+        );
+        assert_eq!(
+            after,
+            AfterSteps {
+                any_step_failed: true,
+                nginx_applied: false,
+                had_https_before: true,
+                ssl: SslOutcome::NotRequested,
+                rerun_flags: vec!["--wp".to_string()],
+            }
+        );
+        let none = AfterSteps::collect(&[], &[], Ok(()), "");
+        assert!(!none.any_step_failed && none.nginx_applied);
+    }
+
+    #[test]
+    fn test_rerun_flags_repeat_failed_and_undone_steps() {
+        let php = UpdateStep::Php(ver("8.5"));
+        let steps = [php, UpdateStep::WordPress, UpdateStep::Ssl];
+        let changed = Ok(NginxChange::Changed);
+        let unchanged = Ok(NginxChange::Unchanged);
+        let failed = Err(StepFailure::ConfigIntact);
+        // All succeeded and applied: nothing to repeat.
+        assert!(rerun_flags(&steps, &[changed, unchanged, changed], true).is_empty());
+        // SSL failed (or skipped): repeat it, so the URL becomes https.
+        assert_eq!(
+            rerun_flags(&steps, &[changed, unchanged, failed], true),
+            ["--ssl"]
+        );
+        // Apply failed: the restore undid --php and --ssl; --wp files remain.
+        assert_eq!(
+            rerun_flags(&steps, &[changed, unchanged, changed], false),
+            ["--php 8.5", "--ssl"]
+        );
+        // A failed --wp is repeated.
+        assert_eq!(
+            rerun_flags(&steps, &[changed, failed, changed], true),
+            ["--wp"]
+        );
+    }
+
+    #[test]
+    fn test_rerun_command_echoes_flags_before_setup() {
+        assert_eq!(
+            rerun_command("x.com", &[]),
+            "sudo e2sp update x.com --setup"
+        );
+        let flags = ["--php 8.5".to_string(), "--ssl".to_string()];
+        assert_eq!(
+            rerun_command("x.com", &flags),
+            "sudo e2sp update x.com --php 8.5 --ssl --setup"
+        );
+    }
+
+    #[test]
+    fn test_setup_after_update_skips_when_ssl_ok_but_nginx_apply_failed() {
+        let after = AfterSteps::collect(
+            &[UpdateStep::Ssl],
+            &[Ok(NginxChange::Changed)],
+            Err(()),
+            "server {}",
+        );
+        assert_eq!(after.ssl, SslOutcome::Succeeded);
+        assert_eq!(after.rerun_flags, ["--ssl"]);
+        let config = build_spawn_config("x.com", true, ver("8.5"));
+        // The skip path returns before any WP-CLI call (none could run here).
+        assert_eq!(
+            setup_after_update(&config, PreparedSetup::for_tests(), after),
+            1
+        );
+    }
+
+    #[test]
+    fn test_resolve_php_version_fails_closed_when_setup_needs_it() {
+        // `--setup` passes `required = true` like `--ssl`: never a default guess.
+        let undetected = Err(PhpFpmConfigError::NoFastcgiPass);
+        assert!(resolve_php_version(None, &undetected, true).is_err());
+        assert_eq!(
+            resolve_php_version(Some(ver("8.4")), &undetected, true),
+            Ok(ver("8.4"))
+        );
+    }
+
+    #[test]
+    fn test_wp_next_steps_wizard_hint_is_unchanged_without_setup() {
+        assert_eq!(WpNextSteps::for_setup(false), WpNextSteps::Wizard);
+        assert_eq!(
+            WpNextSteps::Wizard.lines("x.com"),
+            [
+                "",
+                "  Next steps:",
+                "  1. Navigate to http://x.com to complete WordPress setup",
+                "  2. Follow the installation wizard to set up your admin account",
+                "  3. Configure your site settings and install themes/plugins as needed",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_wp_next_steps_with_setup_drops_the_wizard_hint() {
+        assert_eq!(WpNextSteps::for_setup(true), WpNextSteps::AutomaticSetup);
+        let lines = WpNextSteps::AutomaticSetup.lines("x.com");
+        assert!(lines.iter().all(|l| !l.contains("wizard")), "{lines:?}");
+        assert!(lines[0].contains("--setup"), "{lines:?}");
     }
 }

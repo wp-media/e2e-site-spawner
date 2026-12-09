@@ -161,6 +161,10 @@ pub struct SetupStep {
     pub cli: WpCliStep,
     /// Check applied to stdout after exit 0.
     pub expect: Expectation,
+    /// Whether stdin may hold a secret (admin password, custom option values
+    /// such as license keys) and so must never be shown. `true` for every
+    /// step with stdin unless the planner marks the value as public.
+    pub stdin_secret: bool,
 }
 
 /// Why a setup step failed.
@@ -231,6 +235,8 @@ impl std::error::Error for WpSetupError {
 
 /// Builds a step from string args (pure helper).
 fn step(label: String, args: &[&str], stdin: Option<String>, expect: Expectation) -> SetupStep {
+    // Fail safe: any stdin is secret until marked public.
+    let stdin_secret = stdin.is_some();
     SetupStep {
         cli: WpCliStep {
             label,
@@ -238,6 +244,7 @@ fn step(label: String, args: &[&str], stdin: Option<String>, expect: Expectation
             stdin,
         },
         expect,
+        stdin_secret,
     }
 }
 
@@ -249,6 +256,15 @@ fn option_update(name: &str, value: &str) -> SetupStep {
         Some(value.to_string()),
         Expectation::Success,
     )
+}
+
+/// `option update <name>` for a value that is not a secret (timezone,
+/// `blog_public`), so it may be shown in manual-finish commands.
+fn public_option_update(name: &str, value: &str) -> SetupStep {
+    SetupStep {
+        stdin_secret: false,
+        ..option_update(name, value)
+    }
 }
 
 /// Step 1: `core install`, password on stdin for `--prompt` (D7).
@@ -288,7 +304,7 @@ fn language_step(locale: &str) -> Option<SetupStep> {
 /// silent no-op in WordPress).
 fn timezone_steps(timezone: &str) -> [SetupStep; 2] {
     [
-        option_update("timezone_string", timezone),
+        public_option_update("timezone_string", timezone),
         step(
             "verify option timezone_string".to_string(),
             &["option", "get", "timezone_string"],
@@ -317,7 +333,7 @@ fn post_install_steps(setup: &ResolvedSetup) -> Vec<SetupStep> {
     steps.extend(timezone_steps(setup.timezone()));
     steps.extend(permalink_step(setup.permalink_structure()));
     let blog_public = if setup.blog_public() { "1" } else { "0" };
-    steps.push(option_update("blog_public", blog_public));
+    steps.push(public_option_update("blog_public", blog_public));
     // BTreeMap iteration is sorted by name: deterministic order.
     steps.extend(setup.options().iter().map(|(n, v)| option_update(n, v)));
     steps
@@ -1068,5 +1084,25 @@ mod tests {
         // D11: a second run stops at core install.
         let again = run_setup(&cli, &steps).expect_err("already installed");
         assert_eq!(again.source, SetupFailure::AlreadyInstalled);
+    }
+
+    #[test]
+    fn only_timezone_and_blog_public_stdin_is_public() {
+        let mut p = profile();
+        p.options.insert(
+            "license_key".to_string(),
+            OptionValue::Str("KEY".to_string()),
+        );
+        for step in plan(&p) {
+            let name = step.cli.args.get(2).map(String::as_str);
+            let public = step.cli.args.starts_with(&args(&["option", "update"]))
+                && matches!(name, Some("timezone_string" | "blog_public"));
+            match &step.cli.stdin {
+                None => assert!(!step.stdin_secret, "{}", step.cli.label),
+                Some(_) => assert_eq!(step.stdin_secret, !public, "{}", step.cli.label),
+            }
+        }
+        let install = &plan(&p)[0];
+        assert!(install.stdin_secret, "the password is secret");
     }
 }

@@ -12,6 +12,10 @@
 //! Checks run through small traits ([`RunStep`](crate::utils::wp_cli::RunStep), `PreflightChecks`) and
 //! messages are built by pure functions, so everything except the final
 //! `process::exit` is unit-testable.
+//!
+//! [`update`](crate::cli::setup::update) holds the `update --setup` flow.
+
+pub mod update;
 
 use std::fmt;
 use std::path::Path;
@@ -44,6 +48,22 @@ pub struct PreparedSetup {
     profile_name: String,
     /// The site's PHP-FPM version (named in remediation hints).
     php: PhpVersion,
+}
+
+#[cfg(test)]
+impl PreparedSetup {
+    /// A default-profile setup for `example.com` without any I/O (tests of
+    /// callers that cannot run the real preflight).
+    pub(crate) fn for_tests() -> Self {
+        let php = PhpVersion::default_version();
+        Self {
+            // The built-in defaults always resolve for a valid site name.
+            resolved: resolve(&SetupProfile::default(), "example.com").expect("defaults resolve"),
+            cli: WpCli::new(Path::new("/nonexistent"), PhpCliChoice::Fallback),
+            profile_name: "default".to_string(),
+            php,
+        }
+    }
 }
 
 /// The checks the preflight runs; implemented by [`WpCli`], mocked in tests.
@@ -381,8 +401,17 @@ fn run_planned_setup(
     profile_name: &str,
     url: &SiteUrl,
 ) -> Result<(), WpSetupError> {
-    println!("Setting up WordPress with WP-CLI (profile '{profile_name}')...");
+    announce_setup(profile_name);
     run_setup(runner, &plan_setup(resolved, url))
+}
+
+/// Prints the line that starts a setup run.
+///
+/// # Arguments
+///
+/// * `profile_name` - Profile the values come from.
+fn announce_setup(profile_name: &str) {
+    println!("Setting up WordPress with WP-CLI (profile '{profile_name}')...");
 }
 
 /// Prints a failed setup step and, when a command failed, the PHP package
