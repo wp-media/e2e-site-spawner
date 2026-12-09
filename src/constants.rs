@@ -458,3 +458,32 @@ pub const DEFAULT_PHP_VERSION: &str = "8.5";
 /// # Default Value
 /// `/var/run/php`
 pub const PHP_FPM_SOCKET_DIR: &str = "/var/run/php";
+
+// ============================================================================
+// WP-CLI Runner Constants (`utils::wp_cli`)
+// ============================================================================
+
+/// Absolute path of the WP-CLI phar (official install location).
+///
+/// Must be a root-owned regular file that is not group/world-writable; see
+/// [`crate::utils::wp_cli::check_phar`]. It is run through the site's PHP CLI,
+/// never executed directly.
+pub const WP_CLI_PATH: &str = "/usr/local/bin/wp";
+
+/// Directory holding the versioned PHP CLI binaries (`php<X.Y>`).
+///
+/// Debian/Ubuntu `php<X.Y>-cli` packages install `/usr/bin/php<X.Y>`.
+pub const PHP_CLI_DIR: &str = "/usr/bin";
+
+/// Absolute path of util-linux `runuser`, used to drop root before running WP-CLI.
+///
+/// Absolute so root never resolves it through `PATH`.
+pub const RUNUSER_BIN: &str = "/usr/sbin/runuser";
+
+/// Absolute path of coreutils `env`, used (`env -i`) to give WP-CLI a clean environment.
+pub const ENV_BIN: &str = "/usr/bin/env";
+
+/// Root-owned state directory for WP-CLI; holds the `www-data`-owned `home/`
+/// and `cache/` subdirectories (see
+/// [`crate::utils::wp_cli::ensure_wp_cli_state_dir`]).
+pub const WP_CLI_STATE_DIR: &str = "/var/cache/e2sp/wp-cli";
