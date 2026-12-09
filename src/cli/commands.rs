@@ -99,6 +99,18 @@ pub enum SpawnSteps {
     /// at `/etc/nginx/ssl/{site_name}/`
     CreateSSLDirectory,
 
+    /// When acme.sh was about to be run for the site (recorded before
+    /// `--issue`/`--install-cert`, which register the domain for renewal even
+    /// when they fail).
+    ///
+    /// `registered_before` is whether acme.sh already tracked the domain: only
+    /// a registration this spawn created is removed on rollback (see
+    /// [`crate::utils::ssl::rollback_acme_registration`]).
+    AcmeRegistration {
+        /// The domain was registered with acme.sh before this spawn.
+        registered_before: bool,
+    },
+
     /// When SSL certificates were generated and installed.
     ///
     /// Tracks successful SSL certificate generation via acme.sh
@@ -407,6 +419,15 @@ pub fn spawn_site(
                 revert_site_spawn(site_name, &steps_completed, &nginx_config);
             }
         }
+        match ssl::is_registered_with_acme(site_name) {
+            Ok(registered_before) => {
+                steps_completed.push(SpawnSteps::AcmeRegistration { registered_before })
+            }
+            Err(e) => {
+                eprintln!("✗ SSL generation failed: {}", e);
+                revert_site_spawn(site_name, &steps_completed, &nginx_config);
+            }
+        }
         match ssl::generate_ssl(&nginx_config) {
             Ok(()) => {
                 println!("✓ SSL certificates generated and installed successfully");
@@ -582,6 +603,49 @@ fn run_spawn_setup_or_revert(
     url
 }
 
+/// Stops acme.sh renewals for a site being deleted.
+///
+/// Asks acme.sh first, so a domain that was never registered — or was
+/// already unregistered, e.g. by a failed `update --ssl` — is not reported as
+/// a failure. acme.sh's own "not issued" / "already removed" answers are
+/// tolerated too (acme.sh releases without `--info` fall back to a layout
+/// guess that may miss).
+///
+/// # Arguments
+///
+/// * `site_name` - The site being deleted.
+///
+/// # Returns
+///
+/// * `Ok(true)` - The domain was unregistered
+/// * `Ok(false)` - The domain was not registered
+/// * `Err(String)` - acme.sh could not be run, or `--remove` failed
+fn unregister_deleted_site_from_acme(site_name: &str) -> Result<bool, String> {
+    if !ssl::is_registered_with_acme(site_name)? {
+        return Ok(false);
+    }
+    match remove_site_from_acme(site_name) {
+        Ok(()) => Ok(true),
+        Err(e) if is_acme_not_registered_error(&e) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether an `acme.sh --remove` error only says the domain is not
+/// registered (never issued, or already removed).
+///
+/// # Arguments
+///
+/// * `error` - The error from [`remove_site_from_acme`].
+///
+/// # Returns
+///
+/// `true` for acme.sh's "is not an issued domain" / "has already been
+/// removed" messages.
+fn is_acme_not_registered_error(error: &str) -> bool {
+    error.contains("is not an issued domain") || error.contains("has already been removed")
+}
+
 /// Deletes an existing site and all its associated resources.
 ///
 /// This function performs a complete cleanup of a site, including:
@@ -692,16 +756,15 @@ pub fn delete_site(site_name: &str) {
     }
     // Remove site from acme (prevent future renewals)
     print!("Attempting to remove site from acme (Deactivate SSL renewal)...");
-    match remove_site_from_acme(site_name) {
-        Ok(()) => println!("{}", " ok".bright_green()),
+    match unregister_deleted_site_from_acme(site_name) {
+        Ok(true) => println!("{}", " ok".bright_green()),
+        Ok(false) => {
+            println!("{}", " ok".bright_green());
+            println!("✓ Site is not registered with acme, skipping removal.");
+        }
         Err(e) => {
-            if e.contains("is not an issued domain") {
-                println!("{}", " ok".bright_green());
-                println!("✓ Site was not issued by acme, skipping removal.");
-            } else {
-                println!("{}", " failed".bright_red());
-                eprintln!("✗ Failed to remove site from acme: {}", e)
-            }
+            println!("{}", " failed".bright_red());
+            eprintln!("✗ Failed to remove site from acme: {}", e)
         }
     }
     // Remove SSL certificates
@@ -2741,10 +2804,13 @@ impl WpNextSteps {
 ///   removed so a later `update --ssl` is not blocked by leftover certificate
 ///   files. If the restore itself fails, the certificates are kept because the
 ///   config still references them.
-/// - The certificate held in acme.sh's own state is never removed: acme.sh
-///   still tracks it (with its install paths and reload command, so renewals
-///   fail to install until fixed). Re-run `update --ssl` to reuse it, or run
-///   `e2sp delete` / `acme.sh --remove -d <site>` to stop renewals.
+/// - Whenever the SSL directory is removed, the acme.sh registration is
+///   removed too (`acme.sh --remove`, best effort) if this update created it.
+///   A registration that predates the update is kept (acme.sh still tracks it,
+///   with this update's install paths and reload command): re-run
+///   `update --ssl` to reuse it, or run `e2sp delete` /
+///   `acme.sh --remove -d <site>` to stop renewals. acme.sh keeps the
+///   certificate files either way.
 ///
 /// # Prerequisites
 ///
@@ -2775,22 +2841,63 @@ fn update_with_ssl(nginx_config: &nginx::config::NginxConfig) -> Result<(), Step
 
     println!("Attempting to enable SSL for this site...");
 
-    issue_ssl_certificate(nginx_config, ssl_root).map_err(|()| StepFailure::ConfigIntact)?;
+    let registered_before = acme_registration_before_update(site_name)?;
+    issue_ssl_certificate(nginx_config, ssl_root, registered_before)
+        .map_err(|()| StepFailure::ConfigIntact)?;
     hand_over_ssl_directory(ssl_root);
 
     let Ok(original_nginx_config) = read_nginx_config_backup(nginx_config) else {
         // Config untouched, so only the installed certificates need undoing
         remove_ssl_directory(ssl_root);
-        print_acme_tracking_note(site_name);
+        release_acme_registration(site_name, registered_before);
         return Err(StepFailure::ConfigIntact);
     };
     if append_https_block(nginx_config).is_err() || validate_https_block().is_err() {
         let rolled_back = rollback_https_update(nginx_config, ssl_root, &original_nginx_config);
+        // A failed restore keeps the certs (the config uses them): keep acme.sh's too
+        if rolled_back.is_ok() {
+            release_acme_registration(site_name, registered_before);
+        }
         return Err(StepFailure::after_restore(rolled_back));
     }
 
     println!("✓ SSL successfully enabled for site '{}'", site_name);
     Ok(())
+}
+
+/// Checks whether acme.sh tracks the site before `update --ssl` runs it, so a
+/// failure only unregisters what this update registered.
+///
+/// # Arguments
+///
+/// * `site_name` - The site being updated.
+///
+/// # Returns
+///
+/// * `Ok(bool)` - Whether acme.sh already tracked the domain
+/// * `Err(StepFailure::ConfigIntact)` - acme.sh could not be run (reported);
+///   nothing was changed yet
+fn acme_registration_before_update(site_name: &str) -> Result<bool, StepFailure> {
+    ssl::is_registered_with_acme(site_name).map_err(|e| {
+        eprintln!("✗ SSL generation failed: {}", e);
+        StepFailure::ConfigIntact
+    })
+}
+
+/// Rolls back the acme.sh registration after a failed `update --ssl`, best
+/// effort (see [`ssl::rollback_acme_registration_best_effort`]); for a
+/// registration that predates the update, explains what acme.sh still does.
+///
+/// # Arguments
+///
+/// * `site_name` - The site being updated.
+/// * `registered_before` - From [`acme_registration_before_update`].
+fn release_acme_registration(site_name: &str, registered_before: bool) {
+    if ssl::rollback_acme_registration_best_effort(site_name, registered_before)
+        == Some(ssl::AcmeRollbackAction::KeepPreExisting)
+    {
+        ssl::print_acme_tracking_note(site_name, "update");
+    }
 }
 
 /// Reads the site's current Nginx config so it can be restored later.
@@ -2815,7 +2922,8 @@ fn read_nginx_config_backup(nginx_config: &nginx::config::NginxConfig) -> Result
 
 /// Creates the SSL directory and issues + installs the certificate into it.
 ///
-/// On issuance failure the directory is removed again. That recursive removal
+/// On issuance failure the directory is removed again, and the acme.sh
+/// registration too if this update created it. That recursive removal
 /// can only delete what this step created because:
 /// - `ssl_root` is `/etc/nginx/ssl/{site_name}` with a site name already
 ///   validated as an RFC 1035 domain, so it cannot traverse elsewhere;
@@ -2829,6 +2937,7 @@ fn read_nginx_config_backup(nginx_config: &nginx::config::NginxConfig) -> Result
 ///
 /// * `nginx_config` - The site to issue the certificate for.
 /// * `ssl_root` - The site's SSL directory (`/etc/nginx/ssl/{site_name}`).
+/// * `registered_before` - From [`acme_registration_before_update`].
 ///
 /// # Returns
 ///
@@ -2837,6 +2946,7 @@ fn read_nginx_config_backup(nginx_config: &nginx::config::NginxConfig) -> Result
 fn issue_ssl_certificate(
     nginx_config: &nginx::config::NginxConfig,
     ssl_root: &str,
+    registered_before: bool,
 ) -> Result<(), ()> {
     if let Err(e) = sites::create_directory_if_not_exists(ssl_root, Some(0o750)) {
         eprintln!("✗ Failed to create SSL directory: {}", e);
@@ -2853,6 +2963,7 @@ fn issue_ssl_certificate(
     if let Err(e) = ssl::generate_ssl(nginx_config) {
         eprintln!("✗ SSL generation failed: {}", e);
         remove_ssl_directory(ssl_root);
+        release_acme_registration(&nginx_config.site_name, registered_before);
         return Err(());
     }
     println!("✓ SSL certificates generated and installed successfully");
@@ -2959,7 +3070,8 @@ fn restore_nginx_config(
 ///
 /// The SSL directory is removed only once the config no longer references it;
 /// if the restore fails the certificates are kept so the half-written config
-/// is not made worse by pointing at missing files.
+/// is not made worse by pointing at missing files. The acme.sh registration
+/// is left to the caller (`update_with_ssl`).
 ///
 /// # Arguments
 ///
@@ -2981,25 +3093,7 @@ fn rollback_https_update(
         return Err(());
     }
     remove_ssl_directory(ssl_root);
-    print_acme_tracking_note(&nginx_config.site_name);
     Ok(())
-}
-
-/// Tells the operator that acme.sh still tracks the site's certificate after
-/// the installed copy was rolled back.
-///
-/// # Arguments
-///
-/// * `site_name` - The site whose certificate stays in acme.sh.
-fn print_acme_tracking_note(site_name: &str) {
-    eprintln!(
-        "  acme.sh still tracks this certificate; re-run `e2sp update {} --ssl` to reuse it,",
-        site_name
-    );
-    eprintln!(
-        "  or `e2sp delete {}` / `acme.sh --remove -d {}` to stop renewals.",
-        site_name, site_name
-    );
 }
 
 /// What [`remove_ssl_directory`] did.
@@ -3650,6 +3744,21 @@ mod tests {
 
         assert_eq!(write_nginx_config(&config, ORIGINAL_CONFIG), Err(()));
         assert!(!Path::new(&config.nginx_config_file_path).exists());
+    }
+
+    #[test]
+    fn test_is_acme_not_registered_error_matches_acme_sh_messages() {
+        // acme.sh 3.x `remove()` wording, as returned by remove_site_from_acme.
+        assert!(is_acme_not_registered_error(
+            "Failed to remove site a.test from acme:\nError output:\na.test is not an issued domain, skipping."
+        ));
+        assert!(is_acme_not_registered_error(
+            "a.test has already been removed. You can remove the folder by yourself: /root/.acme.sh/a.test_ecc"
+        ));
+        assert!(!is_acme_not_registered_error(
+            "Failed to execute acme.sh: No such file or directory"
+        ));
+        assert!(!is_acme_not_registered_error(""));
     }
 
     #[test]

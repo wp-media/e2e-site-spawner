@@ -22,7 +22,9 @@
 #
 # Like acme.sh 3.x `issue()`, --issue creates <D>_ecc/ and saves <D>.conf
 # (Le_Domain, Le_Webroot, Le_API) BEFORE verifying, and keeps them when
-# verification fails (`_on_issue_err` does not remove them).
+# verification fails (`_on_issue_err` does not remove them). Then, like its
+# `createDomainKey`, it refuses an existing <D>.key without --force ("Domain
+# key exists"), e.g. after --remove kept the key and cert.
 #
 # Env: E2SP_FAKE_ACME_FAIL  inject a failure: `issue` (verification fails
 #                           after the domain conf is saved, no cert) or
@@ -30,6 +32,9 @@
 #                           Unset/empty = none; other values: exit 1 (except
 #                           for --version, so a bad value fails the tests
 #                           instead of turning the fake into "not the fake").
+#      E2SP_FAKE_ACME_LOG   if set, append each invocation's argv (one line)
+#                           to this file, so tests can tell which acme.sh
+#                           commands e2sp ran (e.g. that it did not --issue).
 # opt_* are assigned through eval in set_opt (shellcheck cannot see that).
 # shellcheck disable=SC2154
 set -eu
@@ -182,8 +187,9 @@ issue_self_signed() {
     cp "$DOMAIN_PATH/$opt_d.cer" "$DOMAIN_PATH/fullchain.cer"
 }
 
-# cmd_issue — save the domain conf, HTTP-01 check, then issue; exit 2 if
-# already issued (no --force). A failure leaves the conf behind (like acme.sh).
+# cmd_issue — save the domain conf, refuse an existing key without --force,
+# HTTP-01 check, then issue; exit 2 if already issued (no --force). A failure
+# leaves the conf behind (like acme.sh).
 cmd_issue() {
     [ -d "$opt_webroot" ] || { err "webroot does not exist: $opt_webroot"; return 1; }
     if [ -z "${opt_force+x}" ] && [ -f "$DOMAIN_CONF" ] && [ -f "$DOMAIN_PATH/fullchain.cer" ]; then
@@ -191,6 +197,11 @@ cmd_issue() {
         return 2
     fi
     save_issue_conf
+    if [ -z "${opt_force+x}" ] && [ -s "$DOMAIN_PATH/$opt_d.key" ]; then
+        err "Domain key exists, do you want to overwrite it?"
+        err "If so, add '--force' and try again."
+        return 1
+    fi
     if [ "$FAIL" = issue ]; then
         err "$opt_d:Verify error:injected by E2SP_FAKE_ACME_FAIL=issue"
         return 1
@@ -238,6 +249,9 @@ cmd_remove() {
 
 # Argv for diagnostics, each argument single-quoted so boundaries stay visible.
 ORIG_ARGV=$(printf "'%s' " "$@")
+if [ -n "${E2SP_FAKE_ACME_LOG:-}" ]; then
+    printf '%s\n' "$ORIG_ARGV" >>"$E2SP_FAKE_ACME_LOG"
+fi
 [ $# -gt 0 ] || reject_argv "no command"
 command="$1"
 shift
