@@ -4,11 +4,20 @@
 //! what `delete` / `spawn` may touch: another site can map to the same
 //! database (`create_db_name` folds `.` and `-` to `_`, so `a-b.x` and `a.b.x`
 //! share `wp_a_b_x`), and a site created before names were lowercased can
-//! differ only in letter case. [`crate::nginx::conf_scan::config_site_names`]
-//! does the directory read; the other functions are pure.
+//! differ only in letter case, and another config (anything nginx loads,
+//! see [`crate::nginx::conf_scan::dump_files_referencing`], or a
+//! deactivated one) can use a site's directories.
+//! [`crate::nginx::conf_scan::config_site_names`],
+//! [`crate::nginx::conf_scan::configs_referencing`] and
+//! [`crate::nginx::conf_scan::is_static_managed_site`] read the disk; the
+//! other functions are pure.
 
 use std::fs;
+use std::io::ErrorKind;
+use std::path::Path;
 
+use crate::constants::{NGINX_CONF_D_PATH, SITES_PATH};
+use crate::nginx::managed::{DeleteDecision, SiteConfigs, delete_decision};
 use crate::utils::db::create_db_name;
 
 /// Config file suffixes, longest first so `.conf.deactivated` wins.
@@ -98,18 +107,284 @@ pub enum DbDrop {
 
 /// Decides whether `delete` may drop `site_name`'s database.
 ///
+/// Only sharers that may use a database count: a static site never does,
+/// so it does not keep the database of the WordPress site being deleted.
+///
 /// # Arguments
 ///
 /// * `site_name` - The site being deleted.
 /// * `configured` - [`config_site_names`]'s result.
-pub fn db_drop_decision(site_name: &str, configured: &Result<Vec<String>, String>) -> DbDrop {
+/// * `may_use_db` - Whether a sharing site may use the database
+///   ([`site_may_use_db`]; must fail closed, i.e. `true` when unsure).
+pub fn db_drop_decision(
+    site_name: &str,
+    configured: &Result<Vec<String>, String>,
+    may_use_db: impl Fn(&str) -> bool,
+) -> DbDrop {
     match configured {
         Err(e) => DbDrop::KeepUnknown(e.clone()),
-        Ok(names) => match sites_sharing_db(site_name, names) {
-            sharers if sharers.is_empty() => DbDrop::Drop,
-            sharers => DbDrop::KeepShared(sharers),
-        },
+        Ok(names) => {
+            let mut sharers = sites_sharing_db(site_name, names);
+            sharers.retain(|name| may_use_db(name));
+            match sharers {
+                sharers if sharers.is_empty() => DbDrop::Drop,
+                sharers => DbDrop::KeepShared(sharers),
+            }
+        }
     }
+}
+
+/// [`is_static_managed_site`]'s negation for the live host (`conf.d` and
+/// the sites directory): whether site `name` may use a database.
+///
+/// # Arguments
+///
+/// * `name` - A configured site name.
+pub fn site_may_use_db(name: &str) -> bool {
+    !is_static_managed_site(NGINX_CONF_D_PATH, SITES_PATH, name)
+}
+
+/// Whether `name` is proven to be a static e2sp site, which uses no
+/// database: its configs are e2sp-managed (none unmanaged), its root
+/// `<sites_path>/<name>` is a directory and has no `wp-config.php` (e2sp
+/// writes one for every WordPress site). Anything else, including any read
+/// error, is `false` (fail closed: the database is kept). `DB_NAME` is not
+/// parsed: a misread `wp-config.php` must never get a used database dropped.
+///
+/// # Arguments
+///
+/// * `conf_dir` - The Nginx `conf.d` directory.
+/// * `sites_path` - The directory holding site roots.
+/// * `name` - A configured site name.
+pub fn is_static_managed_site(conf_dir: &str, sites_path: &str, name: &str) -> bool {
+    let configs = SiteConfigs::inspect(&format!("{conf_dir}/{name}.conf"));
+    if !matches!(delete_decision(&configs), DeleteDecision::Proceed(_)) {
+        return false;
+    }
+    let root = Path::new(sites_path).join(name);
+    let root_is_dir = fs::metadata(&root).is_ok_and(|meta| meta.is_dir());
+    let no_wp_config = fs::symlink_metadata(root.join("wp-config.php"))
+        .is_err_and(|e| e.kind() == ErrorKind::NotFound);
+    root_is_dir && no_wp_config
+}
+
+/// Whether `config` references `path` itself or anything inside it (pure).
+///
+/// A match must end the path: the next character must not continue a file
+/// name (`[A-Za-z0-9._-]`), so `<path>/x`, `<path>;` and `"<path>"` count,
+/// a sibling such as `<path>.old` or `<path>-2` does not. Comments count
+/// too (fail safe: a kept directory is harmless, a removed one is not).
+///
+/// # Arguments
+///
+/// * `config` - Nginx config text.
+/// * `path` - Absolute path without a trailing slash.
+pub fn config_references_path(config: &str, path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    config
+        .match_indices(path)
+        .any(|(start, _)| ends_path(&config[start + path.len()..]))
+}
+
+/// Whether `config` uses `path` (pure): its exact text anywhere
+/// ([`config_references_path`], comments included), or any path-like token
+/// that names it once normalized ([`normalize_config_path`]): relative to
+/// `conf_prefix` (`ssl/x`, `./ssl/x`), with repeated `/` or `.` segments
+/// (`/etc/nginx//ssl/x`, `/etc/nginx/./ssl/x`), or with `..` resolved
+/// lexically. Paths built from variables (`$var`) cannot be detected.
+///
+/// # Arguments
+///
+/// * `config` - Nginx config text.
+/// * `path` - Absolute, normalized path without a trailing slash.
+/// * `conf_prefix` - Nginx's conf prefix ([`crate::constants::NGINX_CONF_PREFIX`]).
+pub fn config_uses_path(config: &str, path: &str, conf_prefix: &str) -> bool {
+    config_references_path(config, path)
+        || config_tokens(config)
+            .filter_map(|token| normalize_config_path(token, conf_prefix))
+            .any(|normalized| {
+                normalized
+                    .strip_prefix(path)
+                    .is_some_and(|rest| !path.is_empty() && ends_path(rest))
+            })
+}
+
+/// The path-like tokens of `config` (pure): pieces between whitespace,
+/// `;`, `{`, `}` and quotes that contain a `/`, a leading comment `#`
+/// stripped.
+///
+/// # Arguments
+///
+/// * `config` - Nginx config text.
+fn config_tokens(config: &str) -> impl Iterator<Item = &str> {
+    config
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '{' | '}' | '"' | '\''))
+        .map(|token| token.trim_start_matches('#'))
+        .filter(|token| token.contains('/'))
+}
+
+/// Lexically normalizes a config path token (pure): a relative token
+/// (including `./x`) is joined to `conf_prefix`, empty and `.` segments are
+/// dropped and `..` removes the previous segment (never above `/`).
+/// Symlinks are not resolved.
+///
+/// # Arguments
+///
+/// * `token` - A path-like token.
+/// * `conf_prefix` - Nginx's conf prefix, absolute.
+///
+/// # Returns
+///
+/// The absolute normalized path, or `None` for an empty token.
+pub fn normalize_config_path(token: &str, conf_prefix: &str) -> Option<String> {
+    if token.is_empty() {
+        return None;
+    }
+    let joined = if token.starts_with('/') {
+        token.to_string()
+    } else {
+        format!("{conf_prefix}/{token}")
+    };
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in joined.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+    Some(format!("/{}", segments.join("/")))
+}
+
+/// Whether `rest` (the text after a path match) ends the path: it is empty
+/// or its first character cannot continue a file name.
+fn ends_path(rest: &str) -> bool {
+    rest.chars()
+        .next()
+        .is_none_or(|c| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+}
+
+/// Prefix of the header line `nginx -T` prints before each file it dumps.
+const DUMP_HEADER_PREFIX: &str = "# configuration file ";
+
+/// Splits `nginx -T` output into `(file, content)` sections (pure).
+///
+/// `nginx -T` writes, for every file it loaded (includes and
+/// `sites-enabled/*` expanded, each once): `# configuration file <path>:`,
+/// a newline, the file's bytes, a newline. Text before the first header is
+/// ignored; the newline nginx adds after each file is stripped.
+///
+/// # Arguments
+///
+/// * `dump` - `nginx -T`'s standard output.
+pub fn dump_sections(dump: &str) -> Vec<(&str, &str)> {
+    let mut headers = Vec::new();
+    let mut offset = 0;
+    for line in dump.split_inclusive('\n') {
+        let text = line.strip_suffix('\n').unwrap_or(line);
+        if let Some(file) = text
+            .strip_prefix(DUMP_HEADER_PREFIX)
+            .and_then(|rest| rest.strip_suffix(':'))
+        {
+            headers.push((file, offset, offset + line.len()));
+        }
+        offset += line.len();
+    }
+    headers
+        .iter()
+        .enumerate()
+        .map(|(i, &(file, _, body_start))| {
+            let body_end = headers.get(i + 1).map_or(dump.len(), |next| next.1);
+            let body = &dump[body_start..body_end];
+            (file, body.strip_suffix('\n').unwrap_or(body))
+        })
+        .collect()
+}
+
+/// Files in an `nginx -T` dump that use `path` ([`config_uses_path`]),
+/// sorted and deduplicated (pure).
+///
+/// The site's own active config is skipped only when its section is
+/// byte-identical to `own` (path and content read from disk), so a header
+/// line spoofed inside another file cannot hide that file's text: a
+/// mismatch counts as a user (fail closed).
+///
+/// # Arguments
+///
+/// * `dump` - `nginx -T`'s standard output.
+/// * `own` - The site's own active config `(path, content)`, if it has one.
+/// * `path` - The directory about to be removed.
+/// * `conf_prefix` - Nginx's conf prefix.
+pub fn dump_files_referencing(
+    dump: &str,
+    own: Option<(&str, &str)>,
+    path: &str,
+    conf_prefix: &str,
+) -> Vec<String> {
+    let mut found: Vec<String> = dump_sections(dump)
+        .into_iter()
+        .filter(|&(file, body)| own != Some((file, body)))
+        .filter(|&(_, body)| config_uses_path(body, path, conf_prefix))
+        .map(|(file, _)| file.to_string())
+        .collect();
+    found.sort();
+    found.dedup();
+    found
+}
+
+/// Config files in `conf_dir` (active or deactivated, symlinks followed)
+/// of sites other than `own_site` that use `path` ([`config_uses_path`]),
+/// sorted. Covers the deactivated configs `nginx -T` does not load.
+///
+/// A dangling symlink references nothing and is skipped; invalid UTF-8 is
+/// read lossily (paths are ASCII).
+///
+/// # Arguments
+///
+/// * `conf_dir` - The Nginx `conf.d` directory.
+/// * `own_site` - The site whose own configs are ignored.
+/// * `path` - The directory about to be removed.
+/// * `conf_prefix` - Nginx's conf prefix (relative paths).
+///
+/// # Errors
+///
+/// The directory, an entry or a config could not be read (callers fail
+/// closed: they keep `path`).
+pub fn configs_referencing(
+    conf_dir: &str,
+    own_site: &str,
+    path: &str,
+    conf_prefix: &str,
+) -> Result<Vec<String>, String> {
+    let entries = fs::read_dir(conf_dir).map_err(|e| format!("cannot read '{conf_dir}': {e}"))?;
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot read '{conf_dir}': {e}"))?;
+        let file_name = entry.file_name();
+        let is_other_config = file_name
+            .to_str()
+            .and_then(site_name_of_config)
+            .is_some_and(|name| name != own_site);
+        if !is_other_config || entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let config_path = entry.path();
+        let shown = config_path.display().to_string();
+        match fs::read(&config_path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("cannot read '{shown}': {e}")),
+            Ok(bytes) if config_uses_path(&String::from_utf8_lossy(&bytes), path, conf_prefix) => {
+                found.push(shown)
+            }
+            Ok(_) => {}
+        }
+    }
+    found.sort();
+    Ok(found)
 }
 
 /// Why a new site (or WordPress for an existing one) would clash with
@@ -214,15 +489,317 @@ mod tests {
     #[test]
     fn db_drop_decision_covers_every_branch() {
         let configured = Ok(names(&["col-a.x", "col.a.x", "solo.x"]));
-        assert_eq!(db_drop_decision("solo.x", &configured), DbDrop::Drop);
+        let all = |_: &str| true;
+        assert_eq!(db_drop_decision("solo.x", &configured, all), DbDrop::Drop);
         assert_eq!(
-            db_drop_decision("col.a.x", &configured),
+            db_drop_decision("col.a.x", &configured, all),
             DbDrop::KeepShared(names(&["col-a.x"]))
         );
         assert_eq!(
-            db_drop_decision("x.x", &Err("denied".into())),
+            db_drop_decision("x.x", &Err("denied".into()), all),
             DbDrop::KeepUnknown("denied".into())
         );
+    }
+
+    #[test]
+    fn db_drop_decision_ignores_sharers_that_cannot_use_a_db() {
+        let configured = Ok(names(&["col-a.x", "col.a.x", "col_a.x"]));
+        let only_col_a = |name: &str| name == "col_a.x";
+        assert_eq!(
+            db_drop_decision("col.a.x", &configured, only_col_a),
+            DbDrop::KeepShared(names(&["col_a.x"]))
+        );
+        assert_eq!(
+            db_drop_decision("col.a.x", &configured, |_| false),
+            DbDrop::Drop
+        );
+    }
+
+    /// A managed config for `name` in `conf_dir` and its root (optionally
+    /// with `wp-config.php`) under `sites`.
+    fn managed_site(conf_dir: &Path, sites: &Path, name: &str, wp: bool) {
+        let marker = crate::constants::NGINX_HTTP_CONFIG_MARKER;
+        fs::write(
+            conf_dir.join(format!("{name}.conf")),
+            format!("# {marker}\n"),
+        )
+        .unwrap();
+        fs::create_dir_all(sites.join(name)).unwrap();
+        if wp {
+            fs::write(sites.join(name).join("wp-config.php"), "<?php").unwrap();
+        }
+    }
+
+    #[test]
+    fn is_static_managed_site_needs_proof() {
+        let tmp = TempDir::new().unwrap();
+        let (conf, sites) = (tmp.path().join("conf.d"), tmp.path().join("html"));
+        fs::create_dir_all(&conf).unwrap();
+        fs::create_dir_all(&sites).unwrap();
+        managed_site(&conf, &sites, "static.x", false);
+        managed_site(&conf, &sites, "wp.x", true);
+        managed_site(&conf, &sites, "noroot.x", false);
+        fs::remove_dir(sites.join("noroot.x")).unwrap();
+        fs::write(conf.join("hand.x.conf"), "server {}").unwrap();
+        fs::create_dir_all(sites.join("hand.x")).unwrap();
+        managed_site(&conf, &sites, "mixed.x", false);
+        fs::write(conf.join("mixed.x.conf.deactivated"), "server {}").unwrap();
+        managed_site(&conf, &sites, "link.x", false);
+        std::os::unix::fs::symlink("/nonexistent", sites.join("link.x/wp-config.php")).unwrap();
+        let (c, h) = (conf.to_str().unwrap(), sites.to_str().unwrap());
+        assert!(is_static_managed_site(c, h, "static.x"));
+        for name in ["wp.x", "noroot.x", "hand.x", "mixed.x", "link.x", "none.x"] {
+            assert!(!is_static_managed_site(c, h, name), "{name}");
+        }
+    }
+
+    #[test]
+    fn config_references_path_needs_the_whole_path() {
+        let dir = "/etc/nginx/ssl/x.com";
+        for config in [
+            "ssl_certificate /etc/nginx/ssl/x.com/fullchain.pem;",
+            "root /etc/nginx/ssl/x.com;",
+            "alias \"/etc/nginx/ssl/x.com\";",
+            "root /etc/nginx/ssl/x.com",
+            "# old: /etc/nginx/ssl/x.com.bak and /etc/nginx/ssl/x.com/key",
+        ] {
+            assert!(config_references_path(config, dir), "{config}");
+        }
+        for config in [
+            "",
+            "listen 443 ssl;",
+            "ssl_certificate /etc/nginx/ssl/x.com.old/fullchain.pem;",
+            "root /etc/nginx/ssl/x.com-2;",
+            "root /etc/nginx/ssl/x.com_b;",
+            "root /etc/nginx/ssl/x.comX;",
+        ] {
+            assert!(!config_references_path(config, dir), "{config}");
+        }
+        assert!(!config_references_path("anything", ""));
+    }
+
+    #[test]
+    fn config_uses_path_resolves_conf_prefix_relative_paths() {
+        let (dir, prefix) = ("/etc/nginx/ssl/x.com", "/etc/nginx");
+        for config in [
+            "ssl_certificate ssl/x.com/fullchain.pem;",
+            "ssl_certificate\tssl/x.com/fullchain.pem;",
+            "ssl_certificate \"ssl/x.com/fullchain.pem\";",
+            "ssl_certificate 'ssl/x.com/k';",
+            "ssl/x.com/k",
+            "ssl_certificate /etc/nginx/ssl/x.com/k;",
+        ] {
+            assert!(config_uses_path(config, dir, prefix), "{config}");
+        }
+        for config in [
+            "ssl_certificate /srv/ssl/x.com/k;",
+            "ssl_certificate myssl/x.com/k;",
+            "ssl_certificate ssl/x.com.old/k;",
+            "ssl_certificate ssl/x.comm/k;",
+            "",
+        ] {
+            assert!(!config_uses_path(config, dir, prefix), "{config}");
+        }
+        // Outside the prefix only the absolute form counts.
+        assert!(!config_uses_path("root html/x;", "/var/www/html/x", prefix));
+        assert!(config_uses_path(
+            "root /var/www/html/x;",
+            "/var/www/html/x",
+            prefix
+        ));
+        // The prefix itself has no relative form.
+        assert!(!config_uses_path("x", "/etc/nginx", prefix));
+    }
+
+    #[test]
+    fn config_uses_path_sees_other_spellings_of_the_path() {
+        let (dir, prefix) = ("/etc/nginx/ssl/x.com", "/etc/nginx");
+        for config in [
+            "ssl_certificate ./ssl/x.com/fullchain.pem;",
+            "ssl_certificate /etc/nginx//ssl/x.com/fullchain.pem;",
+            "ssl_certificate /etc/nginx/./ssl/x.com/fullchain.pem;",
+            "ssl_certificate //etc/nginx/ssl//x.com//k;",
+            "ssl_certificate ssl/./x.com/k;",
+            "ssl_certificate ssl/../ssl/x.com/k;",
+            "ssl_certificate /etc/nginx/conf.d/../ssl/x.com/k;",
+            "ssl_certificate \"./ssl/x.com/k\";",
+            "#./ssl/x.com/k",
+            "include ./ssl/x.com;",
+        ] {
+            assert!(config_uses_path(config, dir, prefix), "{config}");
+        }
+        for config in [
+            "ssl_certificate ./ssl/x.com.old/k;",
+            "ssl_certificate /etc/nginx//ssl/x.comm/k;",
+            "ssl_certificate ssl/x.com/../../y/k;",
+            "ssl_certificate $ssl_dir/k;",
+        ] {
+            assert!(!config_uses_path(config, dir, prefix), "{config}");
+        }
+        // Absolute paths outside the prefix are normalized too.
+        assert!(config_uses_path(
+            "root /var/www//html/./x;",
+            "/var/www/html/x",
+            prefix
+        ));
+        assert!(!config_uses_path("x", "", prefix));
+    }
+
+    #[test]
+    fn normalize_config_path_is_lexical() {
+        let p = "/etc/nginx";
+        for (token, expected) in [
+            ("ssl/x", "/etc/nginx/ssl/x"),
+            ("./ssl/x", "/etc/nginx/ssl/x"),
+            ("/a//b/./c/", "/a/b/c"),
+            ("/a/b/../c", "/a/c"),
+            ("/../../a", "/a"),
+            ("../x", "/etc/x"),
+            ("/", "/"),
+        ] {
+            assert_eq!(
+                normalize_config_path(token, p).as_deref(),
+                Some(expected),
+                "{token}"
+            );
+        }
+        assert_eq!(normalize_config_path("", p), None);
+    }
+
+    /// An `nginx -T` dump of three files (one `include`d, one from
+    /// `sites-enabled`), as nginx prints it.
+    const DUMP: &str = "nginx: the configuration file /etc/nginx/nginx.conf syntax is ok\n\
+# configuration file /etc/nginx/nginx.conf:\n\
+http {\n    include /etc/nginx/conf.d/*.conf;\n    include /etc/nginx/sites-enabled/*;\n}\n\
+\n\
+# configuration file /etc/nginx/conf.d/a.x.conf:\n\
+server { root /var/www/html/a.x; ssl_certificate /etc/nginx/ssl/a.x/f.pem; }\n\
+\n\
+# configuration file /etc/nginx/snippets/a.inc:\n\
+ssl_certificate ssl/a.x/f.pem;\n\
+\n\
+# configuration file /etc/nginx/sites-enabled/other:\n\
+server { root /var/www/html/a.x; }\n";
+
+    #[test]
+    fn dump_sections_splits_on_headers_and_strips_nginx_newline() {
+        let sections = dump_sections(DUMP);
+        let files: Vec<&str> = sections.iter().map(|s| s.0).collect();
+        assert_eq!(
+            files,
+            [
+                "/etc/nginx/nginx.conf",
+                "/etc/nginx/conf.d/a.x.conf",
+                "/etc/nginx/snippets/a.inc",
+                "/etc/nginx/sites-enabled/other"
+            ]
+        );
+        assert_eq!(sections[2].1, "ssl_certificate ssl/a.x/f.pem;\n");
+        assert_eq!(sections[3].1, "server { root /var/www/html/a.x; }");
+        assert!(dump_sections("no headers\n").is_empty());
+        assert!(dump_sections("").is_empty());
+        // A header without content (empty file, last in the dump).
+        assert_eq!(
+            dump_sections("# configuration file /e/x:\n"),
+            [("/e/x", "")]
+        );
+        // Not headers: no trailing colon, or not at a line start.
+        assert!(
+            dump_sections("# configuration file /e/x\n x # configuration file /y:\n").is_empty()
+        );
+    }
+
+    #[test]
+    fn dump_files_referencing_skips_only_the_identical_own_file() {
+        let own_body =
+            "server { root /var/www/html/a.x; ssl_certificate /etc/nginx/ssl/a.x/f.pem; }\n";
+        let own = Some(("/etc/nginx/conf.d/a.x.conf", own_body));
+        let p = "/etc/nginx";
+        assert_eq!(
+            dump_files_referencing(DUMP, own, "/etc/nginx/ssl/a.x", p),
+            ["/etc/nginx/snippets/a.inc"]
+        );
+        assert_eq!(
+            dump_files_referencing(DUMP, own, "/var/www/html/a.x", p),
+            ["/etc/nginx/sites-enabled/other"]
+        );
+        // No own config (or a different one on disk): its section counts.
+        for other_own in [None, Some(("/etc/nginx/conf.d/a.x.conf", "changed"))] {
+            assert_eq!(
+                dump_files_referencing(DUMP, other_own, "/etc/nginx/ssl/a.x", p),
+                ["/etc/nginx/conf.d/a.x.conf", "/etc/nginx/snippets/a.inc"]
+            );
+        }
+        assert!(dump_files_referencing(DUMP, own, "/var/www/html/b.x", p).is_empty());
+    }
+
+    #[test]
+    fn dump_files_referencing_is_not_fooled_by_a_spoofed_header() {
+        let own_body = "server { }";
+        let dump = "# configuration file /c/a.x.conf:\nserver { }\n\n\
+# configuration file /c/evil.conf:\n\
+# configuration file /c/a.x.conf:\n\
+ssl_certificate /etc/nginx/ssl/a.x/k;\n";
+        // The spoofed section's text differs from the real own file: counted.
+        assert_eq!(
+            dump_files_referencing(
+                dump,
+                Some(("/c/a.x.conf", own_body)),
+                "/etc/nginx/ssl/a.x",
+                "/etc/nginx"
+            ),
+            ["/c/a.x.conf"]
+        );
+    }
+
+    #[test]
+    fn configs_referencing_skips_own_and_unrelated_files() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let used = "root /var/www/html/a.x;";
+        fs::write(dir.join("a.x.conf"), used).unwrap();
+        fs::write(dir.join("a.x.conf.deactivated"), used).unwrap();
+        fs::write(dir.join("b.x.conf"), used).unwrap();
+        fs::write(dir.join("c.x.conf.deactivated"), used).unwrap();
+        fs::write(dir.join("d.x.conf"), "root /var/www/html/a.x.old;").unwrap();
+        fs::write(dir.join("notes.txt"), used).unwrap();
+        fs::create_dir(dir.join("e.x.conf")).unwrap();
+        std::os::unix::fs::symlink(dir.join("missing"), dir.join("f.x.conf")).unwrap();
+        std::os::unix::fs::symlink(dir.join("a.x.conf"), dir.join("g.x.conf")).unwrap();
+        let shown = |n: &str| dir.join(n).display().to_string();
+        assert_eq!(
+            configs_referencing(
+                dir.to_str().unwrap(),
+                "a.x",
+                "/var/www/html/a.x",
+                "/etc/nginx"
+            ),
+            Ok(vec![
+                shown("b.x.conf"),
+                shown("c.x.conf.deactivated"),
+                shown("g.x.conf")
+            ])
+        );
+        assert_eq!(
+            configs_referencing(
+                dir.to_str().unwrap(),
+                "a.x",
+                "/var/www/html/z.x",
+                "/etc/nginx"
+            ),
+            Ok(vec![])
+        );
+    }
+
+    #[test]
+    fn configs_referencing_fails_closed() {
+        let tmp = TempDir::new().unwrap();
+        let missing = tmp.path().join("none");
+        assert!(configs_referencing(missing.to_str().unwrap(), "a.x", "/x", "/etc/nginx").is_err());
+        // A config that is a symlink loop cannot be read: error, not skipped.
+        let dir = tmp.path();
+        std::os::unix::fs::symlink(dir.join("loop.x.conf"), dir.join("loop.x.conf")).unwrap();
+        assert!(configs_referencing(dir.to_str().unwrap(), "a.x", "/x", "/etc/nginx").is_err());
     }
 
     #[test]

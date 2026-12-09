@@ -126,9 +126,9 @@ All lifecycle commands require elevated privileges:
 sudo e2sp --help
 ```
 
-Site names are case-insensitive and stored lowercase (`Example.COM` is `example.com`). A site created with uppercase letters before this change is not reachable by its lowercased name: `delete` and `spawn` refuse the lowercased name with a letter-case hint and never act on the old site; rename or remove it by hand.
+Site names are case-insensitive and stored lowercase (`Example.COM` is `example.com`). A site created with uppercase letters before this change is not reachable by its lowercased name: every command (`spawn`, `delete`, `deactivate`, `activate`, `update`) refuses the lowercased name with a letter-case hint (exit 1) and never acts on the old site; rename or remove it by hand.
 
-Database names fold `.` and `-` to `_` (`wp_<site>`), so `a-b.example.com` and `a.b.example.com` would share `wp_a_b_example_com`: `spawn` of a WordPress site and `update --wp` refuse a name whose database name belongs to another configured site (before any change), and `delete` never drops a database that another configured site maps to (it prints `✓ Database '<db>' is used by site '<other>'; not dropped.`).
+Database names fold `.` and `-` to `_` (`wp_<site>`), so `a-b.example.com` and `a.b.example.com` would share `wp_a_b_example_com`: `spawn` of a WordPress site and `update --wp` refuse a name whose database name belongs to another configured site (before any change), and `delete` never drops a database that another configured site maps to (it prints `✓ Database '<db>' is used by site '<other>'; not dropped.`), unless that site is a static e2sp site (managed config, site directory without `wp-config.php`), which uses no database.
 
 | Command | Description |
 | --- | --- |
@@ -145,7 +145,7 @@ Use `e2sp <command> --help` for command-specific usage text and examples.
 
 #### `spawn`
 
-Creates `/var/www/html/<site>` along with `/etc/nginx/conf.d/<site>.conf`. When WordPress is enabled (default):
+Creates `/var/www/html/<site>` along with `/etc/nginx/conf.d/<site>.conf`. Refuses (exit 1, nothing created) a name whose site directory, `.conf` or `.conf.deactivated` already exists (`✗ Site '<site>' already exists as a deactivated site (…)` suggests `activate` or `delete`). When WordPress is enabled (default):
 
 - Downloads the latest WordPress release.
 - Creates a MySQL database named `wp_<site>` (punctuation replaced with `_`).
@@ -229,7 +229,9 @@ Like `deactivate`, `activate` and `update`, it only acts on sites managed by e2s
 
 When neither config exists, e2sp cannot tell whose the name's remaining resources are (e.g. a site served by a differently named config). If nothing exists (site dir, SSL dir, database `wp_<site>`, acme.sh registration) it prints `✓ Site '<site>' does not exist; nothing to delete.` and exits 0; a database that belongs to another site is only noted (`Note: database … is used by site …`). On a host without acme.sh (it is only needed for `--ssl`), nothing counts as registered with it. Otherwise it exits 1 with `✗ Site '<site>' does not exist (no e2sp Nginx config), but leftovers were found:`, one line per leftover (a check that could not run, e.g. MySQL down, is listed as `(could not check: …)`), and changes nothing. `e2sp delete <site> --force` removes those leftovers anyway; it never removes or overrides a config not managed by e2sp, nor a database used by another site, nor a config differing only in letter case.
 
-`delete` keeps going when a step fails (e.g. MySQL is down) so it cleans as much as it can, but then exits 1 with `✗ Site '<site>' was only partially deleted: …`; re-run it (with `--force` once the config is gone).
+Before removing anything, `delete` (with or without `--force`) refuses when another config uses the site directory or `/etc/nginx/ssl/<site>`: anything nginx loads (`nginx -T`: `conf.d`, `sites-enabled`, `include`d files; paths relative to `/etc/nginx` such as `ssl/<site>/…` and spellings like `./ssl/<site>` or `/etc/nginx//ssl/<site>` count; paths built from variables cannot be detected) plus deactivated `conf.d` configs. Removing them would break that config. It exits 1 with `✗ Cannot delete site '<site>': another Nginx config uses its files:` plus one `- <dir> is used by <file>` line each (`nginx -T` failing or a config that cannot be read counts as using it), and changes nothing. A symlink at either path is removed as a link, never followed.
+
+`delete` keeps going when a step fails (e.g. MySQL is down) so it cleans as much as it can, but then exits 1 with `✗ Site '<site>' was only partially deleted: …`; re-run it (with `--force` once the config is gone). If `nginx -t` fails after the removals, nginx is not reloaded and it exits 1 with `✗ Nginx configuration is invalid after deleting site '<site>'; Nginx was not reloaded.` (plus the partial-delete line when a step also failed).
 
 #### `deactivate` / `activate`
 

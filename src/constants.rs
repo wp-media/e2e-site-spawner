@@ -72,6 +72,11 @@ pub const SITES_PATH: &str = "/var/www/html";
 /// - Contains sensitive private key material
 pub const SITES_SSL_PATH: &str = "/etc/nginx/ssl";
 
+/// Nginx's configuration prefix (Debian `--conf-path=/etc/nginx/nginx.conf`):
+/// relative `include` and `ssl_certificate*` paths resolve against it, so a
+/// config may name `/etc/nginx/ssl/<site>` as `ssl/<site>`.
+pub const NGINX_CONF_PREFIX: &str = "/etc/nginx";
+
 /// Configuration home where acme.sh keeps its per-certificate state.
 ///
 /// The tool always runs as root and the QA fleet installs acme.sh as root, so

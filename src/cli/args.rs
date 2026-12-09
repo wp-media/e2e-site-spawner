@@ -181,7 +181,7 @@ pub fn build_cli() -> Command {
         .subcommand(
             Command::new("spawn")
                 .about("Creates a new site with Nginx configuration")
-                .long_about("Creates a new site with Nginx configuration. By default, creates a WordPress site with database.")
+                .long_about("Creates a new site with Nginx configuration. By default, creates a WordPress site with database. Refuses (exit 1, nothing created) a name whose site directory, .conf or .conf.deactivated already exists, a name differing only in letter case from a configured site, and (WordPress only) a name whose database name belongs to another configured site ('.' and '-' both become '_')")
                 .after_help("EXAMPLES:\n    \
                     e2sp spawn example.e2e.rocketlabsqa.ovh               # Create a WordPress site with database\n    \
                     e2sp spawn example.e2e.rocketlabsqa.ovh --ssl         # Create a WordPress site with SSL\n    \
@@ -230,7 +230,7 @@ pub fn build_cli() -> Command {
         .subcommand(
             Command::new("delete")
                 .about("Completely removes a site and all associated resources")
-                .long_about("Completely removes a site including: site files, database, Nginx configuration (active or deactivated), and SSL certificates (if present). Refuses (exit 1, nothing removed) a site whose Nginx config is not managed by e2sp. When the site has no e2sp config, exits 0 if nothing of it exists, otherwise lists the leftovers (site dir, SSL dir, database, acme.sh registration) and exits 1 unless --force. A database another configured site maps to ('.' and '-' both become '_') is never dropped. Exits 1 if any removal step failed")
+                .long_about("Completely removes a site including: site files, database, Nginx configuration (active or deactivated), and SSL certificates (if present). Refuses (exit 1, nothing removed) a site whose Nginx config is not managed by e2sp. When the site has no e2sp config, exits 0 if nothing of it exists, otherwise lists the leftovers (site dir, SSL dir, database, acme.sh registration) and exits 1 unless --force. A database another configured site maps to ('.' and '-' both become '_') is never dropped, unless that site is a static e2sp site. Refuses (exit 1, nothing removed) when another Nginx config references the site dir or SSL dir. Exits 1 if any removal step failed")
                 .after_help("EXAMPLES:\n    \
                     e2sp delete example.e2e.rocketlabsqa.ovh          # Delete site and all associated resources\n    \
                     e2sp delete example.e2e.rocketlabsqa.ovh --force  # No e2sp config left: remove its leftovers anyway")
@@ -238,7 +238,7 @@ pub fn build_cli() -> Command {
                 .arg(
                     Arg::new("force")
                         .long("force")
-                        .help("Only when the site has no e2sp Nginx config: remove its leftovers (site dir, SSL dir, database, acme.sh registration) instead of refusing. Never overrides the refusal of a config not managed by e2sp (or differing only in letter case) and never drops a database another configured site maps to")
+                        .help("Only when the site has no e2sp Nginx config: remove its leftovers (site dir, SSL dir, database, acme.sh registration) instead of refusing. Never overrides the refusal of a config not managed by e2sp (or differing only in letter case) and never drops a database another configured site maps to (unless that site is a static e2sp site), nor a directory another Nginx config uses")
                         .action(clap::ArgAction::SetTrue),
                 ),
         )

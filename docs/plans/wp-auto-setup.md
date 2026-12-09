@@ -1,6 +1,6 @@
 # Plan — Automatic WordPress setup (`--setup`) and plugin provisioning
 
-**Status (2026-12-09):** P0–P6.8 and P8 implemented and merged into `feat/wp-auto-setup`; P7 (plugins) waits for approval. Final-state E2E: GHA run `48419632712` (`f0de47f`, 2 min 23 s, 64/64 ignored tests green). Open items: [Follow-ups](#follow-ups), incl. the [QA-VM checklist](#qa-vm-checklist).
+**Status (2026-12-09):** P0–P6.9 and P8 implemented and merged into `feat/wp-auto-setup`; P7 (plugins) waits for approval. Last GHA E2E data point: run `48419632712` (`f0de47f`, before P6.9: 2 min 23 s, 64/64 ignored tests green); P6.9 container run 69/69. Open items: [Follow-ups](#follow-ups), incl. the [QA-VM checklist](#qa-vm-checklist).
 
 ## TLDR
 
@@ -14,6 +14,7 @@
 - P6.6 fixes gaps found by P6.4: `delete`, `deactivate` and `activate` refuse sites whose nginx config lacks e2sp's marker (like `update`); `delete` also removes a deactivated site's `.conf.deactivated`, and refuses leftovers of a name without any e2sp config unless `--force`; site names are lowercased.
 - P6.7 fixes cross-phase issues from the integrated audit: `update --setup` re-run hints that could never succeed (repeated `--ssl`), an over-broad PHP package hint, and adds container tests for `--setup` with `--ssl` and the spawn rollback after a failed setup.
 - P6.8 makes the test suite safe on real hosts: no non-ignored test mutates system state as root, no test can request a real certificate, and root tests serialize on a shared lock (dedicated `*.e2sp.test` domains, freshness checks, cleanup guards).
+- P6.9 fixes the final whole-branch audit: `delete` never removes a site or SSL dir another config uses (refuses up front), removes symlinks instead of following them, never keeps a WP site's DB for a static namesake; legacy mixed-case sites get the case hint from every command; `spawn` refuses a name with a deactivated config; dead code removed.
 - Plugins (P7.x) are **approval-gated**: they are implemented only after you approve and send the plugin list.
 
 ---
@@ -238,6 +239,12 @@ Tests the **whole tool** in a throwaway all-in-one container laid out like a QA 
 - **Shipped:** `tests/support/mod.rs` (`root_test_lock`, `in_e2e_image`, `fake_acme_or_skip`, `e2e_image_or_skip`, `print_skip`; unit tests include it as `crate::test_support`); meta-test `test_every_ignored_test_takes_the_root_lock`; root branches moved to `*_as_root` tests on `root-*.e2sp.test`; `LifecycleCleanup::fresh`; `qa_*` skip without fixture env; unique `db` test names; `ssl::test_generate_ssl_integration` deleted (real `--issue`, asserted nothing).
 - **Result:** gate 588 + 47 non-ignored; container 64/64 serial and with default threads; with a logging `acme.sh` stub, non-root `cargo test` makes only read-only calls and gated tests never `--issue`/`--install-cert`/`--remove`.
 
+#### P6.9 — Final-audit fixes ✅ `3ed6f68`
+- **Shipped:** `delete` (managed and `--force`) decides before removing anything: the site root and SSL dir are checked against everything nginx loads (`nginx -T` dump, parsed purely by `conf_scan::dump_sections`/`dump_files_referencing`; own `.conf` section skipped only if byte-identical to the file) plus every other `conf.d` config incl. deactivated ones (`config_uses_path`, lexically normalized paths); referenced, `nginx -T` failure or unreadable config → exit 1, nothing changed. Failed post-delete `nginx -t` → no reload, exit 1. `sites::remove_directory_if_present` removes symlinks as links (shared by `delete` and `update`'s SSL removal). Letter-case hint also for `activate`/`deactivate`/`update` when the site has no config of its own. A DB sharer counts as owner unless proven static (`is_static_managed_site`, predicate in `db_drop_decision`). `spawn` refuses an existing `<site>.conf.deactivated`. Removed dead `ssl::ask_for_ssl_confirmation` (+ 2 empty tests) and `main::try_acme_sh_installation`; `revert_site_spawn` arms merged (`revert_directory`).
+- **Deviations:** `DB_NAME` in `wp-config.php` deliberately not parsed (a misread must never drop a used DB); `spawn`/`update --wp` refusals stay name-based. Two guard container tests changed premise (justified in the commit).
+- **Result:** gate 611 unit + 47 integration non-ignored; container 69/69 ignored (22 unit, 47 integration incl. 7 `test_p69_*_as_root`).
+- **Pending:** first GHA E2E run on the merged branch.
+
 ### P7 — Plugins ⛔ **approval-gated: do not start until the user approves and provides the plugin list**
 - **P7.1 — Plugin model + install step** · **Depends:** P5 · **Effort/difficulty:** s / med
   - Profile field `plugins = [{ source = "<slug|https URL|/abs/path.zip>", version = "x.y" (slugs only), activate = true, optional = false }]`. Validation: slug `^[a-z0-9-]{1,100}$`; a URL must be `https://`; a path must be absolute, `.zip`, a root-owned regular file, readable by `www-data` (or copied to a temp location it can read). `version` is only allowed with a slug.
@@ -247,6 +254,7 @@ Tests the **whole tool** in a throwaway all-in-one container laid out like a QA 
 - **Open questions for approval:** the plugin list and sources (wordpress.org slugs vs private zips/URLs, e.g. for paid WP Media plugins); whether plugin failures should fail the spawn by default; the built-in list vs the config-file-only list; whether you want P7.2 items.
 
 ### P8 — Wrap-up ✅
+- **Depends:** P3–P6.9.
 - CLAUDE.md: module tree, deps, CI-aligned validation snippet, measured baseline, Docker e2e/root-test notes. This plan trimmed to decisions + per-phase summaries. Suggested next: `chore: bump version` 0.1.2 → 0.2.0.
 
 ---
@@ -272,7 +280,7 @@ Tests the **whole tool** in a throwaway all-in-one container laid out like a QA 
 | Root tests mutate system state | Throwaway container locally (`--rm`); CI keeps the stopped container for log collection on a discarded runner VM. On a QA VM (P6.8) every root test uses dedicated `*.e2sp.test` names, refuses existing state, cleans up via drop guards and holds the root lock; non-ignored tests never mutate as root; only the fake `acme.sh` can be asked to issue. |
 | Fake `acme.sh` diverges from the real one | Emulates only `ssl.rs`'s argv shapes, rejects anything else loudly; real issuance checked on the QA VM. |
 | P6.5 rollback runs `acme.sh --remove` | Only registrations proven new in this run; best effort, never masks the original error; a pre-existing registration is kept (container-tested). |
-| P6.6 behaviour change: unmanaged (incl. symlinked) configs refused by `delete`/`deactivate`/`activate`; leftovers need `--force`; names lowercased; `delete` exits 1 on partial failure; colliding WP spawns refused early | Matches documented intent and `update`; clear `✗` messages saying nothing changed and how to proceed; README/`--help` updated; container tests prove refusals leave everything untouched. Legacy mixed-case sites need a manual rename. Call out in the release notes. |
+| P6.6/P6.9 behaviour change: unmanaged (incl. symlinked) configs refused by `delete`/`deactivate`/`activate`; leftovers need `--force`; names lowercased; `delete` exits 1 on partial failure and refuses while another config uses the site/SSL dir (or `nginx -T` fails); colliding WP spawns and spawns over a `.conf.deactivated` refused early | Matches documented intent and `update`; clear `✗` messages saying nothing changed and how to proceed; README/`--help` updated; container tests prove refusals leave everything untouched. Legacy mixed-case sites need a manual rename. Call out in the release notes. |
 
 ## Out of scope (noted)
 - `update --ssl` on an **already-installed** WP site leaves `siteurl`/`home` on `http://` (pre-existing). Possible follow-up: `wp search-replace` / `option update`.
@@ -280,8 +288,8 @@ Tests the **whole tool** in a throwaway all-in-one container laid out like a QA 
 - CLI overrides of profile fields (`--admin-user`, …): YAGNI. `--admin-password` deliberately excluded (argv leak).
 - Replacing the curl download with `wp core download`.
 - An old leftover RSA acme.sh dir (`<d>/`) next to a healthy `<d>_ecc/` is not handled specially (acme.sh's own dir preference applies).
-- Weak `#[ignore]` tests not rewritten: `ssl::test_ask_for_ssl_confirmation_{yes,no}` (empty bodies), `sites::test_put_wordpress_in_site_directory` (only prints on `Err`).
-- `main::try_acme_sh_installation` passes `"|", "sh"` as curl args (cannot work) and has no caller.
+- Weak `#[ignore]` test not rewritten: `sites::test_put_wordpress_in_site_directory` (only prints on `Err`).
+- P6.9: `delete`'s in-use check cannot see a site/SSL dir named through nginx variables (`ssl_certificate $dir/…;`) or reached through symlinks; `..` is resolved lexically only.
 - Real ACME/Pebble in the e2e stack; docker compose.
 
 ## Follow-ups

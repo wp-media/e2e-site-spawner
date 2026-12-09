@@ -52,7 +52,7 @@ src/
 │   └── setup/update.rs      # update --setup: context, guards, manual-finish commands
 ├── nginx/
 │   ├── config.rs            # NginxConfig, NginxProtocol, config generation & `nginx -t`
-│   ├── conf_scan.rs         # cross-site checks: shared DB names, letter-case variants
+│   ├── conf_scan.rs         # cross-site checks: shared DB names, letter-case variants, `nginx -T` dump / path references
 │   ├── managed.rs           # managed-marker state + rename/delete/update decisions (fail closed)
 │   ├── php_fpm.rs           # detect/rewrite a config's PHP-FPM version
 │   └── utils.rs             # create/append config files, reload, managed-marker checks
@@ -252,8 +252,8 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 588 unit + 47 integration pass; 64
-are `#[ignore]`d (24 unit + 40 integration: root / Nginx / MySQL / WP-CLI /
+**zero warnings**. `cargo test --locked`: 611 unit + 47 integration pass; 69
+are `#[ignore]`d (22 unit + 47 integration: root / Nginx / MySQL / WP-CLI /
 network / acme.sh), all green in the Docker e2e stack. **Keep it green — do
 not introduce new fmt/clippy violations, test failures, or rustdoc warnings.**
 
