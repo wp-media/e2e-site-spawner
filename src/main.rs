@@ -21,9 +21,10 @@ mod cli;
 pub mod constants;
 pub mod nginx;
 pub mod utils;
-use crate::constants::WP_CLI_PATH;
+use crate::constants::{DEFAULT_SETUP_PROFILE, E2SP_CONFIG_PATH, WP_CLI_PATH};
 use crate::utils::php::PhpVersion;
-use crate::utils::setup_profile::SetupProfile;
+use crate::utils::setup_config::{ConfigError, load_profile};
+use crate::utils::setup_profile::{NamedProfile, SetupProfile};
 use crate::utils::wp_cli::{WpCliError, check_phar};
 use cli::commands::{
     activate_site, deactivate_site, delete_site, list_sites, spawn_site, update_site,
@@ -43,6 +44,7 @@ use std::process;
 /// 1. Parse command-line arguments using clap
 /// 2. Check for required privileges (root/sudo)
 /// 3. Validate prerequisites (acme.sh for `--ssl`, WP-CLI for `--setup`)
+///    and load the `--setup` profile from [`E2SP_CONFIG_PATH`]
 /// 4. Execute the requested command
 /// 5. Exit with appropriate status code
 ///
@@ -76,11 +78,10 @@ fn main() {
         let no_wp = matches.get_flag("no-wp");
         // Invariant: clap validated `--php` and supplies DEFAULT_PHP_VERSION when absent.
         let php = *matches.get_one::<PhpVersion>("php").unwrap();
-        // Built-in default profile until config-file profiles exist.
-        let setup = matches.get_flag("setup").then(SetupProfile::default);
-        if setup.is_some() {
+        let setup = matches.get_flag("setup").then(|| {
             require_wp_cli();
-        }
+            require_setup_profile(selected_profile_name(matches))
+        });
         spawn_site(site_name, ssl, no_wp, php, setup);
     } else if let Some(matches) = matches.subcommand_matches("delete") {
         // Check for root/sudo privileges before executing
@@ -249,6 +250,60 @@ fn wp_cli_install_commands() -> Vec<String> {
         format!("sudo mv wp-cli.phar {WP_CLI_PATH}"),
         format!("sudo chown root:root {WP_CLI_PATH} && sudo chmod 755 {WP_CLI_PATH}"),
     ]
+}
+
+/// Name of the setup profile requested by `--profile`, or
+/// [`DEFAULT_SETUP_PROFILE`] (clap already validated the name).
+fn selected_profile_name(matches: &clap::ArgMatches) -> &str {
+    matches
+        .get_one::<String>("profile")
+        .map_or(DEFAULT_SETUP_PROFILE, String::as_str)
+}
+
+/// Loads setup profile `name` from [`E2SP_CONFIG_PATH`] (built-ins for
+/// `default` when the file is missing), before anything is mutated.
+///
+/// # Behavior
+///
+/// Returns the named profile; on any [`ConfigError`] prints the reason
+/// (never a value from the file) plus a fix hint, then exits with code 1.
+fn require_setup_profile(name: &str) -> NamedProfile {
+    match load_profile(Path::new(E2SP_CONFIG_PATH), name) {
+        Ok(profile) => NamedProfile {
+            name: name.to_string(),
+            profile,
+        },
+        Err(e) => {
+            setup_profile_error_lines(name, &e)
+                .iter()
+                .for_each(|line| eprintln!("{line}"));
+            process::exit(1);
+        }
+    }
+}
+
+/// Error report for a setup profile that could not be loaded (pure).
+///
+/// # Arguments
+///
+/// * `name` - Requested profile name.
+/// * `error` - Why loading failed.
+///
+/// # Returns
+///
+/// The cause, plus the expected ownership/mode for [`ConfigError::Insecure`].
+fn setup_profile_error_lines(name: &str, error: &ConfigError) -> Vec<String> {
+    let mut lines = vec![format!(
+        "✗ Cannot load setup profile '{name}' from {E2SP_CONFIG_PATH}: {error}"
+    )];
+    if matches!(error, ConfigError::Insecure(_)) {
+        lines.push(format!(
+            "  Expected: {E2SP_CONFIG_PATH} a regular file owned by root:root with mode 0600 \
+             (0644 is allowed only without admin_password); /etc/e2sp and /etc owned by root, \
+             not group/world-writable."
+        ));
+    }
+    lines
 }
 
 /// Checks if the current process is running as root (UID 0).
@@ -600,5 +655,30 @@ mod tests {
             .map(|c| format!("  {c}"))
             .collect();
         assert_eq!(lines[3..], indented[..]);
+    }
+
+    #[test]
+    fn setup_profile_error_lines_name_profile_path_and_cause() {
+        let error = ConfigError::NoConfigFile { name: "qa".into() };
+        assert_eq!(
+            setup_profile_error_lines("qa", &error),
+            vec![format!(
+                "✗ Cannot load setup profile 'qa' from {E2SP_CONFIG_PATH}: {error}"
+            )]
+        );
+    }
+
+    #[test]
+    fn setup_profile_error_lines_add_a_fix_hint_only_when_insecure() {
+        let insecure = ConfigError::Insecure("x is a symbolic link".into());
+        let lines = setup_profile_error_lines("default", &insecure);
+        assert_eq!(lines.len(), 2);
+        assert!(
+            lines[1].contains("root:root with mode 0600"),
+            "{}",
+            lines[1]
+        );
+        let parse = ConfigError::Parse("line 1, column 1: x".into());
+        assert_eq!(setup_profile_error_lines("default", &parse).len(), 1);
     }
 }

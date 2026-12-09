@@ -128,7 +128,7 @@ sudo e2sp --help
 
 | Command | Description |
 | --- | --- |
-| `spawn <site> [--ssl] [--no-wp] [--php X.Y] [--setup]` | Creates a new site, sets up nginx, filesystem, default WordPress install, optional SSL. `--php` picks the PHP-FPM version (default `8.5`). `--setup` finishes the WordPress install (no wizard). |
+| `spawn <site> [--ssl] [--no-wp] [--php X.Y] [--setup [--profile NAME]]` | Creates a new site, sets up nginx, filesystem, default WordPress install, optional SSL. `--php` picks the PHP-FPM version (default `8.5`). `--setup` finishes the WordPress install (no wizard), with values from a [setup profile](#setup-profiles). |
 | `delete <site>` | Removes nginx configs, site files, SSL certificates, and the MySQL database. |
 | `deactivate <site>` | Renames the nginx config to `.conf.deactivated` to take the site offline without deleting assets. |
 | `activate <site>` | Reverts the `.deactivated` config back to `.conf` and reloads nginx. |
@@ -152,7 +152,7 @@ Flags:
 - `--ssl` – triggers certificate issuance via acme.sh and appends the HTTPS server block.
 - `--no-wp` – skips the WordPress install and drops in the default static `index.html`. The site still needs a live PHP-FPM socket (see `--php`): the generated config always contains `fastcgi_pass`.
 - `--php X.Y` – PHP-FPM version the nginx config passes PHP requests to (default `8.5`). Must be `X.Y` with 1–2 digits per part (e.g. `8.3`); anything else is rejected with exit code 2. If `/var/run/php/phpX.Y-fpm.sock` does not exist, `spawn` exits 1 before creating anything and lists the installed versions (this applies to `--no-wp` sites too), e.g. `sudo e2sp spawn example.com --php 8.3`.
-- `--setup` – installs and configures WordPress with WP-CLI as `www-data` (see [WordPress setup requirements](#wordpress-setup-requirements---setup)), so the site is ready to log in to. Conflicts with `--no-wp` (exit 2). Built-in `default` profile:
+- `--setup` – installs and configures WordPress with WP-CLI as `www-data` (see [WordPress setup requirements](#wordpress-setup-requirements---setup)), so the site is ready to log in to. Conflicts with `--no-wp` (exit 2). Values come from the `default` profile (built in, overridable in the [config file](#setup-profiles)):
 
   | Setting | Value |
   | --- | --- |
@@ -171,6 +171,50 @@ Flags:
     Login:    http://example.com/wp-admin
     User:     test
     Password: <generated>  (generated; shown only once, save it now)
+  ```
+
+- `--profile NAME` – uses profile `NAME` from [`/etc/e2sp/config.toml`](#setup-profiles) instead of `default`. Requires `--setup` (exit 2 otherwise); `NAME` must be 1–32 characters of `a-z`, `0-9`, `_`, `-`, starting with a letter or digit (exit 2 otherwise).
+
+#### Setup profiles
+
+`--setup` takes its values from a profile. Without a config file only the built-in `default` (table above) exists. The optional file `/etc/e2sp/config.toml` overrides `default` and adds named profiles for `--profile NAME`:
+
+```toml
+# /etc/e2sp/config.toml   (root:root, 0600 when it holds a password)
+[profiles.default]            # overrides the built-in default profile
+admin_user = "qa"
+admin_password = "…"          # omit → generated and printed once
+
+[profiles.rocket]
+title = "Rocket QA {site}"
+locale = "fr_FR"
+timezone = "Europe/Paris"
+blog_public = false
+[profiles.rocket.options]
+date_format = "Y-m-d"
+posts_per_page = 20
+```
+
+| Field | Type | Built-in default | Rules |
+| --- | --- | --- | --- |
+| `title` | string | `{site}` | 1–200 characters, no control characters. `{site}` → site name |
+| `admin_user` | string | `test` | 1–60 of `A-Z a-z 0-9 space _ . @ -`; no leading `-`, no leading/trailing/double spaces |
+| `admin_email` | string | `admin@{site}` | Valid address after rendering `{site}`, ≤100 characters |
+| `admin_password` | string | generated (24 alphanumeric), printed once | 8–128 characters, no line breaks, no leading/trailing whitespace |
+| `locale` | string | `en_US` | Like `en_US`, `pt_BR`, `de_DE_formal`; other than `en_US` installs the language pack |
+| `timezone` | string | `UTC` | A PHP timezone identifier (checked with the site's PHP before anything is created) |
+| `permalink_structure` | string | `/%postname%/` | `""` keeps WordPress' plain links; otherwise starts with `/`, no whitespace, ≤200 |
+| `blog_public` | bool | `false` | Search-engine visibility |
+| `[…options]` | table | none | Extra `wp option update` values: `name = string \| integer \| bool` (bool → `1`/`0`). Names `^[a-z0-9_]{1,64}$`, values ≤64 KiB; floats, dates, arrays and tables are rejected. Options owned by the fields above (`siteurl`, `home`, `blogname`, `admin_email`, `blog_public`, `timezone_string`, `permalink_structure`, `WPLANG`) are refused |
+
+- **Precedence:** each unset field falls back to the **built-in** default, never to the file's `[profiles.default]` (no inheritance). `{site}` is allowed only in `title` and `admin_email`.
+- **Resolution:** no file → only the built-in `default` (any other `--profile` exits 1). File present → `[profiles.NAME]`, or the built-in `default` when the file does not define it; an unknown name exits 1 listing the available ones. The file is read by `spawn --setup` only; `update --setup` still uses the built-in `default`.
+- **Strict parsing:** unknown keys, wrong types and invalid profile names are errors (exit 1). Errors show only line/column and the reason: a wrong-typed value is named by its type, never quoted, so no value (including `admin_password` and option values) is printed; key names (e.g. an unknown field) may be.
+- **Permissions** (checked before anything is created; violations exit 1): the file must be a regular file (symlinks refused) owned by root and not group/world-writable; if any profile sets `admin_password` it must not be group/world-readable either. `/etc/e2sp` and `/etc` must be root-owned directories that are not group/world-writable.
+
+  ```bash
+  sudo install -d -o root -g root -m 0755 /etc/e2sp
+  sudo install -o root -g root -m 0600 config.toml /etc/e2sp/config.toml
   ```
 
 #### `delete`
@@ -261,7 +305,7 @@ sudo e2sp list
 | PHP-FPM socket | `/var/run/php/php<X.Y>-fpm.sock` | Referenced by every `fastcgi_pass` in the site config (HTTP and HTTPS). `X.Y` is `--php` (default `8.5`); the socket must exist before spawning. `update --php X.Y` switches it later. |
 | SSL material | `/etc/nginx/ssl/<site>/` | Contains `privkey.pem` and `fullchain.pem`. Created only when SSL is requested. |
 | Database | `wp_<site>` | Created through the MySQL root account and granted to the `wordpress` user with password `pleaseadvise` (see `src/constants.rs`). |
-| WordPress install | site DB + site root | Only with `spawn --setup` / `update --setup`: admin user, title, URL, locale, timezone, permalinks and search-engine visibility, applied by WP-CLI as `www-data`. Without it, the install wizard is left to the user. |
+| WordPress install | site DB + site root | Only with `spawn --setup` / `update --setup`: admin user, title, URL, locale, timezone, permalinks, search-engine visibility and custom options from the [setup profile](#setup-profiles), applied by WP-CLI as `www-data`. Without it, the install wizard is left to the user. |
 | WP-CLI state | `/var/cache/e2sp/wp-cli/{home,cache}` | Only with `--setup`. Shared by all sites (parent root-owned `0755`, leaves `www-data` `0700`); created on first use and kept on `delete`/rollback. |
 
 Everything under the site root is owned by the web server user because the tool
@@ -355,6 +399,7 @@ Because the release is assembled as a draft, any failure before the final step l
 - **`acme.sh` missing** – install it from <https://github.com/acmesh-official/acme.sh> as root / sudo or omit `--ssl`. And make sure create a symlink to be accesible globaly by all users, so, `sudo acme.sh..` work. You can do it with: `sudo ln -sf "/root/acme.sh" /usr/local/bin/acme.sh`
 - **`acme.sh did not issue a certificate` / domain verification failed** – the domain is not resolving to this server yet, or port 80 is blocked. Nothing is installed in that case, and the `spawn` is fully reverted. Point the DNS record and re-run the same command: leftover acme.sh state from the failed attempt is detected and overwritten automatically.
 - **`WP-CLI is required for --setup`** – install the phar with the commands printed by the tool (or listed under [WordPress setup requirements](#wordpress-setup-requirements---setup)), making sure it is owned by `root` with mode `0755`.
+- **`Cannot load setup profile`** – nothing was created. Fix what the message names: the profile name, the TOML at the given line/column, or the [file permissions](#setup-profiles) (`sudo chown root:root /etc/e2sp/config.toml && sudo chmod 600 /etc/e2sp/config.toml`).
 - **`WordPress setup preflight failed`** – nothing was created. Install the packages named in the message (typically `php<X.Y>-cli php<X.Y>-mysql`) and re-run.
 - **`setup skipped: …`** (`update --setup`) – another requested step or the nginx reload failed, so setup did not run. Fix it and run the printed command.
 - **Nginx validation failures** – inspect `nginx -t` output. The tool cancels the operation if validation fails before or after file changes.
