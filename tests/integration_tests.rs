@@ -1301,6 +1301,805 @@ mod tests {
 
     // ===== END P6.3 =====
 
+    // ===== BEGIN P6.4: full site lifecycle (Docker e2e) =====
+    // Self-contained block (helpers + tests): keep additions from other phases
+    // outside it. Reuses `SslTestSite` (paths, leftovers, `assert_fresh`) and
+    // `database_exists` from the P6.3 block. Root-only `#[ignore]` tests: run
+    // them in the e2e image (docker/README.md) or on a disposable QA VM. Each
+    // test uses its own `life-*.e2sp.test` domain(s), refuses to start if any
+    // state of them exists, and its guards remove only what it created.
+    // Requests go to the local nginx with a `Host` header (no DNS needed).
+
+    /// Heading of e2sp's static landing page (`assets/default-index.html`).
+    const STATIC_INDEX_MARKER: &str = "Welcome to Your New Site!";
+
+    /// Feature label `e2sp list` prints for a site on the default PHP-FPM
+    /// version (mirrors `DEFAULT_PHP_VERSION`, like [`DEFAULT_PHP_CLI`]).
+    const DEFAULT_PHP_LABEL: &str = "php 8.5";
+
+    /// Whether `deactivate` and `activate` refuse sites without e2sp's
+    /// managed marker, as `update` does. `false` today (known product gap):
+    /// they rename a hand-written site's config. Flip with the fix; the
+    /// unmanaged test then requires refusals.
+    const RENAME_REFUSES_UNMANAGED: bool = false;
+
+    /// Whether `delete` refuses sites without e2sp's managed marker. `false`
+    /// today (known product gap): it removes a hand-written site's config,
+    /// files, SSL dir, acme.sh registration and database. Flip with the fix.
+    const DELETE_REFUSES_UNMANAGED: bool = false;
+
+    /// Whether `delete` also removes a deactivated site's
+    /// `<site>.conf.deactivated`. `false` today (known product gap): `delete`
+    /// only removes `<site>.conf`, so the deactivated config survives (and a
+    /// later `activate` would serve a site whose files and DB are gone).
+    const DELETE_REMOVES_DEACTIVATED_CONF: bool = false;
+
+    /// Runs `e2sp <args>` and returns its output.
+    fn e2sp(args: &[&str]) -> std::process::Output {
+        cmd!().args(args).output().unwrap()
+    }
+
+    /// Runs `e2sp <args>`, asserts it succeeded and returns its stdout.
+    fn e2sp_ok(args: &[&str]) -> String {
+        let out = e2sp(args);
+        assert!(
+            out.status.success(),
+            "e2sp {args:?} failed:\n{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// Runs `e2sp <args>`, asserts it failed with exit 1 and returns stderr.
+    fn e2sp_refused(args: &[&str]) -> String {
+        let out = e2sp(args);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "e2sp {args:?}:\n{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    }
+
+    /// `GET http://127.0.0.1<path>` with `Host: <site>`, redirects not
+    /// followed. Returns the status (0 if curl failed) and headers + body.
+    fn http_get(site: &str, path: &str) -> (u16, String) {
+        let out = std::process::Command::new("curl")
+            .args(["-sS", "-i", "--max-time", "5", "-H"])
+            .arg(format!("Host: {site}"))
+            .arg(format!("http://127.0.0.1{path}"))
+            .output()
+            .unwrap();
+        let response = String::from_utf8_lossy(&out.stdout).into_owned();
+        // Status line is `HTTP/<version> <code> ...`.
+        let status = response
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|code| code.parse().ok())
+            .filter(|_| out.status.success())
+            .unwrap_or(0);
+        (status, response)
+    }
+
+    /// Polls `GET /` for `site` for up to ~5 s (`nginx -s reload` is
+    /// asynchronous) until `accept(status, response)` holds; returns that
+    /// response, or panics with the last one, describing the wait as `what`.
+    fn http_until(site: &str, what: &str, accept: impl Fn(u16, &str) -> bool) -> String {
+        let mut last = String::new();
+        for _ in 0..25 {
+            let (status, response) = http_get(site, "/");
+            if accept(status, &response) {
+                return response;
+            }
+            last = response;
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        panic!("http://{site}/ never {what}:\n{last}");
+    }
+
+    /// Waits until nginx serves `site`'s static landing page (200).
+    fn assert_serves_static_index(site: &str) {
+        http_until(site, "served the static index", |status, response| {
+            status == 200 && response.contains(STATIC_INDEX_MARKER)
+        });
+    }
+
+    /// Waits until nginx answers `site` with WordPress' redirect to its
+    /// (http) install wizard, i.e. PHP-FPM runs the not-installed WP.
+    fn assert_serves_wp_installer(site: &str) {
+        let location = format!("location: http://{site}/wp-admin/install.php");
+        http_until(
+            site,
+            "redirected to the WP installer",
+            |status, response| status == 302 && response.to_lowercase().contains(&location),
+        );
+    }
+
+    /// Waits until nginx no longer serves `site`'s static landing page. The
+    /// request then hits the default server, which must not be an e2sp
+    /// static site (true for the image and a stock Debian nginx).
+    /// A real HTTP response is required, so a stopped nginx never passes.
+    fn assert_static_index_not_served(site: &str) {
+        http_until(site, "stopped serving the site", |status, response| {
+            status != 0 && !response.contains(STATIC_INDEX_MARKER)
+        });
+    }
+
+    /// Returns the `e2sp list` line for `site` (trimmed), if listed.
+    fn list_line(site: &str) -> Option<String> {
+        let prefix = format!("{site} - ");
+        e2sp_ok(&["list"])
+            .lines()
+            .map(str::trim)
+            .find(|line| line.starts_with(&prefix))
+            .map(str::to_string)
+    }
+
+    /// Cleans up a lifecycle test site on drop (also after a panic). Built
+    /// only after [`SslTestSite::assert_fresh`]: runs `e2sp delete` once
+    /// `delete_site` is armed (after a successful spawn), then removes a
+    /// `.conf.deactivated` the test left (see
+    /// [`DELETE_REMOVES_DEACTIVATED_CONF`]).
+    struct LifecycleCleanup {
+        site: SslTestSite,
+        delete_site: bool,
+    }
+
+    impl LifecycleCleanup {
+        /// Guard for `site`; panics unless nothing of it exists yet.
+        fn fresh(site: &'static str) -> Self {
+            SslTestSite(site).assert_fresh();
+            Self {
+                site: SslTestSite(site),
+                delete_site: false,
+            }
+        }
+
+        /// Runs `e2sp spawn <site> <args>`, arms the delete if it succeeded
+        /// (before asserting, so a half-checked spawn is still cleaned up)
+        /// and returns its stdout.
+        fn spawn(&mut self, args: &[&str]) -> String {
+            let out = cmd!()
+                .args(["spawn", self.site.0])
+                .args(args)
+                .output()
+                .unwrap();
+            self.delete_site = out.status.success();
+            assert!(
+                out.status.success(),
+                "spawn {} {args:?} failed:\n{}{}",
+                self.site.0,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        }
+
+        /// Runs `e2sp delete <site>`, asserts success and disarms the guard.
+        fn delete(&mut self) {
+            e2sp_ok(&["delete", self.site.0]);
+            self.delete_site = false;
+        }
+
+        /// `<site>.conf.deactivated` (left behind by `delete`, see
+        /// [`DELETE_REMOVES_DEACTIVATED_CONF`]).
+        fn deactivated_conf(&self) -> String {
+            format!("{}.deactivated", self.site.conf())
+        }
+    }
+
+    impl Drop for LifecycleCleanup {
+        /// Deletes the site (if armed), then a leftover deactivated config.
+        fn drop(&mut self) {
+            if self.delete_site && !e2sp(&["delete", self.site.0]).status.success() {
+                eprintln!("cleanup failed: run `e2sp delete {}` manually", self.site.0);
+            }
+            remove_test_path(&self.deactivated_conf());
+        }
+    }
+
+    /// Removes the file or directory tree at `path` if it exists; reports
+    /// (never panics on) other errors, as it runs from `Drop`.
+    fn remove_test_path(path: &str) {
+        let p = std::path::Path::new(path);
+        let removed = match std::fs::symlink_metadata(p) {
+            Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(p),
+            Ok(_) => std::fs::remove_file(p),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = removed {
+            eprintln!("cleanup failed: remove {path} manually: {e}");
+        }
+    }
+
+    /// Runs one SQL statement through the `mariadb` client (root, socket).
+    fn mariadb_exec(sql: &str) -> bool {
+        std::process::Command::new("mariadb")
+            .args(["-e", sql])
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    /// `spawn` of a WordPress and a static site, `list` of both, `delete` of
+    /// both: WP answers with its installer redirect and has its DB; the
+    /// static site serves the landing page and has no DB; after `delete`
+    /// neither config, directory nor DB is left and `list` omits them.
+    /// Downloads wordpress.org.
+    #[test]
+    #[ignore]
+    fn test_lifecycle_spawn_list_delete_as_root() {
+        let mut wp = LifecycleCleanup::fresh("life-wp.e2sp.test");
+        let mut stat = LifecycleCleanup::fresh("life-static.e2sp.test");
+
+        wp.spawn(&[]);
+        assert!(database_exists(&wp.site.db_name()));
+        assert!(std::path::Path::new(&format!("{}/wp-config.php", wp.site.root())).is_file());
+        assert_serves_wp_installer(wp.site.0);
+
+        stat.spawn(&["--no-wp"]);
+        assert!(!database_exists(&stat.site.db_name()));
+        assert!(!std::path::Path::new(&format!("{}/wp-config.php", stat.site.root())).exists());
+        assert_serves_static_index(stat.site.0);
+
+        assert_eq!(
+            list_line(wp.site.0).as_deref(),
+            Some(format!("{} - wp, {DEFAULT_PHP_LABEL} - (active)", wp.site.0).as_str())
+        );
+        assert_eq!(
+            list_line(stat.site.0).as_deref(),
+            Some(format!("{} - {DEFAULT_PHP_LABEL} - (active)", stat.site.0).as_str())
+        );
+
+        wp.delete();
+        stat.delete();
+        for site in [&wp.site, &stat.site] {
+            assert_eq!(site.site_leftovers(), Vec::<String>::new());
+            assert_eq!(list_line(site.0), None);
+        }
+        assert_static_index_not_served(stat.site.0);
+    }
+
+    /// One static site through every state change: `deactivate` (config
+    /// renamed, files kept, no longer served, listed as deactivated; a second
+    /// `deactivate` is a no-op; `update --wp` refuses the deactivated site and
+    /// changes nothing) → `activate` (served again; a second one is a no-op)
+    /// → `update --wp` (WordPress + DB, installer redirect, listed as wp) →
+    /// `delete` (nothing left). Downloads wordpress.org.
+    #[test]
+    #[ignore]
+    fn test_lifecycle_deactivate_activate_update_delete_as_root() {
+        let mut life = LifecycleCleanup::fresh("life-cycle.e2sp.test");
+        let site = life.site.0;
+        let wp_config = format!("{}/wp-config.php", life.site.root());
+        life.spawn(&["--no-wp"]);
+        assert_serves_static_index(site);
+
+        let out = e2sp_ok(&["deactivate", site]);
+        assert!(out.contains("deactivated successfully"), "{out}");
+        assert!(!std::path::Path::new(&life.site.conf()).exists());
+        assert!(std::path::Path::new(&life.deactivated_conf()).is_file());
+        assert!(std::path::Path::new(&format!("{}/index.html", life.site.root())).is_file());
+        assert_static_index_not_served(site);
+        let deactivated = format!("{site} - {DEFAULT_PHP_LABEL} - (deactivated)");
+        assert_eq!(list_line(site).as_deref(), Some(deactivated.as_str()));
+        let out = e2sp_ok(&["deactivate", site]);
+        assert!(out.contains("Nothing to deactivate"), "{out}");
+        assert!(std::path::Path::new(&life.deactivated_conf()).is_file());
+
+        e2sp_refused(&["update", site, "--wp"]);
+        assert!(!std::path::Path::new(&wp_config).exists());
+        assert!(!database_exists(&life.site.db_name()));
+        assert!(!std::path::Path::new(&life.site.conf()).exists());
+
+        let out = e2sp_ok(&["activate", site]);
+        assert!(out.contains("activated successfully"), "{out}");
+        assert!(!std::path::Path::new(&life.deactivated_conf()).exists());
+        assert_serves_static_index(site);
+        let active = format!("{site} - {DEFAULT_PHP_LABEL} - (active)");
+        assert_eq!(list_line(site).as_deref(), Some(active.as_str()));
+        let out = e2sp_ok(&["activate", site]);
+        assert!(out.contains("Nothing to activate"), "{out}");
+
+        e2sp_ok(&["update", site, "--wp"]);
+        assert!(std::path::Path::new(&wp_config).is_file());
+        assert!(database_exists(&life.site.db_name()));
+        assert_serves_wp_installer(site);
+        let wordpress = format!("{site} - wp, {DEFAULT_PHP_LABEL} - (active)");
+        assert_eq!(list_line(site).as_deref(), Some(wordpress.as_str()));
+
+        life.delete();
+        assert_eq!(life.site.site_leftovers(), Vec::<String>::new());
+        assert_eq!(list_line(site), None);
+    }
+
+    /// `delete` of a deactivated site removes its files and DB; the
+    /// deactivated config follows [`DELETE_REMOVES_DEACTIVATED_CONF`].
+    #[test]
+    #[ignore]
+    fn test_lifecycle_delete_deactivated_site_as_root() {
+        let mut life = LifecycleCleanup::fresh("life-deactivated.e2sp.test");
+        let site = life.site.0;
+        life.spawn(&["--no-wp"]);
+        // A DB proves `delete` drops it even when the site is deactivated.
+        assert!(mariadb_exec(&format!(
+            "CREATE DATABASE `{}`",
+            life.site.db_name()
+        )));
+        e2sp_ok(&["deactivate", site]);
+
+        life.delete();
+        assert!(!std::path::Path::new(&life.site.root()).exists());
+        assert!(!database_exists(&life.site.db_name()));
+        assert!(!std::path::Path::new(&life.site.conf()).exists());
+        assert_eq!(
+            std::path::Path::new(&life.deactivated_conf()).exists(),
+            !DELETE_REMOVES_DEACTIVATED_CONF,
+            "{} (DELETE_REMOVES_DEACTIVATED_CONF = {DELETE_REMOVES_DEACTIVATED_CONF})",
+            life.deactivated_conf()
+        );
+    }
+
+    /// Observable state of a hand-written site: config bytes (active and
+    /// deactivated name), index bytes, recursive listings of the site root
+    /// and SSL dir (see [`tree_listing`]) and the DB's tables (`None` = no
+    /// DB). Any file, certificate, table or rename an e2sp command makes
+    /// changes it.
+    #[derive(Clone, Debug, PartialEq)]
+    struct HandWrittenState {
+        conf: Option<Vec<u8>>,
+        deactivated_conf: Option<Vec<u8>>,
+        index: Option<Vec<u8>>,
+        root_tree: Vec<String>,
+        ssl_tree: Vec<String>,
+        tables: Option<Vec<String>>,
+    }
+
+    impl HandWrittenState {
+        /// Nothing of the site exists (what `delete` leaves today).
+        fn gone() -> Self {
+            Self {
+                conf: None,
+                deactivated_conf: None,
+                index: None,
+                root_tree: Vec::new(),
+                ssl_tree: Vec::new(),
+                tables: None,
+            }
+        }
+
+        /// This state after a plain rename of the active config to
+        /// `.conf.deactivated` (what `deactivate` does).
+        fn deactivated(&self) -> Self {
+            Self {
+                conf: None,
+                deactivated_conf: self.conf.clone(),
+                ..self.clone()
+            }
+        }
+    }
+
+    /// Recursive listing of `dir`, itself included: one sorted
+    /// `<relative path> <d|f|l> <size> <mtime ns>` line per entry. Empty if
+    /// `dir` does not exist. Any write, addition or removal changes it.
+    fn tree_listing(dir: &str) -> Vec<String> {
+        /// Appends `path`'s line, then its children's (directories only).
+        fn visit(base: &std::path::Path, path: &std::path::Path, out: &mut Vec<String>) {
+            let meta = std::fs::symlink_metadata(path).unwrap();
+            let kind = if meta.is_dir() {
+                'd'
+            } else if meta.is_symlink() {
+                'l'
+            } else {
+                'f'
+            };
+            let mtime = meta
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let rel = path.strip_prefix(base).unwrap().display();
+            out.push(format!("./{rel} {kind} {} {mtime}", meta.len()));
+            if meta.is_dir() {
+                for entry in std::fs::read_dir(path).unwrap() {
+                    visit(base, &entry.unwrap().path(), out);
+                }
+            }
+        }
+        let base = std::path::Path::new(dir);
+        let mut out = Vec::new();
+        if std::fs::symlink_metadata(base).is_ok() {
+            visit(base, base, &mut out);
+        }
+        out.sort();
+        out
+    }
+
+    /// Sorted table names of database `name`, or `None` if it does not
+    /// exist. Panics if MariaDB cannot be queried.
+    fn database_tables(name: &str) -> Option<Vec<String>> {
+        if !database_exists(name) {
+            return None;
+        }
+        let out = std::process::Command::new("mariadb")
+            .args(["-N", "-e"])
+            .arg(format!("SHOW TABLES FROM `{name}`"))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let mut tables: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect();
+        tables.sort();
+        Some(tables)
+    }
+
+    /// A hand-written (unmanaged) site named like an e2sp one: an nginx
+    /// config without e2sp's markers, a site dir with an index, an SSL dir
+    /// with a placeholder file and a DB with one table, all with e2sp's
+    /// naming. Created by the test after a freshness check; removed on drop
+    /// (also after a panic).
+    struct HandWrittenSite(SslTestSite);
+
+    impl HandWrittenSite {
+        /// Creates the fixture for `site`; panics unless nothing of it exists.
+        fn create(site: &'static str) -> Self {
+            SslTestSite(site).assert_fresh();
+            let fixture = Self(SslTestSite(site));
+            let root = fixture.0.root();
+            let conf = format!(
+                "# Hand-written nginx config (e2sp test fixture, no e2sp markers).\n\
+                 server {{\n    listen 80;\n    server_name {site};\n    root {root};\n}}\n"
+            );
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(format!("{root}/index.html"), "hand-written site\n").unwrap();
+            std::fs::create_dir(fixture.0.ssl_root()).unwrap();
+            std::fs::write(format!("{}/placeholder.pem", fixture.0.ssl_root()), "x\n").unwrap();
+            std::fs::write(fixture.0.conf(), conf).unwrap();
+            let db = fixture.0.db_name();
+            assert!(mariadb_exec(&format!(
+                "CREATE DATABASE `{db}`; CREATE TABLE `{db}`.`hand_written` (id INT)"
+            )));
+            fixture
+        }
+
+        /// Reads the fixture's current [`HandWrittenState`].
+        fn state(&self) -> HandWrittenState {
+            let read = |path: String| std::fs::read(path).ok();
+            HandWrittenState {
+                conf: read(self.0.conf()),
+                deactivated_conf: read(format!("{}.deactivated", self.0.conf())),
+                index: read(format!("{}/index.html", self.0.root())),
+                root_tree: tree_listing(&self.0.root()),
+                ssl_tree: tree_listing(&self.0.ssl_root()),
+                tables: database_tables(&self.0.db_name()),
+            }
+        }
+
+        /// Renames the fixture's config from `from` to `to` (test-made
+        /// state change, used where e2sp correctly refused to make it).
+        fn rename(&self, from: &str, to: &str) {
+            let conf = self.0.conf();
+            std::fs::rename(format!("{conf}{from}"), format!("{conf}{to}")).unwrap();
+        }
+    }
+
+    impl Drop for HandWrittenSite {
+        /// Removes both config names, the site and SSL dirs and the DB, then
+        /// reloads nginx quietly (e2sp may have loaded the config). Best
+        /// effort, reported.
+        fn drop(&mut self) {
+            let conf = self.0.conf();
+            for path in [
+                conf.clone(),
+                format!("{conf}.deactivated"),
+                self.0.root(),
+                self.0.ssl_root(),
+            ] {
+                remove_test_path(&path);
+            }
+            if !mariadb_exec(&format!("DROP DATABASE IF EXISTS `{}`", self.0.db_name())) {
+                eprintln!(
+                    "cleanup failed: drop database {} manually",
+                    self.0.db_name()
+                );
+            }
+            let _ = std::process::Command::new("nginx")
+                .args(["-s", "reload"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+
+    /// Asserts `e2sp <args>` refused the unmanaged `site` (exit 1, "not
+    /// managed by e2sp" on stderr).
+    fn assert_refuses_unmanaged(args: &[&str]) {
+        let stderr = e2sp_refused(args);
+        assert!(
+            stderr.contains("is not managed by e2sp"),
+            "{args:?}: {stderr}"
+        );
+    }
+
+    /// Runs `e2sp <args>` once on the hand-written `fixture`, currently in
+    /// state `before`. If `refuses` (the gap constant for that command) it
+    /// must be refused and leave `before`; otherwise (today) it succeeds and
+    /// leaves `today`.
+    fn expect_unmanaged_outcome(
+        fixture: &HandWrittenSite,
+        args: &[&str],
+        refuses: bool,
+        before: &HandWrittenState,
+        today: &HandWrittenState,
+    ) {
+        if refuses {
+            assert_refuses_unmanaged(args);
+            assert_eq!(&fixture.state(), before, "after {args:?}");
+        } else {
+            e2sp_ok(args);
+            assert_eq!(&fixture.state(), today, "after {args:?} (unmanaged site)");
+        }
+    }
+
+    /// A hand-written config (no e2sp marker) is listed as unmanaged, and
+    /// every `update` variant refuses it with config, files, SSL dir and DB
+    /// untouched ([`HandWrittenState`]). `deactivate`/`activate` follow
+    /// [`RENAME_REFUSES_UNMANAGED`], `delete` [`DELETE_REFUSES_UNMANAGED`]:
+    /// today they act on it (a rename keeps everything else; `delete` wipes
+    /// config, files, SSL dir and DB).
+    #[test]
+    #[ignore]
+    fn test_lifecycle_unmanaged_config_untouched_as_root() {
+        let fixture = HandWrittenSite::create("life-hand.e2sp.test");
+        let site = fixture.0.0;
+        let original = fixture.state();
+        assert_eq!(
+            list_line(site).as_deref(),
+            Some(format!("{site} - (active) - not managed by e2sp").as_str())
+        );
+
+        let mut updates: Vec<Vec<&str>> = vec![vec!["--wp"], vec!["--php", "8.3"], vec!["--setup"]];
+        // `--ssl` is refused before acme.sh runs; still never risk a real cert.
+        if fake_acme_or_skip("test_lifecycle_unmanaged_config_untouched_as_root (update --ssl)") {
+            updates.push(vec!["--ssl"]);
+        }
+        for flags in updates {
+            let args = [&["update", site][..], &flags].concat();
+            assert_refuses_unmanaged(&args);
+            assert_eq!(fixture.state(), original, "after {args:?}");
+        }
+
+        // Today's behaviour keeps the bytes through both renames; a guarded
+        // e2sp refuses instead, so the test renames for the next step itself.
+        let deactivated = original.deactivated();
+        let rename = RENAME_REFUSES_UNMANAGED;
+        expect_unmanaged_outcome(
+            &fixture,
+            &["deactivate", site],
+            rename,
+            &original,
+            &deactivated,
+        );
+        if rename {
+            fixture.rename("", ".deactivated");
+        }
+        expect_unmanaged_outcome(
+            &fixture,
+            &["activate", site],
+            rename,
+            &deactivated,
+            &original,
+        );
+        if rename {
+            fixture.rename(".deactivated", "");
+        }
+        expect_unmanaged_outcome(
+            &fixture,
+            &["delete", site],
+            DELETE_REFUSES_UNMANAGED,
+            &original,
+            &HandWrittenState::gone(),
+        );
+    }
+
+    /// Setup config file e2sp reads (`E2SP_CONFIG_PATH`).
+    const E2SP_CONFIG_FILE: &str = "/etc/e2sp/config.toml";
+
+    /// Directory of [`E2SP_CONFIG_FILE`].
+    const E2SP_CONFIG_DIR: &str = "/etc/e2sp";
+
+    /// Admin password of [`LIFE_PROFILE_TOML`] (must match it).
+    const LIFE_PROFILE_PASSWORD: &str = "Life-QA-pass-2026";
+
+    /// Named profile the profile test writes; every field differs from the
+    /// built-in defaults so each one is observable. `en_US` avoids a network
+    /// language-pack download.
+    const LIFE_PROFILE_TOML: &str = r#"[profiles.lifeqa]
+title = "Life QA {site}"
+admin_user = "lifeqa"
+admin_email = "qa@{site}"
+admin_password = "Life-QA-pass-2026"
+locale = "en_US"
+timezone = "Europe/Paris"
+permalink_structure = "/%year%/%postname%/"
+blog_public = true
+
+[profiles.lifeqa.options]
+date_format = "Y-m-d"
+posts_per_page = 7
+"#;
+
+    /// Returns `true` inside the e2e image ([`E2E_IMAGE_ENV`] is `1`);
+    /// otherwise prints `SKIPPED (<test>): …` on the raw stderr handle (like
+    /// [`fake_acme_or_skip`]) and returns `false`: the test writes
+    /// [`E2SP_CONFIG_FILE`], which a QA VM may rely on.
+    fn e2e_image_or_skip(test: &str) -> bool {
+        use std::io::Write;
+        if std::env::var_os(E2E_IMAGE_ENV).is_some_and(|v| v == "1") {
+            return true;
+        }
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED ({test}): writes {E2SP_CONFIG_FILE}; runs only in the e2e image ({E2E_IMAGE_ENV}=1)"
+        );
+        false
+    }
+
+    /// Installs [`E2SP_CONFIG_FILE`] (root:root 0600) for one test and removes
+    /// it on drop, plus [`E2SP_CONFIG_DIR`] if the guard created it.
+    struct ConfigFileGuard {
+        created_dir: bool,
+    }
+
+    impl ConfigFileGuard {
+        /// Writes `content` as the config file. Panics if the file already
+        /// exists (even as a dangling symlink): it is never replaced.
+        fn install(content: &str) -> Self {
+            use std::io::Write;
+            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+            assert!(
+                std::fs::symlink_metadata(E2SP_CONFIG_FILE).is_err(),
+                "{E2SP_CONFIG_FILE} already exists; this test never replaces it"
+            );
+            let created_dir = std::fs::symlink_metadata(E2SP_CONFIG_DIR).is_err();
+            if created_dir {
+                std::fs::DirBuilder::new()
+                    .mode(0o755)
+                    .create(E2SP_CONFIG_DIR)
+                    .unwrap();
+            }
+            let opened = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(E2SP_CONFIG_FILE);
+            let mut file = match opened {
+                Ok(file) => file,
+                // The file is not ours (e.g. created since the check above):
+                // undo only our directory, never touch the file.
+                Err(e) => {
+                    if created_dir {
+                        let _ = std::fs::remove_dir(E2SP_CONFIG_DIR);
+                    }
+                    panic!("cannot create {E2SP_CONFIG_FILE}: {e}");
+                }
+            };
+            // From here the file is ours: the guard removes it even if the
+            // write fails.
+            let guard = Self { created_dir };
+            file.write_all(content.as_bytes()).unwrap();
+            guard
+        }
+    }
+
+    impl Drop for ConfigFileGuard {
+        /// Removes the file, then the directory if this guard created it.
+        fn drop(&mut self) {
+            remove_test_path(E2SP_CONFIG_FILE);
+            if self.created_dir
+                && let Err(e) = std::fs::remove_dir(E2SP_CONFIG_DIR)
+            {
+                eprintln!("cleanup failed: remove {E2SP_CONFIG_DIR} manually: {e}");
+            }
+        }
+    }
+
+    /// Asserts the `lifeqa` profile ([`LIFE_PROFILE_TOML`]) was applied to
+    /// the installed WordPress `site`, and that the setup summary in
+    /// `stdout` names the profile without printing its password.
+    fn assert_life_profile_applied(site: &SslTestSite, stdout: &str) {
+        // First, and without echoing stdout: a leaked password must not be
+        // printed by a later failure message either.
+        assert!(
+            !stdout.contains(LIFE_PROFILE_PASSWORD),
+            "the setup summary printed the profile password"
+        );
+        assert!(stdout.contains("User:     lifeqa"), "{stdout}");
+        assert!(
+            stdout.contains("Password: from profile 'lifeqa'"),
+            "{stdout}"
+        );
+        let root = site.root();
+        let wp = |args: &[&str]| {
+            let o = wp_as_web_user(&root, args);
+            assert!(
+                o.status.success(),
+                "wp {args:?}: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        let expected = [
+            ("blogname", format!("Life QA {}", site.0)),
+            ("admin_email", format!("qa@{}", site.0)),
+            ("timezone_string", "Europe/Paris".to_string()),
+            ("permalink_structure", "/%year%/%postname%/".to_string()),
+            ("blog_public", "1".to_string()),
+            ("date_format", "Y-m-d".to_string()),
+            ("posts_per_page", "7".to_string()),
+            ("siteurl", format!("http://{}", site.0)),
+        ];
+        for (option, value) in expected {
+            assert_eq!(wp(&["option", "get", option]), value, "option {option}");
+        }
+        assert_eq!(wp(&["eval", "echo get_locale();"]), "en_US");
+        // Own assertion: the argv holds the password, keep it out of messages.
+        let check = wp_as_web_user(
+            &root,
+            &["user", "check-password", "lifeqa", LIFE_PROFILE_PASSWORD],
+        );
+        assert!(
+            check.status.success(),
+            "wp user check-password lifeqa <profile password> failed"
+        );
+    }
+
+    /// A named profile from a root:root 0600 config file is applied by both
+    /// `spawn --setup --profile` and `update --wp --setup --profile`
+    /// (title, admin, password, timezone, permalinks, visibility, options).
+    /// Container only (see [`e2e_image_or_skip`]); refuses to replace an
+    /// existing config file and removes its own. Downloads wordpress.org.
+    #[test]
+    #[ignore]
+    fn test_lifecycle_named_profile_as_root() {
+        if !e2e_image_or_skip("test_lifecycle_named_profile_as_root") {
+            return;
+        }
+        let mut spawned = LifecycleCleanup::fresh("life-profile.e2sp.test");
+        let mut updated = LifecycleCleanup::fresh("life-profile-update.e2sp.test");
+        assert!(
+            LIFE_PROFILE_TOML.contains(&format!("admin_password = \"{LIFE_PROFILE_PASSWORD}\""))
+        );
+        let _config = ConfigFileGuard::install(LIFE_PROFILE_TOML);
+
+        let stdout = spawned.spawn(&["--setup", "--profile", "lifeqa"]);
+        assert_life_profile_applied(&spawned.site, &stdout);
+
+        updated.spawn(&["--no-wp"]);
+        let stdout = e2sp_ok(&[
+            "update",
+            updated.site.0,
+            "--wp",
+            "--setup",
+            "--profile",
+            "lifeqa",
+        ]);
+        assert_life_profile_applied(&updated.site, &stdout);
+    }
+
+    // ===== END P6.4 =====
+
     // ===== Helper Functions =====
 
     /// Check if running as root (same logic as main.rs)

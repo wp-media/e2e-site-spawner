@@ -47,6 +47,20 @@ No public DNS or Let's Encrypt here, so `acme.sh` is emulated. It accepts exactl
 - Failure injection: `E2SP_FAKE_ACME_FAIL=issue` (verify error after the conf is saved, no cert) or `install` (files copied, then reload error). Other values → exit 1 for every command except `--version`.
 - `acme.sh --version` prints the marker `e2sp-fake-acme`. The `test_ssl_*_as_root` tests (domains `ssl-*.e2sp.test`) run only when it is present; otherwise each prints `SKIPPED (<test>): acme.sh is not the e2sp fake` on stderr and passes, so a QA VM with the real acme.sh never requests certificates. The image sets `E2SP_E2E=1`: there a missing or broken fake makes them fail instead of skip. Rollback tests assert e2sp's artefacts are gone and that acme.sh still tracks the domain (known product gap; flip `ROLLBACK_REMOVES_ACME_REGISTRATION` with the fix). Real issuance is still checked on the QA VM.
 
+## Lifecycle tests
+
+`test_lifecycle_*_as_root` (`tests/integration_tests.rs`, block `P6.4`; domains `life-*.e2sp.test`, each refused if any of its state exists, cleaned up by drop guards) cover every command. HTTP checks use `curl -H 'Host: <d>' http://127.0.0.1`.
+
+| Test | Covers |
+| --- | --- |
+| `spawn_list_delete` | WP spawn (302 to `/wp-admin/install.php`, DB) + `--no-wp` (200 landing page, no DB); `list` lines of both; `delete` leaves no conf, dir or DB |
+| `deactivate_activate_update_delete` | `deactivate` (renamed conf, files kept, not served, listed deactivated; second run no-op; `update --wp` refused) → `activate` → `update --wp` on the static site → `delete` |
+| `delete_deactivated_site` | `delete` of a deactivated site drops dir + DB |
+| `unmanaged_config_untouched` | hand-written conf (no marker) + dir + SSL dir + DB with a table: listed as unmanaged; `update --wp/--php/--setup/--ssl` refused with conf bytes, recursive dir listings (size + mtime) and table list unchanged |
+| `named_profile` | root 0600 `/etc/e2sp/config.toml` with a named profile, applied by `spawn --setup --profile` and `update --wp --setup --profile`. Runs only with `E2SP_E2E=1` (else `SKIPPED`), refuses an existing config file, removes its own |
+
+Known product gaps, asserted as today's behaviour (flip the constant with the fix): `deactivate`/`activate` rename unmanaged sites' confs (`RENAME_REFUSES_UNMANAGED`) and `delete` wipes their conf, files, SSL dir, acme.sh registration and DB (`DELETE_REFUSES_UNMANAGED`); `delete` leaves a deactivated site's `.conf.deactivated` (`DELETE_REMOVES_DEACTIVATED_CONF`).
+
 ## CI
 
 `.github/workflows/ci.yml` job `E2E (nginx, advisory)` runs the steps above on `ubuntu-24.04` (x64) for every push/PR on `develop`, the weekly schedule and manual dispatch. It is advisory: `continue-on-error` and not in the `CI` gate. Differences from the local commands: the image is built with buildx, cached in the GHA cache (scope `e2e-<server>`) and never pushed; the container runs without `--rm`, so on failure its `/var/log` can be copied out and uploaded as artifact `e2e-logs-<server>` (7 days). New flavours join through its `matrix.server`.
