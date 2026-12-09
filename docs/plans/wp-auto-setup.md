@@ -288,7 +288,6 @@ Tests the **whole tool** in a throwaway all-in-one container laid out like a QA 
 - CLI overrides of profile fields (`--admin-user`, …): YAGNI. `--admin-password` deliberately excluded (argv leak).
 - Replacing the curl download with `wp core download`.
 - An old leftover RSA acme.sh dir (`<d>/`) next to a healthy `<d>_ecc/` is not handled specially (acme.sh's own dir preference applies).
-- Weak `#[ignore]` test not rewritten: `sites::test_put_wordpress_in_site_directory` (only prints on `Err`).
 - P6.9: `delete`'s in-use check cannot see a site/SSL dir named through nginx variables (`ssl_certificate $dir/…;`) or reached through symlinks; `..` is resolved lexically only.
 - Real ACME/Pebble in the e2e stack; docker compose.
 
@@ -299,6 +298,7 @@ Tests the **whole tool** in a throwaway all-in-one container laid out like a QA 
 - wordpress.org download: a configurable mirror (timeouts + retries done).
 - arm64 E2E leg; Apache flavour (needs e2sp Apache support first).
 - Network timeout for language-pack/plugin downloads (Risks).
+- Site root is created `0777` (`spawn_site`): any local user can plant or swap entries in it (fleet decision). WordPress is now extracted as `www-data`, so a mid-extraction symlink swap can no longer make root write outside it; reconsider the mode (user decision).
 - Run the QA-VM checklist below.
 
 ### QA-VM checklist

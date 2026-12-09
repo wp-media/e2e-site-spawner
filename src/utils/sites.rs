@@ -27,8 +27,8 @@ use std::{fs, io, io::Write};
 use crate::cli::commands::SpawnSteps;
 use crate::cli::commands::{REMOVE_NGINX_CONFIG, REMOVE_SITE_DIRECTORY, REMOVE_SSL_DIRECTORY};
 use crate::constants::{
-    WEB_SERVER_GROUP, WEB_SERVER_USER, WP_CONFIG_E2SP_MARKER, WP_UPLOADS_PERMISSIONS,
-    WP_UPLOADS_RELATIVE_PATH,
+    ENV_BIN, RUNUSER_BIN, WEB_SERVER_GROUP, WEB_SERVER_USER, WP_CONFIG_E2SP_MARKER,
+    WP_UPLOADS_PERMISSIONS, WP_UPLOADS_RELATIVE_PATH,
 };
 use crate::nginx;
 use crate::utils::db;
@@ -290,20 +290,78 @@ const WORDPRESS_ARCHIVE_NAME: &str = "wordpress.tar.gz";
 /// Prefix of the private download directory's name (see [`download_dir_name`]).
 const DOWNLOAD_DIR_PREFIX: &str = "e2sp-wp-download-";
 
+/// Parent of the private download directory. Fixed rather than `TMPDIR`, and
+/// still checked by [`check_temp_parent`] before use.
+const DOWNLOAD_PARENT: &str = "/tmp";
+
+/// Owner [`check_temp_parent`] requires of [`DOWNLOAD_PARENT`] (root).
+const DOWNLOAD_PARENT_OWNER: u32 = 0;
+
 /// The external programs a download runs (overridable in tests).
 #[derive(Debug, Clone, Copy)]
 struct DownloadTools {
     /// Downloader, called with [`curl_download_args`].
     curl: &'static str,
-    /// Extractor, called with [`tar_extract_args`].
+    /// Runs the extractor unprivileged; empty in tests (which are not root).
+    tar_prefix: &'static [&'static str],
+    /// Extractor, called through [`tar_extract_argv`].
     tar: &'static str,
 }
 
-/// The real `curl` and `tar`, resolved through `PATH`.
+/// The real tools. `tar` runs as the web server user with a clean
+/// environment (as `utils::wp_cli` does): the site root is `0777`, so a local
+/// user can swap a directory for a symlink mid-extraction; as `www-data`, tar
+/// can then only write where `www-data` already could, never as root.
 const SYSTEM_TOOLS: DownloadTools = DownloadTools {
     curl: "curl",
+    tar_prefix: &[
+        RUNUSER_BIN,
+        "-u",
+        WEB_SERVER_USER,
+        "--",
+        ENV_BIN,
+        "-i",
+        "PATH=/usr/bin:/bin",
+    ],
     tar: "tar",
 };
+
+/// Whether a directory owned by `owner` with `mode` is a safe parent for the
+/// private download directory: owned by `required_owner`, and either not
+/// writable by others or sticky (others cannot rename or delete our entry).
+fn temp_parent_is_safe(owner: u32, mode: u32, required_owner: u32) -> bool {
+    let others_write = mode & 0o002 != 0;
+    let sticky = mode & 0o1000 != 0;
+    owner == required_owner && (!others_write || sticky)
+}
+
+/// Refuses `parent` unless it is a real directory (not a symlink) passing
+/// [`temp_parent_is_safe`].
+///
+/// # Errors
+///
+/// [`FileCreationError::InsufficientPermissions`] naming the reason.
+fn check_temp_parent(parent: &Path, required_owner: u32) -> Result<(), FileCreationError> {
+    use std::os::unix::fs::MetadataExt;
+    let refuse = |why: String| {
+        FileCreationError::InsufficientPermissions(format!(
+            "unsafe download directory parent {}: {why}",
+            parent.display()
+        ))
+    };
+    let meta = fs::symlink_metadata(parent).map_err(|e| refuse(e.to_string()))?;
+    if !meta.is_dir() {
+        return Err(refuse("not a directory".to_string()));
+    }
+    if !temp_parent_is_safe(meta.uid(), meta.mode(), required_owner) {
+        return Err(refuse(format!(
+            "owner uid {} / mode {:o}; need uid {required_owner}, and sticky or not world-writable",
+            meta.uid(),
+            meta.mode() & 0o7777
+        )));
+    }
+    Ok(())
+}
 
 /// A root-only (`0700`) directory created fresh for one download and removed
 /// when dropped (best effort) or explicitly through [`PrivateDir::remove`].
@@ -311,6 +369,9 @@ const SYSTEM_TOOLS: DownloadTools = DownloadTools {
 /// Why: the archive must never sit in the site root, which may be writable
 /// by `www-data` and is served over HTTP. A planted symlink there would make
 /// root's curl overwrite any file, and the archive would be downloadable.
+///
+/// A process killed by a signal (e.g. Ctrl-C) skips `Drop` and leaves a
+/// root-only `/tmp/e2sp-wp-download-*` behind: harmless, delete it by hand.
 #[derive(Debug)]
 struct PrivateDir {
     /// The directory; `None` once removed.
@@ -415,23 +476,38 @@ fn curl_download_args(url: &str, dest: &Path, limits: &DownloadLimits) -> Vec<Os
     args
 }
 
-/// Builds the `tar` argv that extracts `archive` into `dest`, dropping the
-/// archive's top-level `wordpress/` directory.
-fn tar_extract_args(archive: &Path, dest: &Path) -> Vec<OsString> {
-    vec![
-        "-xzf".into(),
-        archive.into(),
-        "-C".into(),
-        dest.into(),
-        "--strip-components=1".into(),
-    ]
+/// Builds the full argv (`tools.tar_prefix`, then `tar`) that extracts the
+/// gzip archive read from stdin into `dest`, dropping the archive's top-level
+/// `wordpress/` directory. Stdin, because the unprivileged tar cannot read
+/// the root-only download directory; `--no-same-owner` so files belong to
+/// the extracting user, never to uids from the archive.
+fn tar_extract_argv(tools: DownloadTools, dest: &Path) -> Vec<OsString> {
+    let mut argv: Vec<OsString> = tools.tar_prefix.iter().map(OsString::from).collect();
+    argv.push(tools.tar.into());
+    argv.extend(["-xzf", "-", "-C"].map(OsString::from));
+    argv.push(dest.into());
+    argv.extend(["--strip-components=1", "--no-same-owner"].map(OsString::from));
+    argv
 }
 
-/// Runs `program` with `args` directly (no shell, so paths are never
-/// interpreted), capturing stderr for the error.
-fn run_tool(program: &str, args: &[OsString]) -> Result<(), ToolError> {
+/// Runs `argv` directly (no shell, so paths are never interpreted) from `/`,
+/// with `stdin` (or `/dev/null`), capturing stderr for the error.
+///
+/// # Errors
+///
+/// [`ToolError::Spawn`] if `argv` is empty or cannot start,
+/// [`ToolError::Exit`] on a non-zero exit.
+fn run_tool(argv: &[OsString], stdin: Option<fs::File>) -> Result<(), ToolError> {
+    let (program, args) = argv.split_first().ok_or_else(|| {
+        ToolError::Spawn(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty command line",
+        ))
+    })?;
     let output = process::Command::new(program)
         .args(args)
+        .current_dir("/")
+        .stdin(stdin.map_or_else(process::Stdio::null, process::Stdio::from))
         .output()
         .map_err(ToolError::Spawn)?;
     if output.status.success() {
@@ -469,7 +545,8 @@ fn extract_error(error: ToolError) -> FileCreationError {
     })
 }
 
-/// Downloads `url` to `archive` and extracts it into `site_root` with `tools`.
+/// Downloads `url` to `archive` and extracts it into `site_root` with
+/// `tools`; root opens the archive and hands it to tar on stdin.
 ///
 /// # Errors
 ///
@@ -481,8 +558,11 @@ fn fetch_and_unpack(
     limits: &DownloadLimits,
     tools: DownloadTools,
 ) -> Result<(), FileCreationError> {
-    run_tool(tools.curl, &curl_download_args(url, archive, limits)).map_err(download_error)?;
-    run_tool(tools.tar, &tar_extract_args(archive, site_root)).map_err(extract_error)
+    let mut curl = vec![OsString::from(tools.curl)];
+    curl.extend(curl_download_args(url, archive, limits));
+    run_tool(&curl, None).map_err(download_error)?;
+    let file = fs::File::open(archive).map_err(|e| extract_error(ToolError::Spawn(e)))?;
+    run_tool(&tar_extract_argv(tools, site_root), Some(file)).map_err(extract_error)
 }
 
 /// Combines the install result with the download directory's removal: the
@@ -505,9 +585,10 @@ fn with_cleanup(
 ///
 /// # Errors
 ///
-/// [`FileCreationError::FileWriteFailed`] if the private directory cannot be
-/// created, curl or tar cannot run or fail, or the directory cannot be
-/// removed after a successful install.
+/// [`FileCreationError::InvalidPath`] if `site_root` is relative (the tools
+/// run from `/`); [`FileCreationError::FileWriteFailed`] if the private
+/// directory cannot be created, curl or tar cannot run or fail, or the
+/// directory cannot be removed after a successful install.
 fn download_and_extract(
     site_root: &Path,
     url: &str,
@@ -515,6 +596,12 @@ fn download_and_extract(
     temp_parent: &Path,
     tools: DownloadTools,
 ) -> Result<(), FileCreationError> {
+    if !site_root.is_absolute() {
+        return Err(FileCreationError::InvalidPath(format!(
+            "site root must be absolute: {}",
+            site_root.display()
+        )));
+    }
     let name = download_dir_name(process::id(), rand::rng().random());
     let dir = PrivateDir::create(temp_parent, &name).map_err(|e| {
         FileCreationError::FileWriteFailed(format!(
@@ -537,9 +624,9 @@ fn download_and_extract(
 ///
 /// Downloads [`crate::constants::LATEST_WORDPRESS_URL`] with `curl` (bounded
 /// timeouts and retries, see [`WORDPRESS_DOWNLOAD_LIMITS`]) into a fresh
-/// `0700` directory under the system temp dir (never the site root, see
-/// `PrivateDir`), extracts it with `tar --strip-components=1` and removes
-/// that directory. Both tools run without a shell.
+/// `0700` directory under `/tmp` (never the site root, see `PrivateDir`;
+/// `/tmp` must pass `check_temp_parent`), extracts it as the web server user
+/// (`SYSTEM_TOOLS`) and removes that directory. No shell is involved.
 ///
 /// # Arguments
 ///
@@ -558,13 +645,18 @@ fn download_and_extract(
 ///
 /// [`FileCreationError::FileWriteFailed`] if the download fails after all
 /// retries (network, HTTP error, timeout), the directory is not writable, the
-/// archive cannot be extracted, or `curl`/`tar` are missing.
+/// archive cannot be extracted (including where the web server user cannot
+/// write), or `curl`/`tar`/`runuser` are missing;
+/// [`FileCreationError::InsufficientPermissions`] if `/tmp` is not a
+/// root-owned, sticky (or not world-writable) directory.
 pub fn put_wordpress_in_site_directory(site_path: &str) -> Result<(), FileCreationError> {
+    let parent = Path::new(DOWNLOAD_PARENT);
+    check_temp_parent(parent, DOWNLOAD_PARENT_OWNER)?;
     download_and_extract(
         Path::new(site_path),
         crate::constants::LATEST_WORDPRESS_URL,
         &WORDPRESS_DOWNLOAD_LIMITS,
-        &env::temp_dir(),
+        parent,
         SYSTEM_TOOLS,
     )
 }
@@ -2662,9 +2754,9 @@ require_once ABSPATH . 'wp-settings.php';
             }
         }
 
-        /// Runs [`download_and_extract`] into `site_root` with the real tools.
+        /// Runs [`download_and_extract`] into `site_root` with [`TEST_TOOLS`].
         fn run(&self, site_root: &Path, url: &str) -> Result<(), FileCreationError> {
-            self.run_with(site_root, url, SYSTEM_TOOLS)
+            self.run_with(site_root, url, TEST_TOOLS)
         }
 
         /// Runs [`download_and_extract`] into `site_root` with `tools`.
@@ -2685,6 +2777,13 @@ require_once ABSPATH . 'wp-settings.php';
             );
         }
     }
+
+    /// The real curl and tar, without the `runuser` prefix (tests are not root).
+    const TEST_TOOLS: DownloadTools = DownloadTools {
+        curl: "curl",
+        tar_prefix: &[],
+        tar: "tar",
+    };
 
     /// Returns a `file://` URL for `path`.
     fn file_url(path: &Path) -> String {
@@ -2760,13 +2859,93 @@ require_once ABSPATH . 'wp-settings.php';
     }
 
     #[test]
-    fn tar_extract_args_strip_the_top_directory() {
-        let args = tar_extract_args(Path::new("/s/w.tar.gz"), Path::new("/s"));
-        let expected: Vec<OsString> = ["-xzf", "/s/w.tar.gz", "-C", "/s", "--strip-components=1"]
-            .iter()
-            .map(OsString::from)
-            .collect();
-        assert_eq!(args, expected);
+    fn tar_extract_argv_runs_tar_as_the_web_user_from_stdin() {
+        let argv = tar_extract_argv(SYSTEM_TOOLS, Path::new("/var/www/html/a b"));
+        let expected: Vec<OsString> = [
+            "/usr/sbin/runuser",
+            "-u",
+            "www-data",
+            "--",
+            "/usr/bin/env",
+            "-i",
+            "PATH=/usr/bin:/bin",
+            "tar",
+            "-xzf",
+            "-",
+            "-C",
+            "/var/www/html/a b",
+            "--strip-components=1",
+            "--no-same-owner",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        assert_eq!(argv, expected);
+    }
+
+    #[test]
+    fn tar_extract_argv_without_prefix_starts_with_tar() {
+        let argv = tar_extract_argv(TEST_TOOLS, Path::new("/s"));
+        assert_eq!(argv[0], OsString::from("tar"));
+        assert_eq!(argv.len(), 7);
+    }
+
+    #[test]
+    fn temp_parent_is_safe_truth_table() {
+        assert!(temp_parent_is_safe(0, 0o41777, 0), "sticky /tmp");
+        assert!(temp_parent_is_safe(0, 0o40755, 0), "not world-writable");
+        assert!(temp_parent_is_safe(0, 0o40700, 0));
+        assert!(
+            !temp_parent_is_safe(0, 0o40777, 0),
+            "world-writable, no sticky"
+        );
+        assert!(!temp_parent_is_safe(0, 0o40757, 0));
+        assert!(!temp_parent_is_safe(1000, 0o41777, 0), "not root-owned");
+    }
+
+    #[test]
+    fn check_temp_parent_accepts_own_private_and_sticky_dirs() {
+        let me = nix::unistd::geteuid().as_raw();
+        let dir = TempDir::new().unwrap();
+        assert!(check_temp_parent(dir.path(), me).is_ok());
+        set_path_permissions(dir.path(), 0o1777).unwrap();
+        assert!(check_temp_parent(dir.path(), me).is_ok());
+    }
+
+    #[test]
+    fn check_temp_parent_refuses_unsafe_parents() {
+        let me = nix::unistd::geteuid().as_raw();
+        let dir = TempDir::new().unwrap();
+        let open = dir.path().join("open");
+        fs::create_dir(&open).unwrap();
+        set_path_permissions(&open, 0o777).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+        let file = dir.path().join("file");
+        fs::write(&file, "").unwrap();
+
+        for (path, owner) in [
+            (open.as_path(), me),
+            (link.as_path(), me),
+            (file.as_path(), me),
+            (dir.path().join("absent").as_path(), me),
+            (dir.path(), me.wrapping_add(1)),
+        ] {
+            let err = check_temp_parent(path, owner);
+            assert!(
+                matches!(err, Err(FileCreationError::InsufficientPermissions(_))),
+                "{} must be refused",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn relative_site_root_is_refused_before_downloading() {
+        let f = DownloadFixture::new();
+        let err = f.run(Path::new("relative/root"), "file:///x");
+        assert!(matches!(err, Err(FileCreationError::InvalidPath(_))));
+        f.assert_temp_clean();
     }
 
     #[test]
@@ -2817,14 +2996,32 @@ require_once ABSPATH . 'wp-settings.php';
 
     #[test]
     fn run_tool_reports_spawn_failure() {
-        let err = run_tool("e2sp-no-such-program-xyz", &[]).unwrap_err();
+        let err = run_tool(&["e2sp-no-such-program-xyz".into()], None).unwrap_err();
+        assert!(matches!(err, ToolError::Spawn(_)), "{err:?}");
+        let err = run_tool(&[], None).unwrap_err();
         assert!(matches!(err, ToolError::Spawn(_)), "{err:?}");
     }
 
     #[test]
+    fn run_tool_feeds_stdin_and_runs_from_root() {
+        let dir = TempDir::new().unwrap();
+        let input = dir.path().join("in");
+        fs::write(&input, "hello").unwrap();
+        let argv: Vec<OsString> = vec![
+            "sh".into(),
+            "-c".into(),
+            r#"[ "$(cat)" = hello ] && [ "$(pwd)" = / ]"#.into(),
+        ];
+        assert!(run_tool(&argv, Some(fs::File::open(&input).unwrap())).is_ok());
+        // Without stdin it reads /dev/null (empty), never a TTY.
+        let argv: Vec<OsString> = vec!["sh".into(), "-c".into(), r#"[ -z "$(cat)" ]"#.into()];
+        assert!(run_tool(&argv, None).is_ok());
+    }
+
+    #[test]
     fn run_tool_reports_exit_status_and_trimmed_stderr() {
-        let args: Vec<OsString> = vec!["-c".into(), "echo boom >&2; exit 3".into()];
-        match run_tool("sh", &args).unwrap_err() {
+        let args: Vec<OsString> = vec!["sh".into(), "-c".into(), "echo boom >&2; exit 3".into()];
+        match run_tool(&args, None).unwrap_err() {
             ToolError::Exit { status, stderr } => {
                 assert_eq!(status.code(), Some(3));
                 assert_eq!(stderr, "boom");
@@ -2835,7 +3032,7 @@ require_once ABSPATH . 'wp-settings.php';
 
     #[test]
     fn run_tool_succeeds_on_zero_exit() {
-        assert!(run_tool("true", &[]).is_ok());
+        assert!(run_tool(&["true".into()], None).is_ok());
     }
 
     #[test]
@@ -2958,8 +3155,8 @@ require_once ABSPATH . 'wp-settings.php';
         let f = DownloadFixture::new();
         let url = file_url(&fake_wordpress_tarball(f.src.path()));
         let tools = DownloadTools {
-            curl: "curl",
             tar: "e2sp-no-such-tar-xyz",
+            ..TEST_TOOLS
         };
 
         let msg = f
@@ -3001,7 +3198,7 @@ require_once ABSPATH . 'wp-settings.php';
             "file:///nonexistent",
             &TEST_LIMITS,
             &missing_parent,
-            SYSTEM_TOOLS,
+            TEST_TOOLS,
         )
         .unwrap_err()
         .to_string();
@@ -3013,25 +3210,29 @@ require_once ABSPATH . 'wp-settings.php';
     }
 
     #[test]
-    #[ignore] // Requires network connection and curl
+    #[ignore] // Requires root, runuser, the www-data user and network (wordpress.org)
     fn test_put_wordpress_in_site_directory() {
+        let _root = crate::test_support::root_test_lock();
+        use std::os::unix::fs::MetadataExt;
         let temp_dir = TempDir::new().unwrap();
+        // www-data must reach and write the site root, as with a real 0777 root.
+        set_path_permissions(temp_dir.path(), 0o755).unwrap();
         let site_path = temp_dir.path().join("wordpress_test");
         fs::create_dir(&site_path).unwrap();
+        set_path_permissions(&site_path, 0o777).unwrap();
 
-        // This would download actual WordPress
-        let result = put_wordpress_in_site_directory(site_path.to_str().unwrap());
+        put_wordpress_in_site_directory(site_path.to_str().unwrap()).unwrap();
 
-        match result {
-            Ok(()) => {
-                // Check WordPress files exist
-                assert!(site_path.join("wp-config-sample.php").exists());
-                assert!(site_path.join("index.php").exists());
-                assert!(site_path.join("wp-admin").exists());
-            }
-            Err(e) => {
-                println!("Expected error in test environment: {}", e);
-            }
-        }
+        assert!(site_path.join("wp-config-sample.php").exists());
+        assert!(site_path.join("wp-admin").is_dir());
+        // Extracted by the web server user, not root.
+        let web_uid = nix::unistd::User::from_name(WEB_SERVER_USER)
+            .unwrap()
+            .unwrap()
+            .uid
+            .as_raw();
+        let index = fs::metadata(site_path.join("index.php")).unwrap();
+        assert_eq!(index.uid(), web_uid);
+        assert!(!site_path.join(WORDPRESS_ARCHIVE_NAME).exists());
     }
 }

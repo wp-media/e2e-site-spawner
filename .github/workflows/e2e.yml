@@ -28,7 +28,8 @@ jobs:
   e2e:
     name: E2E (${{ matrix.server }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    # The test step's 30 min plus a cold image + cargo build (~10 min).
+    timeout-minutes: 45
     permissions:
       contents: read
       # Read-only: lets the buildx GHA cache list existing entries through the
@@ -82,11 +83,11 @@ jobs:
           cache-to: type=gha,scope=e2e-${{ matrix.server }},mode=max
       - name: Run e2e tests in the container
         id: run
-        # A full run takes ~2 min; 15 min covers a retry, and exceeds one
-        # worst-case WordPress download (~10 min: e2sp's
-        # WORDPRESS_DOWNLOAD_LIMITS), so curl's own error, and the retry
-        # below, fire before this timeout.
-        timeout-minutes: 15
+        # A full run takes ~2 min. One WordPress download gives up within
+        # ~10 min (e2sp's WORDPRESS_DOWNLOAD_LIMITS), so a first attempt that
+        # hits that worst case (~12 min) still leaves room for a full retry
+        # (~12 min): curl's own error and the retry below fire before this.
+        timeout-minutes: 30
         env:
           SERVER: ${{ matrix.server }}
           # e2sp's WordPress-download error, emitted only for a failed curl run
