@@ -510,6 +510,141 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&conf).unwrap(), after);
     }
 
+    // ===== spawn --setup =====
+
+    #[test]
+    fn test_spawn_setup_conflicts_with_no_wp() {
+        let mut cmd = cmd!();
+        cmd.args(["spawn", TEST_DOMAIN, "--setup", "--no-wp"]);
+        cmd.assert()
+            .failure()
+            .code(2)
+            .stderr(predicate::str::contains("--setup"))
+            .stderr(predicate::str::contains("--no-wp"))
+            .stdout(predicate::str::contains("ELEVATED PRIVILEGES REQUIRED").not());
+    }
+
+    #[test]
+    fn test_spawn_help_documents_setup_flag() {
+        let mut cmd = cmd!();
+        cmd.args(["spawn", "--help"]);
+        cmd.assert()
+            .success()
+            .stdout(predicate::str::contains("--setup"))
+            .stdout(predicate::str::contains("WP-CLI"))
+            .stdout(predicate::str::contains(
+                "--setup       # Create a fully installed",
+            ));
+    }
+
+    /// The privilege gate runs before the WP-CLI check, so a non-root user
+    /// gets the privilege message, never WP-CLI install instructions.
+    #[test]
+    fn test_spawn_setup_requires_privileges_before_wp_cli_check() {
+        if is_running_as_root() {
+            return; // Covered by the #[ignore]d root test below.
+        }
+        let mut cmd = cmd!();
+        cmd.args(["spawn", TEST_DOMAIN, "--setup"]);
+        cmd.assert()
+            .failure()
+            .code(1)
+            .stdout(predicate::str::contains("ELEVATED PRIVILEGES REQUIRED"))
+            .stderr(predicate::str::contains("WP-CLI").not());
+    }
+
+    /// Sandbox prefix of `utils::wp_cli::sandbox_prefix`, mirrored here
+    /// because integration tests cannot import the binary crate's constants
+    /// (`RUNUSER_BIN`, `WEB_SERVER_USER`, `ENV_BIN`, `WP_CLI_STATE_DIR`, …).
+    const WP_SANDBOX_PREFIX: [&str; 13] = [
+        "/usr/sbin/runuser",
+        "-u",
+        "www-data",
+        "--",
+        "/usr/bin/env",
+        "-i",
+        "PATH=/usr/local/bin:/usr/bin:/bin",
+        "HOME=/var/cache/e2sp/wp-cli/home",
+        "WP_CLI_CACHE_DIR=/var/cache/e2sp/wp-cli/cache",
+        "WP_CLI_CONFIG_PATH=/dev/null",
+        "WP_CLI_DISABLE_AUTO_CHECK_UPDATE=1",
+        "WP_CLI_FORCE_USER_LOGIN=1",
+        "WP_CLI_PACKAGES_DIR=/dev/null/packages",
+    ];
+
+    /// PHP CLI e2sp uses for a site on the default PHP-FPM version
+    /// (`PHP_CLI_DIR` + `php<DEFAULT_PHP_VERSION>`).
+    const DEFAULT_PHP_CLI: &str = "/usr/bin/php8.5";
+
+    /// Runs `wp <args>` against `root` exactly as e2sp does: as www-data with
+    /// a cleared env, the version-matched PHP CLI, cwd `/` and no packages.
+    fn wp_as_web_user(root: &str, args: &[&str]) -> std::process::Output {
+        let (program, prefix) = WP_SANDBOX_PREFIX.split_first().unwrap();
+        std::process::Command::new(program)
+            .args(prefix)
+            .args([DEFAULT_PHP_CLI, "/usr/local/bin/wp"])
+            .arg(format!("--path={root}"))
+            .arg("--skip-packages")
+            .args(args)
+            .current_dir("/")
+            .output()
+            .unwrap()
+    }
+
+    /// Spawns a WordPress site with `--setup` for real. Run manually as root
+    /// on a disposable QA VM with WP-CLI at /usr/local/bin/wp (root-owned,
+    /// 0755) and php8.5-cli/-mysql: `sudo cargo test -- --ignored
+    /// test_spawn_setup_as_root`. Only ever touches qa8, and refuses to run
+    /// if qa8 already exists.
+    #[test]
+    #[ignore]
+    fn test_spawn_setup_as_root() {
+        const DOMAIN: &str = "qa8.e2e.rocketlabsqa.ovh";
+        let conf = format!("/etc/nginx/conf.d/{DOMAIN}.conf");
+        let root = format!("/var/www/html/{DOMAIN}");
+        for path in [conf.clone(), format!("{conf}.deactivated"), root.clone()] {
+            assert!(
+                !std::path::Path::new(&path).exists(),
+                "{path} already exists; remove the qa8 site before running this test"
+            );
+        }
+        let out = cmd!().args(["spawn", DOMAIN, "--setup"]).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let _cleanup = DeleteSiteGuard(DOMAIN);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(&format!("Login:    http://{DOMAIN}/wp-admin")),
+            "{stdout}"
+        );
+        assert!(stdout.contains("User:     test"), "{stdout}");
+        assert!(stdout.contains("(generated; shown only once"), "{stdout}");
+        let password = stdout
+            .lines()
+            .find_map(|l| l.trim_start().strip_prefix("Password: "))
+            .and_then(|rest| rest.split_whitespace().next())
+            .expect("password line");
+        assert_eq!(password.len(), 24, "{password}");
+        assert_eq!(stdout.matches(password).count(), 1, "password printed once");
+
+        assert!(
+            wp_as_web_user(&root, &["core", "is-installed"])
+                .status
+                .success()
+        );
+        let get = |name: &str| {
+            let o = wp_as_web_user(&root, &["option", "get", name]);
+            String::from_utf8_lossy(&o.stdout).trim().to_string()
+        };
+        assert_eq!(get("blog_public"), "0");
+        assert_eq!(get("permalink_structure"), "/%postname%/");
+        assert_eq!(get("timezone_string"), "UTC");
+        assert_eq!(get("siteurl"), format!("http://{DOMAIN}"));
+    }
+
     // ===== Helper Functions =====
 
     /// Check if running as root (same logic as main.rs)

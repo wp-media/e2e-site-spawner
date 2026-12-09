@@ -13,4 +13,7 @@ pub mod args;
 ///
 /// Contains the logic behind each CLI subcommand (spawn, delete, etc.).
 pub mod commands;
-// pub mod help;
+
+/// `--setup` glue: profile resolution, WP-CLI preflight, setup run and
+/// login summary.
+pub mod setup;

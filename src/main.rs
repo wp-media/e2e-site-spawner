@@ -21,11 +21,15 @@ mod cli;
 pub mod constants;
 pub mod nginx;
 pub mod utils;
+use crate::constants::WP_CLI_PATH;
 use crate::utils::php::PhpVersion;
+use crate::utils::setup_profile::SetupProfile;
+use crate::utils::wp_cli::{WpCliError, check_phar};
 use cli::commands::{
     activate_site, deactivate_site, delete_site, list_sites, spawn_site, update_site,
 };
 use colored::*;
+use std::path::Path;
 use std::process;
 
 /// Main entry point for the e2e-site-spawner application.
@@ -38,7 +42,7 @@ use std::process;
 ///
 /// 1. Parse command-line arguments using clap
 /// 2. Check for required privileges (root/sudo)
-/// 3. Validate prerequisites (e.g., acme.sh for SSL)
+/// 3. Validate prerequisites (acme.sh for `--ssl`, WP-CLI for `--setup`)
 /// 4. Execute the requested command
 /// 5. Exit with appropriate status code
 ///
@@ -71,7 +75,12 @@ fn main() {
         let no_wp = matches.get_flag("no-wp");
         // Invariant: clap validated `--php` and supplies DEFAULT_PHP_VERSION when absent.
         let php = *matches.get_one::<PhpVersion>("php").unwrap();
-        spawn_site(site_name, ssl, no_wp, php);
+        // Built-in default profile until config-file profiles exist.
+        let setup = matches.get_flag("setup").then(SetupProfile::default);
+        if setup.is_some() {
+            require_wp_cli();
+        }
+        spawn_site(site_name, ssl, no_wp, php, setup);
     } else if let Some(matches) = matches.subcommand_matches("delete") {
         // Check for root/sudo privileges before executing
         require_elevated_privileges();
@@ -179,6 +188,61 @@ fn require_acme_sh() {
         "ℹ️".bright_blue()
     );
     process::exit(1);
+}
+
+/// Ensures the WP-CLI phar is installed and safe to run before `--setup`.
+///
+/// Mirrors [`require_acme_sh`]: the phar at [`WP_CLI_PATH`] must be a regular
+/// root-owned file that is not group/world-writable ([`check_phar`]), because
+/// root hands it to `www-data`'s PHP. Never installs it (D1). Called after
+/// the privilege gate, so non-root users get the privilege message first.
+///
+/// # Behavior
+///
+/// Returns if the phar passes; otherwise prints the reason and the official
+/// install commands, then exits with code 1.
+fn require_wp_cli() {
+    let Err(e) = check_phar(Path::new(WP_CLI_PATH)) else {
+        return;
+    };
+    wp_cli_missing_lines(&e)
+        .iter()
+        .for_each(|line| eprintln!("{line}"));
+    process::exit(1);
+}
+
+/// Error report for a missing/unsafe WP-CLI phar (pure).
+///
+/// # Arguments
+///
+/// * `error` - Why [`check_phar`] refused [`WP_CLI_PATH`].
+///
+/// # Returns
+///
+/// The cause, then the install commands (see [`wp_cli_install_commands`]).
+fn wp_cli_missing_lines(error: &WpCliError) -> Vec<String> {
+    let mut lines = vec![
+        format!("✗ WP-CLI is required for --setup: {error}"),
+        String::new(),
+        format!("Install it (official phar) at {WP_CLI_PATH}:"),
+    ];
+    lines.extend(wp_cli_install_commands().iter().map(|c| format!("  {c}")));
+    lines
+}
+
+/// Official WP-CLI phar install commands
+/// (<https://make.wordpress.org/cli/handbook/guides/installing/>) targeting
+/// [`WP_CLI_PATH`], plus the ownership/mode [`check_phar`] requires (pure).
+/// Printed, never executed.
+fn wp_cli_install_commands() -> Vec<String> {
+    vec![
+        "curl -O https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar"
+            .to_string(),
+        "php wp-cli.phar --info".to_string(),
+        "chmod +x wp-cli.phar".to_string(),
+        format!("sudo mv wp-cli.phar {WP_CLI_PATH}"),
+        format!("sudo chown root:root {WP_CLI_PATH} && sudo chmod 755 {WP_CLI_PATH}"),
+    ]
 }
 
 /// Checks if the current process is running as root (UID 0).
@@ -495,4 +559,40 @@ fn try_acme_sh_installation() -> Result<(), String> {
 
     println!("{} acme.sh installed successfully!", "✓".bright_green());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wp_cli_install_commands_target_wp_cli_path() {
+        let cmds = wp_cli_install_commands();
+        assert_eq!(cmds.len(), 5);
+        assert_eq!(cmds[3], format!("sudo mv wp-cli.phar {WP_CLI_PATH}"));
+        assert_eq!(
+            cmds[4],
+            format!("sudo chown root:root {WP_CLI_PATH} && sudo chmod 755 {WP_CLI_PATH}")
+        );
+    }
+
+    #[test]
+    fn wp_cli_missing_lines_show_cause_then_commands() {
+        let error = WpCliError::Insecure("/usr/local/bin/wp is group/world-writable".to_string());
+        let lines = wp_cli_missing_lines(&error);
+        assert_eq!(
+            lines[0],
+            format!("✗ WP-CLI is required for --setup: {error}")
+        );
+        assert_eq!(lines[1], "");
+        assert_eq!(
+            lines[2],
+            format!("Install it (official phar) at {WP_CLI_PATH}:")
+        );
+        let indented: Vec<String> = wp_cli_install_commands()
+            .iter()
+            .map(|c| format!("  {c}"))
+            .collect();
+        assert_eq!(lines[3..], indented[..]);
+    }
 }
