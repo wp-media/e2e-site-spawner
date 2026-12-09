@@ -60,6 +60,15 @@ COPY --chmod=0755 docker/common/run-tests.sh /usr/local/bin/e2sp-e2e-run-tests
 COPY --chmod=0644 docker/common/db-init.sql /usr/local/lib/e2sp-e2e/db-init.sql
 COPY --chmod=0755 docker/nginx/start-web.sh /usr/local/lib/e2sp-e2e/start-web
 
+# Offline SSL (no public DNS / Let's Encrypt here): a fake acme.sh that issues
+# self-signed certs, plus the sudo/systemctl its reloadcmd needs (neither
+# exists in the image, so nothing real is shadowed). Test image only.
+COPY --chmod=0755 docker/common/fake-acme.sh /usr/local/bin/acme.sh
+COPY --chmod=0755 docker/common/shims/sudo docker/common/shims/systemctl /usr/local/bin/
+# Tells tests they run in this image: the SSL tests then fail (not skip) if
+# acme.sh is not the working fake, so a broken fake cannot pass silently.
+ENV E2SP_E2E=1
+
 # tini is PID 1: reaps the background daemons and forwards signals to the
 # whole process group (-g), so `docker stop` is fast and no `--init` is needed.
 ENTRYPOINT ["/usr/bin/tini", "-g", "--", "/usr/local/bin/e2sp-e2e-entrypoint"]

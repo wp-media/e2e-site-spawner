@@ -1,0 +1,10 @@
+#!/bin/sh
+# Minimal `systemctl` for the e2sp e2e image, which has no systemd. Supports
+# only `systemctl reload nginx` (the acme.sh reloadcmd e2sp installs), mapped
+# to `nginx -s reload`; anything else fails loudly instead of faking success.
+set -eu
+if [ "$#" -eq 2 ] && [ "$1" = reload ] && [ "$2" = nginx ]; then
+    exec nginx -s reload
+fi
+printf 'systemctl (e2sp-e2e shim): unsupported argv: %s\n' "$*" >&2
+exit 1
