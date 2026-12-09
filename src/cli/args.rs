@@ -23,8 +23,9 @@
 use clap::builder::styling::{AnsiColor, Effects, Styles};
 use clap::{Arg, ArgMatches, ColorChoice, Command};
 
-use crate::constants::{DEFAULT_PHP_VERSION, WP_CLI_PATH};
+use crate::constants::{DEFAULT_PHP_VERSION, DEFAULT_SETUP_PROFILE, E2SP_CONFIG_PATH, WP_CLI_PATH};
 use crate::utils::php::PhpVersion;
+use crate::utils::setup_profile::validate_profile_name;
 
 /// Application version string compiled from Cargo metadata.
 ///
@@ -83,8 +84,11 @@ const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "\n", env!("CARGO_PKG_A
 ///     [`crate::constants::DEFAULT_PHP_VERSION`]), parsed into a
 ///     [`PhpVersion`] by [`PhpVersion::parse_cli`] (invalid values exit 2
 ///     before any privilege check)
-///   - `--setup`: install and configure WordPress via WP-CLI (built-in
-///     `default` profile); conflicts with `--no-wp` (exit 2)
+///   - `--setup`: install and configure WordPress via WP-CLI; conflicts
+///     with `--no-wp` (exit 2)
+///   - `--profile <NAME>`: setup profile from
+///     [`crate::constants::E2SP_CONFIG_PATH`] (default `default`); requires
+///     `--setup`; names are checked by [`parse_profile_name`] (exit 2)
 ///
 /// #### `delete`
 /// Completely removes sites:
@@ -129,6 +133,9 @@ const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "\n", env!("CARGO_PKG_A
 /// # Create a fully installed WordPress site (no setup wizard)
 /// e2sp spawn example.com --setup
 ///
+/// # Same, with the `qa` profile from /etc/e2sp/config.toml
+/// e2sp spawn example.com --setup --profile qa
+///
 /// # Switch an existing site to PHP-FPM 8.5
 /// e2sp update example.com --php 8.5
 ///
@@ -167,7 +174,8 @@ pub fn build_cli() -> Command {
                     e2sp spawn example.e2e.rocketlabsqa.ovh --no-wp       # Create a static site without WordPress\n    \
                     e2sp spawn example.e2e.rocketlabsqa.ovh --no-wp --ssl # Create a static site with SSL\n    \
                     e2sp spawn example.e2e.rocketlabsqa.ovh --php 8.3     # Create a WordPress site using PHP-FPM 8.3\n    \
-                    e2sp spawn example.e2e.rocketlabsqa.ovh --setup       # Create a fully installed WordPress site (no wizard)")
+                    e2sp spawn example.e2e.rocketlabsqa.ovh --setup       # Create a fully installed WordPress site (no wizard)\n    \
+                    e2sp spawn example.e2e.rocketlabsqa.ovh --setup --profile qa # Same, with the 'qa' profile from the config file")
                 .arg(
                     Arg::new("site_name")
                         .help("The name of the site to create (e.g., example.e2e.rocketlabsqa.ovh)")
@@ -192,6 +200,18 @@ pub fn build_cli() -> Command {
                         .long("setup")
                         .help(format!("Install and configure WordPress with WP-CLI (admin user, title, permalinks, ...) so no setup wizard is needed; requires WP-CLI at {WP_CLI_PATH}"))
                         .action(clap::ArgAction::SetTrue)
+                        .conflicts_with("no-wp"),
+                )
+                .arg(
+                    Arg::new("profile")
+                        .long("profile")
+                        .help(format!("Setup profile from {E2SP_CONFIG_PATH} (default: '{DEFAULT_SETUP_PROFILE}', built in when the file does not define it); requires --setup"))
+                        .value_name("NAME")
+                        .value_parser(parse_profile_name)
+                        .requires("setup")
+                        // clap skips `requires` when the required arg conflicts
+                        // with a present one, so `--no-wp --profile x` would
+                        // otherwise parse and silently ignore the profile.
                         .conflicts_with("no-wp"),
                 )
                 .arg(
@@ -303,6 +323,17 @@ pub fn build_cli() -> Command {
                     NOTES:\n    \
                     Sites are detected by scanning Nginx configuration files in /etc/nginx/conf.d/")
         )
+}
+
+/// `--profile` value parser: accepts names matching the profile-name rule
+/// ([`validate_profile_name`]), so a bad name exits 2 before anything runs.
+///
+/// # Errors
+/// The rule, as clap's validation message.
+fn parse_profile_name(name: &str) -> Result<String, String> {
+    validate_profile_name(name)
+        .map(|()| name.to_string())
+        .map_err(|e| e.to_string())
 }
 
 /// Parses command-line arguments and returns the matches.
@@ -510,5 +541,86 @@ mod tests {
     #[test]
     fn test_default_php_version_constant_passes_the_cli_parser() {
         assert!(PhpVersion::parse_cli(DEFAULT_PHP_VERSION).is_ok());
+    }
+
+    /// Returns the `--profile` value of a successfully parsed `spawn` invocation.
+    fn spawn_profile(args: &[&str]) -> Option<String> {
+        let matches = parse(args).expect("spawn should parse");
+        matches
+            .subcommand_matches("spawn")
+            .expect("spawn subcommand")
+            .get_one::<String>("profile")
+            .cloned()
+    }
+
+    #[test]
+    fn test_spawn_profile_is_optional_and_parsed_with_setup() {
+        assert_eq!(spawn_profile(&["spawn", "x.com", "--setup"]), None);
+        assert_eq!(
+            spawn_profile(&["spawn", "x.com", "--setup", "--profile", "qa-1_x"]).as_deref(),
+            Some("qa-1_x")
+        );
+        assert_eq!(
+            spawn_profile(&["spawn", "--profile=rocket", "x.com", "--setup", "--ssl"]).as_deref(),
+            Some("rocket")
+        );
+    }
+
+    #[test]
+    fn test_spawn_profile_requires_setup() {
+        let err = parse(&["spawn", "x.com", "--profile", "qa"]).expect_err("needs --setup");
+        assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
+        assert_eq!(err.exit_code(), 2);
+    }
+
+    #[test]
+    fn test_spawn_profile_rejects_invalid_names() {
+        let too_long = "a".repeat(33);
+        for bad in [
+            "",
+            "QA",
+            "-qa",
+            "_qa",
+            "q a",
+            "qa.x",
+            "qa/x",
+            too_long.as_str(),
+        ] {
+            let flag = format!("--profile={bad}");
+            let err = parse(&["spawn", "x.com", "--setup", &flag]).expect_err(bad);
+            assert_eq!(err.kind(), ErrorKind::ValueValidation, "{bad:?}");
+            assert_eq!(err.exit_code(), 2);
+        }
+        let max = "a".repeat(32);
+        assert_eq!(
+            spawn_profile(&["spawn", "x.com", "--setup", "--profile", &max]).as_deref(),
+            Some(max.as_str())
+        );
+    }
+
+    #[test]
+    fn test_spawn_profile_conflicts_with_no_wp() {
+        for args in [
+            ["spawn", "x.com", "--no-wp", "--profile", "qa"],
+            ["spawn", "x.com", "--profile", "qa", "--no-wp"],
+        ] {
+            let err = parse(&args).expect_err("conflict");
+            assert_eq!(err.kind(), ErrorKind::ArgumentConflict, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn test_parse_profile_name_reports_the_rule() {
+        assert_eq!(parse_profile_name("qa"), Ok("qa".to_string()));
+        let err = parse_profile_name("QA").expect_err("uppercase");
+        assert!(
+            err.starts_with("profile name: must be 1-32 characters"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_default_setup_profile_constant_passes_the_profile_parser() {
+        assert!(parse_profile_name(DEFAULT_SETUP_PROFILE).is_ok());
     }
 }

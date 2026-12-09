@@ -28,7 +28,6 @@ use crate::cli::setup::{
     PreparedSetup, prepare_setup, print_setup_failure, print_setup_summary, run_spawn_setup,
     spawn_setup_url,
 };
-use crate::constants::DEFAULT_SETUP_PROFILE;
 use crate::constants::{DB_CHARSET, DB_PASSWORD, DB_USER};
 use crate::constants::{
     DB_HOST, HTML_DEFAULT_INDEX_FILE, NGINX_CONF_D_PATH, NGINX_HTTPS_CONFIG_MARKER, SITES_PATH,
@@ -46,7 +45,7 @@ use crate::nginx::{
 };
 use crate::utils::db;
 use crate::utils::php::{self, PhpVersion};
-use crate::utils::setup_profile::SetupProfile;
+use crate::utils::setup_profile::NamedProfile;
 use crate::utils::sites::{
     self, check_if_site_exists, create_file_with_content_if_not_exists, get_sudo_user,
     put_wordpress_in_site_directory, revert_site_spawn,
@@ -186,8 +185,9 @@ pub const REMOVE_SSL_DIRECTORY: [SpawnSteps; 2] =
 /// * `ssl` - If `true`, generates SSL certificates and configures HTTPS.
 /// * `no_wp` - If `true`, creates a static site without WordPress installation.
 /// * `php` - PHP-FPM version written into `fastcgi_pass`; its socket must exist.
-/// * `setup` - `Some(profile)` (`--setup`) also installs and configures
-///   WordPress through WP-CLI; `None` leaves the install wizard to the user.
+/// * `setup` - `Some(profile)` (`--setup`, loaded by `main` from the config
+///   file or the built-ins) also installs and configures WordPress through
+///   WP-CLI; `None` leaves the install wizard to the user.
 ///   Never `Some` together with `no_wp` (clap enforces it).
 ///
 /// # Process Flow
@@ -278,7 +278,8 @@ pub const REMOVE_SSL_DIRECTORY: [SpawnSteps; 2] =
 /// spawn_site("static.local", false, true, php, None);
 ///
 /// // Create a fully installed WordPress site (no wizard)
-/// spawn_site("wp.local", false, false, php, Some(SetupProfile::default()));
+/// let setup = NamedProfile { name: "default".into(), profile: SetupProfile::default() };
+/// spawn_site("wp.local", false, false, php, Some(setup));
 /// ```
 ///
 /// # See Also
@@ -290,7 +291,7 @@ pub fn spawn_site(
     ssl: bool,
     no_wp: bool,
     php: PhpVersion,
-    setup: Option<SetupProfile>,
+    setup: Option<NamedProfile>,
 ) {
     println!("Preparing to create site: {}", site_name);
     println!();
@@ -526,24 +527,24 @@ pub fn spawn_site(
     }
 }
 
-/// `spawn --setup` preflight, before any mutation: resolves `profile` (the
-/// built-in `default` profile for now) for the site and checks WP-CLI with
+/// `spawn --setup` preflight, before any mutation: resolves `profile` for
+/// the site and checks WP-CLI with
 /// the site's PHP version. Exits 1 on failure (see
 /// [`crate::cli::setup::prepare_setup`]).
 ///
 /// # Arguments
 ///
-/// * `profile` - Raw setup profile.
+/// * `profile` - Raw setup profile and its name.
 /// * `site_name` - Validated site name.
 /// * `nginx_config` - The spawn's config (site root and PHP version).
 fn prepare_spawn_setup(
-    profile: &SetupProfile,
+    profile: &NamedProfile,
     site_name: &str,
     nginx_config: &nginx::config::NginxConfig,
 ) -> PreparedSetup {
     prepare_setup(
-        profile,
-        DEFAULT_SETUP_PROFILE,
+        &profile.profile,
+        &profile.name,
         site_name,
         Path::new(&nginx_config.root),
         nginx_config.php_version,
