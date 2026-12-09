@@ -1,12 +1,15 @@
 //! Loads named setup profiles from the optional root-owned TOML config file
 //! ([`crate::constants::E2SP_CONFIG_PATH`]).
 //!
-//! The file drives what a root tool executes and may hold an admin password,
-//! so it is trusted only when (D12):
+//! The file drives what a root tool executes and may hold secrets (an admin
+//! password, option values such as license keys), so it is trusted only when
+//! (D12):
 //! - it is opened once with `O_NOFOLLOW` (a symlink is refused), checked with
 //!   `fstat` on that fd and read from the same fd (no check/use race);
 //! - it is a regular file owned by root, not group/world-writable, and not
-//!   group/world-readable when any profile sets `admin_password`;
+//!   group/world-readable when any profile sets `admin_password` or a
+//!   non-empty `options` table (see
+//!   [`ConfigFile::has_secrets`](crate::utils::setup_config::ConfigFile::has_secrets));
 //! - its two parent directories (`/etc/e2sp`, `/etc`) are real directories
 //!   owned by root and not group/world-writable.
 //!
@@ -118,12 +121,15 @@ impl<'de> Visitor<'de> for ProfileVisitor {
 }
 
 impl ConfigFile {
-    /// Whether any profile sets `admin_password` (the file must then be
-    /// unreadable by group/others).
-    pub fn has_password(&self) -> bool {
+    /// Whether any profile may hold a secret: it sets `admin_password` or
+    /// at least one custom option (values can be license keys). The file must
+    /// then be unreadable by group/others (D12). An empty `options` table
+    /// holds no value, so it does not count. Extend this for every new field
+    /// that may hold a secret (e.g. P7's plugin `source` URLs).
+    pub fn has_secrets(&self) -> bool {
         self.profiles
             .values()
-            .any(|profile| profile.admin_password.is_some())
+            .any(|profile| profile.admin_password.is_some() || !profile.options.is_empty())
     }
 }
 
@@ -243,22 +249,23 @@ impl FileFacts {
 /// # Arguments
 /// * `facts` - From `fstat` on the opened fd.
 /// * `owner_uid` - Required owner (root in production).
-/// * `has_password` - Whether any profile sets `admin_password`.
+/// * `has_secrets` - [`ConfigFile::has_secrets`] of the parsed file (`false`
+///   for the pre-parse check).
 ///
 /// # Errors
 /// The first broken rule, as a reason without the path.
 pub fn check_file_trust(
     facts: &FileFacts,
     owner_uid: u32,
-    has_password: bool,
+    has_secrets: bool,
 ) -> Result<(), String> {
     if facts.kind != FileKind::Regular {
         return Err("is not a regular file".to_string());
     }
     check_owner_and_write(facts, owner_uid)?;
-    if has_password && facts.mode & GROUP_WORLD_READ != 0 {
+    if has_secrets && facts.mode & GROUP_WORLD_READ != 0 {
         return Err(format!(
-            "sets admin_password but is group/world-readable (mode {:04o}); use mode 0600",
+            "sets admin_password or custom options but is group/world-readable (mode {:04o}); use mode 0600",
             facts.mode
         ));
     }
@@ -417,7 +424,7 @@ pub fn load_profile(path: &Path, name: &str) -> Result<SetupProfile, ConfigError
 ///
 /// # Errors
 /// [`ConfigError::Insecure`] (symlink, not regular, wrong owner, writable,
-/// readable with a password, untrusted parent), [`ConfigError::Unreadable`]
+/// readable with a password or options, untrusted parent), [`ConfigError::Unreadable`]
 /// (I/O, over 1 MiB), [`ConfigError::Parse`] (TOML/schema/UTF-8),
 /// [`ConfigError::InvalidProfileNames`], [`ConfigError::UnknownProfile`],
 /// [`ConfigError::NoConfigFile`].
@@ -436,7 +443,7 @@ pub fn load_profile_with(
     check_file_trust(&facts, owner_uid, false).map_err(|r| insecure(path, &r))?;
     check_parents(parents, owner_uid)?;
     let config = parse_config(&read_limited(file, path)?)?;
-    check_file_trust(&facts, owner_uid, config.has_password()).map_err(|r| insecure(path, &r))?;
+    check_file_trust(&facts, owner_uid, config.has_secrets()).map_err(|r| insecure(path, &r))?;
     select_profile(config, name)
 }
 
@@ -545,11 +552,11 @@ posts_per_page = 20
             (facts(Symlink, 0, 0o600), false, false),
             (facts(Other, 0, 0o600), false, false),
         ];
-        for (f, has_password, ok) in cases {
+        for (f, has_secrets, ok) in cases {
             assert_eq!(
-                check_file_trust(&f, 0, has_password).is_ok(),
+                check_file_trust(&f, 0, has_secrets).is_ok(),
                 ok,
-                "{f:?} pw={has_password}"
+                "{f:?} secrets={has_secrets}"
             );
         }
     }
@@ -571,7 +578,7 @@ posts_per_page = 20
         );
         assert_eq!(
             reason(facts(FileKind::Regular, 0, 0o644), true),
-            "sets admin_password but is group/world-readable (mode 0644); use mode 0600"
+            "sets admin_password or custom options but is group/world-readable (mode 0644); use mode 0600"
         );
     }
 
@@ -606,18 +613,38 @@ posts_per_page = 20
     fn example_file_parses() {
         let config = parse_config(EXAMPLE).expect("example parses");
         assert_eq!(config.profiles.len(), 2);
-        assert!(config.has_password());
+        assert!(config.has_secrets());
         let rocket = &config.profiles["rocket"];
         assert_eq!(rocket.title.as_deref(), Some("Rocket QA {site}"));
         assert_eq!(rocket.options["posts_per_page"], OptionValue::Int(20));
     }
 
     #[test]
-    fn empty_file_has_no_profiles_and_no_password() {
+    fn empty_file_has_no_profiles_and_no_secrets() {
         for text in ["", "# only a comment\n", "[profiles]\n"] {
             let config = parse_config(text).expect(text);
             assert!(config.profiles.is_empty(), "{text}");
-            assert!(!config.has_password());
+            assert!(!config.has_secrets());
+        }
+    }
+
+    #[test]
+    fn has_secrets_counts_a_password_or_a_non_empty_options_table() {
+        let cases = [
+            ("[profiles.a]\ntitle = \"x\"\n", false),
+            ("[profiles.a]\n[profiles.a.options]\n", false),
+            ("[profiles.a]\noptions = {}\n", false),
+            ("[profiles.a]\nadmin_password = \"long-enough\"\n", true),
+            ("[profiles.a.options]\nlicense_key = \"k\"\n", true),
+            ("[profiles.a.options]\nflag = false\n", true),
+            (
+                "[profiles.a]\ntitle = \"x\"\n[profiles.b.options]\nn = 1\n",
+                true,
+            ),
+        ];
+        for (text, secrets) in cases {
+            let config = parse_config(text).expect(text);
+            assert_eq!(config.has_secrets(), secrets, "{text}");
         }
     }
 
@@ -1093,12 +1120,42 @@ posts_per_page = 20
         write(&path, "[profiles.qa]\ntitle = \"QA\"", 0o644);
         assert!(
             load(&dir, uid, &path, "qa").is_ok(),
-            "readable without password is fine"
+            "readable without secrets is fine"
         );
-        write(&path, EXAMPLE, 0o644);
-        let err = load(&dir, uid, &path, "rocket").expect_err("password + 0644");
+        // Password only (no options): the password alone must trigger the rule.
+        let password_only = format!("[profiles.qa]\nadmin_password = \"{PASSWORD}\"\n");
+        write(&path, &password_only, 0o644);
+        let err = load(&dir, uid, &path, "qa").expect_err("password + 0644");
         assert!(err.to_string().contains("sets admin_password"), "{err}");
         assert!(!err.to_string().contains(PASSWORD));
+    }
+
+    #[test]
+    fn io_options_only_file_must_not_be_group_or_world_readable() {
+        /// Option value that must never appear in an error.
+        const KEY: &str = "Lk-unique-LICENSE-42";
+        let text = format!("[profiles.qa.options]\nlicense_key = \"{KEY}\"\n");
+        let (dir, uid, path) = sandbox();
+        for mode in [0o644, 0o640, 0o604] {
+            write(&path, &text, mode);
+            let err = load(&dir, uid, &path, "qa").expect_err("options + readable");
+            let msg = err.to_string();
+            assert!(matches!(err, ConfigError::Insecure(_)), "{msg}");
+            assert!(msg.contains("custom options"), "{msg}");
+            assert!(msg.contains(&format!("mode {mode:04o}")), "{msg}");
+            assert!(!msg.contains(KEY), "{msg}");
+        }
+        write(&path, "[profiles.qa]\n[profiles.qa.options]\n", 0o644);
+        assert!(
+            load(&dir, uid, &path, "qa").is_ok(),
+            "an empty options table holds no secret"
+        );
+        // 0400 last: the owner can no longer rewrite the file.
+        for mode in [0o600, 0o400] {
+            write(&path, &text, mode);
+            let profile = load(&dir, uid, &path, "qa").expect("private file loads");
+            assert_eq!(profile.options.len(), 1, "mode {mode:04o}");
+        }
     }
 
     #[test]
