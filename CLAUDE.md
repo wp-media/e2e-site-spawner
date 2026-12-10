@@ -67,7 +67,7 @@ src/
     ├── ssl.rs               # acme.sh issuance/install/removal, registration rollback/restore
     ├── toml_safe.rs         # type-only serde visitors: config values never echoed in errors
     ├── validators.rs        # RFC-1035 domain (site-name) validation
-    ├── wp_cli.rs            # sandboxed WP-CLI runner (as www-data, env -i, cwd /)
+    ├── wp_cli.rs            # sandboxed WP-CLI runner (as www-data, env -i, cwd /, per-step timeout)
     └── wp_setup.rs          # setup plan (pure) + fail-fast executor, is_installed
 tests/
 ├── integration_tests.rs     # CLI tests + #[ignore] root e2e tests
@@ -253,8 +253,8 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 641 unit + 47 integration pass; 70
-are `#[ignore]`d (22 unit + 48 integration: root / Nginx / MySQL / WP-CLI /
+**zero warnings**. `cargo test --locked`: 658 unit + 47 integration pass; 72
+are `#[ignore]`d (24 unit + 48 integration: root / Nginx / MySQL / WP-CLI /
 network / acme.sh), all green in the Docker e2e stack. **Keep it green — do
 not introduce new fmt/clippy violations, test failures, or rustdoc warnings.**
 

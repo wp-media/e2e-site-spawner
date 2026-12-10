@@ -270,7 +270,7 @@ Tests the **whole tool** in a throwaway all-in-one container laid out like a QA 
 | Tampered config driving root actions | D12; `deny_unknown_fields`; plugin sources validated (P7). |
 | Local user hijacking WP-CLI (`wp-cli.yml` in the 777 site root, planted packages) | D14 + `--skip-packages` / unreachable packages dir. |
 | PHP CLI ≠ PHP-FPM version or missing `php-mysql` for CLI | D6; preflight `php_check` before mutation; scoped `php<X.Y>-cli php<X.Y>-mysql` hint. |
-| Network hang (language packs/plugins) | No timeout (unlike the WordPress `curl` download, now bounded with retries). If it shows up on QA, wrap with coreutils `timeout` (follow-up). |
+| Hung WP-CLI step (network: language packs/plugins; DB lock waits) | WordPress bounds the language-pack download to 600 s, but without PHP's curl extension (Requests `fsockopen`) only per read, so a trickle never ends. Every step has a wall-clock limit (`WpCliStep::timeout`: 900 s for downloads, `WP_CLI_NETWORK_TIMEOUT`, which P7 plugin installs must use; 300 s otherwise); the child leads its own process group, killed (`SIGKILL`) and reaped on expiry, and gets `SIGTERM` via parent-death signal if e2sp dies (Ctrl-C no longer reaches it directly; `runuser` forwards it). `TimedOut` takes the normal failure path (spawn rollback / update hints). |
 | WP-CLI / real acme.sh behaviour differs from source reading and the container | Verified from upstream source where possible; [QA-VM checklist](#qa-vm-checklist) before release. |
 | `https` siteurl on HTTP-only nginx after an update rollback | D13. |
 | e2e runs depend on wordpress.org (`LATEST_WORDPRESS_URL`; fixture + every WP spawn download it) | E2E is part of the `CI` gate, so a flake turns `CI` red (informational on merges: no branch protection, P6.2): the job retries the whole run once only on that download's curl network error (never in CI so far; locally `curl: (92)`/`(56)` twice, green on re-run); a second failure fails the job. e2sp's download itself has timeouts + 3 retries (`--retry-all-errors`). Mirror is a follow-up. |
@@ -298,7 +298,6 @@ Tests the **whole tool** in a throwaway all-in-one container laid out like a QA 
 - `acme.sh` missing from root's `PATH` (e.g. installed only in `~/.acme.sh`) → `delete` treats registrations as not registered and leaves them renewing; consider also probing `/root/.acme.sh/acme.sh`.
 - wordpress.org download: a configurable mirror (timeouts + retries done).
 - arm64 E2E leg; Apache flavour (needs e2sp Apache support first).
-- Network timeout for language-pack/plugin downloads (Risks).
 - Run the QA-VM checklist below.
 
 ### QA-VM checklist

@@ -19,10 +19,13 @@
 //! [`WpCliStep`]: crate::utils::wp_cli::WpCliStep
 
 use std::fmt;
+use std::time::Duration;
 
 use colored::Colorize;
 
-use crate::constants::{DEFAULT_SETUP_LOCALE, NGINX_HTTPS_CONFIG_MARKER};
+use crate::constants::{
+    DEFAULT_SETUP_LOCALE, NGINX_HTTPS_CONFIG_MARKER, WP_CLI_LOCAL_TIMEOUT, WP_CLI_NETWORK_TIMEOUT,
+};
 use crate::utils::setup_profile::ResolvedSetup;
 use crate::utils::wp_cli::{RunStep, WpCliError, WpCliStep};
 
@@ -224,7 +227,16 @@ impl std::error::Error for WpSetupError {
 }
 
 /// Builds a step from string args (pure helper).
-fn step(label: String, args: &[&str], stdin: Option<String>, expect: Expectation) -> SetupStep {
+///
+/// `timeout` is [`WP_CLI_LOCAL_TIMEOUT`], or [`WP_CLI_NETWORK_TIMEOUT`] for a
+/// step that downloads (language packs; plugins in P7).
+fn step(
+    label: String,
+    args: &[&str],
+    stdin: Option<String>,
+    expect: Expectation,
+    timeout: Duration,
+) -> SetupStep {
     // Fail safe: any stdin is secret until marked public.
     let stdin_secret = stdin.is_some();
     SetupStep {
@@ -232,6 +244,7 @@ fn step(label: String, args: &[&str], stdin: Option<String>, expect: Expectation
             label,
             args: args.iter().map(|a| (*a).to_string()).collect(),
             stdin,
+            timeout,
         },
         expect,
         stdin_secret,
@@ -245,6 +258,7 @@ fn option_update(name: &str, value: &str) -> SetupStep {
         &["option", "update", name],
         Some(value.to_string()),
         Expectation::Success,
+        WP_CLI_LOCAL_TIMEOUT,
     )
 }
 
@@ -275,10 +289,12 @@ fn core_install_step(setup: &ResolvedSetup, url: &SiteUrl) -> SetupStep {
         &all,
         Some(stdin),
         Expectation::FreshInstall,
+        WP_CLI_LOCAL_TIMEOUT,
     )
 }
 
-/// Step 2 (only for a non-default locale): install and activate the language.
+/// Step 2 (only for a non-default locale): install and activate the
+/// language. It downloads from wordpress.org, hence the network limit.
 fn language_step(locale: &str) -> Option<SetupStep> {
     (locale != DEFAULT_SETUP_LOCALE).then(|| {
         step(
@@ -286,6 +302,7 @@ fn language_step(locale: &str) -> Option<SetupStep> {
             &["language", "core", "install", locale, "--activate"],
             None,
             Expectation::Success,
+            WP_CLI_NETWORK_TIMEOUT,
         )
     })
 }
@@ -300,6 +317,7 @@ fn timezone_steps(timezone: &str) -> [SetupStep; 2] {
             &["option", "get", "timezone_string"],
             None,
             Expectation::Equals(timezone.to_string()),
+            WP_CLI_LOCAL_TIMEOUT,
         ),
     ]
 }
@@ -313,6 +331,7 @@ fn permalink_step(structure: Option<&str>) -> Option<SetupStep> {
             &["rewrite", "structure", s],
             None,
             Expectation::Success,
+            WP_CLI_LOCAL_TIMEOUT,
         )
     })
 }
@@ -335,6 +354,8 @@ fn post_install_steps(setup: &ResolvedSetup) -> Vec<SetupStep> {
 /// → permalinks (if set) → `blog_public` → custom options (sorted). Every
 /// step after `core install` runs as the new admin (`--user=<admin_user>`,
 /// D15); `core install` cannot, the user does not exist yet.
+/// The language step gets [`WP_CLI_NETWORK_TIMEOUT`] (it downloads), every
+/// other step [`WP_CLI_LOCAL_TIMEOUT`].
 ///
 /// # Arguments
 ///
@@ -461,6 +482,7 @@ pub fn is_installed(runner: &impl RunStep) -> Result<bool, WpCliError> {
         label: IS_INSTALLED_LABEL.to_string(),
         args: vec!["core".to_string(), "is-installed".to_string()],
         stdin: None,
+        timeout: WP_CLI_LOCAL_TIMEOUT,
     };
     interpret_is_installed(runner.run(&check))
 }
@@ -870,6 +892,51 @@ mod tests {
     }
 
     #[test]
+    fn only_the_language_step_gets_the_network_limit() {
+        let mut p = profile();
+        p.locale = Some("de_DE".into());
+        p.permalink_structure = Some("/%postname%/".into());
+        p.options
+            .insert("e2sp_x".into(), OptionValue::Str("v".into()));
+        let steps = plan(&p);
+        assert_eq!(steps.len(), 7, "{steps:?}");
+        for s in &steps {
+            let want = if s.cli.args[0] == "language" {
+                WP_CLI_NETWORK_TIMEOUT
+            } else {
+                WP_CLI_LOCAL_TIMEOUT
+            };
+            assert_eq!(s.cli.timeout, want, "{}", s.cli.label);
+        }
+        assert!(WP_CLI_NETWORK_TIMEOUT > Duration::from_secs(600));
+    }
+
+    #[test]
+    fn timed_out_step_fails_setup_and_stops() {
+        let timed_out = WpCliError::TimedOut {
+            label: "install language de_DE".into(),
+            after: WP_CLI_NETWORK_TIMEOUT,
+            stderr: String::new(),
+        };
+        let answer = timed_out.clone();
+        let mock = Mock::new(move |s: &WpCliStep| match s.args[0].as_str() {
+            "language" => Err(answer.clone()),
+            _ => Ok(String::new()),
+        });
+        let mut p = profile();
+        p.locale = Some("de_DE".into());
+        let err = run_setup(&mock, &plan(&p)).expect_err("must fail");
+        assert_eq!(err.step, "install language de_DE");
+        assert_eq!(err.source, SetupFailure::Command(timed_out));
+        assert_eq!(
+            err.to_string(),
+            "setup step 'install language de_DE' failed: \
+             install language de_DE timed out after 900 s and was killed"
+        );
+        assert_eq!(mock.labels().len(), 2, "later steps must not run");
+    }
+
+    #[test]
     fn run_setup_with_no_steps_is_ok() {
         let mock = Mock::new(|_: &WpCliStep| Err(failed("never")));
         assert_eq!(run_setup(&mock, &[]), Ok(()));
@@ -1060,6 +1127,7 @@ mod tests {
             label: "check password".into(),
             args: args(&["eval-file", "-"]),
             stdin: Some(code),
+            timeout: WP_CLI_LOCAL_TIMEOUT,
         };
         assert_eq!(
             cli.run(&check).map(|o| o.trim().to_string()),
@@ -1070,6 +1138,7 @@ mod tests {
             label: "get empty option".into(),
             args: args(&["option", "get", "e2sp_qa_empty"]),
             stdin: None,
+            timeout: WP_CLI_LOCAL_TIMEOUT,
         };
         assert_eq!(
             cli.run(&get).map(|o| o.trim().to_string()),

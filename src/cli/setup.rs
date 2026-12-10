@@ -1032,6 +1032,27 @@ mod tests {
     }
 
     #[test]
+    fn setup_failure_lines_report_timeout_without_php_hint() {
+        let error = WpSetupError {
+            step: "install language de_DE".to_string(),
+            source: SetupFailure::Command(WpCliError::TimedOut {
+                label: "install language de_DE".to_string(),
+                after: std::time::Duration::from_secs(900),
+                // Even stderr naming PHP gets no package hint: nothing failed.
+                stderr: "PHP Warning: x".to_string(),
+            }),
+        };
+        assert_eq!(
+            setup_failure_lines(&error, v("8.5")),
+            vec![
+                "✗ WordPress setup step 'install language de_DE' failed: \
+                 install language de_DE timed out after 900 s and was killed: PHP Warning: x"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
     fn names_php_runtime_matches_runtime_words_not_php_files() {
         for yes in [
             "PHP Fatal error: Uncaught Error",

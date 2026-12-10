@@ -21,6 +21,8 @@
 //! println!("WordPress database user: {}", DB_USER);
 //! ```
 
+use std::time::Duration;
+
 // ============================================================================
 // Nginx Configuration Constants
 // ============================================================================
@@ -492,6 +494,26 @@ pub const ENV_BIN: &str = "/usr/bin/env";
 /// and `cache/` subdirectories (see
 /// [`crate::utils::wp_cli::ensure_wp_cli_state_dir`]).
 pub const WP_CLI_STATE_DIR: &str = "/var/cache/e2sp/wp-cli";
+
+/// Wall-clock limit of a WP-CLI step (or PHP check) that works only on the
+/// local site and database (`core install`, `option update`, …).
+///
+/// These take seconds; the limit only stops a genuine hang (e.g. a MariaDB
+/// lock wait: `lock_wait_timeout` defaults to a day). On expiry e2sp kills
+/// the step's whole process group
+/// ([`crate::utils::wp_cli::WpCliError::TimedOut`]).
+pub const WP_CLI_LOCAL_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Wall-clock limit of a WP-CLI step that downloads from wordpress.org
+/// (`language core install`; plugin installs must use it too).
+///
+/// WordPress bounds the translations API call to 3 s (tried over https, then
+/// http) and WP-CLI's `LanguagePackUpgrader` the package download to 600 s
+/// (`download_url($package, 600)`). With PHP's curl extension that is a total
+/// limit; without it (Requests' `fsockopen` transport) it is an idle limit per
+/// read, so a trickling connection never ends. 900 s lets WordPress's own
+/// limits fire first and bounds everything else.
+pub const WP_CLI_NETWORK_TIMEOUT: Duration = Duration::from_secs(900);
 
 // ===== WordPress setup profile defaults (`--setup`, built-in `default` profile) =====
 //
