@@ -29,6 +29,12 @@
 //! and the pipe threads are detached after a short grace. If e2sp dies in
 //! the few milliseconds before `runuser` has set up its signal handling,
 //! only `runuser` dies and PHP keeps running.
+//! A detached stdin writer keeps its copy of the step's stdin (possibly a
+//! secret such as the admin password; not zeroized, like the rest of the
+//! codebase) in memory until e2sp exits. A step that exits 0 but leaves a
+//! process holding the pipes until the deadline is reported as
+//! [`crate::utils::wp_cli::WpCliError::TimedOut`], so `spawn` rolls back
+//! (fails closed on purpose).
 //!
 //! Pure parts (argv building, PHP CLI selection, phar and state-dir decisions,
 //! output interpretation) are separated from I/O so they are unit-testable
