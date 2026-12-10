@@ -255,7 +255,7 @@ Tests the **whole tool** in a throwaway all-in-one container laid out like a QA 
 
 ### P8 — Wrap-up ✅
 - **Depends:** P3–P6.9.
-- CLAUDE.md: module tree, deps, CI-aligned validation snippet, measured baseline, Docker e2e/root-test notes. This plan trimmed to decisions + per-phase summaries. Suggested next: `chore: bump version` 0.1.2 → 0.2.0.
+- CLAUDE.md: module tree, deps, CI-aligned validation snippet, measured baseline, Docker e2e/root-test notes. This plan trimmed to decisions + per-phase summaries. Version bumped 0.1.2 → 0.2.0; release tag must be `v0.2.0`.
 
 ---
 

@@ -405,8 +405,8 @@ The arm64 legs use the `ubuntu-24.04-arm` runner, which is free for public repos
 ```bash
 # 1. bump `version` in Cargo.toml, refresh Cargo.lock, commit and merge to develop
 # 2. tag the merged commit — the tag must be v<Cargo.toml version>
-git tag -a v0.1.2 -m "e2sp 0.1.2"
-git push origin v0.1.2
+git tag -a v0.2.0 -m "e2sp 0.2.0"
+git push origin v0.2.0
 ```
 
 The workflow then, in order: refuses any ref that is not a tag; fails if the tag does not match the `Cargo.toml` version; re-runs fmt / clippy / tests and the [Docker e2e suite](docker/README.md#ci) on the tagged commit; builds an uncached release binary per architecture; uploads the archives plus `SHA256SUMS.txt` to a **draft** release; signs [build provenance](https://docs.github.com/en/actions/security-guides/using-artifact-attestations-to-establish-provenance-for-builds) for each archive; and only then publishes the release. A tag suffixed with a hyphen (`v0.2.0-rc.1`) is published as a prerelease—the rule that the tag equals `v<Cargo.toml version>` still holds, so set `version = "0.2.0-rc.1"` in `Cargo.toml` for those.
