@@ -14,7 +14,7 @@
 //!   owned by root and not group/world-writable.
 //!
 //! The trust rules and profile selection are pure functions over
-//! [`FileFacts`](crate::utils::setup_config::FileFacts) / [`ConfigFile`](crate::utils::setup_config::ConfigFile); the I/O lives in
+//! [`FileFacts`](crate::utils::trust::FileFacts) / [`ConfigFile`](crate::utils::setup_config::ConfigFile); the I/O lives in
 //! [`load_profile_with`](crate::utils::setup_config::load_profile_with),
 //! which takes the path, parent chain and expected owner so tests can run
 //! against a `TempDir` as a regular user.
@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use serde::de::{self, Visitor};
@@ -37,15 +37,12 @@ use serde::{Deserialize, Deserializer};
 use crate::constants::DEFAULT_SETUP_PROFILE;
 use crate::utils::setup_profile::{SetupProfile, validate_profile_name};
 use crate::utils::toml_safe::refuse_non_tables;
-
-/// Owner every trusted path must have (root).
-const ROOT_UID: u32 = 0;
+use crate::utils::trust::{
+    FileFacts, ROOT_UID, check_dir_trust, check_regular_file, trusted_parents,
+};
 
 /// Largest config file accepted, in bytes (1 MiB; real files are tiny).
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
-
-/// Group- and world-write permission bits.
-const GROUP_WORLD_WRITE: u32 = 0o022;
 
 /// Group- and world-read permission bits.
 const GROUP_WORLD_READ: u32 = 0o044;
@@ -199,51 +196,6 @@ fn quoted_list(names: &[String]) -> String {
         .join(", ")
 }
 
-/// File type as seen by `fstat`/`lstat` (symlinks are never followed).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FileKind {
-    /// A regular file.
-    Regular,
-    /// A directory.
-    Directory,
-    /// A symbolic link.
-    Symlink,
-    /// Anything else (FIFO, socket, device).
-    Other,
-}
-
-/// The metadata the trust rules look at.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FileFacts {
-    /// File type.
-    pub kind: FileKind,
-    /// Owner uid.
-    pub uid: u32,
-    /// Permission bits (`st_mode & 0o7777`).
-    pub mode: u32,
-}
-
-impl FileFacts {
-    /// Extracts the facts from `meta` (from `fstat` or `symlink_metadata`).
-    pub fn from_metadata(meta: &fs::Metadata) -> Self {
-        let file_type = meta.file_type();
-        let kind = if file_type.is_symlink() {
-            FileKind::Symlink
-        } else if file_type.is_file() {
-            FileKind::Regular
-        } else if file_type.is_dir() {
-            FileKind::Directory
-        } else {
-            FileKind::Other
-        };
-        Self {
-            kind,
-            uid: meta.uid(),
-            mode: meta.mode() & 0o7777,
-        }
-    }
-}
-
 /// D12 rule for the config file itself (pure).
 ///
 /// # Arguments
@@ -259,42 +211,10 @@ pub fn check_file_trust(
     owner_uid: u32,
     has_secrets: bool,
 ) -> Result<(), String> {
-    if facts.kind != FileKind::Regular {
-        return Err("is not a regular file".to_string());
-    }
-    check_owner_and_write(facts, owner_uid)?;
+    check_regular_file(facts, owner_uid)?;
     if has_secrets && facts.mode & GROUP_WORLD_READ != 0 {
         return Err(format!(
             "sets admin_password or custom options but is group/world-readable (mode {:04o}); use mode 0600",
-            facts.mode
-        ));
-    }
-    Ok(())
-}
-
-/// D12 rule for a parent directory (pure). `facts` must come from
-/// `symlink_metadata`, so a symlinked directory is refused.
-///
-/// # Errors
-/// The first broken rule, as a reason without the path.
-pub fn check_dir_trust(facts: &FileFacts, owner_uid: u32) -> Result<(), String> {
-    if facts.kind != FileKind::Directory {
-        return Err("is not a directory (symlinks are refused)".to_string());
-    }
-    check_owner_and_write(facts, owner_uid)
-}
-
-/// Shared rule: owned by `owner_uid`, not group/world-writable.
-fn check_owner_and_write(facts: &FileFacts, owner_uid: u32) -> Result<(), String> {
-    if facts.uid != owner_uid {
-        return Err(format!(
-            "must be owned by uid {owner_uid}, not uid {}",
-            facts.uid
-        ));
-    }
-    if facts.mode & GROUP_WORLD_WRITE != 0 {
-        return Err(format!(
-            "must not be group/world-writable (mode {:04o})",
             facts.mode
         ));
     }
@@ -392,17 +312,6 @@ fn profile_without_file(name: &str) -> Result<SetupProfile, ConfigError> {
     Err(ConfigError::NoConfigFile {
         name: name.to_string(),
     })
-}
-
-/// The parent directories D12 checks: the file's directory and its parent
-/// (`/etc/e2sp`, `/etc` for [`crate::constants::E2SP_CONFIG_PATH`]).
-pub fn trusted_parents(path: &Path) -> Vec<PathBuf> {
-    path.ancestors()
-        .skip(1)
-        .take(2)
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-        .collect()
 }
 
 /// Loads profile `name` from the config file at `path` with the production
@@ -506,7 +415,8 @@ fn unreadable(path: &Path, error: &std::io::Error) -> ConfigError {
 mod tests {
     use super::*;
     use crate::utils::setup_profile::{OptionValue, resolve};
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use crate::utils::trust::FileKind;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use tempfile::TempDir;
 
     /// A password that must never appear in any error message.
@@ -587,24 +497,6 @@ posts_per_page = 20
         let f = facts(FileKind::Regular, 1000, 0o600);
         assert!(check_file_trust(&f, 1000, true).is_ok());
         assert!(check_file_trust(&f, 0, true).is_err());
-    }
-
-    #[test]
-    fn dir_trust_matrix() {
-        use FileKind::*;
-        let cases = [
-            (facts(Directory, 0, 0o755), true),
-            (facts(Directory, 0, 0o700), true),
-            (facts(Directory, 0, 0o775), false),
-            (facts(Directory, 0, 0o757), false),
-            (facts(Directory, 0, 0o1777), false),
-            (facts(Directory, 1000, 0o755), false),
-            (facts(Symlink, 0, 0o777), false),
-            (facts(Regular, 0, 0o755), false),
-        ];
-        for (f, ok) in cases {
-            assert_eq!(check_dir_trust(&f, 0).is_ok(), ok, "{f:?}");
-        }
     }
 
     // ===== Parsing (pure) =====
@@ -1017,19 +909,6 @@ posts_per_page = 20
             ConfigError::Parse("x".into()).to_string(),
             "invalid config: x"
         );
-    }
-
-    #[test]
-    fn trusted_parents_are_the_two_enclosing_dirs() {
-        assert_eq!(
-            trusted_parents(Path::new(crate::constants::E2SP_CONFIG_PATH)),
-            vec![PathBuf::from("/etc/e2sp"), PathBuf::from("/etc")]
-        );
-        assert_eq!(
-            trusted_parents(Path::new("/c.toml")),
-            vec![PathBuf::from("/")]
-        );
-        assert!(trusted_parents(Path::new("c.toml")).is_empty());
     }
 
     // ===== I/O (TempDir, current user as the trusted owner) =====

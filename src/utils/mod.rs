@@ -5,6 +5,9 @@
 //! on a specific concern (database, filesystem, SSL, validation), keeping
 //! the rest of the codebase lightweight and cohesive.
 
+/// Locates the `acme.sh` executable (`PATH`, then a trusted root install).
+pub mod acme_bin;
+
 /// Database helpers for creating/dropping MySQL databases and validating names.
 pub mod db;
 
@@ -37,6 +40,9 @@ pub mod wp_setup;
 
 /// Loads setup profiles from the root-owned config file (trust checks + TOML).
 pub mod setup_config;
+
+/// Ownership/permission rules for files root trusts (config, acme.sh).
+pub mod trust;
 
 /// Type-only TOML visitors: config errors name types, never quote values.
 pub mod toml_safe;

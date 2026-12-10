@@ -104,6 +104,15 @@ pub const NGINX_CONF_PREFIX: &str = "/etc/nginx";
 /// which have no `--info` command.
 pub const ACME_CONFIG_HOME: &str = "/root/.acme.sh";
 
+/// Where acme.sh's official installer puts the script for root
+/// (`$LE_WORKING_DIR/acme.sh`, `LE_WORKING_DIR` defaulting to `~/.acme.sh`).
+///
+/// The installer only adds a shell alias, not a `PATH` entry, so `sudo` cannot
+/// find the script by name unless it was symlinked; e2sp then runs this file
+/// directly, but only if it passes the trust checks in
+/// [`crate::utils::acme_bin`].
+pub const ACME_SH_FALLBACK_PATH: &str = "/root/.acme.sh/acme.sh";
+
 /// Directory for Nginx site configuration files.
 ///
 /// Each spawned site gets its own `.conf` file in this directory.

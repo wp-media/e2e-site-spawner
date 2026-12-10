@@ -13,7 +13,7 @@
 use std::fs;
 use std::io::ErrorKind;
 
-use super::utils::is_managed_by_this_tool;
+use super::utils::{has_managed_marker, is_managed_by_this_tool};
 
 /// Suffix `deactivate` appends to a site's active config path.
 const DEACTIVATED_SUFFIX: &str = ".deactivated";
@@ -113,6 +113,25 @@ pub fn config_file_state(path: &str) -> ConfigFileState {
         Ok(meta) if meta.file_type().is_symlink() => ConfigFileState::Unmanaged,
         Ok(_) if is_managed_by_this_tool(path) => ConfigFileState::Managed,
         Ok(_) => ConfigFileState::Unmanaged,
+    }
+}
+
+/// Classifies content already read from a regular, non-symlink config file.
+///
+/// Same marker rule as [`config_file_state`], without its I/O, for callers
+/// that read the file themselves through
+/// [`crate::nginx::read_regular_file_no_follow`] (which is what keeps the
+/// fail-closed guarantees: a symlink or non-regular file never yields
+/// content). Never returns [`ConfigFileState::Absent`].
+///
+/// # Arguments
+///
+/// * `content` - The config's full content.
+pub fn content_state(content: &str) -> ConfigFileState {
+    if has_managed_marker(content) {
+        ConfigFileState::Managed
+    } else {
+        ConfigFileState::Unmanaged
     }
 }
 
@@ -434,5 +453,17 @@ mod tests {
             update_refusal(&configs(Absent, Absent), true),
             Some(NotManaged)
         );
+    }
+
+    /// Content with either marker is managed; anything else unmanaged, never absent.
+    #[test]
+    fn content_state_classifies_markers() {
+        assert_eq!(content_state(NGINX_HTTP_CONFIG_MARKER), Managed);
+        assert_eq!(
+            content_state(&format!("server {{\n{NGINX_HTTPS_CONFIG_MARKER}\n}}")),
+            Managed
+        );
+        assert_eq!(content_state("server {\n}\n"), Unmanaged);
+        assert_eq!(content_state(""), Unmanaged);
     }
 }
