@@ -43,16 +43,15 @@ use crate::nginx::conf_scan::{
 use crate::nginx::config::{dump_nginx_configuration, validate_nginx_configuration};
 use crate::nginx::managed::{
     ConfigFileState, ConfigRole, DeleteDecision, RenameDecision, SiteConfigs, UpdateRefusal,
-    delete_decision, rename_decision, update_refusal,
+    content_state, delete_decision, rename_decision, update_refusal,
 };
 use crate::nginx::php_fpm::{PhpFpmConfigError, detect_php_version, set_php_version};
 use crate::nginx::{
-    self, check_if_https_in_nginx_config_file, is_active_site, is_managed_by_this_tool,
-    is_websites_config_file, reload_nginx,
+    self, SiteConfigEntry, SiteConfigEntryKind, check_if_https_in_nginx_config_file,
+    list_site_config_entries, read_regular_file_no_follow, reload_nginx,
 };
 use crate::nginx::{
-    append_to_nginx_file, create_nginx_file, ensure_regular_nginx_file,
-    get_list_of_sites_nginx_file_paths, overwrite_nginx_file,
+    append_to_nginx_file, create_nginx_file, ensure_regular_nginx_file, overwrite_nginx_file,
 };
 use crate::utils::db;
 use crate::utils::fs_atomic::rename_noreplace;
@@ -3047,196 +3046,250 @@ fn detect_site_php_version(content: &str) -> Option<PhpVersion> {
     nginx::php_fpm::detect_php_version(content).ok()
 }
 
+/// One row of `list`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SiteInfo {
+    /// Site name (config file name without its extension).
+    name: String,
+    /// The config carries e2sp's marker (see [`content_state`]).
+    is_managed: bool,
+    /// The config is a symlink (always unmanaged, never followed).
+    is_symlink: bool,
+    /// The config has an HTTPS block (managed sites only).
+    has_ssl: bool,
+    /// `<site root>/wp-config.php` exists (managed sites only).
+    has_wordpress: bool,
+    /// Detected PHP-FPM version (managed sites only).
+    php_version: Option<PhpVersion>,
+    /// `.conf` (`true`) or `.conf.deactivated` (`false`).
+    is_active: bool,
+}
+
+impl SiteInfo {
+    /// An unmanaged row: no features are shown for configs e2sp did not write.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - Site name.
+    /// * `is_active` - Whether the config ends in `.conf`.
+    /// * `is_symlink` - Whether the config is a symlink.
+    fn unmanaged(name: &str, is_active: bool, is_symlink: bool) -> Self {
+        Self {
+            name: name.to_string(),
+            is_managed: false,
+            is_symlink,
+            has_ssl: false,
+            has_wordpress: false,
+            php_version: None,
+            is_active,
+        }
+    }
+}
+
+/// Splits a config file name into its site name and active state.
+///
+/// # Arguments
+///
+/// * `file_name` - Bare file name, e.g. `example.com.conf.deactivated`.
+///
+/// # Returns
+///
+/// `(name, is_active)`, or `None` without a `.conf` / `.conf.deactivated` suffix.
+fn split_site_config_name(file_name: &str) -> Option<(&str, bool)> {
+    if let Some(name) = file_name.strip_suffix(".conf.deactivated") {
+        return Some((name, false));
+    }
+    file_name.strip_suffix(".conf").map(|name| (name, true))
+}
+
+/// Builds the `list` row for a config entry of `conf.d`.
+///
+/// A symlink becomes an unmanaged row without being read or followed (so a
+/// dangling one cannot fail the listing). A regular entry is read once via
+/// [`crate::nginx::read_regular_file_no_follow`] and skipped when its name
+/// is not a valid site name, that read fails (including a FIFO or symlink
+/// swapped in since the scan: never followed, never blocks) or it has no
+/// `server {` block; otherwise that content is classified with
+/// [`content_state`] and, if managed, its features are detected.
+///
+/// # Arguments
+///
+/// * `entry` - From [`crate::nginx::list_site_config_entries`].
+/// * `sites_root` - Directory holding the site roots (`SITES_PATH`).
+///
+/// # Returns
+///
+/// The row, or `None` if the entry is skipped.
+fn site_info(entry: &SiteConfigEntry, sites_root: &Path) -> Option<SiteInfo> {
+    let file_name = Path::new(&entry.path).file_name()?.to_str()?;
+    let (name, is_active) = split_site_config_name(file_name)?;
+    if !validate_site_name(name) {
+        return None;
+    }
+    if entry.kind == SiteConfigEntryKind::Symlink {
+        return Some(SiteInfo::unmanaged(name, is_active, true));
+    }
+    let content = read_regular_file_no_follow(&entry.path).ok()?;
+    if !content.contains("server {") {
+        return None;
+    }
+    if content_state(&content) != ConfigFileState::Managed {
+        return Some(SiteInfo::unmanaged(name, is_active, false));
+    }
+    Some(managed_site_info(name, is_active, &content, sites_root))
+}
+
+/// Builds the `list` row of a managed config from its content.
+///
+/// # Arguments
+///
+/// * `name` - Site name.
+/// * `is_active` - Whether the config ends in `.conf`.
+/// * `content` - The config's content.
+/// * `sites_root` - Directory holding the site roots; WordPress is detected
+///   by `<sites_root>/<name>/wp-config.php`.
+fn managed_site_info(name: &str, is_active: bool, content: &str, sites_root: &Path) -> SiteInfo {
+    SiteInfo {
+        name: name.to_string(),
+        is_managed: true,
+        is_symlink: false,
+        has_ssl: content.contains(NGINX_HTTPS_CONFIG_MARKER),
+        has_wordpress: sites_root.join(name).join("wp-config.php").exists(),
+        php_version: detect_site_php_version(content),
+        is_active,
+    }
+}
+
+/// Label `list` prints for an unmanaged site.
+///
+/// # Arguments
+///
+/// * `is_symlink` - Whether the config is a symlink.
+fn unmanaged_label(is_symlink: bool) -> &'static str {
+    if is_symlink {
+        "not managed by e2sp (symlink)"
+    } else {
+        "not managed by e2sp"
+    }
+}
+
+/// Prints one `list` row (format documented in README `list`).
+///
+/// # Arguments
+///
+/// * `site` - The row.
+fn print_site_line(site: &SiteInfo) {
+    let status = if site.is_active {
+        "(active)".green()
+    } else {
+        "(deactivated)".yellow()
+    };
+    if !site.is_managed {
+        println!(
+            "  {} - {} - {}",
+            site.name.bright_white(),
+            status,
+            unmanaged_label(site.is_symlink).dimmed()
+        );
+        return;
+    }
+    let features_str = format_site_features(site.has_ssl, site.has_wordpress, site.php_version)
+        .iter()
+        .map(colorize_feature)
+        .collect::<Vec<_>>()
+        .join(", ");
+    println!(
+        "  {} - {} - {}",
+        site.name.bright_white(),
+        features_str,
+        status
+    );
+}
+
+/// Counts `list` rows for the summary.
+///
+/// # Arguments
+///
+/// * `sites` - Every listed row.
+///
+/// # Returns
+///
+/// `(total, active, managed)`; deactivated and unmanaged are the differences.
+fn list_counts(sites: &[SiteInfo]) -> (usize, usize, usize) {
+    let active = sites.iter().filter(|s| s.is_active).count();
+    let managed = sites.iter().filter(|s| s.is_managed).count();
+    (sites.len(), active, managed)
+}
+
+/// Prints the `list` summary (totals, managed and unmanaged counts).
+///
+/// # Arguments
+///
+/// * `sites` - Every listed row.
+fn print_list_summary(sites: &[SiteInfo]) {
+    let (total, active, managed) = list_counts(sites);
+    let unmanaged = total - managed;
+    println!("{}", "Summary:".bold());
+    println!(
+        "  Total sites: {} ({} active, {} deactivated)",
+        total.to_string().bright_white(),
+        active.to_string().green(),
+        (total - active).to_string().yellow()
+    );
+    if managed > 0 {
+        println!("  Managed by e2sp: {}", managed.to_string().cyan());
+    }
+    if unmanaged > 0 {
+        println!("  Not managed by e2sp: {}", unmanaged.to_string().dimmed());
+    }
+}
+
 /// Lists all configured sites with their status and features.
 ///
-/// This function scans the Nginx configuration directory and displays information
-/// about each site including:
-/// - Whether it's managed by e2sp
-/// - SSL status (if HTTPS is configured)
-/// - WordPress status (if wp-config.php exists)
-/// - PHP-FPM version (`php X.Y`, or `php ?` if it cannot be detected)
-/// - Active/Deactivated status based on file extension
+/// Scans `conf.d` for `*.conf` / `*.conf.deactivated` regular files and
+/// symlinks (see [`site_info`]) and prints, sorted by name:
+/// - whether the site is managed by e2sp (symlinks never are; they are
+///   marked `(symlink)`),
+/// - for managed sites: SSL (HTTPS block), WordPress (`wp-config.php`) and
+///   PHP-FPM version (`php X.Y`, or `php ?` if undetectable),
+/// - active/deactivated, from the file extension,
 ///
-/// The output is color-coded for better readability.
+/// followed by a summary. Exits 1 if the directory cannot be read.
 pub fn list_sites() {
-    use colored::*;
-
     let config_sites_path = Path::new(NGINX_CONF_D_PATH);
-    if !config_sites_path.exists() || !config_sites_path.is_dir() {
+    if !config_sites_path.is_dir() {
         println!(
             "No Nginx configuration directory found at '{}'.",
             NGINX_CONF_D_PATH
         );
         return;
     }
-
-    // Get all nginx config files (both .conf and .conf.deactivated)
-    let sites_nginx_files = get_list_of_sites_nginx_file_paths().unwrap_or_else(|e| {
+    let entries = list_site_config_entries(NGINX_CONF_D_PATH).unwrap_or_else(|e| {
         eprintln!("✗ Failed to read Nginx configuration directory: {}", e);
         process::exit(1);
     });
-
-    if sites_nginx_files.is_empty() {
+    if entries.is_empty() {
         println!(
             "No sites found in Nginx configuration directory '{}'.",
             NGINX_CONF_D_PATH
         );
         return;
     }
-
-    // Structure to hold site information
-    struct SiteInfo {
-        name: String,
-        is_managed: bool,
-        has_ssl: bool,
-        has_wordpress: bool,
-        php_version: Option<PhpVersion>,
-        is_active: bool,
-    }
-
-    let mut sites: Vec<SiteInfo> = Vec::new();
-
-    // Process each configuration file
-    for file_path in sites_nginx_files {
-        // Read file content once for all checks
-        let content = match fs::read_to_string(&file_path) {
-            Ok(c) => c,
-            Err(_) => continue, // Skip files we can't read
-        };
-
-        // Check if it's a valid nginx config with server block
-        if !is_websites_config_file(&file_path) {
-            continue;
-        }
-
-        // Get file name and determine status
-        let file_name = Path::new(&file_path)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .to_string();
-
-        // Determine if site is active based on file extension
-        let is_active = is_active_site(&file_path);
-
-        // Extract site name by removing extensions
-        let base = file_name
-            .strip_suffix(".conf.deactivated")
-            .or_else(|| file_name.strip_suffix(".conf"))
-            .unwrap_or(&file_name)
-            .to_string();
-
-        // Validate site name
-        if !validate_site_name(&base) {
-            continue;
-        }
-
-        // Check if managed by e2sp (contains our marker from the template)
-        let is_managed = is_managed_by_this_tool(&file_path);
-        if !is_managed {
-            // If not managed, add with minimal info
-            sites.push(SiteInfo {
-                name: base,
-                is_managed,
-                has_ssl: false,
-                has_wordpress: false,
-                php_version: None,
-                is_active,
-            });
-            continue;
-        }
-        // Check for SSL (only if managed by e2sp)
-        let has_ssl = content.contains(NGINX_HTTPS_CONFIG_MARKER);
-
-        // Construct the site path using SITES_PATH constant and base name
-        let wp_config_path = format!("{}/{}/wp-config.php", SITES_PATH, base);
-        // Check for WordPress by looking for wp-config.php in site root
-        let has_wordpress = Path::new(&wp_config_path).exists();
-        let php_version = detect_site_php_version(&content);
-
-        sites.push(SiteInfo {
-            name: base,
-            is_managed,
-            has_ssl,
-            has_wordpress,
-            php_version,
-            is_active,
-        });
-    }
-
-    // Sort sites alphabetically by name
+    let sites_root = Path::new(SITES_PATH);
+    let mut sites: Vec<SiteInfo> = entries
+        .iter()
+        .filter_map(|entry| site_info(entry, sites_root))
+        .collect();
     sites.sort_by(|a, b| a.name.cmp(&b.name));
-
     if sites.is_empty() {
         println!("No valid sites found.");
         return;
     }
-
-    // Print header
     println!("\n{}", "Site list:".bold().underline());
     println!();
-
-    // Display each site with its status
-    for site in &sites {
-        if !site.is_managed {
-            // Format the line based on what features exist
-            let status = if site.is_active {
-                "(active)".green()
-            } else {
-                "(deactivated)".yellow()
-            };
-            // Non-e2sp managed sites
-            println!(
-                "  {} - {} - {}",
-                site.name.bright_white(),
-                status,
-                "not managed by e2sp".dimmed()
-            );
-        } else {
-            let status = if site.is_active {
-                "(active)".green()
-            } else {
-                "(deactivated)".yellow()
-            };
-            let features_str =
-                format_site_features(site.has_ssl, site.has_wordpress, site.php_version)
-                    .iter()
-                    .map(colorize_feature)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-            println!(
-                "  {} - {} - {}",
-                site.name.bright_white(),
-                features_str,
-                status
-            );
-        }
-    }
-
+    sites.iter().for_each(print_site_line);
     println!();
-
-    // Print summary
-    let total = sites.len();
-    let managed = sites.iter().filter(|s| s.is_managed).count();
-    let active = sites.iter().filter(|s| s.is_active).count();
-    let deactivated = sites.iter().filter(|s| !s.is_active).count();
-    let unmanaged = sites.iter().filter(|s| !s.is_managed).count();
-
-    println!("{}", "Summary:".bold());
-    println!(
-        "  Total sites: {} ({} active, {} deactivated)",
-        total.to_string().bright_white(),
-        active.to_string().green(),
-        deactivated.to_string().yellow()
-    );
-
-    if managed > 0 {
-        println!("  Managed by e2sp: {}", managed.to_string().cyan());
-    }
-
-    if unmanaged > 0 {
-        println!("  Not managed by e2sp: {}", unmanaged.to_string().dimmed());
-    }
+    print_list_summary(&sites);
 }
 
 /// Installs WordPress on an existing static site.
@@ -5553,5 +5606,161 @@ mod tests {
             partial_delete_message("x.com"),
             "✗ Site 'x.com' was only partially deleted: fix the errors above and re-run `e2sp delete x.com` (add --force once its config is gone)."
         );
+    }
+
+    /// Suffixes map to the active state; anything else is not a site config.
+    #[test]
+    fn split_site_config_name_cases() {
+        assert_eq!(split_site_config_name("a.com.conf"), Some(("a.com", true)));
+        assert_eq!(
+            split_site_config_name("a.com.conf.deactivated"),
+            Some(("a.com", false))
+        );
+        assert_eq!(split_site_config_name("a.com.conf.bak"), None);
+        assert_eq!(split_site_config_name("a.com"), None);
+    }
+
+    /// Symlinked configs are flagged as such; regular unmanaged ones keep the old label.
+    #[test]
+    fn unmanaged_label_marks_symlinks() {
+        assert_eq!(unmanaged_label(false), "not managed by e2sp");
+        assert_eq!(unmanaged_label(true), "not managed by e2sp (symlink)");
+    }
+
+    /// A config carrying e2sp's marker, a server block and a PHP 8.3 socket.
+    fn managed_config() -> String {
+        format!(
+            "{}\nserver {{\n    fastcgi_pass unix:/var/run/php/php8.3-fpm.sock;\n}}\n",
+            crate::constants::NGINX_HTTP_CONFIG_MARKER
+        )
+    }
+
+    /// The `list` row of `dir/name`, classified as `list` would.
+    fn row(dir: &Path, name: &str) -> Option<SiteInfo> {
+        let entries = list_site_config_entries(dir.to_str().unwrap()).unwrap();
+        let path = dir.join(name).to_string_lossy().into_owned();
+        let entry = entries.iter().find(|e| e.path == path)?;
+        site_info(entry, Path::new("/nonexistent-e2sp-sites-root"))
+    }
+
+    /// Every symlink is an unmanaged `(symlink)` row, never followed: one to a
+    /// managed config, a dangling one, one to a directory and a deactivated one.
+    #[test]
+    fn site_info_lists_symlinks_as_unmanaged() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new().unwrap();
+        let d = tmp.path();
+        fs::write(d.join("real.e2sp.test.conf"), managed_config()).unwrap();
+        fs::create_dir(d.join("target-dir")).unwrap();
+        let links = [
+            ("link.e2sp.test.conf", "real.e2sp.test.conf", true),
+            ("dangling.e2sp.test.conf", "missing", true),
+            ("todir.e2sp.test.conf", "target-dir", true),
+            (
+                "off.e2sp.test.conf.deactivated",
+                "real.e2sp.test.conf",
+                false,
+            ),
+        ];
+        for (link, target, active) in links {
+            symlink(d.join(target), d.join(link)).unwrap();
+            let name = split_site_config_name(link).unwrap().0;
+            assert_eq!(
+                row(d, link),
+                Some(SiteInfo::unmanaged(name, active, true)),
+                "{link}"
+            );
+        }
+    }
+
+    /// A regular managed config gets its features; the symlink-free fields stay false.
+    #[test]
+    fn site_info_managed_regular_config() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("m.e2sp.test.conf"), managed_config()).unwrap();
+        let info = row(tmp.path(), "m.e2sp.test.conf").unwrap();
+        assert!(info.is_managed && !info.is_symlink && info.is_active && !info.has_ssl);
+        assert_eq!(info.php_version, v("8.3"));
+        assert_eq!(info.name, "m.e2sp.test");
+    }
+
+    /// A regular hand-written site config is an unmanaged, non-symlink row.
+    #[test]
+    fn site_info_unmanaged_regular_config() {
+        let tmp = TempDir::new().unwrap();
+        let name = "h.e2sp.test.conf.deactivated";
+        fs::write(tmp.path().join(name), "server {\n}\n").unwrap();
+        assert_eq!(
+            row(tmp.path(), name),
+            Some(SiteInfo::unmanaged("h.e2sp.test", false, false))
+        );
+    }
+
+    /// Regular files without a server block, and entries whose name is not a
+    /// valid site name (symlinks included), are not listed.
+    #[test]
+    fn site_info_skips_non_sites() {
+        let tmp = TempDir::new().unwrap();
+        let d = tmp.path();
+        fs::write(d.join("gzip.conf"), "gzip on;\n").unwrap();
+        fs::write(d.join("bad_name.conf"), managed_config()).unwrap();
+        std::os::unix::fs::symlink(d.join("missing"), d.join("bad_link.conf")).unwrap();
+        for name in ["gzip.conf", "bad_name.conf", "bad_link.conf"] {
+            assert_eq!(row(d, name), None, "{name}");
+        }
+    }
+
+    /// `has_wordpress` follows `<sites_root>/<name>/wp-config.php` only.
+    #[test]
+    fn managed_site_info_detects_wordpress_under_sites_root() {
+        let tmp = TempDir::new().unwrap();
+        let content = managed_config();
+        let info = |name| managed_site_info(name, true, &content, tmp.path());
+        fs::create_dir(tmp.path().join("wp.e2sp.test")).unwrap();
+        fs::write(tmp.path().join("wp.e2sp.test/wp-config.php"), "<?php\n").unwrap();
+        fs::create_dir(tmp.path().join("static.e2sp.test")).unwrap();
+        fs::write(tmp.path().join("static.e2sp.test/index.html"), "x").unwrap();
+        assert!(info("wp.e2sp.test").has_wordpress);
+        assert!(!info("static.e2sp.test").has_wordpress);
+        assert!(!info("missing.e2sp.test").has_wordpress);
+    }
+
+    /// Summary counts: total, active and managed rows (empty list included).
+    #[test]
+    fn list_counts_totals() {
+        assert_eq!(list_counts(&[]), (0, 0, 0));
+        let managed = |active| SiteInfo {
+            is_managed: true,
+            ..SiteInfo::unmanaged("m", active, false)
+        };
+        let sites = [
+            managed(true),
+            managed(false),
+            SiteInfo::unmanaged("u", true, false),
+            SiteInfo::unmanaged("s", false, true),
+            SiteInfo::unmanaged("t", true, true),
+        ];
+        assert_eq!(list_counts(&sites), (5, 3, 2));
+    }
+
+    /// A FIFO or symlink swapped in at a path the scan saw as a regular
+    /// file is skipped (no row), promptly: the FIFO has no writer, so a
+    /// blocking open would hang this test.
+    #[test]
+    fn site_info_skips_regular_entry_swapped_for_fifo_or_symlink() {
+        let tmp = TempDir::new().unwrap();
+        let d = tmp.path();
+        fs::write(d.join("real.e2sp.test.conf"), managed_config()).unwrap();
+        let fifo = d.join("fifo.e2sp.test.conf");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+        let link = d.join("link.e2sp.test.conf");
+        std::os::unix::fs::symlink(d.join("real.e2sp.test.conf"), &link).unwrap();
+        for path in [fifo, link] {
+            let entry = SiteConfigEntry {
+                path: path.to_string_lossy().into_owned(),
+                kind: SiteConfigEntryKind::Regular,
+            };
+            assert_eq!(site_info(&entry, d), None, "{path:?}");
+        }
     }
 }

@@ -2660,7 +2660,44 @@ posts_per_page = 7
         assert!(!std::path::Path::new(&format!("{}.deactivated", link_b.conf())).exists());
         assert!(!std::path::Path::new(&link_c.conf()).exists());
         assert_serves_static_index(life.site.0);
+        for (site, state) in [(link_b.0, "active"), (link_c.0, "deactivated")] {
+            assert_eq!(
+                list_line(site).as_deref(),
+                Some(format!("{site} - ({state}) - not managed by e2sp (symlink)").as_str())
+            );
+        }
         drop((b_guard, c_guard));
+    }
+
+    /// `list` shows a dangling symlink and a symlink to a directory as
+    /// unmanaged `(symlink)` rows instead of failing or hiding them. Both
+    /// are `.conf.deactivated`, so nginx never loads them.
+    #[test]
+    #[ignore]
+    fn test_list_shows_broken_symlinked_configs_as_root() {
+        let _root = root_test_lock();
+        let dangling = SslTestSite("list-dangling.e2sp.test");
+        let to_dir = SslTestSite("list-dir.e2sp.test");
+        dangling.assert_fresh();
+        to_dir.assert_fresh();
+        let target_dir = tempfile::TempDir::new().unwrap();
+        let missing = target_dir.path().join("missing");
+        let links = [(&dangling, missing.as_path()), (&to_dir, target_dir.path())];
+        let mut guards = Vec::new();
+        for (site, target) in links {
+            let link = format!("{}.deactivated", site.conf());
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            guards.push(RemoveOnDrop(link));
+        }
+        for (site, _) in links {
+            assert_eq!(
+                list_line(site.0).as_deref(),
+                Some(
+                    format!("{} - (deactivated) - not managed by e2sp (symlink)", site.0).as_str()
+                )
+            );
+        }
+        drop(guards);
     }
 
     /// `guard-col-a` and `guard.col.a` map to the same database
