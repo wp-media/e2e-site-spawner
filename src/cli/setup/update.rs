@@ -15,7 +15,9 @@
 
 use std::path::Path;
 
-use crate::cli::commands::{NginxApply, NginxChange, StepFailure, UpdateStep, UpdateStepOutcome};
+use crate::cli::update_steps::{
+    NginxApply, NginxChange, StepFailure, UpdateStep, UpdateStepOutcome,
+};
 use crate::constants::{NGINX_CONF_D_PATH, SITES_SSL_PATH};
 use crate::nginx::config::NginxConfig;
 use crate::utils::php::PhpVersion;
@@ -418,7 +420,7 @@ fn shell_quote(arg: &str) -> String {
 
 /// What the update steps left behind, as far as `--setup` cares (D13).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct AfterSteps {
+pub(in crate::cli) struct AfterSteps {
     /// At least one requested step failed.
     any_step_failed: bool,
     /// The final Nginx apply succeeded or was not needed
@@ -442,7 +444,7 @@ impl AfterSteps {
     /// * `apply` - Result of `cli::commands::finish_update`.
     /// * `pre_update_config` - The site's Nginx config before any step ran.
     /// * `ssl_dir_referenced` - From `cli::commands::ssl_dir_referenced`.
-    pub(crate) fn collect(
+    pub(in crate::cli) fn collect(
         steps: &[UpdateStep],
         outcomes: &[UpdateStepOutcome],
         apply: NginxApply,
@@ -635,7 +637,7 @@ fn skipped_setup_lines(site_name: &str, rerun: &Rerun, profile_name: &str) -> Ve
 ///
 /// The setup's exit status: `0` on success, `1` if skipped or failed
 /// (already reported).
-pub(crate) fn setup_after_update(
+pub(in crate::cli) fn setup_after_update(
     nginx_config: &NginxConfig,
     prepared: PreparedSetup,
     after: AfterSteps,
@@ -686,19 +688,14 @@ fn update_ssl_outcome(steps: &[UpdateStep], outcomes: &[UpdateStepOutcome]) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::commands::build_spawn_config;
-    use crate::constants::NGINX_HTTPS_CONFIG_MARKER;
+    use crate::cli::update_steps::ver;
+    use crate::constants::{NGINX_HTTPS_CONFIG_MARKER, SITES_PATH};
     use crate::utils::setup_profile::{OptionValue, ResolvedSetup, Secret, resolve};
     use crate::utils::wp_cli::{PhpCliChoice, WpCliError, WpCliStep};
     use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::path::PathBuf;
     use tempfile::TempDir;
-
-    /// Parses a known-good version literal for tests.
-    fn ver(s: &str) -> PhpVersion {
-        PhpVersion::parse(s).expect("valid test version")
-    }
 
     const SITE: &str = "example.com";
     const ROOT: &str = "/var/www/html/example.com";
@@ -1495,7 +1492,13 @@ mod tests {
         );
         assert_eq!(after.ssl, SslOutcome::Succeeded);
         assert_eq!(after.rerun.flags, ["--ssl"]);
-        let config = build_spawn_config("x.com", true, ver("8.5"));
+        let config = NginxConfig::new(
+            "x.com".to_string(),
+            SITES_PATH.to_string(),
+            NGINX_CONF_D_PATH.to_string(),
+            true,
+        )
+        .with_php_version(ver("8.5"));
         // The skip path returns before any WP-CLI call (none could run here).
         assert_eq!(
             setup_after_update(&config, PreparedSetup::for_tests(), after),

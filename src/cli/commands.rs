@@ -29,6 +29,9 @@ use crate::cli::setup::{
     PreparedSetup, SetupCommand, prepare_setup, print_setup_failure, print_setup_summary,
     run_spawn_setup, spawn_setup_url,
 };
+use crate::cli::update_steps::{
+    NginxApply, NginxChange, StepFailure, UpdateStep, UpdateStepOutcome,
+};
 use crate::constants::{DB_CHARSET, DB_PASSWORD, DB_USER};
 use crate::constants::{
     DB_HOST, HTML_DEFAULT_INDEX_FILE, NGINX_CONF_D_PATH, NGINX_CONF_PREFIX,
@@ -2099,11 +2102,7 @@ fn fpm_preflight_needed(
 /// # Returns
 ///
 /// A config under [`SITES_PATH`] / [`NGINX_CONF_D_PATH`] targeting `php`.
-pub(crate) fn build_spawn_config(
-    site_name: &str,
-    ssl: bool,
-    php: PhpVersion,
-) -> nginx::config::NginxConfig {
+fn build_spawn_config(site_name: &str, ssl: bool, php: PhpVersion) -> nginx::config::NginxConfig {
     nginx::config::NginxConfig::new(
         site_name.to_string(),
         SITES_PATH.to_string(),
@@ -2130,91 +2129,9 @@ fn exit_unless_fpm_available(version: PhpVersion) {
     }
 }
 
-/// Whether a successful `update` sub-step modified the site's Nginx config.
-///
-/// Lets [`update_site`] decide if Nginx must be validated and reloaded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum NginxChange {
-    /// The step left the Nginx config untouched (e.g. WordPress install).
-    Unchanged,
-    /// The step rewrote the Nginx config; a reload is needed to apply it.
-    Changed,
-}
-
-/// One sub-step `update` can run.
-///
-/// Adding a step means adding a variant, its [`UpdateStep::nginx_change`] arm,
-/// its [`UpdateStep::run`] arm, and its place in [`UpdateStep::requested`]; the
-/// compiler flags every match to update.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum UpdateStep {
-    /// Switch every `fastcgi_pass` to this PHP-FPM version (`--php`).
-    Php(PhpVersion),
-    /// Install WordPress into a static site (`--wp`).
-    WordPress,
-    /// Issue a certificate and append the HTTPS block (`--ssl`).
-    Ssl,
-}
-
+/// Execution of an [`UpdateStep`] (the I/O half; the type and its pure
+/// helpers live in `cli::update_steps`).
 impl UpdateStep {
-    /// Lists the steps the user asked for, in execution order.
-    ///
-    /// # Arguments
-    ///
-    /// * `wp` - `--wp` was passed.
-    /// * `ssl` - `--ssl` was passed.
-    /// * `php` - The `--php` value, if any.
-    ///
-    /// # Returns
-    ///
-    /// The requested steps: PHP first (so the HTTPS block appended later uses
-    /// the new version), then WordPress, then SSL.
-    fn requested(wp: bool, ssl: bool, php: Option<PhpVersion>) -> Vec<Self> {
-        let rest = [(wp, Self::WordPress), (ssl, Self::Ssl)]
-            .into_iter()
-            .filter_map(|(wanted, step)| wanted.then_some(step));
-        php.map(Self::Php).into_iter().chain(rest).collect()
-    }
-
-    /// The `update` flag that requests this step (e.g. `--php 8.5`).
-    pub(crate) fn flag(self) -> String {
-        match self {
-            Self::Php(version) => format!("--php {version}"),
-            Self::WordPress => "--wp".to_string(),
-            Self::Ssl => "--ssl".to_string(),
-        }
-    }
-
-    /// Whether this step must be skipped because an earlier `--php` step failed.
-    ///
-    /// The SSL step writes the resolved PHP version into the HTTPS block; if
-    /// the HTTP block could not be switched, the two would disagree.
-    ///
-    /// # Arguments
-    ///
-    /// * `php_failed` - A preceding [`UpdateStep::Php`] step failed.
-    ///
-    /// # Returns
-    ///
-    /// `true` for [`UpdateStep::Ssl`] after a failed PHP switch.
-    fn blocked_by_php_failure(self, php_failed: bool) -> bool {
-        php_failed && self == Self::Ssl
-    }
-
-    /// How a successful run of this step affects the Nginx config.
-    ///
-    /// # Returns
-    ///
-    /// [`NginxChange::Changed`] for steps that rewrite the site's config (a
-    /// PHP switch to the version already in use is reported as unchanged by
-    /// [`UpdateStep::run`]).
-    fn nginx_change(self) -> NginxChange {
-        match self {
-            Self::Php(_) | Self::Ssl => NginxChange::Changed,
-            Self::WordPress => NginxChange::Unchanged,
-        }
-    }
-
     /// Runs the step against the site.
     ///
     /// # Arguments
@@ -2374,81 +2291,6 @@ fn write_nginx_config(nginx_config: &nginx::config::NginxConfig, content: &str) 
     overwrite_nginx_file(&nginx_config.nginx_config_file_path, content).map_err(|e| {
         eprintln!("✗ Failed to write Nginx configuration file: {e}");
     })
-}
-
-/// How a failed `update` sub-step left the site's Nginx config. The failure
-/// itself has always been reported already.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StepFailure {
-    /// The config holds what it held before the step (never written, or
-    /// restored), or the step was skipped.
-    ConfigIntact,
-    /// The step wrote the config and could not restore it; [`finish_update`]
-    /// must retry restoring the pre-update config.
-    ConfigLeftModified,
-    /// The step's feature already exists (refused before any change, so the
-    /// config is intact); repeating the flag can never succeed.
-    AlreadyPresent,
-}
-
-impl StepFailure {
-    /// Classifies a failed step from the result of its own restore attempt.
-    ///
-    /// # Arguments
-    ///
-    /// * `restored` - Result of [`restore_nginx_config`] (or a rollback built
-    ///   on it).
-    ///
-    /// # Returns
-    ///
-    /// [`StepFailure::ConfigIntact`] if the restore succeeded,
-    /// [`StepFailure::ConfigLeftModified`] otherwise.
-    fn after_restore(restored: Result<(), ()>) -> Self {
-        match restored {
-            Ok(()) => Self::ConfigIntact,
-            Err(()) => Self::ConfigLeftModified,
-        }
-    }
-}
-
-/// Result of one `update` sub-step: the Nginx impact on success, or how the
-/// step failed (already reported).
-pub(crate) type UpdateStepOutcome = Result<NginxChange, StepFailure>;
-
-/// Where [`finish_update`] left Nginx.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum NginxApply {
-    /// No step changed the config; Nginx was left alone.
-    NotNeeded,
-    /// The combined config passed `nginx -t` and Nginx was reloaded.
-    Reloaded,
-    /// The combined config is valid and on disk, but the reload failed: this
-    /// update's Nginx changes are not live yet.
-    ReloadFailed,
-    /// The pre-update config was written back (not reloaded): every Nginx
-    /// change of this update is undone; files the steps created are kept.
-    Restored,
-    /// Writing the pre-update config back failed (reported as CRITICAL).
-    RestoreFailed,
-}
-
-impl NginxApply {
-    /// Whether this update's Nginx changes (if any) are live as intended.
-    pub(crate) fn succeeded(self) -> bool {
-        matches!(self, Self::NotNeeded | Self::Reloaded)
-    }
-
-    /// Maps a pre-update restore result.
-    ///
-    /// # Arguments
-    ///
-    /// * `restored` - Result of [`restore_pre_update_config`].
-    fn after_restore(restored: Result<(), ()>) -> Self {
-        match restored {
-            Ok(()) => Self::Restored,
-            Err(()) => Self::RestoreFailed,
-        }
-    }
 }
 
 /// What [`finish_update`] does with Nginx once every sub-step ran.
@@ -3809,6 +3651,7 @@ fn remove_ssl_directory(ssl_root: &str) -> SslDirCleanup {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::update_steps::ver;
     use tempfile::TempDir;
 
     /// Renders features as plain labels for assertions.
@@ -4110,71 +3953,6 @@ mod tests {
     }
 
     #[test]
-    fn test_update_step_nginx_change_mapping() {
-        assert_eq!(UpdateStep::WordPress.nginx_change(), NginxChange::Unchanged);
-        assert_eq!(UpdateStep::Ssl.nginx_change(), NginxChange::Changed);
-    }
-
-    #[test]
-    fn test_requested_steps_follow_flags_in_order() {
-        assert_eq!(UpdateStep::requested(false, false, None), vec![]);
-        assert_eq!(
-            UpdateStep::requested(true, false, None),
-            vec![UpdateStep::WordPress]
-        );
-        assert_eq!(
-            UpdateStep::requested(false, true, None),
-            vec![UpdateStep::Ssl]
-        );
-        assert_eq!(
-            UpdateStep::requested(true, true, None),
-            vec![UpdateStep::WordPress, UpdateStep::Ssl]
-        );
-    }
-
-    /// Parses a known-good version literal for tests.
-    fn ver(s: &str) -> PhpVersion {
-        PhpVersion::parse(s).expect("valid test version")
-    }
-
-    #[test]
-    fn test_php_step_nginx_change_is_changed() {
-        assert_eq!(
-            UpdateStep::Php(ver("8.3")).nginx_change(),
-            NginxChange::Changed
-        );
-    }
-
-    #[test]
-    fn test_requested_steps_put_php_first() {
-        let php = Some(ver("8.3"));
-        assert_eq!(
-            UpdateStep::requested(false, false, php),
-            vec![UpdateStep::Php(ver("8.3"))]
-        );
-        assert_eq!(
-            UpdateStep::requested(false, true, php),
-            vec![UpdateStep::Php(ver("8.3")), UpdateStep::Ssl]
-        );
-        assert_eq!(
-            UpdateStep::requested(true, true, php),
-            vec![
-                UpdateStep::Php(ver("8.3")),
-                UpdateStep::WordPress,
-                UpdateStep::Ssl
-            ]
-        );
-    }
-
-    #[test]
-    fn test_only_ssl_is_blocked_by_a_failed_php_switch() {
-        assert!(UpdateStep::Ssl.blocked_by_php_failure(true));
-        assert!(!UpdateStep::Ssl.blocked_by_php_failure(false));
-        assert!(!UpdateStep::WordPress.blocked_by_php_failure(true));
-        assert!(!UpdateStep::Php(ver("8.3")).blocked_by_php_failure(true));
-    }
-
-    #[test]
     fn test_resolve_php_version_requested_wins_over_detected() {
         for ssl in [false, true] {
             assert_eq!(
@@ -4314,18 +4092,6 @@ mod tests {
         assert_eq!(outcomes, vec![FAILED, FAILED]);
         assert_eq!(ran, steps);
         assert_eq!(skips, 0);
-    }
-
-    #[test]
-    fn test_step_failure_after_restore() {
-        assert_eq!(
-            StepFailure::after_restore(Ok(())),
-            StepFailure::ConfigIntact
-        );
-        assert_eq!(
-            StepFailure::after_restore(Err(())),
-            StepFailure::ConfigLeftModified
-        );
     }
 
     #[test]
@@ -4568,34 +4334,6 @@ mod tests {
         assert!(ssl_dir_referenced(&config));
         let http_only = build_spawn_config("x.com", false, ver("8.5"));
         assert!(!ssl_dir_referenced(&http_only));
-    }
-
-    #[test]
-    fn test_update_step_flag() {
-        let steps = [
-            UpdateStep::Php(ver("8.5")),
-            UpdateStep::WordPress,
-            UpdateStep::Ssl,
-        ];
-        let flags: Vec<String> = steps.iter().map(|s| s.flag()).collect();
-        assert_eq!(flags, ["--php 8.5", "--wp", "--ssl"]);
-    }
-
-    #[test]
-    fn test_nginx_apply_success_and_restore_mapping() {
-        assert!(NginxApply::NotNeeded.succeeded() && NginxApply::Reloaded.succeeded());
-        for apply in [
-            NginxApply::ReloadFailed,
-            NginxApply::Restored,
-            NginxApply::RestoreFailed,
-        ] {
-            assert!(!apply.succeeded(), "{apply:?}");
-        }
-        assert_eq!(NginxApply::after_restore(Ok(())), NginxApply::Restored);
-        assert_eq!(
-            NginxApply::after_restore(Err(())),
-            NginxApply::RestoreFailed
-        );
     }
 
     #[test]

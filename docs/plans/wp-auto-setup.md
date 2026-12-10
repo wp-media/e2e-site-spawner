@@ -64,6 +64,7 @@ Rust 2024 (built and tested with rustc 1.100.1), `clap` 4.x builder API, `rand`,
 | `src/utils/toml_safe.rs` | helper, pure | Type-only serde visitors (`TomlKind`, `refuse_non_tables!`): config values are never quoted in errors. |
 | `src/utils/wp_setup.rs` | helper | `setup_scheme`/`config_has_https`/`SiteUrl` (pure), `plan_setup` (pure), `run_setup`, `is_installed`. |
 | `src/cli/setup.rs`, `src/cli/setup/update.rs` | CLI boundary | Preflight (`prepare_setup`), spawn run/summary/failure output; `update --setup` context, guards, re-run plan (`AfterSteps`/`rerun_plan`), manual-finish commands. |
+| `src/cli/update_steps.rs` | CLI, pure | `UpdateStep`/`UpdateStepOutcome`/`StepFailure`/`NginxChange`/`NginxApply`, shared by `commands` and `setup::update` (one-way dependency; `UpdateStep::run` stays in `commands`). |
 | `src/constants.rs` | — | `WP_CLI_PATH`, `PHP_CLI_DIR`, `RUNUSER_BIN`, `ENV_BIN`, `WP_CLI_STATE_DIR`, `E2SP_CONFIG_PATH`, `DEFAULT_SETUP_PROFILE`, `DEFAULT_SETUP_*` (D9). |
 | `src/cli/{args,commands}.rs`, `src/main.rs` | CLI boundary | Flags; `require_wp_cli`/`require_setup_profile` after the privilege gate; integration into `spawn`/`update`. |
 
@@ -308,4 +309,4 @@ On a disposable QA VM with real WP-CLI, PHP, MariaDB, acme.sh and public DNS:
 6. Root test suite via `docker/common/run-tests.sh` (README "Development"): green, nothing left behind, no real `--issue`.
 
 ## Critical files
-`src/utils/{wp_cli,setup_profile,wp_setup,setup_config,toml_safe,leftovers,fs_atomic,ssl,sites,db,mod}.rs`, `src/nginx/{managed,conf_scan,utils,mod}.rs`, `src/cli/{args,commands,setup,mod}.rs`, `src/cli/setup/update.rs`, `src/constants.rs`, `src/main.rs`, `Cargo.toml`/`Cargo.lock`, `README.md`, `CLAUDE.md`, `tests/integration_tests.rs`, `tests/support/mod.rs`, `docker/**`, `.dockerignore`, `.github/workflows/{ci,e2e,release-cli}.yml`.
+`src/utils/{wp_cli,setup_profile,wp_setup,setup_config,toml_safe,leftovers,fs_atomic,ssl,sites,db,mod}.rs`, `src/nginx/{managed,conf_scan,utils,mod}.rs`, `src/cli/{args,commands,setup,update_steps,mod}.rs`, `src/cli/setup/update.rs`, `src/constants.rs`, `src/main.rs`, `Cargo.toml`/`Cargo.lock`, `README.md`, `CLAUDE.md`, `tests/integration_tests.rs`, `tests/support/mod.rs`, `docker/**`, `.dockerignore`, `.github/workflows/{ci,e2e,release-cli}.yml`.
