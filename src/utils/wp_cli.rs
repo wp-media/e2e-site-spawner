@@ -24,6 +24,12 @@
 //! PHP started) is killed with `SIGKILL` and reaped; if e2sp itself dies,
 //! `runuser` gets `SIGTERM` (parent-death signal) and stops PHP.
 //!
+//! Known limits: a process that leaves the group (`setsid`, `setpgid`) is
+//! not killed; if it keeps the output pipes open, the step still times out
+//! and the pipe threads are detached after a short grace. If e2sp dies in
+//! the few milliseconds before `runuser` has set up its signal handling,
+//! only `runuser` dies and PHP keeps running.
+//!
 //! Pure parts (argv building, PHP CLI selection, phar and state-dir decisions,
 //! output interpretation) are separated from I/O so they are unit-testable
 //! without root.
@@ -43,6 +49,7 @@ use std::time::{Duration, Instant};
 use nix::errno::Errno;
 use nix::sys::prctl::set_pdeathsig;
 use nix::sys::signal::{Signal, killpg};
+use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
 use nix::unistd::{Group, Pid, User, getpid, getppid};
 
 use crate::constants::{
@@ -722,7 +729,7 @@ fn execute_within(
     let mut child = spawn(argv, stdin.is_some())?;
     let writer = start_stdin_writer(&mut child, label, stdin)?;
     let pipes = start_output_readers(&mut child, label, writer)?;
-    match wait_until(deadline, || step_complete(&mut child, &pipes)) {
+    match wait_until(deadline, || step_complete(&child, &pipes)) {
         Ok(true) => finish(&mut child, pipes, label),
         Ok(false) => Err(stop_timed_out(&mut child, pipes, label, limit)),
         Err(e) => {
@@ -795,18 +802,45 @@ fn abort_child(child: &mut Child, label: &str, cause: &io::Error) -> WpCliError 
 /// Sends `SIGKILL` to the process group `child` leads (see [`build_command`]):
 /// `runuser`, PHP and anything they started, unless it left the group.
 ///
-/// Call it before `child` is reaped (its pid, and so the group id, stays
-/// reserved until then), or while a group member still holds its pipes.
-/// Errors are ignored: the group may already be gone.
+/// Callers kill before reaping `child`: an exited but unreaped child is a
+/// zombie that keeps its pid, and so the group id, reserved, so the signal
+/// can never reach a group that reused the id. Errors are ignored: the group
+/// may hold only the zombie.
 fn kill_group(child: &mut Child) {
-    match i32::try_from(child.id()) {
+    match child_pid(child) {
         Ok(pid) => {
-            let _ = killpg(Pid::from_raw(pid), Signal::SIGKILL);
+            let _ = killpg(pid, Signal::SIGKILL);
         }
         // Unreachable on Linux (pids fit in i32); at least kill the child.
         Err(_) => {
             let _ = child.kill();
         }
+    }
+}
+
+/// The pid of `child` as a [`Pid`].
+///
+/// # Errors
+///
+/// [`io::ErrorKind::Other`] if it does not fit (never on Linux).
+fn child_pid(child: &Child) -> io::Result<Pid> {
+    i32::try_from(child.id())
+        .map(Pid::from_raw)
+        .map_err(|_| io::Error::other("child pid out of range"))
+}
+
+/// Whether `child` has exited, **without reaping it** (`waitid` with
+/// `WNOWAIT`), so its pid stays reserved for [`kill_group`] until
+/// [`finish`] or [`stop_group`] reaps it.
+///
+/// # Errors
+///
+/// The `waitid` error.
+fn has_exited(child: &Child) -> io::Result<bool> {
+    let flags = WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT;
+    match waitid(Id::Pid(child_pid(child)?), flags)? {
+        WaitStatus::StillAlive => Ok(false),
+        _ => Ok(true),
     }
 }
 
@@ -943,14 +977,14 @@ fn wait_until(deadline: Instant, mut done: impl FnMut() -> io::Result<bool>) -> 
     }
 }
 
-/// Whether the step is complete: `child` exited (reaped; `try_wait` keeps
-/// the status) and every pipe thread finished.
+/// Whether the step is complete: `child` exited (left unreaped, see
+/// [`has_exited`]) and every pipe thread finished.
 ///
 /// # Errors
 ///
-/// The `waitpid` error.
-fn step_complete(child: &mut Child, pipes: &PipeThreads) -> io::Result<bool> {
-    Ok(child.try_wait()?.is_some() && pipes.finished())
+/// The `waitid` error.
+fn step_complete(child: &Child, pipes: &PipeThreads) -> io::Result<bool> {
+    Ok(has_exited(child)? && pipes.finished())
 }
 
 /// Kills the step's process group, reaps the child and drains the pipe
@@ -1891,6 +1925,40 @@ mod tests {
         assert!(wait_until(Instant::now() + AMPLE, || Ok(pid_file.exists())).expect("ok"));
         abort_child(&mut child, "l", &io::Error::other("boom"));
         assert!(dies_soon(read_pid(&pid_file)), "background sleep survived");
+    }
+
+    #[test]
+    fn exited_leader_stays_unreaped_until_the_group_is_killed() {
+        // The shell exits at once, but a holder that left the group
+        // (`setsid`) keeps the pipes open, so the step never completes.
+        let dir = TempDir::new().expect("tempdir");
+        let pid_file = dir.path().join("pid");
+        let f = pid_file.display();
+        let script = sh(&format!(
+            "setsid sleep 30 & echo $! > '{f}.tmp'; mv '{f}.tmp' '{f}'; exit 0"
+        ));
+        let mut child = spawn(&script, false).expect("spawn");
+        let leader = child_pid(&child).expect("pid").as_raw();
+        let pipes = start_output_readers(&mut child, "l", None).expect("readers");
+        let done = wait_until(Instant::now() + TINY, || step_complete(&child, &pipes));
+        assert!(!done.expect("ok"), "pipes are still held");
+        // Exited but not reaped: a zombie keeps the pid and group id reserved.
+        assert!(has_exited(&child).expect("waitid"));
+        let stat = fs::read_to_string(format!("/proc/{leader}/stat")).expect("still listed");
+        assert!(
+            stat.rsplit_once(") ")
+                .is_some_and(|(_, r)| r.starts_with('Z')),
+            "{stat}"
+        );
+        let holder = read_pid(&pid_file);
+        assert!(!process_dead(holder));
+        // Release the pipes first (the holder is outside the group), then stop.
+        let _ = nix::sys::signal::kill(Pid::from_raw(holder), Signal::SIGKILL);
+        assert!(stop_group(&mut child, pipes).is_some(), "pipes drained");
+        assert!(
+            !Path::new(&format!("/proc/{leader}")).exists(),
+            "leader reaped"
+        );
     }
 
     #[test]
