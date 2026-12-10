@@ -27,8 +27,8 @@ use std::{fs, io, io::Write};
 use crate::cli::commands::SpawnSteps;
 use crate::cli::commands::{REMOVE_NGINX_CONFIG, REMOVE_SITE_DIRECTORY, REMOVE_SSL_DIRECTORY};
 use crate::constants::{
-    WEB_SERVER_GROUP, WEB_SERVER_USER, WP_CONFIG_E2SP_MARKER, WP_UPLOADS_PERMISSIONS,
-    WP_UPLOADS_RELATIVE_PATH,
+    ENV_BIN, RUNUSER_BIN, WEB_SERVER_GROUP, WEB_SERVER_USER, WP_CONFIG_E2SP_MARKER,
+    WP_UPLOADS_PERMISSIONS, WP_UPLOADS_RELATIVE_PATH,
 };
 use crate::nginx;
 use crate::utils::db;
@@ -37,6 +37,7 @@ use crate::utils::ssl;
 use nix::unistd::{Gid, Group, Uid};
 use rand::Rng;
 use std::env;
+use std::ffi::OsString;
 
 /// Error type for file creation operations.
 ///
@@ -246,33 +247,404 @@ fn revert_acme_registration(site_name: &str, registered_before: bool) {
     }
 }
 
-/// Downloads and extracts WordPress into the specified site directory.
+/// `curl` transfer limits for a download (see [`WORDPRESS_DOWNLOAD_LIMITS`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DownloadLimits {
+    /// `--connect-timeout`: seconds allowed to establish the connection.
+    pub(crate) connect_timeout_secs: u32,
+    /// `--speed-limit`: an attempt slower than this (bytes/s) for
+    /// [`Self::stall_secs`] counts as stalled and is aborted (curl exit 28).
+    pub(crate) stall_bytes_per_sec: u32,
+    /// `--speed-time`: seconds below [`Self::stall_bytes_per_sec`] before aborting.
+    pub(crate) stall_secs: u32,
+    /// `--max-time`: hard cap per attempt, in seconds (curl applies it to each retry).
+    pub(crate) max_time_secs: u32,
+    /// `--retry`: extra attempts after the first one fails.
+    pub(crate) retries: u32,
+    /// `--retry-delay`: seconds to wait between attempts.
+    pub(crate) retry_delay_secs: u32,
+    /// `--retry-max-time`: no retry starts after this many seconds, so the
+    /// whole download ends within about this plus [`Self::max_time_secs`].
+    pub(crate) retry_window_secs: u32,
+}
+
+/// Limits for `latest.tar.gz` (~40 MB). A stall is cut after 60 s under
+/// 1 KiB/s instead of hanging forever; 300 s per attempt still allows a slow
+/// (~140 KB/s) link. Up to 3 retries 5 s apart, none started after 300 s,
+/// ride out short wordpress.org or network blips and bound one download to
+/// ~10 min: under the CI e2e step timeout (15 min, `.github/workflows/e2e.yml`),
+/// so curl's own error, and the CI retry, fire first.
+pub(crate) const WORDPRESS_DOWNLOAD_LIMITS: DownloadLimits = DownloadLimits {
+    connect_timeout_secs: 30,
+    stall_bytes_per_sec: 1024,
+    stall_secs: 60,
+    max_time_secs: 300,
+    retries: 3,
+    retry_delay_secs: 5,
+    retry_window_secs: 300,
+};
+
+/// File name of the archive inside the private download directory.
+const WORDPRESS_ARCHIVE_NAME: &str = "wordpress.tar.gz";
+
+/// Prefix of the private download directory's name (see [`download_dir_name`]).
+const DOWNLOAD_DIR_PREFIX: &str = "e2sp-wp-download-";
+
+/// Parent of the private download directory. Fixed rather than `TMPDIR`, and
+/// still checked by [`check_temp_parent`] before use.
+const DOWNLOAD_PARENT: &str = "/tmp";
+
+/// Owner [`check_temp_parent`] requires of [`DOWNLOAD_PARENT`] (root).
+const DOWNLOAD_PARENT_OWNER: u32 = 0;
+
+/// The external programs a download runs (overridable in tests).
+#[derive(Debug, Clone, Copy)]
+struct DownloadTools {
+    /// Downloader, called with [`curl_download_args`].
+    curl: &'static str,
+    /// Runs the extractor unprivileged; empty in tests (which are not root).
+    tar_prefix: &'static [&'static str],
+    /// Extractor, called through [`tar_extract_argv`].
+    tar: &'static str,
+}
+
+/// The real tools. `tar` runs as the web server user with a clean
+/// environment (as `utils::wp_cli` does): the site root is `0777`, so a local
+/// user can swap a directory for a symlink mid-extraction; as `www-data`, tar
+/// can then only write where `www-data` already could, never as root.
+const SYSTEM_TOOLS: DownloadTools = DownloadTools {
+    curl: "curl",
+    tar_prefix: &[
+        RUNUSER_BIN,
+        "-u",
+        WEB_SERVER_USER,
+        "--",
+        ENV_BIN,
+        "-i",
+        "PATH=/usr/bin:/bin",
+    ],
+    tar: "tar",
+};
+
+/// Whether a directory owned by `owner` with `mode` is a safe parent for the
+/// private download directory: owned by `required_owner`, and either not
+/// writable by others or sticky (others cannot rename or delete our entry).
+fn temp_parent_is_safe(owner: u32, mode: u32, required_owner: u32) -> bool {
+    let others_write = mode & 0o002 != 0;
+    let sticky = mode & 0o1000 != 0;
+    owner == required_owner && (!others_write || sticky)
+}
+
+/// Refuses `parent` unless it is a real directory (not a symlink) passing
+/// [`temp_parent_is_safe`].
 ///
-/// This function performs a complete WordPress installation by:
-/// 1. Downloading the latest WordPress archive from wordpress.org
-/// 2. Extracting it directly into the site directory
-/// 3. Removing the temporary archive file
+/// # Errors
+///
+/// [`FileCreationError::InsufficientPermissions`] naming the reason.
+fn check_temp_parent(parent: &Path, required_owner: u32) -> Result<(), FileCreationError> {
+    use std::os::unix::fs::MetadataExt;
+    let refuse = |why: String| {
+        FileCreationError::InsufficientPermissions(format!(
+            "unsafe download directory parent {}: {why}",
+            parent.display()
+        ))
+    };
+    let meta = fs::symlink_metadata(parent).map_err(|e| refuse(e.to_string()))?;
+    if !meta.is_dir() {
+        return Err(refuse("not a directory".to_string()));
+    }
+    if !temp_parent_is_safe(meta.uid(), meta.mode(), required_owner) {
+        return Err(refuse(format!(
+            "owner uid {} / mode {:o}; need uid {required_owner}, and sticky or not world-writable",
+            meta.uid(),
+            meta.mode() & 0o7777
+        )));
+    }
+    Ok(())
+}
+
+/// A root-only (`0700`) directory created fresh for one download and removed
+/// when dropped (best effort) or explicitly through [`PrivateDir::remove`].
+///
+/// Why: the archive must never sit in the site root, which may be writable
+/// by `www-data` and is served over HTTP. A planted symlink there would make
+/// root's curl overwrite any file, and the archive would be downloadable.
+///
+/// A process killed by a signal (e.g. Ctrl-C) skips `Drop` and leaves a
+/// root-only `/tmp/e2sp-wp-download-*` behind: harmless, delete it by hand.
+#[derive(Debug)]
+struct PrivateDir {
+    /// The directory; `None` once removed.
+    path: Option<std::path::PathBuf>,
+}
+
+impl PrivateDir {
+    /// Creates `parent/name` with mode `0700`. Fails (`AlreadyExists`) if
+    /// anything, including a symlink, already has that name, so the directory
+    /// cannot be pre-planted. The mode is re-applied to ignore the umask.
+    ///
+    /// # Errors
+    ///
+    /// Any `mkdir`/`chmod` error.
+    fn create(parent: &Path, name: &str) -> io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        let path = parent.join(name);
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        let dir = Self { path: Some(path) };
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+        Ok(dir)
+    }
+
+    /// The directory's path (empty after [`Self::remove`]).
+    fn path(&self) -> &Path {
+        self.path.as_deref().unwrap_or(Path::new(""))
+    }
+
+    /// Removes the directory and its contents, reporting any failure.
+    ///
+    /// # Errors
+    ///
+    /// The `remove_dir_all` error.
+    fn remove(mut self) -> io::Result<()> {
+        match self.path.take() {
+            Some(path) => fs::remove_dir_all(path),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for PrivateDir {
+    /// Best-effort removal on early return (errors are reported only by
+    /// [`PrivateDir::remove`]).
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
+/// Unique name for a private download directory: prefix, process id and a
+/// random 64-bit token (a collision just fails [`PrivateDir::create`]).
+fn download_dir_name(pid: u32, token: u64) -> String {
+    format!("{DOWNLOAD_DIR_PREFIX}{pid}-{token:016x}")
+}
+
+/// Why running an external tool failed.
+#[derive(Debug)]
+enum ToolError {
+    /// The program could not be started (e.g. not installed).
+    Spawn(io::Error),
+    /// The program ran and exited unsuccessfully; `stderr` is its trimmed stderr.
+    Exit {
+        /// Exit status (`exit status: N` or a signal).
+        status: process::ExitStatus,
+        /// The program's stderr, trailing whitespace trimmed.
+        stderr: String,
+    },
+}
+
+/// Builds the `curl` argv that downloads `url` to `dest`.
+///
+/// `--fail` turns an HTTP error into curl exit 22 instead of saving an error
+/// page for `tar` to choke on; `-sS` drops the progress meter but keeps the
+/// `curl: (N) …` error line. `--retry-all-errors` is needed because plain
+/// `--retry` only retries timeouts and HTTP 408/429/5xx, not the receive /
+/// partial-transfer / HTTP/2 stream errors (curl 56/18/92) actually seen from
+/// wordpress.org. It is safe here: a GET is idempotent and curl truncates the
+/// `--output` file before each retry. A 4xx is thus retried too, costing at
+/// most `retries × retry_delay_secs`. All flags exist since curl 7.71.
+fn curl_download_args(url: &str, dest: &Path, limits: &DownloadLimits) -> Vec<OsString> {
+    let mut args: Vec<OsString> = ["--fail", "--silent", "--show-error", "--retry-all-errors"]
+        .iter()
+        .map(OsString::from)
+        .collect();
+    for (flag, value) in [
+        ("--connect-timeout", limits.connect_timeout_secs),
+        ("--speed-limit", limits.stall_bytes_per_sec),
+        ("--speed-time", limits.stall_secs),
+        ("--max-time", limits.max_time_secs),
+        ("--retry", limits.retries),
+        ("--retry-delay", limits.retry_delay_secs),
+        ("--retry-max-time", limits.retry_window_secs),
+    ] {
+        args.push(flag.into());
+        args.push(value.to_string().into());
+    }
+    args.push("--output".into());
+    args.push(dest.into());
+    args.push(url.into());
+    args
+}
+
+/// Builds the full argv (`tools.tar_prefix`, then `tar`) that extracts the
+/// gzip archive read from stdin into `dest`, dropping the archive's top-level
+/// `wordpress/` directory. Stdin, because the unprivileged tar cannot read
+/// the root-only download directory; `--no-same-owner` so files belong to
+/// the extracting user, never to uids from the archive; `--same-permissions`
+/// so the archive's modes (0644/0755) apply whatever umask root runs with
+/// (an unprivileged tar would otherwise mask them, e.g. 0600/0700 under 077).
+fn tar_extract_argv(tools: DownloadTools, dest: &Path) -> Vec<OsString> {
+    let mut argv: Vec<OsString> = tools.tar_prefix.iter().map(OsString::from).collect();
+    argv.push(tools.tar.into());
+    argv.extend(["-xzf", "-", "-C"].map(OsString::from));
+    argv.push(dest.into());
+    argv.extend(
+        [
+            "--strip-components=1",
+            "--no-same-owner",
+            "--same-permissions",
+        ]
+        .map(OsString::from),
+    );
+    argv
+}
+
+/// Runs `argv` directly (no shell, so paths are never interpreted) from `/`,
+/// with `stdin` (or `/dev/null`), capturing stderr for the error.
+///
+/// # Errors
+///
+/// [`ToolError::Spawn`] if `argv` is empty or cannot start,
+/// [`ToolError::Exit`] on a non-zero exit.
+fn run_tool(argv: &[OsString], stdin: Option<fs::File>) -> Result<(), ToolError> {
+    let (program, args) = argv.split_first().ok_or_else(|| {
+        ToolError::Spawn(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty command line",
+        ))
+    })?;
+    let output = process::Command::new(program)
+        .args(args)
+        .current_dir("/")
+        .stdin(stdin.map_or_else(process::Stdio::null, process::Stdio::from))
+        .output()
+        .map_err(ToolError::Spawn)?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(ToolError::Exit {
+        status: output.status,
+        stderr: String::from_utf8_lossy(&output.stderr)
+            .trim_end()
+            .to_string(),
+    })
+}
+
+/// Maps a failed `curl` run to the user-facing error.
+///
+/// The `Command failed with status exit status: N:` text is matched by the CI
+/// e2e retry (`.github/workflows/e2e.yml`, `WP_DOWNLOAD_NET_ERROR`): keep both
+/// in sync, and keep the text unique to the download.
+fn download_error(error: ToolError) -> FileCreationError {
+    FileCreationError::FileWriteFailed(match error {
+        ToolError::Spawn(e) => format!("Failed to execute curl: {e}"),
+        ToolError::Exit { status, stderr } => {
+            format!("Command failed with status {status}: {stderr}")
+        }
+    })
+}
+
+/// Maps a failed `tar` run to the user-facing error.
+fn extract_error(error: ToolError) -> FileCreationError {
+    FileCreationError::FileWriteFailed(match error {
+        ToolError::Spawn(e) => format!("Failed to execute tar: {e}"),
+        ToolError::Exit { status, stderr } => {
+            format!("Extracting the WordPress archive failed with status {status}: {stderr}")
+        }
+    })
+}
+
+/// Downloads `url` to `archive` and extracts it into `site_root` with
+/// `tools`; root opens the archive and hands it to tar on stdin.
+///
+/// # Errors
+///
+/// [`download_error`] / [`extract_error`] of the failing step.
+fn fetch_and_unpack(
+    archive: &Path,
+    site_root: &Path,
+    url: &str,
+    limits: &DownloadLimits,
+    tools: DownloadTools,
+) -> Result<(), FileCreationError> {
+    let mut curl = vec![OsString::from(tools.curl)];
+    curl.extend(curl_download_args(url, archive, limits));
+    run_tool(&curl, None).map_err(download_error)?;
+    let file = fs::File::open(archive).map_err(|e| {
+        FileCreationError::FileWriteFailed(format!(
+            "Cannot open downloaded archive {}: {e}",
+            archive.display()
+        ))
+    })?;
+    run_tool(&tar_extract_argv(tools, site_root), Some(file)).map_err(extract_error)
+}
+
+/// Combines the install result with the download directory's removal: the
+/// install error wins; otherwise a failed removal is reported (a root-owned
+/// leftover in the temp dir should not go unnoticed).
+fn with_cleanup(
+    installed: Result<(), FileCreationError>,
+    cleanup: io::Result<()>,
+    dir: &Path,
+) -> Result<(), FileCreationError> {
+    installed?;
+    cleanup.map_err(|e| {
+        FileCreationError::FileWriteFailed(format!("Failed to remove {}: {e}", dir.display()))
+    })
+}
+
+/// Downloads the archive at `url` into a fresh private directory under
+/// `temp_parent` and extracts it into `site_root`; the directory is always
+/// removed.
+///
+/// # Errors
+///
+/// [`FileCreationError::InvalidPath`] if `site_root` is relative (the tools
+/// run from `/`); [`FileCreationError::FileWriteFailed`] if the private
+/// directory cannot be created, curl or tar cannot run or fail, or the
+/// directory cannot be removed after a successful install.
+fn download_and_extract(
+    site_root: &Path,
+    url: &str,
+    limits: &DownloadLimits,
+    temp_parent: &Path,
+    tools: DownloadTools,
+) -> Result<(), FileCreationError> {
+    if !site_root.is_absolute() {
+        return Err(FileCreationError::InvalidPath(format!(
+            "site root must be absolute: {}",
+            site_root.display()
+        )));
+    }
+    let name = download_dir_name(process::id(), rand::rng().random());
+    let dir = PrivateDir::create(temp_parent, &name).map_err(|e| {
+        FileCreationError::FileWriteFailed(format!(
+            "Failed to create a private download directory in {}: {e}",
+            temp_parent.display()
+        ))
+    })?;
+    let dir_path = dir.path().to_path_buf();
+    let installed = fetch_and_unpack(
+        &dir_path.join(WORDPRESS_ARCHIVE_NAME),
+        site_root,
+        url,
+        limits,
+        tools,
+    );
+    with_cleanup(installed, dir.remove(), &dir_path)
+}
+
+/// Downloads and extracts the latest WordPress into the specified site directory.
+///
+/// Downloads [`crate::constants::LATEST_WORDPRESS_URL`] with `curl` (bounded
+/// timeouts and retries, see [`WORDPRESS_DOWNLOAD_LIMITS`]) into a fresh
+/// `0700` directory under `/tmp` (never the site root, see `PrivateDir`;
+/// `/tmp` must pass `check_temp_parent`), extracts it as the web server user
+/// (`SYSTEM_TOOLS`) and removes that directory. No shell is involved.
 ///
 /// # Arguments
 ///
 /// * `site_path` - The directory path where WordPress should be installed
-///
-/// # Returns
-///
-/// * `Ok(())` if WordPress was successfully installed
-/// * `Err(FileCreationError)` if download, extraction, or cleanup failed
-///
-/// # Implementation Details
-///
-/// Uses shell commands via `sh -c` to:
-/// - Download with `curl` to a temporary file
-/// - Extract with `tar` using `--strip-components=1` to avoid nested directories
-/// - Clean up the temporary archive
-///
-/// # Network Requirements
-///
-/// Requires internet connection to download from wordpress.org.
-/// The download URL is configured in `constants::LATEST_WORDPRESS_URL`.
 ///
 /// # Examples
 ///
@@ -285,31 +657,22 @@ fn revert_acme_registration(site_name: &str, registered_before: bool) {
 ///
 /// # Errors
 ///
-/// Returns an error if:
-/// - Network connection fails
-/// - Insufficient disk space
-/// - Site directory doesn't exist or isn't writable
-/// - Archive extraction fails
+/// [`FileCreationError::FileWriteFailed`] if the download fails after all
+/// retries (network, HTTP error, timeout), the directory is not writable, the
+/// archive cannot be extracted (including where the web server user cannot
+/// write), or `curl`/`tar`/`runuser` are missing;
+/// [`FileCreationError::InsufficientPermissions`] if `/tmp` is not a
+/// root-owned, sticky (or not world-writable) directory.
 pub fn put_wordpress_in_site_directory(site_path: &str) -> Result<(), FileCreationError> {
-    let output = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(format!(
-            "curl -o {site_path}/wordpress.tar.gz {wordpress_url} && tar -xzf {site_path}/wordpress.tar.gz -C {site_path} --strip-components=1 && rm {site_path}/wordpress.tar.gz",
-            wordpress_url = crate::constants::LATEST_WORDPRESS_URL,
-            site_path = site_path
-        ))
-        .output()
-        .map_err(|e| FileCreationError::FileWriteFailed(format!("Failed to execute command: {}", e)))?;
-
-    if !output.status.success() {
-        return Err(FileCreationError::FileWriteFailed(format!(
-            "Command failed with status {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        )));
-    }
-
-    Ok(())
+    let parent = Path::new(DOWNLOAD_PARENT);
+    check_temp_parent(parent, DOWNLOAD_PARENT_OWNER)?;
+    download_and_extract(
+        Path::new(site_path),
+        crate::constants::LATEST_WORDPRESS_URL,
+        &WORDPRESS_DOWNLOAD_LIMITS,
+        parent,
+        SYSTEM_TOOLS,
+    )
 }
 
 /// Creates a WordPress configuration file with database credentials.
@@ -2360,26 +2723,575 @@ require_once ABSPATH . 'wp-settings.php';
         );
     }
 
-    #[test]
-    #[ignore] // Requires network connection and curl
-    fn test_put_wordpress_in_site_directory() {
-        let temp_dir = TempDir::new().unwrap();
-        let site_path = temp_dir.path().join("wordpress_test");
-        fs::create_dir(&site_path).unwrap();
+    // ===== WordPress download (no network: file:// URLs, local curl/tar) =====
 
-        // This would download actual WordPress
-        let result = put_wordpress_in_site_directory(site_path.to_str().unwrap());
+    /// Fast limits so failing test downloads never wait on retries.
+    const TEST_LIMITS: DownloadLimits = DownloadLimits {
+        connect_timeout_secs: 5,
+        stall_bytes_per_sec: 1,
+        stall_secs: 5,
+        max_time_secs: 10,
+        retries: 0,
+        retry_delay_secs: 0,
+        retry_window_secs: 0,
+    };
 
-        match result {
-            Ok(()) => {
-                // Check WordPress files exist
-                assert!(site_path.join("wp-config-sample.php").exists());
-                assert!(site_path.join("index.php").exists());
-                assert!(site_path.join("wp-admin").exists());
-            }
-            Err(e) => {
-                println!("Expected error in test environment: {}", e);
+    /// Mirrors the CI retry pattern `WP_DOWNLOAD_NET_ERROR` in
+    /// `.github/workflows/e2e.yml` (no regex crate): would CI retry `msg`?
+    fn ci_would_retry(msg: &str) -> bool {
+        const PREFIX: &str = "Command failed with status exit status: ";
+        const CODES: [&str; 9] = ["6", "7", "18", "22", "28", "35", "52", "56", "92"];
+        msg.match_indices(PREFIX).any(|(i, _)| {
+            let rest = &msg[i + PREFIX.len()..];
+            rest.split_once(':')
+                .is_some_and(|(code, _)| CODES.contains(&code))
+        })
+    }
+
+    /// A temp parent plus a site root, for one download test.
+    struct DownloadFixture {
+        /// Holds the source tarball (and anything else a test needs).
+        src: TempDir,
+        /// Stands in for the system temp dir (parent of the private dir).
+        tmp: TempDir,
+        /// The site root to extract into.
+        site: TempDir,
+    }
+
+    impl DownloadFixture {
+        /// Empty source, temp parent and site root.
+        fn new() -> Self {
+            Self {
+                src: TempDir::new().unwrap(),
+                tmp: TempDir::new().unwrap(),
+                site: TempDir::new().unwrap(),
             }
         }
+
+        /// Runs [`download_and_extract`] into `site_root` with [`TEST_TOOLS`].
+        fn run(&self, site_root: &Path, url: &str) -> Result<(), FileCreationError> {
+            self.run_with(site_root, url, TEST_TOOLS)
+        }
+
+        /// Runs [`download_and_extract`] into `site_root` with `tools`.
+        fn run_with(
+            &self,
+            site_root: &Path,
+            url: &str,
+            tools: DownloadTools,
+        ) -> Result<(), FileCreationError> {
+            download_and_extract(site_root, url, &TEST_LIMITS, self.tmp.path(), tools)
+        }
+
+        /// Asserts the private download directory is gone.
+        fn assert_temp_clean(&self) {
+            assert!(
+                fs::read_dir(self.tmp.path()).unwrap().next().is_none(),
+                "private download dir left behind"
+            );
+        }
+    }
+
+    /// The real curl and tar, without the `runuser` prefix (tests are not root).
+    const TEST_TOOLS: DownloadTools = DownloadTools {
+        curl: "curl",
+        tar_prefix: &[],
+        tar: "tar",
+    };
+
+    /// Returns a `file://` URL for `path`.
+    fn file_url(path: &Path) -> String {
+        format!("file://{}", path.display())
+    }
+
+    /// Builds `<dir>/src.tar.gz` holding `wordpress/index.php`, like wordpress.org's.
+    fn fake_wordpress_tarball(dir: &Path) -> std::path::PathBuf {
+        fs::create_dir_all(dir.join("wordpress/wp-admin")).unwrap();
+        fs::write(dir.join("wordpress/index.php"), "<?php\n").unwrap();
+        // wordpress.org's modes, independent of the test runner's umask.
+        set_path_permissions(&dir.join("wordpress/index.php"), 0o644).unwrap();
+        set_path_permissions(&dir.join("wordpress/wp-admin"), 0o755).unwrap();
+        let tarball = dir.join("src.tar.gz");
+        let status = process::Command::new("tar")
+            .arg("-czf")
+            .arg(&tarball)
+            .arg("-C")
+            .arg(dir)
+            .arg("wordpress")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        tarball
+    }
+
+    #[test]
+    fn curl_download_args_bound_time_and_retries() {
+        let args = curl_download_args(
+            "https://example.org/a.tar.gz",
+            Path::new("/tmp/d/wordpress.tar.gz"),
+            &WORDPRESS_DOWNLOAD_LIMITS,
+        );
+        let expected: Vec<OsString> = [
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--retry-all-errors",
+            "--connect-timeout",
+            "30",
+            "--speed-limit",
+            "1024",
+            "--speed-time",
+            "60",
+            "--max-time",
+            "300",
+            "--retry",
+            "3",
+            "--retry-delay",
+            "5",
+            "--retry-max-time",
+            "300",
+            "--output",
+            "/tmp/d/wordpress.tar.gz",
+            "https://example.org/a.tar.gz",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        assert_eq!(args, expected);
+    }
+
+    #[test]
+    fn wordpress_download_ends_before_the_ci_step_timeout() {
+        let l = WORDPRESS_DOWNLOAD_LIMITS;
+        // Last retry starts within the window and runs at most max_time.
+        let worst = l.retry_window_secs + l.retry_delay_secs + l.max_time_secs;
+        assert!(worst < 15 * 60, "worst case {worst} s >= e2e step timeout");
+    }
+
+    #[test]
+    fn curl_download_args_keep_a_hostile_path_as_one_argument() {
+        let dest = Path::new("/srv/a b;rm -rf x/wordpress.tar.gz");
+        let args = curl_download_args("u", dest, &TEST_LIMITS);
+        assert!(args.contains(&OsString::from(dest)));
+    }
+
+    #[test]
+    fn tar_extract_argv_runs_tar_as_the_web_user_from_stdin() {
+        let argv = tar_extract_argv(SYSTEM_TOOLS, Path::new("/var/www/html/a b"));
+        let expected: Vec<OsString> = [
+            "/usr/sbin/runuser",
+            "-u",
+            "www-data",
+            "--",
+            "/usr/bin/env",
+            "-i",
+            "PATH=/usr/bin:/bin",
+            "tar",
+            "-xzf",
+            "-",
+            "-C",
+            "/var/www/html/a b",
+            "--strip-components=1",
+            "--no-same-owner",
+            "--same-permissions",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        assert_eq!(argv, expected);
+    }
+
+    #[test]
+    fn tar_extract_argv_without_prefix_starts_with_tar() {
+        let argv = tar_extract_argv(TEST_TOOLS, Path::new("/s"));
+        assert_eq!(argv[0], OsString::from("tar"));
+        assert_eq!(argv.len(), 8);
+    }
+
+    #[test]
+    fn temp_parent_is_safe_truth_table() {
+        assert!(temp_parent_is_safe(0, 0o41777, 0), "sticky /tmp");
+        assert!(temp_parent_is_safe(0, 0o40755, 0), "not world-writable");
+        assert!(temp_parent_is_safe(0, 0o40700, 0));
+        assert!(
+            !temp_parent_is_safe(0, 0o40777, 0),
+            "world-writable, no sticky"
+        );
+        assert!(!temp_parent_is_safe(0, 0o40757, 0));
+        assert!(!temp_parent_is_safe(1000, 0o41777, 0), "not root-owned");
+    }
+
+    #[test]
+    fn check_temp_parent_accepts_own_private_and_sticky_dirs() {
+        let me = nix::unistd::geteuid().as_raw();
+        let dir = TempDir::new().unwrap();
+        assert!(check_temp_parent(dir.path(), me).is_ok());
+        set_path_permissions(dir.path(), 0o1777).unwrap();
+        assert!(check_temp_parent(dir.path(), me).is_ok());
+    }
+
+    #[test]
+    fn check_temp_parent_refuses_unsafe_parents() {
+        let me = nix::unistd::geteuid().as_raw();
+        let dir = TempDir::new().unwrap();
+        let open = dir.path().join("open");
+        fs::create_dir(&open).unwrap();
+        set_path_permissions(&open, 0o777).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+        let file = dir.path().join("file");
+        fs::write(&file, "").unwrap();
+
+        for (path, owner) in [
+            (open.as_path(), me),
+            (link.as_path(), me),
+            (file.as_path(), me),
+            (dir.path().join("absent").as_path(), me),
+            (dir.path(), me.wrapping_add(1)),
+        ] {
+            let err = check_temp_parent(path, owner);
+            assert!(
+                matches!(err, Err(FileCreationError::InsufficientPermissions(_))),
+                "{} must be refused",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn relative_site_root_is_refused_before_downloading() {
+        let f = DownloadFixture::new();
+        let err = f.run(Path::new("relative/root"), "file:///x");
+        assert!(matches!(err, Err(FileCreationError::InvalidPath(_))));
+        f.assert_temp_clean();
+    }
+
+    #[test]
+    fn download_dir_name_is_prefixed_and_fixed_width() {
+        assert_eq!(
+            download_dir_name(42, 0xab),
+            "e2sp-wp-download-42-00000000000000ab"
+        );
+        assert_ne!(download_dir_name(1, 1), download_dir_name(1, 2));
+    }
+
+    #[test]
+    fn private_dir_is_0700_and_removed_on_drop() {
+        let parent = TempDir::new().unwrap();
+        let dir = PrivateDir::create(parent.path(), "d").unwrap();
+        let mode = fs::metadata(dir.path()).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o700);
+        let path = dir.path().to_path_buf();
+        drop(dir);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn private_dir_refuses_an_existing_name_or_planted_symlink() {
+        let parent = TempDir::new().unwrap();
+        let target = parent.path().join("target");
+        fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, parent.path().join("link")).unwrap();
+
+        for name in ["target", "link"] {
+            let err = PrivateDir::create(parent.path(), name).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{name}");
+        }
+        // Refusing must not touch what was there.
+        assert!(target.is_dir());
+        assert!(parent.path().join("link").is_symlink());
+    }
+
+    #[test]
+    fn private_dir_remove_reports_and_consumes() {
+        let parent = TempDir::new().unwrap();
+        let dir = PrivateDir::create(parent.path(), "d").unwrap();
+        fs::write(dir.path().join("f"), "x").unwrap();
+        let path = dir.path().to_path_buf();
+        dir.remove().unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn run_tool_reports_spawn_failure() {
+        let err = run_tool(&["e2sp-no-such-program-xyz".into()], None).unwrap_err();
+        assert!(matches!(err, ToolError::Spawn(_)), "{err:?}");
+        let err = run_tool(&[], None).unwrap_err();
+        assert!(matches!(err, ToolError::Spawn(_)), "{err:?}");
+    }
+
+    #[test]
+    fn run_tool_feeds_stdin_and_runs_from_root() {
+        let dir = TempDir::new().unwrap();
+        let input = dir.path().join("in");
+        fs::write(&input, "hello").unwrap();
+        let argv: Vec<OsString> = vec![
+            "sh".into(),
+            "-c".into(),
+            r#"[ "$(cat)" = hello ] && [ "$(pwd)" = / ]"#.into(),
+        ];
+        assert!(run_tool(&argv, Some(fs::File::open(&input).unwrap())).is_ok());
+        // Without stdin it reads /dev/null (empty), never a TTY.
+        let argv: Vec<OsString> = vec!["sh".into(), "-c".into(), r#"[ -z "$(cat)" ]"#.into()];
+        assert!(run_tool(&argv, None).is_ok());
+    }
+
+    #[test]
+    fn run_tool_reports_exit_status_and_trimmed_stderr() {
+        let args: Vec<OsString> = vec!["sh".into(), "-c".into(), "echo boom >&2; exit 3".into()];
+        match run_tool(&args, None).unwrap_err() {
+            ToolError::Exit { status, stderr } => {
+                assert_eq!(status.code(), Some(3));
+                assert_eq!(stderr, "boom");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn run_tool_succeeds_on_zero_exit() {
+        assert!(run_tool(&["true".into()], None).is_ok());
+    }
+
+    #[test]
+    fn with_cleanup_prefers_the_install_error_then_reports_cleanup() {
+        let dir = Path::new("/tmp/e2sp-wp-download-x");
+        let install_err = || Err(FileCreationError::FileWriteFailed("install".into()));
+        let cleanup_err = || Err(io::Error::other("busy"));
+
+        let msg = with_cleanup(install_err(), cleanup_err(), dir)
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("install"), "{msg}");
+
+        // (a) successful extraction but the archive's directory cannot be removed.
+        let msg = with_cleanup(Ok(()), cleanup_err(), dir)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            msg.contains("Failed to remove /tmp/e2sp-wp-download-x: busy"),
+            "{msg}"
+        );
+
+        assert!(with_cleanup(Ok(()), Ok(()), dir).is_ok());
+    }
+
+    #[test]
+    fn download_and_extract_installs_and_leaves_nothing_behind() {
+        let f = DownloadFixture::new();
+        let url = file_url(&fake_wordpress_tarball(f.src.path()));
+
+        f.run(f.site.path(), &url).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(f.site.path().join("index.php")).unwrap(),
+            "<?php\n"
+        );
+        assert!(
+            !f.site.path().join("wordpress").exists(),
+            "top dir stripped"
+        );
+        assert!(!f.site.path().join(WORDPRESS_ARCHIVE_NAME).exists());
+        f.assert_temp_clean();
+    }
+
+    #[test]
+    fn download_never_writes_through_a_symlink_planted_in_the_site_root() {
+        let f = DownloadFixture::new();
+        let victim = f.src.path().join("victim");
+        fs::write(&victim, "keep").unwrap();
+        std::os::unix::fs::symlink(&victim, f.site.path().join(WORDPRESS_ARCHIVE_NAME)).unwrap();
+        let url = file_url(&fake_wordpress_tarball(f.src.path()));
+
+        f.run(f.site.path(), &url).unwrap();
+
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
+        assert!(f.site.path().join(WORDPRESS_ARCHIVE_NAME).is_symlink());
+        f.assert_temp_clean();
+    }
+
+    #[test]
+    fn download_failure_keeps_the_ci_retry_text_and_cleans_up() {
+        let f = DownloadFixture::new();
+        let url = file_url(&f.src.path().join("missing.tar.gz"));
+
+        let msg = f.run(f.site.path(), &url).unwrap_err().to_string();
+
+        // curl 37 = FILE_COULDNT_READ_FILE; the prefix is what CI's retry matches.
+        assert!(
+            msg.starts_with(
+                "Failed to write file: Command failed with status exit status: 37: curl: (37)"
+            ),
+            "{msg}"
+        );
+        assert!(!ci_would_retry(&msg), "37 is not a network error");
+        assert!(fs::read_dir(f.site.path()).unwrap().next().is_none());
+        f.assert_temp_clean();
+    }
+
+    #[test]
+    fn ci_would_retry_matches_only_listed_curl_codes() {
+        assert!(ci_would_retry(
+            "x Command failed with status exit status: 56: curl: (56)"
+        ));
+        assert!(ci_would_retry(
+            "Command failed with status exit status: 22: curl: (22)"
+        ));
+        assert!(!ci_would_retry(
+            "Command failed with status exit status: 23: curl: (23)"
+        ));
+        assert!(!ci_would_retry(
+            "Command failed with status exit status: 560:"
+        ));
+        assert!(!ci_would_retry(
+            "Extracting the WordPress archive failed with status exit status: 2:"
+        ));
+    }
+
+    #[test]
+    fn extract_failure_is_reported_distinctly_and_cleans_up() {
+        let f = DownloadFixture::new();
+        let bogus = f.src.path().join("bogus.tar.gz");
+        fs::write(&bogus, "<html>not an archive</html>").unwrap();
+
+        let msg = f
+            .run(f.site.path(), &file_url(&bogus))
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            msg.contains("Extracting the WordPress archive failed with status"),
+            "{msg}"
+        );
+        assert!(!ci_would_retry(&msg), "{msg}");
+        f.assert_temp_clean();
+    }
+
+    #[test]
+    fn unopenable_archive_is_reported_as_such_and_cleans_up() {
+        // curl replaced by `true`: "succeeds" without writing the archive.
+        let f = DownloadFixture::new();
+        let tools = DownloadTools {
+            curl: "true",
+            ..TEST_TOOLS
+        };
+
+        let msg = f
+            .run_with(f.site.path(), "file:///unused", tools)
+            .unwrap_err()
+            .to_string();
+
+        assert!(msg.contains("Cannot open downloaded archive"), "{msg}");
+        assert!(
+            !msg.contains("Failed to execute tar") && !msg.contains("Extracting the WordPress"),
+            "not a tar failure: {msg}"
+        );
+        f.assert_temp_clean();
+    }
+
+    #[test]
+    fn extraction_keeps_archive_modes_under_any_umask() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let f = DownloadFixture::new();
+        let tarball = fake_wordpress_tarball(f.src.path());
+        let url = file_url(&tarball);
+        let tools = DownloadTools {
+            // Simulates root's restrictive umask for the extracting tar.
+            tar_prefix: &["sh", "-c", "umask 077 && exec \"$0\" \"$@\""],
+            ..TEST_TOOLS
+        };
+
+        f.run_with(f.site.path(), &url, tools).unwrap();
+
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&f.site.path().join("index.php")), 0o644);
+        assert_eq!(mode(&f.site.path().join("wp-admin")), 0o755);
+    }
+
+    #[test]
+    fn tar_that_cannot_start_still_cleans_up() {
+        // (b) tar missing: ToolError::Spawn, reported, private dir removed.
+        let f = DownloadFixture::new();
+        let url = file_url(&fake_wordpress_tarball(f.src.path()));
+        let tools = DownloadTools {
+            tar: "e2sp-no-such-tar-xyz",
+            ..TEST_TOOLS
+        };
+
+        let msg = f
+            .run_with(f.site.path(), &url, tools)
+            .unwrap_err()
+            .to_string();
+
+        assert!(msg.contains("Failed to execute tar"), "{msg}");
+        f.assert_temp_clean();
+    }
+
+    #[test]
+    fn missing_site_root_fails_in_tar_and_is_not_retried_by_ci() {
+        // (c) The archive no longer lives in the site root, so curl succeeds
+        // and tar reports the missing `-C` directory; CI must not retry it.
+        let f = DownloadFixture::new();
+        let url = file_url(&fake_wordpress_tarball(f.src.path()));
+
+        let msg = f
+            .run(&f.site.path().join("absent"), &url)
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            msg.contains("Extracting the WordPress archive failed with status"),
+            "{msg}"
+        );
+        assert!(!ci_would_retry(&msg), "{msg}");
+        f.assert_temp_clean();
+    }
+
+    #[test]
+    fn unusable_temp_parent_fails_before_downloading() {
+        let f = DownloadFixture::new();
+        let missing_parent = f.tmp.path().join("absent");
+
+        let err = download_and_extract(
+            f.site.path(),
+            "file:///nonexistent",
+            &TEST_LIMITS,
+            &missing_parent,
+            TEST_TOOLS,
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(
+            err.contains("Failed to create a private download directory"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    #[ignore] // Requires root, runuser, the www-data user and network (wordpress.org)
+    fn test_put_wordpress_in_site_directory() {
+        let _root = crate::test_support::root_test_lock();
+        use std::os::unix::fs::MetadataExt;
+        let temp_dir = TempDir::new().unwrap();
+        // www-data must reach and write the site root, as with a real 0777 root.
+        set_path_permissions(temp_dir.path(), 0o755).unwrap();
+        let site_path = temp_dir.path().join("wordpress_test");
+        fs::create_dir(&site_path).unwrap();
+        set_path_permissions(&site_path, 0o777).unwrap();
+
+        put_wordpress_in_site_directory(site_path.to_str().unwrap()).unwrap();
+
+        assert!(site_path.join("wp-config-sample.php").exists());
+        assert!(site_path.join("wp-admin").is_dir());
+        // Extracted by the web server user, not root.
+        let web_uid = nix::unistd::User::from_name(WEB_SERVER_USER)
+            .unwrap()
+            .unwrap()
+            .uid
+            .as_raw();
+        let index = fs::metadata(site_path.join("index.php")).unwrap();
+        assert_eq!(index.uid(), web_uid);
+        assert!(!site_path.join(WORDPRESS_ARCHIVE_NAME).exists());
     }
 }

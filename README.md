@@ -24,7 +24,7 @@ CLI for provisioning and managing WordPress or static sites on the QA LNMP serve
 - Linux host with a running nginx (the tool reloads it with `nginx -s reload`) and PHP-FPM. systemd and `sudo` are only needed for `--ssl`: acme.sh's reload hook runs `sudo systemctl reload nginx`.
 - PHP-FPM: 8.5 is the default version (socket `/var/run/php/php8.5-fpm.sock`); any installed `X.Y` can be chosen with `spawn --php X.Y` or switched later with `update --php X.Y` (socket `/var/run/php/phpX.Y-fpm.sock`). Static (`--no-wp`) sites need it too, because every generated config contains `fastcgi_pass`. `spawn`, `update --php` and `update --ssl` check the socket of the version they write before changing anything and refuse to run (exit 1, listing the installed PHP-FPM versions) when it is missing; a socket only exists while that PHP-FPM version is installed **and running**.
 - Root or sudo privileges. All commands exit early if they are not executed by root.
-- `curl` and `tar` for downloading and unpacking WordPress.
+- `curl` and `tar` for downloading and unpacking WordPress (`tar` runs as `www-data` through `runuser`, from util-linux).
 - `mysql`/`mariadb` server reachable at `localhost` (host constant can be changed) with a root account that can create databases and grant privileges.
 - DB user `'wordpress'@'localhost'` (password `DB_PASSWORD` in `src/constants.rs`): every `wp_<site>` database is granted to it, but the tool never creates it.
 - Writable directories that match the built-in paths:
@@ -393,8 +393,8 @@ To run the root-only `#[ignore]`d tests safely, use the throwaway Docker e2e sta
 | `Test (beta, advisory)` | Same suite on the beta toolchain. Advisory—never blocks a merge. |
 | `Build (x86_64-unknown-linux-gnu)`, `Build (aarch64-unknown-linux-gnu)` | `cargo build --release --locked` natively on each architecture, smoke-tests `--version` / `--help`, and uploads `e2sp-<version>-<commit>-<target>.tar.gz` (30-day retention) so QA can grab any `develop` build. |
 | `Security audit (advisory)` | `cargo audit` against `Cargo.lock`. Advisory, so an advisory freshly published against a transitive dependency cannot block unrelated PRs. |
-| `E2E (nginx, advisory)` | Builds the test binaries and the [Docker e2e image](docker/README.md) (GHA layer cache), then runs every `#[ignore]`d test as root inside the throwaway container. Uploads the container's service logs on failure. Advisory—never blocks a merge. |
-| `CI` | Aggregate gate with a stable name—configure **this** one as the required status check in branch protection, since the matrix job names change whenever the matrix does. |
+| `e2e / E2E (nginx)` | Reusable [`e2e.yml`](.github/workflows/e2e.yml), also run before every release. Builds the test binaries and the [Docker e2e image](docker/README.md) (GHA layer cache), then runs every `#[ignore]`d test as root inside the throwaway container. Retried once, in a fresh container, only when the wordpress.org download failed with a network error. Uploads the containers' service logs on failure or after a retry. Required (part of `CI`). |
+| `CI` | Aggregate gate over `Check`, `Test`, `Build` and `E2E` with a stable name—configure **this** one as the required status check in branch protection, since the matrix job names change whenever the matrix does. |
 
 The arm64 legs use the `ubuntu-24.04-arm` runner, which is free for public repositories and unavailable in private ones.
 
@@ -409,7 +409,7 @@ git tag -a v0.1.2 -m "e2sp 0.1.2"
 git push origin v0.1.2
 ```
 
-The workflow then, in order: refuses any ref that is not a tag; fails if the tag does not match the `Cargo.toml` version; re-runs fmt / clippy / tests on the tagged commit; builds an uncached release binary per architecture; uploads the archives plus `SHA256SUMS.txt` to a **draft** release; signs [build provenance](https://docs.github.com/en/actions/security-guides/using-artifact-attestations-to-establish-provenance-for-builds) for each archive; and only then publishes the release. A tag suffixed with a hyphen (`v0.2.0-rc.1`) is published as a prerelease—the rule that the tag equals `v<Cargo.toml version>` still holds, so set `version = "0.2.0-rc.1"` in `Cargo.toml` for those.
+The workflow then, in order: refuses any ref that is not a tag; fails if the tag does not match the `Cargo.toml` version; re-runs fmt / clippy / tests and the [Docker e2e suite](docker/README.md#ci) on the tagged commit; builds an uncached release binary per architecture; uploads the archives plus `SHA256SUMS.txt` to a **draft** release; signs [build provenance](https://docs.github.com/en/actions/security-guides/using-artifact-attestations-to-establish-provenance-for-builds) for each archive; and only then publishes the release. A tag suffixed with a hyphen (`v0.2.0-rc.1`) is published as a prerelease—the rule that the tag equals `v<Cargo.toml version>` still holds, so set `version = "0.2.0-rc.1"` in `Cargo.toml` for those.
 
 Each release archive contains the `e2sp` binary, `README.md` and `LICENSE`, and needs Ubuntu 24.04 (glibc 2.39) or newer. Consumers can verify a download with:
 
@@ -429,6 +429,8 @@ Because the release is assembled as a draft, any failure before the final step l
 - **`Cannot load setup profile`** – nothing was created. Fix what the message names: the profile name, the TOML at the given line/column, or the [file permissions](#setup-profiles) (`sudo chown root:root /etc/e2sp/config.toml && sudo chmod 600 /etc/e2sp/config.toml`).
 - **`WordPress setup preflight failed`** – nothing was created (`spawn`) or changed (`update`). Install the packages named in the message (typically `php<X.Y>-cli php<X.Y>-mysql`) and re-run.
 - **`setup skipped: …`** (`update --setup`) – another requested step or the nginx reload failed, so setup did not run. Fix it, do the numbered steps (if any) and run the printed command.
+- **`Failed to install WordPress …: Command failed with status exit status: N: curl: (N) …`** – the WordPress download from wordpress.org failed after up to 3 retries (curl aborts an attempt that cannot connect within 30 s, stalls under 1 KiB/s for 60 s or exceeds 5 min, and starts no retry after 5 min, so it gives up within ~10 min). The archive is downloaded by root to a private `0700` directory `/tmp/e2sp-wp-download-*` (never the web root; `/tmp` must be root-owned and sticky or not world-writable), extracted as `www-data` and removed afterwards; an interrupted run (Ctrl-C) can leave that directory behind, safe to delete. The `spawn` is reverted; check the server can reach `https://wordpress.org/latest.tar.gz` and re-run.
+- **`update --wp` fails extracting WordPress (`Permission denied`)** – WordPress is extracted as `www-data`, so a root-owned subdirectory added by hand to a static site blocks it (fail closed: the update is reverted). `chown -R www-data:www-data` that directory, then re-run.
 - **Nginx validation failures** – inspect `nginx -t` output. The tool cancels the operation if validation fails before or after file changes.
 - **Database errors** – ensure the MySQL root user can create databases without a password or update `src/constants.rs` to match your environment.
 
