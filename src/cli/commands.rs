@@ -630,7 +630,10 @@ fn run_spawn_setup_or_revert(
 /// a failure. acme.sh's own "not issued" / "already removed" answers are
 /// tolerated too (acme.sh releases without `--info` fall back to a layout
 /// guess that may miss). A host without acme.sh (only needed for `--ssl`)
-/// has nothing registered.
+/// has nothing registered, unless root's acme.sh home still holds the
+/// domain's conf (see
+/// [`crate::utils::ssl::is_registered_with_acme_if_installed`]): that fails
+/// the step rather than leave a renewal behind silently.
 ///
 /// # Arguments
 ///
@@ -639,9 +642,10 @@ fn run_spawn_setup_or_revert(
 /// # Returns
 ///
 /// * `Ok(true)` - The domain was unregistered
-/// * `Ok(false)` - The domain was not registered (or acme.sh is not installed)
-/// * `Err(String)` - acme.sh could not be run (other than not installed), or
-///   `--remove` failed
+/// * `Ok(false)` - The domain was not registered (or acme.sh is not
+///   installed and holds no state for it)
+/// * `Err(String)` - acme.sh could not be run (other than not installed, or
+///   not installed but the domain conf exists), or `--remove` failed
 fn unregister_deleted_site_from_acme(site_name: &str) -> Result<bool, String> {
     if !ssl::is_registered_with_acme_if_installed(site_name)? {
         return Ok(false);

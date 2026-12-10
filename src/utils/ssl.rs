@@ -19,8 +19,9 @@
 //! - Port 80 must be accessible for domain validation
 //! - Proper permissions for certificate directories
 
-use crate::constants::ACME_CONFIG_HOME;
+use crate::constants::{ACME_CONFIG_HOME, ACME_SH_FALLBACK_PATH};
 use crate::nginx;
+use crate::utils::acme_bin::{AcmeBinary, acme_binary, acme_command};
 use crate::utils::fs_atomic::rename_noreplace;
 use crate::utils::sites::get_sudo_user;
 use colored::*;
@@ -313,22 +314,24 @@ fn install_certificate(site_name: &str, ssl_root: &str) -> Result<(), String> {
         ssl_root
     );
 
-    let install_output = Command::new("acme.sh")
-        .args([
-            "--install-cert",
-            "-d",
-            site_name,
-            "--key-file",
-            &privkey_path,
-            "--fullchain-file",
-            &fullchain_path,
-            "--reloadcmd",
-            &reloadcmd,
-            "--server",
-            "letsencrypt",
-        ])
-        .output()
-        .map_err(|e| format!("Failed to execute acme.sh install command: {}", e))?;
+    let install_output = acme_command()
+        .and_then(|mut acme| {
+            acme.args([
+                "--install-cert",
+                "-d",
+                site_name,
+                "--key-file",
+                &privkey_path,
+                "--fullchain-file",
+                &fullchain_path,
+                "--reloadcmd",
+                &reloadcmd,
+                "--server",
+                "letsencrypt",
+            ])
+            .output()
+        })
+        .map_err(acme_execution_error)?;
 
     if !install_output.status.success() {
         return Err(format!(
@@ -425,9 +428,8 @@ fn run_acme_issue(site_name: &str, webroot: &str, force: bool) -> Result<String,
         args.push("--force");
     }
 
-    let output = Command::new("acme.sh")
-        .args(&args)
-        .output()
+    let output = acme_command()
+        .and_then(|mut acme| acme.args(&args).output())
         .map_err(acme_execution_error)?;
 
     Ok(format!(
@@ -704,9 +706,8 @@ fn acme_info(site_name: &str) -> Result<String, String> {
 ///
 /// * `site_name` - Domain (certificate name) to query
 fn run_acme_info(site_name: &str) -> io::Result<String> {
-    let output = Command::new("acme.sh")
-        .args(["--info", "-d", site_name])
-        .output()?;
+    let output =
+        acme_command().and_then(|mut acme| acme.args(["--info", "-d", site_name]).output())?;
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
@@ -831,10 +832,12 @@ fn is_certificate_expiring(cert_path: &Path, within_secs: u64) -> bool {
 fn acme_execution_error(error: io::Error) -> String {
     format!(
         "Failed to execute acme.sh: {}. \
-        Please ensure acme.sh is correctly installed: http://github.com/acmesh-official/acme.sh",
-        error
+        Please ensure acme.sh is installed for root, on root's PATH or at {}: \
+        https://github.com/acmesh-official/acme.sh",
+        error, ACME_SH_FALLBACK_PATH
     )
 }
+
 /// Removes a site from acme.sh management.
 ///
 /// This function deactivates SSL certificate renewal for the specified site
@@ -852,19 +855,9 @@ fn acme_execution_error(error: io::Error) -> String {
 /// }
 /// ```
 pub fn remove_site_from_acme(site_name: &str) -> Result<(), String> {
-    let remove_output = Command::new("acme.sh")
-        .args([
-            "--remove",
-            "-d", site_name,
-        ])
-        .output()
-        .map_err(|e| {
-            format!(
-                "Failed to execute acme.sh: {}. \
-                Please ensure acme.sh is correctly installed as root and available for sudo users: https://github.com/acmesh-official/acme.sh",
-                e
-            )
-        })?;
+    let remove_output = acme_command()
+        .and_then(|mut acme| acme.args(["--remove", "-d", site_name]).output())
+        .map_err(acme_execution_error)?;
     if !remove_output.status.success() {
         let stderr = String::from_utf8_lossy(&remove_output.stderr);
         let stdout = String::from_utf8_lossy(&remove_output.stdout);
@@ -937,16 +930,125 @@ pub fn is_registered_with_acme(site_name: &str) -> Result<bool, String> {
 }
 
 /// [`is_registered_with_acme`] for `delete`, which must work on hosts
-/// without acme.sh: when acme.sh is not installed (`NotFound` when spawning
-/// it), nothing is registered with it, so this returns `Ok(false)`. Any
-/// other failure to run it is still an error.
+/// without a usable acme.sh. When acme.sh is not installed (neither on
+/// `PATH` nor at [`crate::constants::ACME_SH_FALLBACK_PATH`]) or only an
+/// untrusted fallback exists, the domain counts as not registered unless
+/// root's acme.sh home still holds its domain conf: then a registration
+/// exists that e2sp cannot remove, so this fails closed instead of letting
+/// `delete` report it as absent (see [`registration_without_usable_acme`]).
+/// An untrusted fallback without a domain conf only prints a warning.
 ///
 /// # Arguments
 ///
 /// * `site_name` - Domain (certificate name) to check
+///
+/// # Returns
+///
+/// * `Ok(bool)` - Whether the domain is registered
+/// * `Err(String)` - acme.sh failed to run, or is unusable while the domain
+///   conf exists
 pub fn is_registered_with_acme_if_installed(site_name: &str) -> Result<bool, String> {
-    Ok(info_unless_acme_missing(run_acme_info(site_name))?
-        .is_some_and(|info| domain_conf_exists(&info, site_name)))
+    let cause = match AcmeUnusable::of(acme_binary()) {
+        Some(cause) => cause,
+        None => match info_unless_acme_missing(run_acme_info(site_name))? {
+            Some(info) => return Ok(domain_conf_exists(&info, site_name)),
+            // Resolved, then gone before it could be spawned.
+            None => AcmeUnusable::Missing,
+        },
+    };
+    let orphan = orphaned_domain_conf(Path::new(ACME_CONFIG_HOME), site_name);
+    if let Some(warning) = registration_without_usable_acme(&cause, orphan.as_deref(), site_name)? {
+        eprintln!("{} {}", "⚠".bright_yellow(), warning);
+    }
+    Ok(false)
+}
+
+/// Why acme.sh cannot be asked about a registration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AcmeUnusable {
+    /// Not installed (not on `PATH`, no fallback).
+    Missing,
+    /// Only an untrusted fallback exists; holds
+    /// [`AcmeBinary::untrusted_message`].
+    Untrusted(String),
+}
+
+impl AcmeUnusable {
+    /// Maps the resolved binary (pure).
+    ///
+    /// # Returns
+    ///
+    /// `None` for [`AcmeBinary::Found`] (acme.sh can be asked).
+    fn of(binary: &AcmeBinary) -> Option<Self> {
+        match binary {
+            AcmeBinary::Found(_) => None,
+            AcmeBinary::Missing => Some(Self::Missing),
+            AcmeBinary::Untrusted { .. } => Some(Self::Untrusted(
+                binary.untrusted_message().unwrap_or_default(),
+            )),
+        }
+    }
+}
+
+/// Registration verdict when acme.sh cannot be asked (pure).
+///
+/// # Arguments
+///
+/// * `cause` - Why acme.sh cannot be asked
+/// * `orphan_conf` - The domain conf found on disk
+///   ([`orphaned_domain_conf`]), if any
+/// * `site_name` - Domain (certificate name)
+///
+/// # Returns
+///
+/// * `Ok(None)` - Not registered (acme.sh missing, no domain conf)
+/// * `Ok(Some(warning))` - Not registered, but the untrusted fallback is
+///   worth a warning (it names the file and the broken rule)
+///
+/// # Errors
+///
+/// The domain conf exists: a registration e2sp cannot remove (fail closed).
+fn registration_without_usable_acme(
+    cause: &AcmeUnusable,
+    orphan_conf: Option<&Path>,
+    site_name: &str,
+) -> Result<Option<String>, String> {
+    let why = match cause {
+        AcmeUnusable::Missing => {
+            format!("acme.sh was not found (not on root's PATH, not at {ACME_SH_FALLBACK_PATH})")
+        }
+        AcmeUnusable::Untrusted(message) => format!("acme.sh cannot be used ({message})"),
+    };
+    match (orphan_conf, cause) {
+        (Some(conf), _) => Err(format!(
+            "{why}, but {} registers '{site_name}' for renewal. \
+            Install or fix acme.sh for root and re-run, or run `acme.sh --remove -d {site_name}` yourself",
+            conf.display()
+        )),
+        (None, AcmeUnusable::Missing) => Ok(None),
+        (None, AcmeUnusable::Untrusted(_)) => Ok(Some(format!(
+            "{why}; no acme.sh registration of '{site_name}' in {ACME_CONFIG_HOME}, treating it as not registered"
+        ))),
+    }
+}
+
+/// The domain conf (`<domain>.conf`) in the plain or `_ecc` certificate
+/// directory under `config_home`, if either exists (both are checked: unlike
+/// [`find_acme_cert_dir`], an empty plain directory must not hide an ECC
+/// registration).
+///
+/// # Arguments
+///
+/// * `config_home` - acme.sh config home
+/// * `site_name` - Domain (certificate name)
+fn orphaned_domain_conf(config_home: &Path, site_name: &str) -> Option<PathBuf> {
+    [
+        site_name.to_string(),
+        format!("{site_name}{ACME_ECC_DIR_SUFFIX}"),
+    ]
+    .iter()
+    .map(|dir| config_home.join(dir).join(format!("{site_name}.conf")))
+    .find(|conf| conf.is_file())
 }
 
 /// Whether the domain conf located from `--info` output exists.
@@ -1791,6 +1893,110 @@ mod tests {
         let denied = io::Error::new(io::ErrorKind::PermissionDenied, "denied");
         let err = info_unless_acme_missing(Err(denied)).unwrap_err();
         assert!(err.contains("Failed to execute acme.sh: denied"), "{err}");
+    }
+
+    #[test]
+    fn test_orphaned_domain_conf_ignores_removed_and_other_domains() {
+        let temp_dir = TempDir::new().unwrap();
+        assert_eq!(orphaned_domain_conf(temp_dir.path(), "example.com"), None);
+        make_acme_cert_dir(
+            temp_dir.path(),
+            "example.com_ecc",
+            &["example.com.conf.removed", "example.com.key"],
+        );
+        make_acme_cert_dir(temp_dir.path(), "other.com_ecc", &["other.com.conf"]);
+        assert_eq!(orphaned_domain_conf(temp_dir.path(), "example.com"), None);
+    }
+
+    #[test]
+    fn test_orphaned_domain_conf_finds_ecc_behind_an_empty_plain_dir() {
+        let temp_dir = TempDir::new().unwrap();
+        make_acme_cert_dir(temp_dir.path(), "example.com", &[]);
+        let dir = make_acme_cert_dir(temp_dir.path(), "example.com_ecc", &["example.com.conf"]);
+        assert_eq!(
+            orphaned_domain_conf(temp_dir.path(), "example.com"),
+            Some(dir.join("example.com.conf"))
+        );
+    }
+
+    #[test]
+    fn test_orphaned_domain_conf_finds_plain_conf() {
+        let temp_dir = TempDir::new().unwrap();
+        let dir = make_acme_cert_dir(temp_dir.path(), "example.com", &["example.com.conf"]);
+        assert_eq!(
+            orphaned_domain_conf(temp_dir.path(), "example.com"),
+            Some(dir.join("example.com.conf"))
+        );
+    }
+
+    /// An untrusted-fallback cause, as [`AcmeUnusable::of`] builds it.
+    fn untrusted_cause() -> AcmeUnusable {
+        AcmeUnusable::Untrusted(
+            "refusing to run acme.sh at /root/.acme.sh/acme.sh: /root/.acme.sh/acme.sh \
+            must not be group/world-writable (mode 0777)"
+                .to_string(),
+        )
+    }
+
+    #[test]
+    fn test_acme_unusable_of_each_binary() {
+        let found = AcmeBinary::Found(PathBuf::from("/usr/local/bin/acme.sh"));
+        assert_eq!(AcmeUnusable::of(&found), None);
+        assert_eq!(
+            AcmeUnusable::of(&AcmeBinary::Missing),
+            Some(AcmeUnusable::Missing)
+        );
+        let untrusted = AcmeBinary::Untrusted {
+            fallback: PathBuf::from("/root/.acme.sh/acme.sh"),
+            path: PathBuf::from("/root/.acme.sh/acme.sh"),
+            reason: "must not be group/world-writable (mode 0777)".to_string(),
+        };
+        assert_eq!(AcmeUnusable::of(&untrusted), Some(untrusted_cause()));
+    }
+
+    #[test]
+    fn test_registration_without_usable_acme_missing_without_conf() {
+        assert_eq!(
+            registration_without_usable_acme(&AcmeUnusable::Missing, None, "example.com"),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn test_registration_without_usable_acme_missing_with_conf_fails_closed() {
+        let conf = Path::new("/root/.acme.sh/example.com_ecc/example.com.conf");
+        let err =
+            registration_without_usable_acme(&AcmeUnusable::Missing, Some(conf), "example.com")
+                .unwrap_err();
+        assert!(err.contains("acme.sh was not found"), "{err}");
+        assert!(err.contains(ACME_SH_FALLBACK_PATH), "{err}");
+        assert!(err.contains(&conf.display().to_string()), "{err}");
+        assert!(err.contains("acme.sh --remove -d example.com"), "{err}");
+    }
+
+    #[test]
+    fn test_registration_without_usable_acme_untrusted_without_conf_warns() {
+        let warning = registration_without_usable_acme(&untrusted_cause(), None, "example.com")
+            .unwrap()
+            .expect("a warning");
+        assert!(
+            warning.contains("refusing to run acme.sh at /root/.acme.sh/acme.sh"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("treating it as not registered"),
+            "{warning}"
+        );
+    }
+
+    #[test]
+    fn test_registration_without_usable_acme_untrusted_with_conf_fails_closed() {
+        let conf = Path::new("/root/.acme.sh/example.com/example.com.conf");
+        let err = registration_without_usable_acme(&untrusted_cause(), Some(conf), "example.com")
+            .unwrap_err();
+        assert!(err.contains("group/world-writable"), "{err}");
+        assert!(err.contains(&conf.display().to_string()), "{err}");
+        assert!(err.contains("acme.sh --remove -d example.com"), "{err}");
     }
 
     #[test]
