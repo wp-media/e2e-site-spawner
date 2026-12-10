@@ -97,7 +97,7 @@ Design and decisions of `--setup`: `docs/plans/wp-auto-setup.md`.
   non-regular, unreadable or marker-less → `Unmanaged`), so hand-written or
   third-party configs are never touched.
 - **Activate/deactivate by rename.** `.conf` ⇄ `.conf.deactivated`; no file
-  contents change. `is_active_site()` reads the extension.
+  contents change; `list` derives the state from the extension.
 - **Template substitution.** `NginxConfig::generate_config` fills the
   `!{{…}}!` placeholders. Add new placeholders in both the template asset and
   the generator together.
@@ -253,8 +253,8 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 641 unit + 47 integration pass; 70
-are `#[ignore]`d (22 unit + 48 integration: root / Nginx / MySQL / WP-CLI /
+**zero warnings**. `cargo test --locked`: 657 unit + 47 integration pass; 71
+are `#[ignore]`d (22 unit + 49 integration: root / Nginx / MySQL / WP-CLI /
 network / acme.sh), all green in the Docker e2e stack. **Keep it green — do
 not introduce new fmt/clippy violations, test failures, or rustdoc warnings.**
 

@@ -35,7 +35,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use crate::constants::{NGINX_CONF_D_PATH, NGINX_HTTP_CONFIG_MARKER, NGINX_HTTPS_CONFIG_MARKER};
+use crate::constants::{NGINX_HTTP_CONFIG_MARKER, NGINX_HTTPS_CONFIG_MARKER};
 use crate::utils::sites;
 use crate::utils::sites::FileCreationError;
 
@@ -590,139 +590,90 @@ pub fn reload_nginx() -> Result<(), String> {
     Ok(())
 }
 
-/// Retrieves a list of all Nginx configuration file paths from the default configuration directory.
-///
-/// This function scans the Nginx configuration directory (`/etc/nginx/conf.d/`) and returns
-/// the full paths of all configuration files, including both active (`.conf`) and deactivated
-/// (`.conf.deactivated`) sites.
-///
-/// # Returns
-///
-/// * `Ok(Vec<String>)` - A vector containing the full filesystem paths to all configuration files
-/// * `Err(String)` - An error message if the directory cannot be read or entries cannot be processed
-///
-/// # File Selection Criteria
-///
-/// The function includes files that meet the following criteria:
-/// - Must be regular files (not directories or symlinks)
-/// - Must end with either `.conf` or `.conf.deactivated`
-/// - Must be directly in the config directory (not in subdirectories, as `read_dir` is non-recursive)
-///
-/// # Examples
-///
-/// ```ignore
-/// use nginx::utils::get_list_of_sites_nginx_file_paths;
-///
-/// match get_list_of_sites_nginx_file_paths() {
-///     Ok(files) => {
-///         println!("Found {} configuration files:", files.len());
-///         for file_path in files {
-///             println!("  - {}", file_path);
-///         }
-///     }
-///     Err(e) => eprintln!("Failed to list config files: {}", e),
-/// }
-/// ```
-///
-/// # Typical Output
-///
-/// For a standard Nginx setup, this might return paths like:
-/// ```text
-/// /etc/nginx/conf.d/example.com.conf
-/// /etc/nginx/conf.d/staging.example.com.conf
-/// /etc/nginx/conf.d/old-site.com.conf.deactivated
-/// /etc/nginx/conf.d/api.example.com.conf
-/// ```
-///
-/// # Error Conditions
-///
-/// This function will return an error if:
-/// - The configuration directory doesn't exist
-/// - The process lacks permission to read the directory
-/// - An I/O error occurs while reading directory entries
-///
-/// # Performance Characteristics
-///
-/// - **Non-recursive**: Only reads the immediate directory contents
-/// - **Memory usage**: O(n) where n is the number of files in the directory
-/// - **Time complexity**: O(n) for directory traversal
-/// - **No file content reading**: Only examines file metadata
-///
-/// # Security Considerations
-///
-/// - The function only reads directory entries, never file contents
-/// - Returns full paths which could reveal system structure
-/// - Requires read permission on `/etc/nginx/conf.d/`
-/// - Does not follow symlinks to prevent directory traversal
-///
-/// # Platform Behavior
-///
-/// - **Unix/Linux**: Standard behavior as documented
-/// - **Windows**: Path separators will use backslashes in the returned strings
-/// - **macOS**: May include `.DS_Store` files if they match the extension criteria
-///
-/// # Use Cases
-///
-/// This function is typically used to:
-/// - List all configured sites for management operations
-/// - Identify deactivated sites for cleanup or reactivation
-/// - Validate that expected configurations exist
-/// - Generate site inventory reports
-/// - Perform bulk operations on all configurations
-///
-/// # Related Functions
-///
-/// * [`check_if_https_in_nginx_config_file`] - Check SSL status of a specific config
-/// * [`create_nginx_file`] - Create new configuration files
-/// * [`reload_nginx`] - Apply configuration changes
-///
-/// # Implementation Notes
-///
-/// The function uses [`std::fs::read_dir`] which is non-recursive by default. This is
-/// intentional to avoid accidentally including files from subdirectories that might
-/// not be actual site configurations. The function also uses
-/// [`std::path::Path::to_string_lossy`] for
-/// path conversion, which means non-UTF-8 filenames will have replacement characters
-/// but won't cause the function to fail.
-///
-/// # Sources
-///
-/// - [std::fs::read_dir](https://doc.rust-lang.org/std/fs/fn.read_dir.html) - Non-recursive directory reading
-/// - [DirEntry](https://doc.rust-lang.org/std/fs/struct.DirEntry.html) - Directory entry metadata access
-/// - [FileType](https://doc.rust-lang.org/std/fs/struct.FileType.html) - File type determination
-/// - [Nginx Configuration](http://nginx.org/en/docs/beginners_guide.html#conf_structure) - Standard config directory structure
-pub fn get_list_of_sites_nginx_file_paths() -> Result<Vec<String>, String> {
-    let mut config_list = Vec::new();
-    let nginx_config_path = NGINX_CONF_D_PATH;
+/// How `list` treats a site config entry of `conf.d` (see [`list_site_config_entries`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SiteConfigEntryKind {
+    /// A regular file: its content may be read to classify it.
+    Regular,
+    /// A symlink (dangling, or to a file, directory, …). Never followed:
+    /// always unmanaged (e2sp never creates one, and every mutating command
+    /// refuses it, see [`crate::nginx::managed::config_file_state`]).
+    Symlink,
+}
 
-    let entries = fs::read_dir(nginx_config_path)
-        .map_err(|e| format!("Failed to read Nginx config directory: {}", e))?;
+/// A `<name>.conf` / `<name>.conf.deactivated` entry of an Nginx config directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiteConfigEntry {
+    /// Full path of the entry (lossy UTF-8).
+    pub path: String,
+    /// What the entry itself is (symlinks are not resolved).
+    pub kind: SiteConfigEntryKind,
+}
 
+/// Whether `file_name` has a site config extension (`.conf` or `.conf.deactivated`).
+///
+/// # Arguments
+///
+/// * `file_name` - Bare file name (no directory).
+pub fn has_site_config_extension(file_name: &str) -> bool {
+    file_name.ends_with(".conf") || file_name.ends_with(".conf.deactivated")
+}
+
+/// Maps a directory entry's own file type (not its target's) to the kind
+/// `list` reports.
+///
+/// Directories, FIFOs, sockets and devices are `None`: none can be a site
+/// config (Nginx cannot load them), and opening a FIFO could block.
+/// Symlinks are kept whatever they point to, since resolving the target
+/// would mean following them.
+///
+/// # Arguments
+///
+/// * `file_type` - From `DirEntry::file_type`, which does not follow symlinks.
+fn site_config_entry_kind(file_type: fs::FileType) -> Option<SiteConfigEntryKind> {
+    if file_type.is_symlink() {
+        Some(SiteConfigEntryKind::Symlink)
+    } else if file_type.is_file() {
+        Some(SiteConfigEntryKind::Regular)
+    } else {
+        None
+    }
+}
+
+/// Lists the site config entries directly in `dir` (non-recursive), for `list`.
+///
+/// Keeps entries named `*.conf` / `*.conf.deactivated` that are regular
+/// files or symlinks (see [`SiteConfigEntryKind`]); never reads or follows
+/// them, so a dangling symlink is listed, not an error. An entry whose type
+/// cannot be read is skipped. Order is unspecified (`read_dir` order).
+/// Read-only listing for display: mutating commands classify a site's own
+/// paths with [`crate::nginx::managed::SiteConfigs::inspect`] instead.
+///
+/// # Arguments
+///
+/// * `dir` - Config directory, e.g. [`crate::constants::NGINX_CONF_D_PATH`].
+///
+/// # Errors
+///
+/// A message if `dir` or one of its entries cannot be read.
+pub fn list_site_config_entries(dir: &str) -> Result<Vec<SiteConfigEntry>, String> {
+    let entries =
+        fs::read_dir(dir).map_err(|e| format!("Failed to read Nginx config directory: {}", e))?;
+    let mut list = Vec::new();
     for entry_res in entries {
         let entry = entry_res.map_err(|e| format!("Failed to read dir entry: {}", e))?;
-        // Only consider immediate entries (read_dir is non-recursive)
-        match entry.file_type() {
-            Ok(ft) if ft.is_file() => {
-                // Accept files ending with ".conf" or ".conf.deactivated"
-                let file_name = entry.file_name();
-                let file_name_str = file_name.to_string_lossy();
-
-                if !(file_name_str.ends_with(".conf")
-                    || file_name_str.ends_with(".conf.deactivated"))
-                {
-                    continue;
-                }
-                let file_path = entry.path();
-                config_list.push(file_path.to_string_lossy().into_owned());
-            }
-            _ => {
-                // skip directories, symlinks to dirs, etc.
-                continue;
-            }
+        if !has_site_config_extension(&entry.file_name().to_string_lossy()) {
+            continue;
         }
+        let Some(kind) = entry.file_type().ok().and_then(site_config_entry_kind) else {
+            continue;
+        };
+        list.push(SiteConfigEntry {
+            path: entry.path().to_string_lossy().into_owned(),
+            kind,
+        });
     }
-
-    Ok(config_list)
+    Ok(list)
 }
 
 /// Checks if an Nginx configuration file was created and is managed by e2sp.
@@ -887,9 +838,8 @@ pub fn get_list_of_sites_nginx_file_paths() -> Result<Vec<String>, String> {
 ///
 /// # Related Functions
 ///
-/// * [`is_websites_config_file`] - Check if file is a site configuration
 /// * [`check_if_https_in_nginx_config_file`] - Check SSL status
-/// * [`get_list_of_sites_nginx_file_paths`] - List all configurations
+/// * [`list_site_config_entries`] - List all configurations
 /// * [`create_nginx_file`] - Create new managed configurations
 ///
 /// # Future Enhancements
@@ -915,323 +865,54 @@ pub fn is_managed_by_this_tool(nginx_config_file_path: &str) -> bool {
     }
 
     let contents = fs::read_to_string(nginx_config_file_path).unwrap_or_default();
-    contents.contains(NGINX_HTTP_CONFIG_MARKER) || contents.contains(NGINX_HTTPS_CONFIG_MARKER)
+    has_managed_marker(&contents)
 }
 
-/// Checks if an Nginx configuration file represents a website/virtual host configuration.
+/// Whether config `content` carries e2sp's HTTP or HTTPS marker.
 ///
-/// This function determines whether a given Nginx configuration file contains
-/// a server block, which is the primary indicator of a site/virtual host configuration
-/// as opposed to utility configuration files (like gzip.conf, upstream.conf, etc.).
+/// Content-only half of [`is_managed_by_this_tool`]; callers must have read
+/// `content` from a regular, non-symlink file (see
+/// [`read_regular_file_no_follow`]) to keep classification fail-closed.
 ///
 /// # Arguments
 ///
-/// * `nginx_config_file_path` - The full path to the Nginx configuration file to check
-///
-/// # Returns
-///
-/// * `true` - If the file contains a `server {` block
-/// * `false` - If no server block is found or the file cannot be read
-///
-/// # Detection Logic
-///
-/// The function looks for the literal string `"server {"` which indicates the
-/// beginning of a server block. This is the standard Nginx syntax for defining
-/// a virtual host or website configuration.
-///
-/// # Examples
-///
-/// ```ignore
-/// use nginx::utils::is_websites_config_file;
-///
-/// // Check if a file is a site configuration
-/// if is_websites_config_file("/etc/nginx/conf.d/example.com.conf") {
-///     println!("This is a website configuration file");
-/// } else {
-///     println!("This is a utility/include file, not a site config");
-/// }
-/// ```
-///
-/// # Common Use Cases
-///
-/// This function helps differentiate between:
-/// - **Site configs**: Files containing server blocks (example.com.conf, api.domain.conf)
-/// - **Utility configs**: Files with directives but no server blocks (gzip.conf, ssl.conf, upstream.conf)
-///
-/// # Example Site Configuration (Returns true)
-///
-/// ```nginx
-/// server {
-///     listen 80;
-///     server_name example.com;
-///     root /var/www/example.com;
-/// }
-/// ```
-///
-/// # Example Utility Configuration (Returns false)
-///
-/// ```nginx
-/// # gzip.conf - compression settings
-/// gzip on;
-/// gzip_vary on;
-/// gzip_types text/plain text/css application/json;
-/// ```
-///
-/// # Error Handling
-///
-/// If the file:
-/// - Does not exist
-/// - Is not a regular file (e.g., directory, symlink to non-existent file)
-/// - Cannot be read due to permissions
-///
-/// The function returns `false` rather than panicking, allowing graceful handling
-/// of missing or inaccessible configurations.
-///
-/// # Performance Considerations
-///
-/// - Reads entire file into memory
-/// - Uses simple string search (O(n) where n is file size)
-/// - Suitable for typical Nginx configs (usually < 10KB)
-///
-/// # Limitations
-///
-/// The function may incorrectly identify:
-/// - Files with commented-out server blocks (e.g., `# server {`)
-/// - Files where server block is split across lines (rare but possible)
-/// - Template files containing literal `server {` in documentation
-///
-/// # Security Notes
-///
-/// - Read-only operation, never modifies files
-/// - Returns simple boolean to avoid leaking configuration details
-///
-/// # Related Functions
-///
-/// * [`is_managed_by_this_tool`] - Check if config was created by e2sp
-/// * [`check_if_https_in_nginx_config_file`] - Check SSL status
-/// * [`get_list_of_sites_nginx_file_paths`] - List all config files
-///
-/// # Standards References
-///
-/// Server blocks are documented in the [Nginx documentation](http://nginx.org/en/docs/http/ngx_http_core_module.html#server)
-/// as the fundamental building block for virtual host configuration.
-pub fn is_websites_config_file(nginx_config_file_path: &str) -> bool {
-    let path = Path::new(nginx_config_file_path);
-    if !path.exists() || !path.is_file() {
-        return false;
-    }
-
-    let contents = fs::read_to_string(nginx_config_file_path).unwrap_or_default();
-    contents.contains("server {")
+/// * `content` - Full config file content.
+pub fn has_managed_marker(content: &str) -> bool {
+    content.contains(NGINX_HTTP_CONFIG_MARKER) || content.contains(NGINX_HTTPS_CONFIG_MARKER)
 }
 
-/// Checks if an Nginx configuration file represents an active (enabled) site.
+/// Reads `path` as UTF-8 only if it is a regular file, never following a
+/// final symlink and never blocking.
 ///
-/// This function determines whether a site is currently active by examining the
-/// configuration file's extension. Active sites use the `.conf` extension, while
-/// deactivated sites use `.conf.deactivated`. This naming convention allows for
-/// quick enable/disable operations without modifying file contents.
+/// Opens once with `O_NOFOLLOW | O_NONBLOCK` (a symlink fails with `ELOOP`,
+/// a FIFO open cannot block) and checks the opened fd's type with `fstat`
+/// before reading, so a path swapped after an earlier `lstat` cannot be
+/// followed or block the caller.
 ///
 /// # Arguments
 ///
-/// * `nginx_config_file_path` - The full path to the Nginx configuration file to check
+/// * `path` - File to read.
 ///
-/// # Returns
+/// # Errors
 ///
-/// * `true` - If the file ends with `.conf` (but not `.conf.deactivated`)
-/// * `false` - If the file ends with `.conf.deactivated`, doesn't exist, or isn't a regular file
-///
-/// # Detection Logic
-///
-/// The function uses a simple but effective naming convention:
-/// - **Active sites**: `example.com.conf`
-/// - **Deactivated sites**: `example.com.conf.deactivated`
-///
-/// This approach allows sites to be toggled without:
-/// - Moving files between directories
-/// - Modifying file contents
-/// - Changing permissions
-/// - Updating symbolic links
-///
-/// # Examples
-///
-/// ```ignore
-/// use nginx::utils::is_active_site;
-///
-/// // Check if a site is currently active
-/// if is_active_site("/etc/nginx/conf.d/example.com.conf") {
-///     println!("✓ Site is active and serving traffic");
-/// } else {
-///     println!("✗ Site is deactivated");
-/// }
-///
-/// // Use in conditional operations
-/// let config_path = "/etc/nginx/conf.d/mysite.com.conf.deactivated";
-/// if !is_active_site(config_path) {
-///     println!("Site is deactivated, skipping SSL renewal");
-///     return;
-/// }
-/// ```
-///
-/// # File Naming Examples
-///
-/// Files that return `true` (active):
-/// ```text
-/// /etc/nginx/conf.d/example.com.conf
-/// /etc/nginx/conf.d/api.example.com.conf
-/// /etc/nginx/conf.d/staging.site.conf
-/// ```
-///
-/// Files that return `false` (inactive):
-/// ```text
-/// /etc/nginx/conf.d/example.com.conf.deactivated
-/// /etc/nginx/conf.d/old-site.conf.deactivated
-/// /etc/nginx/conf.d/test.conf.disabled        # Different convention
-/// /etc/nginx/conf.d/site.conf.bak              # Backup file
-/// ```
-///
-/// # Use Cases
-///
-/// This function is essential for:
-///
-/// 1. **Site inventory and status reporting**:
-///    - List all sites with their active/inactive status
-///    - Generate uptime reports
-///    - Monitor site availability
-///    - Audit configuration changes
-///
-/// 2. **Conditional operations**:
-///    - Skip SSL renewal for inactive sites
-///    - Exclude deactivated sites from backups
-///    - Bypass monitoring for disabled sites
-///    - Prevent updates to inactive configurations
-///
-/// 3. **Activation/deactivation workflows**:
-///    - Toggle site status by renaming files
-///    - Implement maintenance mode
-///    - Gradual rollouts and rollbacks
-///    - A/B testing with quick switches
-///
-/// 4. **Resource optimization**:
-///    - Skip processing for inactive sites
-///    - Reduce unnecessary file operations
-///    - Optimize configuration reload times
-///    - Minimize SSL certificate requests
-///
-/// # Implementation Details
-///
-/// The function performs these checks in order:
-/// 1. Verifies the path exists
-/// 2. Confirms it's a regular file (not directory/symlink)
-/// 3. Extracts the filename from the path
-/// 4. Checks if it ends with `.conf` (active)
-/// 5. Ensures it doesn't end with `.conf.deactivated` (inactive)
-///
-/// # Error Handling
-///
-/// Returns `false` for any error condition:
-/// - File doesn't exist
-/// - Path points to a directory
-/// - Path points to a broken symlink
-/// - Cannot extract filename from path
-/// - Permission denied (cannot stat file)
-///
-/// This conservative approach ensures that questionable configurations
-/// are treated as inactive for safety.
-///
-/// # Performance Characteristics
-///
-/// - **No file I/O**: Only checks filesystem metadata
-/// - **Time complexity**: O(1) - Simple string comparison
-/// - **Memory usage**: O(n) where n is the path length
-/// - **Typical execution**: < 0.1ms
-/// - **System calls**: Single `stat()` call to check file existence
-///
-/// # Advantages of This Approach
-///
-/// 1. **Atomic operations**: Renaming is atomic on most filesystems
-/// 2. **Reversible**: Easy to reactivate by removing `.deactivated`
-/// 3. **Visible**: Clear indication in directory listings
-/// 4. **No content changes**: Preserves file integrity
-/// 5. **Version control friendly**: Shows as rename, not delete/create
-/// 6. **Nginx compatible**: Nginx ignores `.deactivated` files
-///
-/// # Limitations
-///
-/// - **Convention-dependent**: Relies on specific naming pattern
-/// - **Single convention**: Doesn't recognize `.disabled`, `.bak`, etc.
-/// - **Case sensitive**: `.DEACTIVATED` wouldn't be recognized
-/// - **No partial activation**: Can't disable specific server blocks
-/// - **No timestamp**: Doesn't track when deactivation occurred
-///
-/// # Best Practices
-///
-/// When using this function:
-/// 1. Always use the standard `.conf.deactivated` extension
-/// 2. Reload nginx after activation/deactivation
-/// 3. Verify nginx configuration before activating
-/// 4. Log activation/deactivation operations
-/// 5. Consider keeping backups before deactivating
-///
-/// # Integration with Other Commands
-///
-/// This function is used by:
-/// - [`crate::cli::commands::list_sites`]: Shows (active) or (deactivated) status
-/// - [`crate::cli::commands::deactivate_site`]: Renames `.conf` to `.conf.deactivated`
-/// - [`crate::cli::commands::activate_site`]: Renames `.conf.deactivated` to `.conf`
-/// - [`crate::cli::commands::delete_site`]: Can delete both active and inactive sites
-/// - [`crate::cli::commands::update_site`]: Only updates active sites by default
-///
-/// # Related Functions
-///
-/// * [`is_managed_by_this_tool`] - Check if site is e2sp-managed
-/// * [`is_websites_config_file`] - Verify it's a site configuration
-/// * [`check_if_https_in_nginx_config_file`] - Check SSL status
-/// * [`get_list_of_sites_nginx_file_paths`] - List all config files
-///
-/// # Alternative Approaches
-///
-/// Other methods for enabling/disabling sites:
-/// - **Symlink method**: Link from sites-available to sites-enabled
-/// - **Include directive**: Comment/uncomment include statements
-/// - **Directory method**: Move files between directories
-/// - **Configuration flag**: Use nginx variables to control activation
-///
-/// This tool uses the extension method for simplicity and reliability.
-///
-/// # Future Enhancements
-///
-/// Potential improvements could include:
-/// - Support for multiple deactivation conventions
-/// - Deactivation timestamps in filename
-/// - Reason codes (`.deactivated-maintenance`, `.deactivated-error`)
-/// - Partial deactivation (specific server blocks)
-/// - Scheduled reactivation
-/// - Activation history tracking
-///
-/// # Standards and References
-///
-/// Based on common practices and standards:
-/// - [Nginx Configuration Files](http://nginx.org/en/docs/beginners_guide.html#conf_structure) - File naming conventions
-/// - [Filesystem Hierarchy Standard](https://refspecs.linuxfoundation.org/FHS_3.0/fhs/index.html) - Linux directory standards
-/// - [Apache a2ensite/a2dissite](https://manpages.debian.org/testing/apache2/a2ensite.8.en.html) - Similar enable/disable pattern
-/// - [Systemd Unit Files](https://www.freedesktop.org/software/systemd/man/systemd.unit.html) - Enable/disable conventions
-pub fn is_active_site(nginx_config_file_path: &str) -> bool {
-    let path = Path::new(nginx_config_file_path);
-
-    // Check if the file exists and is a regular file
-    if !path.exists() || !path.is_file() {
-        return false;
+/// Any open/`fstat`/read error, invalid UTF-8, or `InvalidInput` if the
+/// opened object is not a regular file (directory, FIFO, socket, device).
+pub fn read_regular_file_no_follow(path: &str) -> io::Result<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{path} is not a regular file"),
+        ));
     }
-
-    // Extract the filename from the path
-    let file_name = match path.file_name() {
-        Some(name) => name.to_string_lossy(),
-        None => return false, // Cannot determine filename
-    };
-
-    // Active sites end with .conf but not .conf.deactivated
-    file_name.ends_with(".conf") && !file_name.ends_with(".conf.deactivated")
+    let mut content = String::new();
+    file.read_to_string(&mut content)?;
+    Ok(content)
 }
 
 /// Checks if HTTPS/SSL is configured in an Nginx configuration file.
@@ -1385,15 +1066,13 @@ pub fn is_active_site(nginx_config_file_path: &str) -> bool {
 /// When using this function:
 /// 1. Always validate the file path before calling
 /// 2. Handle both `true` and `false` cases explicitly
-/// 3. Consider using with [`is_websites_config_file`] first
-/// 4. Don't rely solely on this for security decisions
-/// 5. Complement with actual certificate validation for production
+/// 3. Don't rely solely on this for security decisions
+/// 4. Complement with actual certificate validation for production
 ///
 /// # Related Functions
 ///
-/// * [`is_websites_config_file`] - Verify file is a site configuration
 /// * [`is_managed_by_this_tool`] - Check if config was created by e2sp
-/// * [`get_list_of_sites_nginx_file_paths`] - List all configuration files
+/// * [`list_site_config_entries`] - List all config files
 /// * [`crate::utils::ssl::generate_ssl`] - Generate SSL certificates for sites
 ///
 /// # Implementation Notes
@@ -2131,5 +1810,151 @@ mod tests {
             Ok(()) => println!("Nginx reloaded successfully"),
             Err(e) => println!("Expected error without nginx: {}", e),
         }
+    }
+
+    /// `.conf` and `.conf.deactivated` are site config names; look-alikes are not.
+    #[test]
+    fn test_has_site_config_extension() {
+        assert!(has_site_config_extension("a.com.conf"));
+        assert!(has_site_config_extension("a.com.conf.deactivated"));
+        assert!(!has_site_config_extension("a.com.conf.bak"));
+        assert!(!has_site_config_extension("a.com.config"));
+        assert!(!has_site_config_extension("a.com"));
+        assert!(!has_site_config_extension(""));
+    }
+
+    /// Entries of `dir` as sorted `(file name, kind)` pairs.
+    fn listed(dir: &std::path::Path) -> Vec<(String, SiteConfigEntryKind)> {
+        let mut out: Vec<_> = list_site_config_entries(dir.to_str().unwrap())
+            .unwrap()
+            .into_iter()
+            .map(|e| {
+                let name = std::path::Path::new(&e.path).file_name().unwrap();
+                (name.to_string_lossy().into_owned(), e.kind)
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// Regular files and every kind of symlink (to a managed file, dangling,
+    /// to a directory, deactivated) are listed without being followed;
+    /// directories, FIFOs and other extensions are not.
+    #[test]
+    fn test_list_site_config_entries_kinds() {
+        use SiteConfigEntryKind::{Regular, Symlink};
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let d = tmp.path();
+        let marker = format!("{NGINX_HTTP_CONFIG_MARKER}\nserver {{\n}}\n");
+        fs::write(d.join("reg.com.conf"), &marker).unwrap();
+        fs::write(d.join("off.com.conf.deactivated"), &marker).unwrap();
+        fs::write(d.join("notes.txt"), "x").unwrap();
+        fs::write(d.join("reg.com.conf.bak"), &marker).unwrap();
+        symlink(d.join("reg.com.conf"), d.join("link.com.conf")).unwrap();
+        symlink(d.join("missing"), d.join("dangling.com.conf")).unwrap();
+        fs::create_dir(d.join("target-dir")).unwrap();
+        symlink(d.join("target-dir"), d.join("todir.com.conf")).unwrap();
+        symlink(
+            d.join("reg.com.conf"),
+            d.join("linkoff.com.conf.deactivated"),
+        )
+        .unwrap();
+        fs::create_dir(d.join("dir.com.conf")).unwrap();
+        nix::unistd::mkfifo(
+            &d.join("fifo.com.conf"),
+            nix::sys::stat::Mode::from_bits_truncate(0o600),
+        )
+        .unwrap();
+
+        let expected = [
+            ("dangling.com.conf", Symlink),
+            ("link.com.conf", Symlink),
+            ("linkoff.com.conf.deactivated", Symlink),
+            ("off.com.conf.deactivated", Regular),
+            ("reg.com.conf", Regular),
+            ("todir.com.conf", Symlink),
+        ]
+        .map(|(n, k)| (n.to_string(), k));
+        assert_eq!(listed(d), expected);
+    }
+
+    /// Paths are `dir` joined with the entry name.
+    #[test]
+    fn test_list_site_config_entries_full_paths() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("a.com.conf");
+        fs::write(&path, "server {\n}\n").unwrap();
+        let entries = list_site_config_entries(tmp.path().to_str().unwrap()).unwrap();
+        assert_eq!(
+            entries,
+            [SiteConfigEntry {
+                path: path.to_string_lossy().into_owned(),
+                kind: SiteConfigEntryKind::Regular,
+            }]
+        );
+    }
+
+    /// An empty directory lists nothing; a missing one is an error.
+    #[test]
+    fn test_list_site_config_entries_empty_and_missing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        assert!(listed(tmp.path()).is_empty());
+        let missing = tmp.path().join("nope");
+        let err = list_site_config_entries(missing.to_str().unwrap()).unwrap_err();
+        assert!(
+            err.starts_with("Failed to read Nginx config directory"),
+            "{err}"
+        );
+    }
+
+    /// The markers are detected in content alone; anything else is unmarked.
+    #[test]
+    fn test_has_managed_marker() {
+        assert!(has_managed_marker(&format!(
+            "x\n{NGINX_HTTP_CONFIG_MARKER}\n"
+        )));
+        assert!(has_managed_marker(NGINX_HTTPS_CONFIG_MARKER));
+        assert!(!has_managed_marker("server {\n}\n"));
+        assert!(!has_managed_marker(""));
+    }
+
+    /// Only regular files are read: symlinks (to a file too), directories,
+    /// FIFOs (promptly, no writer needed) and missing paths are errors.
+    #[test]
+    fn test_read_regular_file_no_follow() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let d = tmp.path();
+        let p = |n: &str| d.join(n).to_string_lossy().into_owned();
+        fs::write(d.join("reg"), "server {\n}\n").unwrap();
+        std::os::unix::fs::symlink(d.join("reg"), d.join("link")).unwrap();
+        fs::create_dir(d.join("dir")).unwrap();
+        nix::unistd::mkfifo(
+            &d.join("fifo"),
+            nix::sys::stat::Mode::from_bits_truncate(0o600),
+        )
+        .unwrap();
+        fs::write(d.join("bin"), [0xff, 0xfe]).unwrap();
+
+        assert_eq!(
+            read_regular_file_no_follow(&p("reg")).unwrap(),
+            "server {\n}\n"
+        );
+        let link = read_regular_file_no_follow(&p("link")).unwrap_err();
+        assert_eq!(link.raw_os_error(), Some(libc::ELOOP));
+        for name in ["dir", "fifo"] {
+            let err = read_regular_file_no_follow(&p(name)).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{name}");
+        }
+        assert_eq!(
+            read_regular_file_no_follow(&p("missing"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            read_regular_file_no_follow(&p("bin")).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 }

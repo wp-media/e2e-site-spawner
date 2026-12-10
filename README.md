@@ -265,6 +265,7 @@ Output format (`<features>` is a comma-separated list in the order `ssl` (only w
 ```text
 <site> - <features> - (active|deactivated)            # managed by e2sp
 <site> - (active|deactivated) - not managed by e2sp   # any other config
+<site> - (active|deactivated) - not managed by e2sp (symlink)   # a symlinked config
 ```
 
 Example:
@@ -277,11 +278,12 @@ Site list:
   static-site.com - php 8.5 - (active)
   custom-site.com - php ? - (active)
   old-site.com - (active) - not managed by e2sp
+  shared-site.com - (active) - not managed by e2sp (symlink)
 
 Summary:
-  Total sites: 5 (4 active, 1 deactivated)
+  Total sites: 6 (5 active, 1 deactivated)
   Managed by e2sp: 4
-  Not managed by e2sp: 1
+  Not managed by e2sp: 2
 ```
 
 Color coding:
@@ -300,7 +302,7 @@ The command detects:
 - **WordPress** by verifying the presence of `wp-config.php` in the site directory
 - **PHP version** from the config's `fastcgi_pass unix:/var/run/php/phpX.Y-fpm.sock;` lines; shown as `php ?` when there are none, they point elsewhere (e.g. `127.0.0.1:9000`), or they disagree. Unmanaged sites show no PHP version
 - **Active/Deactivated** based on the config file extension (`.conf` vs `.conf.deactivated`)
-- **e2sp management** by looking for specific configuration markers added by the tool
+- **e2sp management** by looking for specific configuration markers added by the tool. A symlinked config is always unmanaged and marked `(symlink)` (and refused by every other command). Every symlinked `*.conf` / `*.conf.deactivated` entry is listed whatever its target is (a file, a directory, nothing), because e2sp never reads or follows it. Regular configs are read without following links or blocking, and skipped if they are no longer regular files. Regular files without a `server {` block, directories and other special files are not listed
 
 No arguments are required:
 

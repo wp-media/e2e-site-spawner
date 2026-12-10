@@ -120,7 +120,8 @@ const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "\n", env!("CARGO_PKG_A
 ///   profile, same rules as on `spawn`; requires `--setup`)
 ///
 /// #### `list`
-/// Shows every configured site with its status, SSL, WordPress and path.
+/// Shows every configured site with its status, SSL, WordPress, PHP version
+/// and whether e2sp manages it (symlinked configs: never, marked `(symlink)`).
 ///
 /// # Examples
 ///
@@ -316,7 +317,8 @@ pub fn build_cli() -> Command {
                     e2sp list                  # Show all configured sites\n\n\
                     OUTPUT FORMAT:\n    \
                     Managed sites:   <site> - <features> - (active|deactivated)\n    \
-                    Unmanaged sites: <site> - (active|deactivated) - not managed by e2sp\n\n    \
+                    Unmanaged sites: <site> - (active|deactivated) - not managed by e2sp\n    \
+                    Symlinked sites: <site> - (active|deactivated) - not managed by e2sp (symlink)\n\n    \
                     <features> is a comma-separated list, in this order:\n    \
                     • ssl          HTTPS is configured (only when present)\n    \
                     • wp           WordPress is installed (only when present)\n    \
@@ -326,7 +328,8 @@ pub fn build_cli() -> Command {
                       old-site.com - (active) - not managed by e2sp\n\n    \
                     A summary with total, active, deactivated and managed counts follows.\n\n\
                     NOTES:\n    \
-                    Sites are detected by scanning Nginx configuration files in /etc/nginx/conf.d/")
+                    Sites are detected by scanning Nginx configuration files in /etc/nginx/conf.d/\n    \
+                    Symlinked configs are never followed and always count as unmanaged")
         )
 }
 
