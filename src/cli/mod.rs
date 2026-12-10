@@ -14,6 +14,10 @@ pub mod args;
 /// Contains the logic behind each CLI subcommand (spawn, delete, etc.).
 pub mod commands;
 
+/// `update` sub-steps and their outcomes, shared by [`commands`] and
+/// [`setup::update`].
+mod update_steps;
+
 /// `--setup` glue: profile resolution, WP-CLI preflight, setup run and
 /// login summary.
 pub mod setup;

@@ -49,7 +49,8 @@ src/
 │   ├── args.rs              # CLI definition (subcommands, flags, help, styling)
 │   ├── commands.rs          # spawn / delete / deactivate / activate / update / list
 │   ├── setup.rs             # --setup preflight, spawn setup run, summary, failure hints
-│   └── setup/update.rs      # update --setup: context, guards, manual-finish commands
+│   ├── setup/update.rs      # update --setup: context, guards, re-run plan, manual-finish commands
+│   └── update_steps.rs      # update sub-steps + outcomes (pure data shared by commands and setup/update)
 ├── nginx/
 │   ├── config.rs            # NginxConfig, NginxProtocol, config generation & `nginx -t`
 │   ├── conf_scan.rs         # cross-site checks: shared DB names, letter-case variants, `nginx -T` dump / path references
@@ -172,7 +173,8 @@ The codebase uses a deliberate two-layer strategy — follow it:
   model → `nginx::config`, managed/cross-site decisions → `nginx::{managed,conf_scan}`,
   input validation → `utils::validators`, WP-CLI → `utils::wp_cli`, setup
   profiles/plan → `utils::{setup_profile,setup_config,wp_setup}` (CLI glue in
-  `cli::setup`), shared config → `constants`.
+  `cli::setup`), `update` step types → `cli::update_steps` (no imports from
+  `cli::commands`), shared config → `constants`.
 
 ### Documentation Standards
 
