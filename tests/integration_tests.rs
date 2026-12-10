@@ -4024,6 +4024,99 @@ x67_license = "X67-LICENSE-VALUE-123"
 
     // ===== END acme.sh outside PATH =====
 
+    // ===== BEGIN WordPress download mirror (follow-up): [wordpress] download_url =====
+    // Container only (they write /etc/e2sp/config.toml, see
+    // `support::e2e_image_or_skip`). Domains `mirror-*.e2sp.test`. Reuses the
+    // P6.4 helpers (`LifecycleCleanup`, `ConfigFileGuard`, `e2sp_refused`).
+
+    /// A pinned wordpress.org release, so the installed version proves the
+    /// configured URL (not the default `latest.tar.gz`) was downloaded.
+    const MIRROR_PINNED_VERSION: &str = "6.8.3";
+
+    /// Token-like marker in a refused URL: must never be printed.
+    const MIRROR_URL_TOKEN: &str = "Tk-mirror-SECRET-31";
+
+    /// Asserts `site`'s WordPress files are release [`MIRROR_PINNED_VERSION`].
+    fn assert_wp_version(site: &SslTestSite) {
+        let version =
+            std::fs::read_to_string(format!("{}/wp-includes/version.php", site.root())).unwrap();
+        let expected = format!("$wp_version = '{MIRROR_PINNED_VERSION}';");
+        assert!(version.contains(&expected), "{} is not {expected}", site.0);
+    }
+
+    /// `[wordpress] download_url` is what `spawn` and `update --wp` download
+    /// (a pinned release instead of `latest`), and the output names only its
+    /// host. Downloads wordpress.org.
+    #[test]
+    #[ignore]
+    fn test_mirror_download_url_is_used_by_spawn_and_update_as_root() {
+        let _root = root_test_lock();
+        if !e2e_image_or_skip(
+            "test_mirror_download_url_is_used_by_spawn_and_update_as_root",
+            &format!("writes {E2SP_CONFIG_FILE}"),
+        ) {
+            return;
+        }
+        let mut spawned = LifecycleCleanup::fresh("mirror-spawn.e2sp.test");
+        let mut updated = LifecycleCleanup::fresh("mirror-update.e2sp.test");
+        let _config = ConfigFileGuard::install(&format!(
+            "[wordpress]\ndownload_url = \"https://wordpress.org/wordpress-{MIRROR_PINNED_VERSION}.tar.gz\"\n"
+        ));
+
+        let stdout = spawned.spawn(&[]);
+        assert!(
+            stdout.contains("(downloaded from wordpress.org)"),
+            "{stdout}"
+        );
+        assert_wp_version(&spawned.site);
+        assert_serves_wp_installer(spawned.site.0);
+
+        updated.spawn(&["--no-wp"]);
+        let stdout = e2sp_ok(&["update", updated.site.0, "--wp"]);
+        assert!(stdout.contains("Download from: wordpress.org"), "{stdout}");
+        assert_wp_version(&updated.site);
+    }
+
+    /// A refused `download_url` (plain http) stops `spawn` and `update --wp`
+    /// before any change, naming the rule but never the URL; a static spawn
+    /// (`--no-wp`) does not read the file and still works.
+    #[test]
+    #[ignore]
+    fn test_mirror_refused_url_changes_nothing_as_root() {
+        let _root = root_test_lock();
+        if !e2e_image_or_skip(
+            "test_mirror_refused_url_changes_nothing_as_root",
+            &format!("writes {E2SP_CONFIG_FILE}"),
+        ) {
+            return;
+        }
+        let refused = SslTestSite("mirror-refused.e2sp.test");
+        refused.assert_fresh();
+        let mut static_site = LifecycleCleanup::fresh("mirror-static.e2sp.test");
+        let _config = ConfigFileGuard::install(&format!(
+            "[wordpress]\ndownload_url = \"http://mirror.example/{MIRROR_URL_TOKEN}/wp.tar.gz\"\n"
+        ));
+        let rule = "wordpress.download_url must start with https://";
+
+        let stderr = e2sp_refused(&["spawn", refused.0]);
+        assert!(!stderr.contains(MIRROR_URL_TOKEN), "the URL was printed");
+        assert!(stderr.contains(rule), "{stderr}");
+        assert!(stderr.contains("Nothing was changed"), "{stderr}");
+        assert_eq!(refused.site_leftovers(), Vec::<String>::new());
+
+        static_site.spawn(&["--no-wp"]);
+        let stderr = e2sp_refused(&["update", static_site.site.0, "--wp"]);
+        assert!(!stderr.contains(MIRROR_URL_TOKEN), "the URL was printed");
+        assert!(stderr.contains(rule), "{stderr}");
+        let root = static_site.site.root();
+        assert!(!std::path::Path::new(&format!("{root}/wp-config.php")).exists());
+        assert!(!std::path::Path::new(&format!("{root}/wp-includes")).exists());
+        assert!(!database_exists(&static_site.site.db_name()));
+        assert_serves_static_index(static_site.site.0);
+    }
+
+    // ===== END WordPress download mirror =====
+
     // ===== Output Format Tests =====
 
     #[test]

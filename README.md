@@ -147,7 +147,7 @@ Use `e2sp <command> --help` for command-specific usage text and examples.
 
 Creates `/var/www/html/<site>` along with `/etc/nginx/conf.d/<site>.conf`. Refuses (exit 1, nothing created) a name whose site directory, `.conf` or `.conf.deactivated` already exists (`✗ Site '<site>' already exists as a deactivated site (…)` suggests `activate` or `delete`). When WordPress is enabled (default):
 
-- Downloads the latest WordPress release.
+- Downloads the latest WordPress release from wordpress.org, or the archive set by [`[wordpress] download_url`](#wordpress-download-mirror).
 - Creates a MySQL database named `wp_<site>` (punctuation replaced with `_`).
 - Generates `wp-config.php` with salts and the credentials defined in `src/constants.rs`.
 
@@ -181,10 +181,12 @@ Flags:
 
 #### Setup profiles
 
+The optional root-owned config file `/etc/e2sp/config.toml` holds setup profiles and the [WordPress download mirror](#wordpress-download-mirror). It is read once per run, and only by runs that install WordPress (`spawn` without `--no-wp`, `update --wp`) or use `--setup`; a broken file stops those runs (exit 1, nothing changed) until it is fixed or moved away.
+
 `--setup` takes its values from a profile. Without a config file only the built-in `default` (table above) exists. The optional file `/etc/e2sp/config.toml` overrides `default` and adds named profiles for `--profile NAME`:
 
 ```toml
-# /etc/e2sp/config.toml   (root:root, 0600 when it holds a password or options)
+# /etc/e2sp/config.toml   (root:root, 0600 when it holds a password, options or download_url)
 [profiles.default]            # overrides the built-in default profile
 admin_user = "qa"
 admin_password = "…"          # omit → generated and printed once
@@ -214,12 +216,26 @@ posts_per_page = 20
 - **Precedence:** each unset field falls back to the **built-in** default, never to the file's `[profiles.default]` (no inheritance). `{site}` is allowed only in `title` and `admin_email`.
 - **Resolution:** no file → only the built-in `default` (any other `--profile` exits 1). File present → `[profiles.NAME]`, or the built-in `default` when the file does not define it; an unknown name exits 1 listing the available ones.
 - **Strict parsing:** unknown keys, wrong types and invalid profile names are errors (exit 1). Errors show only line/column and the reason: a wrong-typed value is named by its type, never quoted, so no value (including `admin_password` and option values) is printed; key names (e.g. an unknown field) may be.
-- **Permissions** (checked before anything is created; violations exit 1): the file must be a regular file (symlinks refused) owned by root and not group/world-writable; if any profile sets `admin_password` or a non-empty `[…options]` table (values may be license keys) it must not be group/world-readable either (0644 is refused; use 0600). An empty `[…options]` table does not count. `/etc/e2sp` and `/etc` must be root-owned directories that are not group/world-writable.
+- **Permissions** (checked before anything is created; violations exit 1): the file must be a regular file (symlinks refused) owned by root and not group/world-writable; if any profile sets `admin_password` or a non-empty `[…options]` table (values may be license keys), or `download_url` is set (a private mirror's path may embed a token), it must not be group/world-readable either (0644 is refused; use 0600). An empty `[…options]` table does not count. `/etc/e2sp` and `/etc` must be root-owned directories that are not group/world-writable.
 
   ```bash
   sudo install -d -o root -g root -m 0755 /etc/e2sp
   sudo install -o root -g root -m 0600 config.toml /etc/e2sp/config.toml
   ```
+
+#### WordPress download mirror
+
+Every WordPress install (`spawn`, `update --wp`) downloads `https://wordpress.org/latest.tar.gz` unless the [config file](#setup-profiles) names another archive:
+
+```toml
+[wordpress]
+download_url = "https://mirror.example.com/wordpress/latest.tar.gz"   # or a pinned https://wordpress.org/wordpress-6.8.3.tar.gz
+```
+
+- The archive must be a `.tar.gz` laid out like wordpress.org's (top-level `wordpress/` directory). The output names only its host (`downloaded from <host>`).
+- Validated before anything is created (exit 1 otherwise, naming the broken rule, never the URL): `https://` only; a host (letters, digits, `-`, `.`, or a `[bracketed]` IPv6 address) with an optional port; a path; printable ASCII (percent-encode the rest); ≤2048 bytes. Credentials (`user:pass@`), query strings (`?…`) and fragments (`#…`) are refused: the URL is passed to `curl` on the command line, which every local user can see (`ps`), so tokens are not supported.
+- `curl` follows up to 5 redirects, and only to `https` (`--proto =https --proto-redir =https`): a mirror that redirects to `http` fails with `curl: (1)`. Same timeouts and retries as for wordpress.org (see [Troubleshooting](#troubleshooting)).
+- Setting it makes the file count as holding a secret: mode `0600` (see Permissions above).
 
 #### `delete`
 
@@ -241,7 +257,7 @@ Toggle site availability by renaming the nginx configuration (`example.conf` ↔
 
 Extends an existing site in-place. Only active sites managed by e2sp: a hand-written config exits 1 (`not managed by e2sp`), a deactivated site exits 1 asking to `e2sp activate <site>` first. Options:
 
-- `--wp` – installs WordPress into an existing static site after ensuring no previous installation or database exists.
+- `--wp` – installs WordPress into an existing static site after ensuring no previous installation or database exists. Downloads from wordpress.org or the [mirror](#wordpress-download-mirror); the config file is checked before any step.
 - `--php X.Y` – rewrites every `fastcgi_pass` socket in the site's config to `/var/run/php/phpX.Y-fpm.sock` (atomic write, symlinks refused), validates nginx, and restores the original file on failure. Does nothing if the site already uses `X.Y`. Refuses hand-edited configs whose `fastcgi_pass` is not a managed socket (e.g. `127.0.0.1:9000`). Exits 1 before changing anything if the socket is missing.
 - `--setup` – finishes the WordPress install with WP-CLI, like `spawn --setup` (same requirements, `default` [profile](#setup-profiles) and login summary). Counts as an update on its own (`update <site> --setup` for a site created without it), or combine it with `--wp` for a static site. Before any step runs it checks the profile, WP-CLI, the PHP CLI (the `--php` target, else the site's detected version; an undetectable version exits 1) and, without `--wp`, that the site has a `wp-config.php` (`✗ not a WordPress site (use --wp --setup)`) and is not installed yet (installed sites are refused, never overwritten). With `--wp` on a site that already has a `wp-config.php`, an installed WordPress is refused the same way, before any step. It runs last, only if every other requested step succeeded and nginx was validated and reloaded; otherwise it prints `✗ setup skipped: …` plus the command to re-run and the update exits 1. That command can succeed as printed: it repeats the flags whose change did not stick (e.g. `--ssl --setup`, so the site URL stays right) plus `--profile NAME` when not `default`; it never repeats a flag whose feature already exists (`--ssl` on a site with an HTTPS block, `--wp` with a `wp-config.php`: a note says so). When something must be done first it lists numbered steps: after a failed reload, reload nginx (the changes are on disk, so they are not repeated); after the pre-update config was restored, remove the certificates the restore kept (`sudo rm -r /etc/nginx/ssl/<site>`, `--ssl` refuses while they exist); if that restore failed, repair the config first. Preflight refusals end with `Nothing was changed.`. The site URL is `https://<site>` if the site served HTTPS before or `--ssl` succeeded in this run, else `http://<site>`. Nothing is reverted on failure:
   - `core install` failed → WordPress is not installed (the `php<X.Y>-cli php<X.Y>-mysql` hint is printed for this step, or when WP-CLI's error names PHP or `mysqli`); fix the cause and re-run `update <site> --setup` (plus `--profile NAME` when not `default`, as printed).
@@ -429,10 +445,11 @@ Because the release is assembled as a draft, any failure before the final step l
 - **`delete`: `acme.sh was not found …` / `acme.sh cannot be used (refusing to run …)`, `but … registers '<site>' for renewal`** – acme.sh state for the site exists but acme.sh cannot be run: install it (or put it on root's `PATH`) and re-run `delete`, or unregister it yourself (`acme.sh --remove -d <site>`).
 - **`acme.sh did not issue a certificate` / domain verification failed** – the domain is not resolving to this server yet, or port 80 is blocked. Nothing is installed in that case, and the `spawn` is fully reverted (including the domain's acme.sh registration, if the spawn created it). Point the DNS record and re-run the same command: leftover acme.sh state from the failed attempt is detected and overwritten automatically.
 - **`WP-CLI is required for --setup`** – install the phar with the commands printed by the tool (or listed under [WordPress setup requirements](#wordpress-setup-requirements---setup)), making sure it is owned by `root` with mode `0755`.
-- **`Cannot load setup profile`** – nothing was created. Fix what the message names: the profile name, the TOML at the given line/column, or the [file permissions](#setup-profiles) (`sudo chown root:root /etc/e2sp/config.toml && sudo chmod 600 /etc/e2sp/config.toml`).
+- **`Cannot use /etc/e2sp/config.toml`** – nothing was created or changed. Every WordPress install and `--setup` reads the [config file](#setup-profiles), so a broken one blocks them (`--no-wp` spawns and other commands are unaffected). Fix what the message names: the TOML at the given line/column, a refused `wordpress.download_url` (the rule it breaks, see [WordPress download mirror](#wordpress-download-mirror)), or the file permissions (`sudo chown root:root /etc/e2sp/config.toml && sudo chmod 600 /etc/e2sp/config.toml`).
+- **`Cannot load setup profile`** – nothing was created. The profile name is not defined in the config file (the message lists the available ones) or a profile name is invalid.
 - **`WordPress setup preflight failed`** – nothing was created (`spawn`) or changed (`update`). Install the packages named in the message (typically `php<X.Y>-cli php<X.Y>-mysql`) and re-run.
 - **`setup skipped: …`** (`update --setup`) – another requested step or the nginx reload failed, so setup did not run. Fix it, do the numbered steps (if any) and run the printed command.
-- **`Failed to install WordPress …: Command failed with status exit status: N: curl: (N) …`** – the WordPress download from wordpress.org failed after up to 3 retries (curl aborts an attempt that cannot connect within 30 s, stalls under 1 KiB/s for 60 s or exceeds 5 min, and starts no retry after 5 min, so it gives up within ~10 min). The archive is downloaded by root to a private `0700` directory `/tmp/e2sp-wp-download-*` (never the web root; `/tmp` must be root-owned and sticky or not world-writable), extracted as `www-data` and removed afterwards; an interrupted run (Ctrl-C) can leave that directory behind, safe to delete. The `spawn` is reverted; check the server can reach `https://wordpress.org/latest.tar.gz` and re-run.
+- **`Failed to install WordPress …: Command failed with status exit status: N: curl: (N) …`** – the WordPress download from wordpress.org failed after up to 3 retries (curl aborts an attempt that cannot connect within 30 s, stalls under 1 KiB/s for 60 s or exceeds 5 min, and starts no retry after 5 min, so it gives up within ~10 min). The archive is downloaded by root to a private `0700` directory `/tmp/e2sp-wp-download-*` (never the web root; `/tmp` must be root-owned and sticky or not world-writable), extracted as `www-data` and removed afterwards; an interrupted run (Ctrl-C) can leave that directory behind, safe to delete. The `spawn` is reverted; check the server can reach `https://wordpress.org/latest.tar.gz` (or your [mirror](#wordpress-download-mirror)) and re-run. `curl: (1) Protocol "http" disabled` / `curl: (47) Maximum (5) redirects followed`: the mirror redirects to plain http or too often; point `download_url` at the final `https` URL.
 - **`update --wp` fails extracting WordPress (`Permission denied`)** – WordPress is extracted as `www-data`, so a root-owned subdirectory added by hand to a static site blocks it (fail closed: the update is reverted). `chown -R www-data:www-data` that directory, then re-run.
 - **Nginx validation failures** – inspect `nginx -t` output. The tool cancels the operation if validation fails before or after file changes.
 - **Database errors** – ensure the MySQL root user can create databases without a password or update `src/constants.rs` to match your environment.

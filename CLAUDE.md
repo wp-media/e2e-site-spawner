@@ -59,10 +59,11 @@ src/
 └── utils/
     ├── acme_bin.rs          # locate acme.sh: PATH, else trusted /root/.acme.sh/acme.sh
     ├── db.rs                # MySQL create/drop/exists (DbError), db-name derivation
+    ├── download_url.rs      # DownloadUrl: wordpress.org or [wordpress] mirror, strict https validation
     ├── fs_atomic.rs         # rename_noreplace (atomic, never overwrites)
     ├── leftovers.rs         # leftovers of a name without e2sp config (delete --force)
     ├── php.rs               # PhpVersion, PHP-FPM socket helpers
-    ├── setup_config.rs      # /etc/e2sp/config.toml: trust checks, parsing, profile selection
+    ├── setup_config.rs      # /etc/e2sp/config.toml (loaded once): trust checks, parsing, profiles, download_url
     ├── setup_profile.rs     # setup profile model, defaults, validation (pure)
     ├── sites.rs             # filesystem ops, WordPress install, wp-config, rollback
     ├── ssl.rs               # acme.sh issuance/install/removal, registration rollback/restore
@@ -170,7 +171,7 @@ The codebase uses a deliberate two-layer strategy — follow it:
   `utils::db`, SSL → `utils::ssl` (acme.sh lookup → `utils::acme_bin`),
   root-trust rules → `utils::trust`, Nginx files → `nginx::utils`, Nginx config
   model → `nginx::config`, managed/cross-site decisions → `nginx::{managed,conf_scan}`,
-  input validation → `utils::validators`, WP-CLI → `utils::wp_cli`, setup
+  input validation → `utils::validators` (download URL → `utils::download_url`), WP-CLI → `utils::wp_cli`, setup
   profiles/plan → `utils::{setup_profile,setup_config,wp_setup}` (CLI glue in
   `cli::setup`), shared config → `constants`.
 
@@ -256,8 +257,8 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 686 unit + 47 integration pass; 73
-are `#[ignore]`d (22 unit + 51 integration: root / Nginx / MySQL / WP-CLI /
+**zero warnings**. `cargo test --locked`: 706 unit + 47 integration pass; 75
+are `#[ignore]`d (22 unit + 53 integration: root / Nginx / MySQL / WP-CLI /
 network / acme.sh), all green in the Docker e2e stack. **Keep it green — do
 not introduce new fmt/clippy violations, test failures, or rustdoc warnings.**
 
