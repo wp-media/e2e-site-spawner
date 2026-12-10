@@ -209,7 +209,7 @@ Tests the **whole tool** in a throwaway all-in-one container laid out like a QA 
 - **Shipped:** `.github/workflows/ci.yml` job `E2E (nginx, advisory)` (`ubuntu-24.04` x64, `continue-on-error`, not in the `CI` gate, GHA layer cache scope `e2e-<server>`, logs artifact on failure); README CI table row.
 - **Deviations:** `docker run` without `--rm` (stopped container's `/var/log` is copied out on failure; the runner VM is discarded); `permissions: actions: read` for buildx's GHA cache key listing; hadolint not run in CI.
 - **Result (GHA, 2026-12-09):** cold (first run `48373576139`) 2 min 38 s: image build 81 s, test binaries 32 s, tests 23 s. Warm (`48384638069`) 1 min 09 s: image 17 s, binaries 8 s, tests 28 s. With the P6.7 suite (`48417466159`) 2 min 33 s: image 17 s, tests 100 s. Every run green.
-- **Promoted (user decision):** now `E2E (nginx)`, required: in the `CI` gate's `needs`/failure condition, no `continue-on-error`, after 9/9 green runs. One CI-only retry in a fresh container when the first attempt failed on a wordpress.org download network error (curl exit code in e2sp's error); the retry must pass. Job moved to the reusable `e2e.yml`, also called by `release-cli.yml` before publishing.
+- **Promoted (user decision):** now `E2E (nginx)`, required: in the `CI` gate's `needs`/failure condition, no `continue-on-error`, after 9/9 green runs. One CI-only retry in a fresh container when the first attempt failed on a wordpress.org download network error (curl exit code in e2sp's error); the retry must pass. Job moved to the reusable `e2e.yml`, also called by `release-cli.yml` before publishing. `develop` has no branch protection (user decision: not necessary), so a red `CI` gate does not block merges; it is informational there.
 
 #### P6.3 — Offline SSL: fake `acme.sh` + shims ✅ `1243ecc`
 - **Shipped:** `docker/common/fake-acme.sh` (exact `ssl.rs` argv shapes, anything else exit 1; `E2SP_FAKE_ACME_FAIL=issue|install`, `E2SP_FAKE_ACME_LOG`), `shims/{sudo,systemctl}`; `test_ssl_*_as_root` (`curl --cacert` on the installed chain). Gate: `--version` marker `e2sp-fake-acme`, else `SKIPPED` (fails with `E2SP_E2E=1`).
@@ -273,7 +273,7 @@ Tests the **whole tool** in a throwaway all-in-one container laid out like a QA 
 | Network hang (language packs/plugins) | No timeout (unlike the WordPress `curl` download, now bounded with retries). If it shows up on QA, wrap with coreutils `timeout` (follow-up). |
 | WP-CLI / real acme.sh behaviour differs from source reading and the container | Verified from upstream source where possible; [QA-VM checklist](#qa-vm-checklist) before release. |
 | `https` siteurl on HTTP-only nginx after an update rollback | D13. |
-| e2e runs depend on wordpress.org (`LATEST_WORDPRESS_URL`; fixture + every WP spawn download it) | E2E is a required check, so a flake blocks a merge: the job retries the whole run once only on that download's curl network error (never in CI so far; locally `curl: (92)`/`(56)` twice, green on re-run); a second failure fails the job. e2sp's download itself has timeouts + 3 retries (`--retry-all-errors`). Mirror is a follow-up. |
+| e2e runs depend on wordpress.org (`LATEST_WORDPRESS_URL`; fixture + every WP spawn download it) | E2E is part of the `CI` gate, so a flake turns `CI` red (informational on merges: no branch protection, P6.2): the job retries the whole run once only on that download's curl network error (never in CI so far; locally `curl: (92)`/`(56)` twice, green on re-run); a second failure fails the job. e2sp's download itself has timeouts + 3 retries (`--retry-all-errors`). Mirror is a follow-up. |
 | Third-party sury repo (supply chain, availability) | Keyring pinned by sha256 + `signed-by`; build fails on fetch errors (`--error-on=any`); GHA layer cache. Fallback: trixie's PHP 8.4 only (tests would need `--php 8.4`). |
 | Image drifts from the QA servers | apt sources are live, so uncached rebuilds take the newest packages; base tag bumped deliberately; stock Debian layout (only P6.3's SSL fakes). The QA VM stays the source of truth. |
 | Host-built test binaries need a newer glibc than trixie (2.41) | Measured: at most `GLIBC_2.39` (CI runner ubuntu-24.04 = 2.39). Else build in `rust:<ver>-slim-trixie`. |
@@ -290,6 +290,7 @@ Tests the **whole tool** in a throwaway all-in-one container laid out like a QA 
 - An old leftover RSA acme.sh dir (`<d>/`) next to a healthy `<d>_ecc/` is not handled specially (acme.sh's own dir preference applies).
 - P6.9: `delete`'s in-use check cannot see a site/SSL dir named through nginx variables (`ssl_certificate $dir/…;`) or reached through symlinks; `..` is resolved lexically only.
 - Real ACME/Pebble in the e2e stack; docker compose.
+- Tightening the site root's `0777` mode (`spawn_site`; any local user can plant or swap entries in it): kept by user decision. Mitigations: WordPress is extracted as `www-data` (a mid-extraction symlink swap cannot make root write outside the root); WP-CLI hardening (D14).
 
 ## Follow-ups
 - Move `AfterSteps`/`rerun_plan` (+ `Rerun`) from `cli/commands.rs` to `cli/setup/update.rs`.
@@ -298,7 +299,6 @@ Tests the **whole tool** in a throwaway all-in-one container laid out like a QA 
 - wordpress.org download: a configurable mirror (timeouts + retries done).
 - arm64 E2E leg; Apache flavour (needs e2sp Apache support first).
 - Network timeout for language-pack/plugin downloads (Risks).
-- Site root is created `0777` (`spawn_site`): any local user can plant or swap entries in it (fleet decision). WordPress is now extracted as `www-data`, so a mid-extraction symlink swap can no longer make root write outside it; reconsider the mode (user decision).
 - Run the QA-VM checklist below.
 
 ### QA-VM checklist
