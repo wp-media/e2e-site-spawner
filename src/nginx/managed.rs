@@ -459,7 +459,10 @@ mod tests {
     #[test]
     fn content_state_classifies_markers() {
         assert_eq!(content_state(NGINX_HTTP_CONFIG_MARKER), Managed);
-        assert_eq!(content_state(&format!("server {{\n{NGINX_HTTPS_CONFIG_MARKER}\n}}")), Managed);
+        assert_eq!(
+            content_state(&format!("server {{\n{NGINX_HTTPS_CONFIG_MARKER}\n}}")),
+            Managed
+        );
         assert_eq!(content_state("server {\n}\n"), Unmanaged);
         assert_eq!(content_state(""), Unmanaged);
     }
