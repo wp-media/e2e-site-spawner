@@ -480,13 +480,22 @@ fn curl_download_args(url: &str, dest: &Path, limits: &DownloadLimits) -> Vec<Os
 /// gzip archive read from stdin into `dest`, dropping the archive's top-level
 /// `wordpress/` directory. Stdin, because the unprivileged tar cannot read
 /// the root-only download directory; `--no-same-owner` so files belong to
-/// the extracting user, never to uids from the archive.
+/// the extracting user, never to uids from the archive; `--same-permissions`
+/// so the archive's modes (0644/0755) apply whatever umask root runs with
+/// (an unprivileged tar would otherwise mask them, e.g. 0600/0700 under 077).
 fn tar_extract_argv(tools: DownloadTools, dest: &Path) -> Vec<OsString> {
     let mut argv: Vec<OsString> = tools.tar_prefix.iter().map(OsString::from).collect();
     argv.push(tools.tar.into());
     argv.extend(["-xzf", "-", "-C"].map(OsString::from));
     argv.push(dest.into());
-    argv.extend(["--strip-components=1", "--no-same-owner"].map(OsString::from));
+    argv.extend(
+        [
+            "--strip-components=1",
+            "--no-same-owner",
+            "--same-permissions",
+        ]
+        .map(OsString::from),
+    );
     argv
 }
 
@@ -561,7 +570,12 @@ fn fetch_and_unpack(
     let mut curl = vec![OsString::from(tools.curl)];
     curl.extend(curl_download_args(url, archive, limits));
     run_tool(&curl, None).map_err(download_error)?;
-    let file = fs::File::open(archive).map_err(|e| extract_error(ToolError::Spawn(e)))?;
+    let file = fs::File::open(archive).map_err(|e| {
+        FileCreationError::FileWriteFailed(format!(
+            "Cannot open downloaded archive {}: {e}",
+            archive.display()
+        ))
+    })?;
     run_tool(&tar_extract_argv(tools, site_root), Some(file)).map_err(extract_error)
 }
 
@@ -2792,8 +2806,11 @@ require_once ABSPATH . 'wp-settings.php';
 
     /// Builds `<dir>/src.tar.gz` holding `wordpress/index.php`, like wordpress.org's.
     fn fake_wordpress_tarball(dir: &Path) -> std::path::PathBuf {
-        fs::create_dir_all(dir.join("wordpress")).unwrap();
+        fs::create_dir_all(dir.join("wordpress/wp-admin")).unwrap();
         fs::write(dir.join("wordpress/index.php"), "<?php\n").unwrap();
+        // wordpress.org's modes, independent of the test runner's umask.
+        set_path_permissions(&dir.join("wordpress/index.php"), 0o644).unwrap();
+        set_path_permissions(&dir.join("wordpress/wp-admin"), 0o755).unwrap();
         let tarball = dir.join("src.tar.gz");
         let status = process::Command::new("tar")
             .arg("-czf")
@@ -2876,6 +2893,7 @@ require_once ABSPATH . 'wp-settings.php';
             "/var/www/html/a b",
             "--strip-components=1",
             "--no-same-owner",
+            "--same-permissions",
         ]
         .iter()
         .map(OsString::from)
@@ -2887,7 +2905,7 @@ require_once ABSPATH . 'wp-settings.php';
     fn tar_extract_argv_without_prefix_starts_with_tar() {
         let argv = tar_extract_argv(TEST_TOOLS, Path::new("/s"));
         assert_eq!(argv[0], OsString::from("tar"));
-        assert_eq!(argv.len(), 7);
+        assert_eq!(argv.len(), 8);
     }
 
     #[test]
@@ -3147,6 +3165,47 @@ require_once ABSPATH . 'wp-settings.php';
         );
         assert!(!ci_would_retry(&msg), "{msg}");
         f.assert_temp_clean();
+    }
+
+    #[test]
+    fn unopenable_archive_is_reported_as_such_and_cleans_up() {
+        // curl replaced by `true`: "succeeds" without writing the archive.
+        let f = DownloadFixture::new();
+        let tools = DownloadTools {
+            curl: "true",
+            ..TEST_TOOLS
+        };
+
+        let msg = f
+            .run_with(f.site.path(), "file:///unused", tools)
+            .unwrap_err()
+            .to_string();
+
+        assert!(msg.contains("Cannot open downloaded archive"), "{msg}");
+        assert!(
+            !msg.contains("Failed to execute tar") && !msg.contains("Extracting the WordPress"),
+            "not a tar failure: {msg}"
+        );
+        f.assert_temp_clean();
+    }
+
+    #[test]
+    fn extraction_keeps_archive_modes_under_any_umask() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let f = DownloadFixture::new();
+        let tarball = fake_wordpress_tarball(f.src.path());
+        let url = file_url(&tarball);
+        let tools = DownloadTools {
+            // Simulates root's restrictive umask for the extracting tar.
+            tar_prefix: &["sh", "-c", "umask 077 && exec \"$0\" \"$@\""],
+            ..TEST_TOOLS
+        };
+
+        f.run_with(f.site.path(), &url, tools).unwrap();
+
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&f.site.path().join("index.php")), 0o644);
+        assert_eq!(mode(&f.site.path().join("wp-admin")), 0o755);
     }
 
     #[test]

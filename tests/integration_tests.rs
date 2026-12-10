@@ -1319,6 +1319,24 @@ mod tests {
                 .args(args)
                 .output()
                 .unwrap();
+            self.finish_spawn(out, args)
+        }
+
+        /// [`Self::spawn`] with the process umask set to `umask` (octal).
+        fn spawn_with_umask(&mut self, umask: &str, args: &[&str]) -> String {
+            let out = std::process::Command::new("sh")
+                .args(["-c", r#"umask "$1" && shift && exec "$@""#, "sh", umask])
+                .arg(env!("CARGO_BIN_EXE_e2sp"))
+                .args(["spawn", self.site.0])
+                .args(args)
+                .output()
+                .unwrap();
+            self.finish_spawn(out, args)
+        }
+
+        /// Arms the delete if the spawn `out` succeeded (before asserting),
+        /// asserts success and returns its stdout.
+        fn finish_spawn(&mut self, out: std::process::Output, args: &[&str]) -> String {
             self.delete_site = out.status.success();
             assert!(
                 out.status.success(),
@@ -1945,6 +1963,35 @@ posts_per_page = 7
             "lifeqa",
         ]);
         assert_life_profile_applied(&updated.site, &stdout);
+    }
+
+    /// `spawn` under a restrictive umask (077) still gives WordPress's own
+    /// modes (files 0644, dirs 0755): the unprivileged tar keeps the
+    /// archive's permissions instead of masking them. Downloads wordpress.org.
+    #[test]
+    #[ignore]
+    fn test_lifecycle_wp_modes_ignore_umask_as_root() {
+        let _root = root_test_lock();
+        use std::os::unix::fs::PermissionsExt;
+        let mut wp = LifecycleCleanup::fresh("life-umask.e2sp.test");
+
+        wp.spawn_with_umask("077", &[]);
+
+        let root = wp.site.root();
+        for (rel, expected) in [
+            ("index.php", 0o644),
+            ("wp-includes/version.php", 0o644),
+            ("wp-admin", 0o755),
+            ("wp-includes", 0o755),
+        ] {
+            let mode = std::fs::metadata(format!("{root}/{rel}"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, expected, "{rel}: {mode:o}");
+        }
+        wp.delete();
     }
 
     // ===== END P6.4 =====
