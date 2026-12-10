@@ -3782,6 +3782,211 @@ x67_license = "X67-LICENSE-VALUE-123"
 
     // ===== END P6.9 =====
 
+    // ===== BEGIN acme.sh outside PATH (follow-up): fallback + fail closed =====
+    // e2sp runs acme.sh from root's PATH, else /root/.acme.sh/acme.sh (the
+    // official installer's location) if trusted. These tests hide the image's
+    // /usr/local/bin/acme.sh by running e2sp with a PATH without it, and
+    // install a copy of the fake as that fallback (container-global state:
+    // e2e image only, removed on drop).
+
+    /// acme.sh's official install location for root (e2sp's fallback).
+    const ACME_FALLBACK: &str = "/root/.acme.sh/acme.sh";
+
+    /// Where the e2e image installs the fake acme.sh (on PATH).
+    const FAKE_ACME_ON_PATH: &str = "/usr/local/bin/acme.sh";
+
+    /// Directory holding the `sudo`/`systemctl` shims of the e2e image (the
+    /// fake's reloadcmd needs them) but no acme.sh, followed by the system
+    /// dirs: a PATH on which acme.sh is not found. Panics if one is.
+    struct PathWithoutAcme {
+        dir: tempfile::TempDir,
+    }
+
+    impl PathWithoutAcme {
+        /// Builds the shim dir (symlinks to the image's shims).
+        fn new() -> Self {
+            let dir = tempfile::TempDir::new().unwrap();
+            for shim in ["sudo", "systemctl"] {
+                std::os::unix::fs::symlink(format!("/usr/local/bin/{shim}"), dir.path().join(shim))
+                    .unwrap();
+            }
+            let this = Self { dir };
+            for entry in std::env::split_paths(&this.value()) {
+                assert!(!entry.join("acme.sh").exists(), "acme.sh in {entry:?}");
+            }
+            this
+        }
+
+        /// The PATH value.
+        fn value(&self) -> String {
+            format!(
+                "{}:/usr/sbin:/usr/bin:/sbin:/bin",
+                self.dir.path().display()
+            )
+        }
+
+        /// Runs `e2sp <args>` with this PATH; returns (exit code, stdout + stderr).
+        fn e2sp(&self, args: &[&str]) -> (Option<i32>, String) {
+            let out = cmd!()
+                .args(args)
+                .env("PATH", self.value())
+                .output()
+                .unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            (out.status.code(), text)
+        }
+    }
+
+    /// The fake installed at [`ACME_FALLBACK`] with `mode`; removes the file
+    /// (and `/root/.acme.sh` if it created it and it is empty) on drop.
+    struct FallbackAcme {
+        created_home: bool,
+    }
+
+    impl FallbackAcme {
+        /// Installs it; panics if [`ACME_FALLBACK`] already exists (never
+        /// adopts foreign state).
+        fn install(mode: u32) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let path = std::path::Path::new(ACME_FALLBACK);
+            assert!(
+                std::fs::symlink_metadata(path).is_err(),
+                "{ACME_FALLBACK} exists"
+            );
+            let home = path.parent().unwrap();
+            let created_home = !home.exists();
+            std::fs::create_dir_all(home).unwrap();
+            let guard = Self { created_home };
+            std::fs::copy(FAKE_ACME_ON_PATH, path).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            guard
+        }
+    }
+
+    impl Drop for FallbackAcme {
+        /// Removes the installed copy (and the home dir it created, if empty).
+        fn drop(&mut self) {
+            if let Err(e) = std::fs::remove_file(ACME_FALLBACK) {
+                eprintln!("cleanup failed: remove {ACME_FALLBACK} manually: {e}");
+            }
+            if self.created_home {
+                // Non-recursive: keeps any acme.sh state written meanwhile.
+                let _ = std::fs::remove_dir(std::path::Path::new(ACME_FALLBACK).parent().unwrap());
+            }
+        }
+    }
+
+    /// Gates shared by the tests below: fake acme.sh on PATH, e2e image.
+    fn acme_fallback_gates(test: &str) -> bool {
+        fake_acme_or_skip(test) && e2e_image_or_skip(test, &format!("installs {ACME_FALLBACK}"))
+    }
+
+    /// acme.sh only at /root/.acme.sh/acme.sh (not on PATH): `spawn --ssl`
+    /// issues and installs through it, and `delete` unregisters the domain
+    /// instead of treating it as not registered.
+    #[test]
+    #[ignore]
+    fn test_acme_fallback_outside_path_spawn_and_delete_as_root() {
+        let _root = root_test_lock();
+        if !acme_fallback_gates("test_acme_fallback_outside_path_spawn_and_delete_as_root") {
+            return;
+        }
+        let site = SslTestSite("acme-fallback.e2sp.test");
+        site.assert_fresh();
+        let mut cleanup = SslCleanup {
+            site: SslTestSite(site.0),
+            delete_site: false,
+        };
+        let _fallback = FallbackAcme::install(0o755);
+        let path = PathWithoutAcme::new();
+
+        let (code, out) = path.e2sp(&["spawn", site.0, "--ssl", "--no-wp"]);
+        cleanup.delete_site = code == Some(0);
+        assert_eq!(code, Some(0), "{out}");
+        assert_ssl_installed(&site);
+
+        let (code, out) = path.e2sp(&["delete", site.0]);
+        assert_eq!(code, Some(0), "{out}");
+        cleanup.delete_site = false;
+        assert_eq!(site.site_leftovers(), Vec::<String>::new());
+        assert!(!std::path::Path::new(&site.acme_conf()).exists(), "{out}");
+        assert!(std::path::Path::new(&format!("{}.removed", site.acme_conf())).is_file());
+    }
+
+    /// `delete` never reports a registered domain as not registered: with an
+    /// untrusted (world-writable) fallback, and then with no acme.sh at all
+    /// while its domain conf exists, it exits 1 and the registration is kept.
+    /// Without a registration, an untrusted fallback only warns.
+    #[test]
+    #[ignore]
+    fn test_delete_fails_closed_without_usable_acme_as_root() {
+        let _root = root_test_lock();
+        if !acme_fallback_gates("test_delete_fails_closed_without_usable_acme_as_root") {
+            return;
+        }
+        let site = SslTestSite("acme-closed.e2sp.test");
+        site.assert_fresh();
+        let mut cleanup = SslCleanup {
+            site: SslTestSite(site.0),
+            delete_site: false,
+        };
+        let spawned = cmd!()
+            .args(["spawn", site.0, "--ssl", "--no-wp"])
+            .output()
+            .unwrap();
+        cleanup.delete_site = spawned.status.success();
+        assert!(
+            spawned.status.success(),
+            "{}",
+            String::from_utf8_lossy(&spawned.stderr)
+        );
+        let path = PathWithoutAcme::new();
+
+        // An attacker-writable fallback is never run: the step fails.
+        let insecure = FallbackAcme::install(0o777);
+        let (code, out) = path.e2sp(&["delete", site.0]);
+        assert_eq!(code, Some(1), "{out}");
+        let refusal = format!(
+            "refusing to run acme.sh at {ACME_FALLBACK}: {ACME_FALLBACK} must not be group/world-writable"
+        );
+        assert!(out.contains(&refusal), "{out}");
+        assert!(std::path::Path::new(&site.acme_conf()).is_file(), "{out}");
+        drop(insecure);
+
+        // No acme.sh at all, config already gone: the leftovers check fails
+        // closed too (could not check), nothing is removed.
+        let (code, out) = path.e2sp(&["delete", site.0]);
+        assert_eq!(code, Some(1), "{out}");
+        assert!(out.contains("acme.sh was not found"), "{out}");
+        assert!(out.contains(&site.acme_conf()), "{out}");
+        let (code, out) = path.e2sp(&["delete", site.0, "--force"]);
+        assert_eq!(code, Some(1), "{out}");
+        assert!(out.contains("acme.sh was not found"), "{out}");
+        assert!(std::path::Path::new(&site.acme_conf()).is_file(), "{out}");
+
+        // acme.sh on PATH unregisters it; then nothing is left to fail on.
+        let forced = cmd!().args(["delete", site.0, "--force"]).output().unwrap();
+        assert!(
+            forced.status.success(),
+            "{}",
+            String::from_utf8_lossy(&forced.stderr)
+        );
+        cleanup.delete_site = false;
+        assert!(!std::path::Path::new(&site.acme_conf()).exists());
+        let _insecure = FallbackAcme::install(0o777);
+        let (code, out) = path.e2sp(&["delete", site.0]);
+        assert_eq!(code, Some(0), "{out}");
+        assert!(out.contains("does not exist; nothing to delete"), "{out}");
+        assert!(out.contains(&refusal), "{out}");
+        assert!(out.contains("treating it as not registered"), "{out}");
+    }
+
+    // ===== END acme.sh outside PATH =====
+
     // ===== Output Format Tests =====
 
     #[test]

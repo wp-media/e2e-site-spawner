@@ -74,7 +74,8 @@ impl fmt::Display for Leftover {
 ///
 /// Paths count when anything is there (`symlink_metadata`, so a dangling
 /// symlink counts too). The database and acme.sh checks may fail (MySQL down,
-/// acme.sh missing), as may reading `conf.d`: such a check becomes
+/// acme.sh untrusted, or missing while its domain conf exists), as may
+/// reading `conf.d`: such a check becomes
 /// [`Leftover::Unverified`]. An existing database that another configured
 /// site maps to is reported as [`Leftover::SharedDatabase`].
 ///

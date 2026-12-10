@@ -170,34 +170,73 @@ fn require_elevated_privileges() {
 /// Ensures `acme.sh` is available before any SSL operation is attempted.
 ///
 /// SSL issuance and installation are delegated to `acme.sh`, which must be
-/// installed **as root** and reachable on `PATH` for `sudo`. Checking up front
-/// keeps the failure fast and actionable instead of surfacing deep inside
+/// installed **as root**: on root's `PATH`, or at
+/// [`constants::ACME_SH_FALLBACK_PATH`] (the official installer's location,
+/// used only if root-owned and not group/world-writable; see
+/// [`utils::acme_bin`]). Checking up front keeps the failure fast and
+/// actionable instead of surfacing deep inside
 /// [`crate::utils::ssl::generate_ssl`].
 ///
 /// # Behavior
 ///
-/// - If `acme.sh` responds to `--version`: returns normally.
-/// - Otherwise: prints installation guidance and exits with code 1.
+/// Returns if `acme.sh --version` succeeds; otherwise prints the cause and
+/// installation guidance, then exits with code 1.
 ///
 /// # Used By
 ///
 /// Both `spawn --ssl` and `update --ssl`, so the prerequisite is enforced
 /// consistently for every command that can request a certificate.
 fn require_acme_sh() {
-    if check_if_acme_sh_installed() {
+    let Err(reason) = check_acme_sh() else {
         return;
-    }
-
-    println!(
-        "{} 'acme.sh' is not installed or not available for root / sudo. SSL generation requires 'acme.sh' to be installed as root. (Make sure to create symlink as well: 'sudo ln -sf \"/root/acme.sh\" /usr/local/bin/acme.sh')",
-        "❌".bright_yellow()
-    );
-    println!();
-    println!(
-        "{}  You can install it manually from https://github.com/acmesh-official/acme.sh",
-        "ℹ️".bright_blue()
-    );
+    };
+    acme_sh_missing_lines(&reason)
+        .iter()
+        .for_each(|line| println!("{line}"));
     process::exit(1);
+}
+
+/// Runs the resolved `acme.sh --version` (see [`utils::acme_bin::acme_command`]).
+///
+/// # Errors
+///
+/// Why acme.sh is unusable: not found, untrusted fallback, failed to start,
+/// or a non-zero exit.
+fn check_acme_sh() -> Result<(), String> {
+    let output = utils::acme_bin::acme_command()
+        .and_then(|mut acme| acme.arg("--version").output())
+        .map_err(|e| e.to_string())?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(format!("`acme.sh --version` failed ({})", output.status))
+}
+
+/// Error report for an unusable acme.sh (pure).
+///
+/// # Arguments
+///
+/// * `reason` - Why [`check_acme_sh`] failed.
+///
+/// # Returns
+///
+/// The cause, where e2sp looks for acme.sh, and where to get it.
+fn acme_sh_missing_lines(reason: &str) -> Vec<String> {
+    vec![
+        format!(
+            "{} 'acme.sh' is not usable by root: {reason}. SSL generation requires 'acme.sh' installed as root.",
+            "❌".bright_yellow()
+        ),
+        format!(
+            "   e2sp runs the first 'acme.sh' on root's PATH, else {} (the official installer's location; it must be root-owned and not group/world-writable).",
+            constants::ACME_SH_FALLBACK_PATH
+        ),
+        String::new(),
+        format!(
+            "{}  You can install it manually from https://github.com/acmesh-official/acme.sh",
+            "ℹ️".bright_blue()
+        ),
+    ]
 }
 
 /// Ensures the WP-CLI phar is installed and safe to run before `--setup`.
@@ -495,55 +534,26 @@ fn print_privilege_error() {
     println!();
 }
 
-/// Checks if acme.sh is installed on the system.
-///
-/// Verifies the presence of acme.sh by attempting to run `acme.sh --version`.
-/// This tool is required for SSL certificate generation through Let's Encrypt.
-///
-/// # Returns
-///
-/// * `true` - If acme.sh is installed and responds to version query
-/// * `false` - If acme.sh is not found or fails to execute
-///
-/// # How It Works
-///
-/// Executes `acme.sh --version` as a subprocess and checks if:
-/// 1. The command can be found and executed
-/// 2. The command exits with success status (0)
-///
-/// # Use Cases
-///
-/// Called before SSL certificate generation to ensure the required tooling
-/// is available. If not installed, the user is prompted to install it.
-///
-/// # Example
-///
-/// ```no_run
-/// if check_if_acme_sh_installed() {
-///     // Proceed with SSL certificate generation
-///     generate_ssl(&config)?;
-/// } else {
-///     println!("Please install acme.sh first");
-///     println!("Visit: https://github.com/acmesh-official/acme.sh");
-/// }
-/// ```
-///
-/// # Note
-///
-/// This function assumes acme.sh is in the system's PATH. If installed
-/// in a non-standard location, it may return false even if present.
-fn check_if_acme_sh_installed() -> bool {
-    use std::process::Command;
-
-    match Command::new("acme.sh").arg("--version").output() {
-        Ok(output) => output.status.success(),
-        Err(_) => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acme_sh_missing_lines_name_cause_and_fallback() {
+        let lines = acme_sh_missing_lines("refusing to run /x: it is a symbolic link");
+        assert_eq!(lines.len(), 4);
+        assert!(
+            lines[0].contains("not usable by root: refusing to run /x: it is a symbolic link."),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[1].contains(constants::ACME_SH_FALLBACK_PATH),
+            "{}",
+            lines[1]
+        );
+        assert!(lines[3].contains("github.com/acmesh-official/acme.sh"));
+    }
 
     #[test]
     fn wp_cli_install_commands_target_wp_cli_path() {

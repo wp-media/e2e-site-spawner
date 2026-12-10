@@ -57,6 +57,7 @@ src/
 │   ├── php_fpm.rs           # detect/rewrite a config's PHP-FPM version
 │   └── utils.rs             # create/append config files, reload, managed-marker checks
 └── utils/
+    ├── acme_bin.rs          # locate acme.sh: PATH, else trusted /root/.acme.sh/acme.sh
     ├── db.rs                # MySQL create/drop/exists (DbError), db-name derivation
     ├── fs_atomic.rs         # rename_noreplace (atomic, never overwrites)
     ├── leftovers.rs         # leftovers of a name without e2sp config (delete --force)
@@ -66,6 +67,7 @@ src/
     ├── sites.rs             # filesystem ops, WordPress install, wp-config, rollback
     ├── ssl.rs               # acme.sh issuance/install/removal, registration rollback/restore
     ├── toml_safe.rs         # type-only serde visitors: config values never echoed in errors
+    ├── trust.rs             # root-trust rules (owner, no g/w-write, real dirs): config + acme.sh
     ├── validators.rs        # RFC-1035 domain (site-name) validation
     ├── wp_cli.rs            # sandboxed WP-CLI runner (as www-data, env -i, cwd /)
     └── wp_setup.rs          # setup plan (pure) + fail-fast executor, is_installed
@@ -165,7 +167,8 @@ The codebase uses a deliberate two-layer strategy — follow it:
 - Extract complex logic into private helpers with descriptive names; public
   command functions should read like a table of contents (as `spawn_site` does).
 - Follow the existing module boundaries: filesystem → `utils::sites`, DB →
-  `utils::db`, SSL → `utils::ssl`, Nginx files → `nginx::utils`, Nginx config
+  `utils::db`, SSL → `utils::ssl` (acme.sh lookup → `utils::acme_bin`),
+  root-trust rules → `utils::trust`, Nginx files → `nginx::utils`, Nginx config
   model → `nginx::config`, managed/cross-site decisions → `nginx::{managed,conf_scan}`,
   input validation → `utils::validators`, WP-CLI → `utils::wp_cli`, setup
   profiles/plan → `utils::{setup_profile,setup_config,wp_setup}` (CLI glue in
@@ -253,8 +256,8 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 641 unit + 47 integration pass; 70
-are `#[ignore]`d (22 unit + 48 integration: root / Nginx / MySQL / WP-CLI /
+**zero warnings**. `cargo test --locked`: 670 unit + 47 integration pass; 72
+are `#[ignore]`d (22 unit + 50 integration: root / Nginx / MySQL / WP-CLI /
 network / acme.sh), all green in the Docker e2e stack. **Keep it green — do
 not introduce new fmt/clippy violations, test failures, or rustdoc warnings.**
 
@@ -272,9 +275,9 @@ Notes for keeping docs warning-free:
 - Build locally with `cargo build`; the release binary is installed to
   `/usr/local/bin/e2sp` (see `README.md`).
 - Running `e2sp` for real requires **root** plus a configured Nginx + MySQL
-  stack, (for SSL) `acme.sh` installed as root and symlinked so `sudo
-  acme.sh …` resolves, and (for `--setup`) the WP-CLI phar + `php<X.Y>-cli`/
-  `-mysql`. Do this only on a disposable/QA VM, or in the Docker e2e image
+  stack, (for SSL) `acme.sh` installed as root (on root's `PATH`, or the
+  installer's trusted `/root/.acme.sh/acme.sh`), and (for `--setup`) the
+  WP-CLI phar + `php<X.Y>-cli`/`-mysql`. Do this only on a disposable/QA VM, or in the Docker e2e image
   (`docker run --rm -it …`, see `docker/README.md`).
 - **Never run destructive commands (`delete`, and `spawn`/`update` that mutate
   real state) against a production or shared server.** There are no test doubles

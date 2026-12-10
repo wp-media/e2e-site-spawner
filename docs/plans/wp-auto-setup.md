@@ -295,7 +295,6 @@ Tests the **whole tool** in a throwaway all-in-one container laid out like a QA 
 ## Follow-ups
 - Move `AfterSteps`/`rerun_plan` (+ `Rerun`) from `cli/commands.rs` to `cli/setup/update.rs`.
 - `list` skips symlinked configs (`get_list_of_sites_nginx_file_paths` keeps only `file_type().is_file()`); show them (e.g. as unmanaged) instead of hiding them.
-- `acme.sh` missing from root's `PATH` (e.g. installed only in `~/.acme.sh`) → `delete` treats registrations as not registered and leaves them renewing; consider also probing `/root/.acme.sh/acme.sh`.
 - wordpress.org download: a configurable mirror (timeouts + retries done).
 - arm64 E2E leg; Apache flavour (needs e2sp Apache support first).
 - Network timeout for language-pack/plugin downloads (Risks).
