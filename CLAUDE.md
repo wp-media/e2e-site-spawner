@@ -49,7 +49,7 @@ src/
 │   ├── args.rs              # CLI definition (subcommands, flags, help, styling)
 │   ├── commands.rs          # spawn / delete / deactivate / activate / update / list
 │   ├── setup.rs             # --setup preflight, spawn setup run, summary, failure hints
-│   └── setup/update.rs      # update --setup: context, guards, manual-finish commands
+│   └── setup/update.rs      # update --setup: context, guards, re-run plan, manual-finish commands
 ├── nginx/
 │   ├── config.rs            # NginxConfig, NginxProtocol, config generation & `nginx -t`
 │   ├── conf_scan.rs         # cross-site checks: shared DB names, letter-case variants, `nginx -T` dump / path references

@@ -24,17 +24,15 @@
 //! and will exit the process if critical errors occur to prevent
 //! system instability.
 
-use crate::cli::setup::update::{
-    UpdateSetupContext, prepare_update_setup, run_update_setup, setup_allowed,
-};
+use crate::cli::setup::update::{AfterSteps, prepare_update_setup, setup_after_update};
 use crate::cli::setup::{
     PreparedSetup, SetupCommand, prepare_setup, print_setup_failure, print_setup_summary,
-    run_spawn_setup, spawn_setup_url, update_setup_command,
+    run_spawn_setup, spawn_setup_url,
 };
 use crate::constants::{DB_CHARSET, DB_PASSWORD, DB_USER};
 use crate::constants::{
     DB_HOST, HTML_DEFAULT_INDEX_FILE, NGINX_CONF_D_PATH, NGINX_CONF_PREFIX,
-    NGINX_HTTPS_CONFIG_MARKER, SITES_PATH, SITES_SSL_PATH, WEB_SERVER_GROUP, WEB_SERVER_USER,
+    NGINX_HTTPS_CONFIG_MARKER, SITES_PATH, WEB_SERVER_GROUP, WEB_SERVER_USER,
 };
 use crate::nginx::conf_scan::{
     DbDrop, NameConflict, case_variants, config_references_path, config_site_names,
@@ -66,7 +64,6 @@ use crate::utils::sites::{
 };
 use crate::utils::ssl::{self, remove_site_from_acme};
 use crate::utils::validators::validate_site_name;
-use crate::utils::wp_setup::{SslOutcome, config_has_https, setup_scheme};
 use colored::*;
 use std::path::Path;
 use std::{fs, process};
@@ -1740,9 +1737,9 @@ pub fn activate_site(site_name: &str) {
 /// `setup` runs last, only if every requested step succeeded and the final
 /// Nginx apply went through (D13); otherwise it is skipped and the update
 /// fails, printing a re-run command that can succeed as printed (see
-/// `rerun_plan`). Its URL is `https` iff the pre-update config served HTTPS or the
-/// `ssl` step succeeded. A failed setup is never reverted (see
-/// [`crate::cli::setup::update::run_update_setup`]).
+/// `cli::setup::update::rerun_plan`). Its URL is `https` iff the pre-update
+/// config served HTTPS or the `ssl` step succeeded. A failed setup is never
+/// reverted (see [`crate::cli::setup::update::run_update_setup`]).
 ///
 /// # Panics
 ///
@@ -1852,49 +1849,6 @@ fn prepare_update_setup_for(
     )
 }
 
-/// What the update steps left behind, as far as `--setup` cares (D13).
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct AfterSteps {
-    /// At least one requested step failed.
-    any_step_failed: bool,
-    /// The final Nginx apply succeeded or was not needed
-    /// ([`NginxApply::succeeded`]).
-    nginx_applied: bool,
-    /// The pre-update config already served HTTPS.
-    had_https_before: bool,
-    /// Outcome of this update's `--ssl` step.
-    ssl: SslOutcome,
-    /// How to re-run when setup is skipped (see [`rerun_plan`]).
-    rerun: Rerun,
-}
-
-impl AfterSteps {
-    /// Collects the state from the update's results (pure).
-    ///
-    /// # Arguments
-    ///
-    /// * `steps` - The requested steps.
-    /// * `outcomes` - Their outcomes, in the same order.
-    /// * `apply` - Result of [`finish_update`].
-    /// * `pre_update_config` - The site's Nginx config before any step ran.
-    /// * `ssl_dir_referenced` - From [`ssl_dir_referenced`].
-    fn collect(
-        steps: &[UpdateStep],
-        outcomes: &[UpdateStepOutcome],
-        apply: NginxApply,
-        pre_update_config: &str,
-        ssl_dir_referenced: bool,
-    ) -> Self {
-        Self {
-            any_step_failed: outcomes.iter().any(Result::is_err),
-            nginx_applied: apply.succeeded(),
-            had_https_before: config_has_https(pre_update_config),
-            ssl: update_ssl_outcome(steps, outcomes),
-            rerun: rerun_plan(steps, outcomes, apply, ssl_dir_referenced),
-        }
-    }
-}
-
 /// Whether the site's Nginx config on disk, as the update left it,
 /// references its SSL directory (so its certificates must not be removed).
 /// Fails safe: an unreadable config counts as referencing it.
@@ -1908,230 +1862,6 @@ fn ssl_dir_referenced(nginx_config: &nginx::config::NginxConfig) -> bool {
     };
     fs::read_to_string(&nginx_config.nginx_config_file_path)
         .map_or(true, |config| config_references_path(&config, ssl_root))
-}
-
-/// Something the operator must do before the printed re-run command can
-/// succeed, in the order it must be done.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum RerunPrerequisite {
-    /// Restoring the pre-update config failed: repair it by hand first.
-    RepairNginxConfig,
-    /// The valid config is on disk but Nginx was not reloaded: reload it,
-    /// which makes this update's Nginx changes live (they are not repeated).
-    ReloadNginx,
-    /// A restore dropped this update's HTTPS block but kept its certificates,
-    /// and `update --ssl` refuses while they exist: remove them first.
-    RemoveSslDirectory,
-    /// Like [`RerunPrerequisite::RemoveSslDirectory`], but the config on
-    /// disk still references the certificates (a failed restore): remove
-    /// them only once it no longer does.
-    RemoveSslDirectoryOnceUnreferenced,
-}
-
-/// How to re-run a skipped `update --setup` (pure data, see [`rerun_plan`]).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct Rerun {
-    /// To do first, sorted and without duplicates.
-    prerequisites: Vec<RerunPrerequisite>,
-    /// Flags to repeat with `--setup`, in step order (e.g. `--php 8.5`).
-    flags: Vec<String>,
-    /// Steps not repeated because their feature already exists
-    /// ([`StepFailure::AlreadyPresent`]).
-    already_present: Vec<UpdateStep>,
-}
-
-/// Plans the re-run of a skipped `update --setup` (pure), so every printed
-/// command can succeed as printed and the site URL ends up right (e.g.
-/// `https` once `--ssl` sticks).
-///
-/// Per step: a step whose feature already exists is never repeated (it would
-/// fail again); another failed or skipped step is repeated; a successful one
-/// is repeated only when a restore of the pre-update config undid it
-/// ([`NginxApply::Restored`] / [`NginxApply::RestoreFailed`]; never `--wp`,
-/// which leaves the config alone and whose files remain). An `--ssl` step
-/// that wrote certificates the restore kept (succeeded, or failed with
-/// [`StepFailure::ConfigLeftModified`]) adds
-/// [`RerunPrerequisite::RemoveSslDirectory`], or
-/// [`RerunPrerequisite::RemoveSslDirectoryOnceUnreferenced`] while the
-/// config still references them. [`NginxApply::ReloadFailed`]
-/// adds [`RerunPrerequisite::ReloadNginx`] (its changes stay on disk, so
-/// nothing is repeated for them); [`NginxApply::RestoreFailed`] adds
-/// [`RerunPrerequisite::RepairNginxConfig`].
-///
-/// # Arguments
-///
-/// * `steps` - The requested steps.
-/// * `outcomes` - Their outcomes, in the same order.
-/// * `apply` - Result of [`finish_update`].
-/// * `ssl_dir_referenced` - The config on disk references the site's SSL
-///   directory (see [`ssl_dir_referenced`]).
-fn rerun_plan(
-    steps: &[UpdateStep],
-    outcomes: &[UpdateStepOutcome],
-    apply: NginxApply,
-    ssl_dir_referenced: bool,
-) -> Rerun {
-    let restored = matches!(apply, NginxApply::Restored | NginxApply::RestoreFailed);
-    let mut rerun = Rerun::default();
-    for (&step, outcome) in steps.iter().zip(outcomes) {
-        if *outcome == Err(StepFailure::AlreadyPresent) {
-            rerun.already_present.push(step);
-            continue;
-        }
-        let undone = restored && *outcome == Ok(NginxChange::Changed);
-        if outcome.is_err() || undone {
-            rerun.flags.push(step.flag());
-        }
-        let certs_kept = undone || *outcome == Err(StepFailure::ConfigLeftModified);
-        if step == UpdateStep::Ssl && restored && certs_kept {
-            rerun.prerequisites.push(if ssl_dir_referenced {
-                RerunPrerequisite::RemoveSslDirectoryOnceUnreferenced
-            } else {
-                RerunPrerequisite::RemoveSslDirectory
-            });
-        }
-    }
-    match apply {
-        NginxApply::ReloadFailed => rerun.prerequisites.push(RerunPrerequisite::ReloadNginx),
-        NginxApply::RestoreFailed => rerun
-            .prerequisites
-            .push(RerunPrerequisite::RepairNginxConfig),
-        _ => {}
-    }
-    rerun.prerequisites.sort_unstable();
-    rerun.prerequisites.dedup();
-    rerun
-}
-
-/// What the operator runs or does for one prerequisite (pure).
-///
-/// # Arguments
-///
-/// * `prerequisite` - The step to describe.
-/// * `site_name` - The updated site (names its SSL directory).
-fn prerequisite_text(prerequisite: RerunPrerequisite, site_name: &str) -> String {
-    match prerequisite {
-        RerunPrerequisite::RepairNginxConfig => format!(
-            "Restore {NGINX_CONF_D_PATH}/{site_name}.conf to its pre-update contents until `sudo nginx -t` passes"
-        ),
-        RerunPrerequisite::ReloadNginx => {
-            "Reload Nginx: sudo nginx -t && sudo systemctl reload nginx".to_string()
-        }
-        RerunPrerequisite::RemoveSslDirectory => format!(
-            "Remove the certificates the restore kept (the re-run installs them again): sudo rm -r {SITES_SSL_PATH}/{site_name}"
-        ),
-        RerunPrerequisite::RemoveSslDirectoryOnceUnreferenced => format!(
-            "The site config still references {SITES_SSL_PATH}/{site_name}: once it no longer does and `sudo nginx -t` passes, remove those certificates (the re-run installs them again)"
-        ),
-    }
-}
-
-/// Why a step is left out of the re-run (pure).
-///
-/// # Arguments
-///
-/// * `step` - A step that failed with [`StepFailure::AlreadyPresent`]
-///   (only `--ssl` and `--wp` do: a `--php` switch to the current version is
-///   an `Ok` no-op, so its arm exists for exhaustiveness only).
-fn already_present_note(step: UpdateStep) -> String {
-    let why = match step {
-        UpdateStep::Ssl => "the site already has an HTTPS block",
-        UpdateStep::WordPress => "the site already has a wp-config.php",
-        UpdateStep::Php(_) => "the site already uses that PHP version",
-    };
-    format!("  {} is not repeated: {why}.", step.flag())
-}
-
-/// The "setup skipped" remedy (pure): a note per flag left out, then the
-/// re-run command from [`update_setup_command`] (with `--profile <name>`
-/// unless the default), preceded by numbered prerequisites when there are
-/// any.
-///
-/// # Arguments
-///
-/// * `site_name` - The updated site.
-/// * `rerun` - From [`rerun_plan`].
-/// * `profile_name` - The profile the setup was prepared with.
-fn skipped_setup_lines(site_name: &str, rerun: &Rerun, profile_name: &str) -> Vec<String> {
-    let command = update_setup_command(site_name, &rerun.flags, profile_name);
-    let mut lines: Vec<String> = rerun
-        .already_present
-        .iter()
-        .map(|&step| already_present_note(step))
-        .collect();
-    if rerun.prerequisites.is_empty() {
-        lines.push(format!("  Fix the cause, then run: {command}"));
-        return lines;
-    }
-    lines.push("  Fix the cause, then:".to_string());
-    let todo = rerun
-        .prerequisites
-        .iter()
-        .map(|&p| prerequisite_text(p, site_name))
-        .chain(std::iter::once(format!("Run: {command}")));
-    lines.extend(todo.enumerate().map(|(i, t)| format!("    {}. {t}", i + 1)));
-    lines
-}
-
-/// Runs `update --setup` after the update steps, or reports why it is
-/// skipped.
-///
-/// # Arguments
-///
-/// * `nginx_config` - The updated site.
-/// * `prepared` - From [`prepare_update_setup_for`].
-/// * `after` - State left by the update steps.
-///
-/// # Returns
-///
-/// The setup's exit status: `0` on success, `1` if skipped or failed
-/// (already reported).
-fn setup_after_update(
-    nginx_config: &nginx::config::NginxConfig,
-    prepared: PreparedSetup,
-    after: AfterSteps,
-) -> i32 {
-    if let Err(reason) = setup_allowed(after.any_step_failed, after.nginx_applied) {
-        eprintln!("✗ setup skipped: {reason}");
-        skipped_setup_lines(
-            &nginx_config.site_name,
-            &after.rerun,
-            prepared.profile_name(),
-        )
-        .iter()
-        .for_each(|line| eprintln!("{line}"));
-        return 1;
-    }
-    let ctx = UpdateSetupContext {
-        setup: prepared,
-        scheme: setup_scheme(after.had_https_before, after.ssl),
-    };
-    i32::from(run_update_setup(nginx_config, &ctx).is_err())
-}
-
-/// Outcome of the `--ssl` step of an update (pure).
-///
-/// # Arguments
-///
-/// * `steps` - The requested steps.
-/// * `outcomes` - Their outcomes, in the same order.
-///
-/// # Returns
-///
-/// [`SslOutcome::NotRequested`] without an SSL step, else whether it
-/// returned `Ok`.
-fn update_ssl_outcome(steps: &[UpdateStep], outcomes: &[UpdateStepOutcome]) -> SslOutcome {
-    steps
-        .iter()
-        .zip(outcomes)
-        .find(|(step, _)| **step == UpdateStep::Ssl)
-        .map_or(SslOutcome::NotRequested, |(_, outcome)| {
-            if outcome.is_ok() {
-                SslOutcome::Succeeded
-            } else {
-                SslOutcome::Failed
-            }
-        })
 }
 
 /// Exits with a `✗` error unless `nginx_config` is a valid, existing site
@@ -2369,7 +2099,11 @@ fn fpm_preflight_needed(
 /// # Returns
 ///
 /// A config under [`SITES_PATH`] / [`NGINX_CONF_D_PATH`] targeting `php`.
-fn build_spawn_config(site_name: &str, ssl: bool, php: PhpVersion) -> nginx::config::NginxConfig {
+pub(crate) fn build_spawn_config(
+    site_name: &str,
+    ssl: bool,
+    php: PhpVersion,
+) -> nginx::config::NginxConfig {
     nginx::config::NginxConfig::new(
         site_name.to_string(),
         SITES_PATH.to_string(),
@@ -2400,7 +2134,7 @@ fn exit_unless_fpm_available(version: PhpVersion) {
 ///
 /// Lets [`update_site`] decide if Nginx must be validated and reloaded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NginxChange {
+pub(crate) enum NginxChange {
     /// The step left the Nginx config untouched (e.g. WordPress install).
     Unchanged,
     /// The step rewrote the Nginx config; a reload is needed to apply it.
@@ -2413,7 +2147,7 @@ enum NginxChange {
 /// its [`UpdateStep::run`] arm, and its place in [`UpdateStep::requested`]; the
 /// compiler flags every match to update.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UpdateStep {
+pub(crate) enum UpdateStep {
     /// Switch every `fastcgi_pass` to this PHP-FPM version (`--php`).
     Php(PhpVersion),
     /// Install WordPress into a static site (`--wp`).
@@ -2443,7 +2177,7 @@ impl UpdateStep {
     }
 
     /// The `update` flag that requests this step (e.g. `--php 8.5`).
-    fn flag(self) -> String {
+    pub(crate) fn flag(self) -> String {
         match self {
             Self::Php(version) => format!("--php {version}"),
             Self::WordPress => "--wp".to_string(),
@@ -2645,7 +2379,7 @@ fn write_nginx_config(nginx_config: &nginx::config::NginxConfig, content: &str) 
 /// How a failed `update` sub-step left the site's Nginx config. The failure
 /// itself has always been reported already.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StepFailure {
+pub(crate) enum StepFailure {
     /// The config holds what it held before the step (never written, or
     /// restored), or the step was skipped.
     ConfigIntact,
@@ -2679,11 +2413,11 @@ impl StepFailure {
 
 /// Result of one `update` sub-step: the Nginx impact on success, or how the
 /// step failed (already reported).
-type UpdateStepOutcome = Result<NginxChange, StepFailure>;
+pub(crate) type UpdateStepOutcome = Result<NginxChange, StepFailure>;
 
 /// Where [`finish_update`] left Nginx.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NginxApply {
+pub(crate) enum NginxApply {
     /// No step changed the config; Nginx was left alone.
     NotNeeded,
     /// The combined config passed `nginx -t` and Nginx was reloaded.
@@ -2700,7 +2434,7 @@ enum NginxApply {
 
 impl NginxApply {
     /// Whether this update's Nginx changes (if any) are live as intended.
-    fn succeeded(self) -> bool {
+    pub(crate) fn succeeded(self) -> bool {
         matches!(self, Self::NotNeeded | Self::Reloaded)
     }
 
@@ -4806,232 +4540,6 @@ mod tests {
     }
 
     #[test]
-    fn test_update_ssl_outcome_follows_the_ssl_step() {
-        let php = UpdateStep::Php(ver("8.3"));
-        let ok = Ok(NginxChange::Changed);
-        let failed = Err(StepFailure::ConfigIntact);
-        assert_eq!(update_ssl_outcome(&[], &[]), SslOutcome::NotRequested);
-        assert_eq!(
-            update_ssl_outcome(&[php, UpdateStep::WordPress], &[ok, failed]),
-            SslOutcome::NotRequested
-        );
-        assert_eq!(
-            update_ssl_outcome(&[php, UpdateStep::Ssl], &[failed, ok]),
-            SslOutcome::Succeeded
-        );
-        assert_eq!(
-            update_ssl_outcome(&[php, UpdateStep::Ssl], &[ok, failed]),
-            SslOutcome::Failed
-        );
-        assert_eq!(
-            update_ssl_outcome(&[UpdateStep::Ssl], &[Err(StepFailure::ConfigLeftModified)]),
-            SslOutcome::Failed
-        );
-    }
-
-    #[test]
-    fn test_after_steps_collects_update_state() {
-        let ok = Ok(NginxChange::Changed);
-        let after = AfterSteps::collect(
-            &[UpdateStep::Ssl],
-            &[ok],
-            NginxApply::Reloaded,
-            "server {}",
-            false,
-        );
-        assert_eq!(
-            after,
-            AfterSteps {
-                any_step_failed: false,
-                nginx_applied: true,
-                had_https_before: false,
-                ssl: SslOutcome::Succeeded,
-                rerun: Rerun::default(),
-            }
-        );
-        let https = format!("{NGINX_HTTPS_CONFIG_MARKER}\nserver {{}}");
-        let after = AfterSteps::collect(
-            &[UpdateStep::WordPress],
-            &[Err(StepFailure::ConfigIntact)],
-            NginxApply::ReloadFailed,
-            &https,
-            false,
-        );
-        assert_eq!(
-            after,
-            AfterSteps {
-                any_step_failed: true,
-                nginx_applied: false,
-                had_https_before: true,
-                ssl: SslOutcome::NotRequested,
-                rerun: Rerun {
-                    prerequisites: vec![RerunPrerequisite::ReloadNginx],
-                    flags: vec!["--wp".to_string()],
-                    already_present: vec![],
-                },
-            }
-        );
-        let none = AfterSteps::collect(&[], &[], NginxApply::NotNeeded, "", false);
-        assert!(!none.any_step_failed && none.nginx_applied);
-    }
-
-    /// Outcomes used by the `rerun_plan` tests.
-    const RAN_CHANGED: UpdateStepOutcome = Ok(NginxChange::Changed);
-    const RAN_UNCHANGED: UpdateStepOutcome = Ok(NginxChange::Unchanged);
-    const FAILED_INTACT: UpdateStepOutcome = Err(StepFailure::ConfigIntact);
-    const FAILED_LEFT_MODIFIED: UpdateStepOutcome = Err(StepFailure::ConfigLeftModified);
-    const PRESENT: UpdateStepOutcome = Err(StepFailure::AlreadyPresent);
-
-    /// `--php 8.5 --wp --ssl`, in step order.
-    fn all_steps() -> [UpdateStep; 3] {
-        [
-            UpdateStep::Php(ver("8.5")),
-            UpdateStep::WordPress,
-            UpdateStep::Ssl,
-        ]
-    }
-
-    /// The re-run plan's flags.
-    fn rerun_flags(outcomes: &[UpdateStepOutcome], apply: NginxApply) -> Vec<String> {
-        rerun_plan(&all_steps(), outcomes, apply, false).flags
-    }
-
-    #[test]
-    fn test_rerun_plan_is_empty_when_everything_succeeded() {
-        let ok = [RAN_CHANGED, RAN_UNCHANGED, RAN_CHANGED];
-        assert_eq!(
-            rerun_plan(&all_steps(), &ok, NginxApply::Reloaded, false),
-            Rerun::default()
-        );
-        assert_eq!(
-            rerun_plan(
-                &[UpdateStep::WordPress],
-                &[RAN_UNCHANGED],
-                NginxApply::NotNeeded,
-                false
-            ),
-            Rerun::default()
-        );
-    }
-
-    #[test]
-    fn test_rerun_plan_repeats_failed_and_skipped_steps() {
-        // A failed (or skipped) --ssl is repeated, so the URL becomes https.
-        let outcomes = [RAN_CHANGED, RAN_UNCHANGED, FAILED_INTACT];
-        assert_eq!(rerun_flags(&outcomes, NginxApply::Reloaded), ["--ssl"]);
-        let outcomes = [RAN_CHANGED, FAILED_INTACT, RAN_CHANGED];
-        assert_eq!(rerun_flags(&outcomes, NginxApply::Reloaded), ["--wp"]);
-        let outcomes = [FAILED_INTACT, RAN_UNCHANGED, FAILED_INTACT];
-        assert_eq!(
-            rerun_flags(&outcomes, NginxApply::NotNeeded),
-            ["--php 8.5", "--ssl"]
-        );
-    }
-
-    #[test]
-    fn test_rerun_plan_never_repeats_a_step_left_live_after_a_failed_reload() {
-        // The config is valid and on disk: reloading makes --php/--ssl live,
-        // and `update --ssl` would refuse the HTTPS block it finds.
-        let plan = rerun_plan(
-            &all_steps(),
-            &[RAN_CHANGED, RAN_UNCHANGED, RAN_CHANGED],
-            NginxApply::ReloadFailed,
-            false,
-        );
-        assert_eq!(
-            plan,
-            Rerun {
-                prerequisites: vec![RerunPrerequisite::ReloadNginx],
-                flags: vec![],
-                already_present: vec![],
-            }
-        );
-    }
-
-    #[test]
-    fn test_rerun_plan_repeats_restored_steps_and_removes_kept_certificates() {
-        // Restore after a failed final validation: --php and --ssl are
-        // undone, --wp files remain; the certificates were kept, so they
-        // must go before `--ssl` can run again.
-        let plan = rerun_plan(
-            &all_steps(),
-            &[RAN_CHANGED, RAN_UNCHANGED, RAN_CHANGED],
-            NginxApply::Restored,
-            false,
-        );
-        assert_eq!(plan.flags, ["--php 8.5", "--ssl"]);
-        assert_eq!(plan.prerequisites, [RerunPrerequisite::RemoveSslDirectory]);
-        // An unchanged (no-op) --php needs no repeat.
-        let plan = rerun_plan(
-            &all_steps(),
-            &[RAN_UNCHANGED, RAN_UNCHANGED, RAN_CHANGED],
-            NginxApply::Restored,
-            false,
-        );
-        assert_eq!(plan.flags, ["--ssl"]);
-    }
-
-    #[test]
-    fn test_rerun_plan_after_a_step_left_the_config_modified() {
-        // --ssl left the config modified (certs kept); the pre-update
-        // restore also undid the successful --php.
-        let outcomes = [RAN_CHANGED, RAN_UNCHANGED, FAILED_LEFT_MODIFIED];
-        let plan = rerun_plan(&all_steps(), &outcomes, NginxApply::Restored, false);
-        assert_eq!(plan.flags, ["--php 8.5", "--ssl"]);
-        assert_eq!(plan.prerequisites, [RerunPrerequisite::RemoveSslDirectory]);
-        // A failed --php restore keeps no certificates.
-        let outcomes = [FAILED_LEFT_MODIFIED, RAN_UNCHANGED, FAILED_INTACT];
-        let plan = rerun_plan(&all_steps(), &outcomes, NginxApply::Restored, false);
-        assert_eq!(plan.flags, ["--php 8.5", "--ssl"]);
-        assert!(plan.prerequisites.is_empty());
-        // The retry failed too: repair first, then remove the certificates.
-        let outcomes = [RAN_CHANGED, RAN_UNCHANGED, FAILED_LEFT_MODIFIED];
-        let plan = rerun_plan(&all_steps(), &outcomes, NginxApply::RestoreFailed, false);
-        assert_eq!(
-            plan.prerequisites,
-            [
-                RerunPrerequisite::RepairNginxConfig,
-                RerunPrerequisite::RemoveSslDirectory
-            ]
-        );
-    }
-
-    #[test]
-    fn test_rerun_plan_never_suggests_removing_referenced_certificates() {
-        // A failed restore may leave the HTTPS block pointing at the certs.
-        let outcomes = [RAN_CHANGED, RAN_UNCHANGED, FAILED_LEFT_MODIFIED];
-        let plan = rerun_plan(&all_steps(), &outcomes, NginxApply::RestoreFailed, true);
-        assert_eq!(
-            plan.prerequisites,
-            [
-                RerunPrerequisite::RepairNginxConfig,
-                RerunPrerequisite::RemoveSslDirectoryOnceUnreferenced
-            ]
-        );
-        let ok = [RAN_CHANGED, RAN_UNCHANGED, RAN_CHANGED];
-        let plan = rerun_plan(&all_steps(), &ok, NginxApply::Restored, true);
-        assert_eq!(
-            plan.prerequisites,
-            [RerunPrerequisite::RemoveSslDirectoryOnceUnreferenced]
-        );
-        let text = prerequisite_text(
-            RerunPrerequisite::RemoveSslDirectoryOnceUnreferenced,
-            "x.com",
-        );
-        assert!(
-            text.contains("still references /etc/nginx/ssl/x.com"),
-            "{text}"
-        );
-        assert!(!text.contains("rm -r"), "{text}");
-        // Without a restore nothing was kept, referenced or not.
-        assert!(
-            rerun_plan(&all_steps(), &ok, NginxApply::Reloaded, true)
-                .prerequisites
-                .is_empty()
-        );
-    }
-
-    #[test]
     fn test_config_references_dir_needs_a_path_inside_it() {
         let dir = "/etc/nginx/ssl/x.com";
         assert!(config_references_path(
@@ -5063,102 +4571,14 @@ mod tests {
     }
 
     #[test]
-    fn test_rerun_plan_omits_features_that_already_exist() {
-        let plan = rerun_plan(
-            &[UpdateStep::WordPress, UpdateStep::Ssl],
-            &[PRESENT, PRESENT],
-            NginxApply::NotNeeded,
-            false,
-        );
-        assert!(plan.flags.is_empty() && plan.prerequisites.is_empty());
-        assert_eq!(
-            plan.already_present,
-            [UpdateStep::WordPress, UpdateStep::Ssl]
-        );
-        // Mixed with a failure that can be retried.
-        let plan = rerun_plan(
-            &all_steps(),
-            &[FAILED_INTACT, PRESENT, FAILED_INTACT],
-            NginxApply::NotNeeded,
-            false,
-        );
-        assert_eq!(plan.flags, ["--php 8.5", "--ssl"]);
-        assert_eq!(plan.already_present, [UpdateStep::WordPress]);
-    }
-
-    #[test]
     fn test_update_step_flag() {
-        let flags: Vec<String> = all_steps().iter().map(|s| s.flag()).collect();
+        let steps = [
+            UpdateStep::Php(ver("8.5")),
+            UpdateStep::WordPress,
+            UpdateStep::Ssl,
+        ];
+        let flags: Vec<String> = steps.iter().map(|s| s.flag()).collect();
         assert_eq!(flags, ["--php 8.5", "--wp", "--ssl"]);
-    }
-
-    #[test]
-    fn test_skipped_setup_lines_single_line_without_prerequisites() {
-        let rerun = Rerun {
-            flags: vec!["--ssl".to_string()],
-            ..Rerun::default()
-        };
-        assert_eq!(
-            skipped_setup_lines("x.com", &rerun, "qa"),
-            ["  Fix the cause, then run: sudo e2sp update x.com --ssl --setup --profile qa"]
-        );
-        assert_eq!(
-            skipped_setup_lines("x.com", &rerun, "default"),
-            ["  Fix the cause, then run: sudo e2sp update x.com --ssl --setup"]
-        );
-        assert_eq!(
-            skipped_setup_lines("x.com", &Rerun::default(), "rocket"),
-            ["  Fix the cause, then run: sudo e2sp update x.com --setup --profile rocket"]
-        );
-    }
-
-    #[test]
-    fn test_skipped_setup_lines_number_prerequisites_before_the_command() {
-        let reload = Rerun {
-            prerequisites: vec![RerunPrerequisite::ReloadNginx],
-            ..Rerun::default()
-        };
-        assert_eq!(
-            skipped_setup_lines("x.com", &reload, "default"),
-            [
-                "  Fix the cause, then:",
-                "    1. Reload Nginx: sudo nginx -t && sudo systemctl reload nginx",
-                "    2. Run: sudo e2sp update x.com --setup",
-            ]
-        );
-        let restored = Rerun {
-            prerequisites: vec![
-                RerunPrerequisite::RepairNginxConfig,
-                RerunPrerequisite::RemoveSslDirectory,
-            ],
-            flags: vec!["--ssl".to_string()],
-            already_present: vec![],
-        };
-        assert_eq!(
-            skipped_setup_lines("x.com", &restored, "default"),
-            [
-                "  Fix the cause, then:",
-                "    1. Restore /etc/nginx/conf.d/x.com.conf to its pre-update contents until `sudo nginx -t` passes",
-                "    2. Remove the certificates the restore kept (the re-run installs them again): sudo rm -r /etc/nginx/ssl/x.com",
-                "    3. Run: sudo e2sp update x.com --ssl --setup",
-            ]
-        );
-    }
-
-    #[test]
-    fn test_skipped_setup_lines_explain_omitted_flags() {
-        let rerun = Rerun {
-            already_present: vec![UpdateStep::WordPress, UpdateStep::Ssl],
-            ..Rerun::default()
-        };
-        assert_eq!(
-            skipped_setup_lines("x.com", &rerun, "default"),
-            [
-                "  --wp is not repeated: the site already has a wp-config.php.",
-                "  --ssl is not repeated: the site already has an HTTPS block.",
-                "  Fix the cause, then run: sudo e2sp update x.com --setup",
-            ]
-        );
     }
 
     #[test]
@@ -5214,25 +4634,6 @@ mod tests {
         assert_eq!(
             refuse_existing_ssl(&config, &ssl_root),
             Err(StepFailure::AlreadyPresent)
-        );
-    }
-
-    #[test]
-    fn test_setup_after_update_skips_when_ssl_ok_but_nginx_apply_failed() {
-        let after = AfterSteps::collect(
-            &[UpdateStep::Ssl],
-            &[Ok(NginxChange::Changed)],
-            NginxApply::Restored,
-            "server {}",
-            false,
-        );
-        assert_eq!(after.ssl, SslOutcome::Succeeded);
-        assert_eq!(after.rerun.flags, ["--ssl"]);
-        let config = build_spawn_config("x.com", true, ver("8.5"));
-        // The skip path returns before any WP-CLI call (none could run here).
-        assert_eq!(
-            setup_after_update(&config, PreparedSetup::for_tests(), after),
-            1
         );
     }
 
