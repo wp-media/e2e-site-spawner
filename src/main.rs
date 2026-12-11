@@ -34,7 +34,6 @@ use crate::utils::wp_cli::{WpCliError, check_phar};
 use cli::commands::{
     activate_site, deactivate_site, delete_site, list_sites, spawn_site, update_site,
 };
-use colored::*;
 use std::path::Path;
 use std::process;
 
@@ -176,7 +175,7 @@ fn require_elevated_privileges() {
 /// # Behavior
 ///
 /// Returns if `acme.sh --version` succeeds; otherwise prints the cause and
-/// installation guidance, then exits with code 1.
+/// installation guidance to stderr, then exits with code 1.
 ///
 /// # Used By
 ///
@@ -188,7 +187,7 @@ fn require_acme_sh() {
     };
     acme_sh_missing_lines(&reason)
         .iter()
-        .for_each(|line| println!("{line}"));
+        .for_each(|line| eprintln!("{line}"));
     process::exit(1);
 }
 
@@ -220,27 +219,24 @@ fn check_acme_sh() -> Result<(), String> {
 fn acme_sh_missing_lines(reason: &str) -> Vec<String> {
     vec![
         format!(
-            "{} 'acme.sh' is not usable by root: {reason}. SSL generation requires 'acme.sh' installed as root.",
-            "❌".bright_yellow()
+            "✗ 'acme.sh' is not usable by root: {reason}. SSL generation requires 'acme.sh' installed as root."
         ),
         format!(
-            "   e2sp runs the first 'acme.sh' on root's PATH, else {} (the official installer's location; it must be root-owned and not group/world-writable).",
+            "  e2sp runs the first 'acme.sh' on root's PATH, else {} (the official installer's location; it must be root-owned and not group/world-writable).",
             constants::ACME_SH_FALLBACK_PATH
         ),
         String::new(),
-        format!(
-            "{}  You can install it manually from https://github.com/acmesh-official/acme.sh",
-            "ℹ️".bright_blue()
-        ),
+        "Install it as root from https://github.com/acmesh-official/acme.sh".to_string(),
     ]
 }
 
 /// Ensures the WP-CLI phar is installed and safe to run before `--setup`.
 ///
-/// Mirrors [`require_acme_sh`]: the phar at [`WP_CLI_PATH`] must be a regular
-/// root-owned file that is not group/world-writable ([`check_phar`]), because
-/// root hands it to `www-data`'s PHP. Never installs it (D1). Called after
-/// the privilege gate, so non-root users get the privilege message first.
+/// Mirrors [`require_acme_sh`]: the phar at [`WP_CLI_PATH`] and its two
+/// parent directories must be root-owned and not group/world-writable
+/// ([`check_phar`]), because root hands it to `www-data`'s PHP. Never
+/// installs it (D1). Called after the privilege gate, so non-root users get
+/// the privilege message first.
 ///
 /// # Behavior
 ///
@@ -604,7 +600,9 @@ mod tests {
         let lines = acme_sh_missing_lines("refusing to run /x: it is a symbolic link");
         assert_eq!(lines.len(), 4);
         assert!(
-            lines[0].contains("not usable by root: refusing to run /x: it is a symbolic link."),
+            lines[0].starts_with(
+                "✗ 'acme.sh' is not usable by root: refusing to run /x: it is a symbolic link."
+            ),
             "{}",
             lines[0]
         );

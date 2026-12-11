@@ -5,6 +5,7 @@
 //! [`crate::cli::setup::update`], which plans an `update --setup` re-run
 //! from their outcomes. Keeping them here makes that dependency one-way.
 
+use crate::utils::download_url::DownloadUrl;
 use crate::utils::php::PhpVersion;
 
 /// Whether a successful `update` sub-step modified the site's Nginx config.
@@ -19,17 +20,18 @@ pub(super) enum NginxChange {
     Changed,
 }
 
-/// One sub-step `update` can run.
+/// One sub-step `update` can run, with what it needs to run.
 ///
 /// Adding a step means adding a variant, its [`UpdateStep::nginx_change`] arm,
 /// its `UpdateStep::run` arm (in `cli::commands`), and its place in
 /// [`UpdateStep::requested`]; the compiler flags every match to update.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum UpdateStep {
     /// Switch every `fastcgi_pass` to this PHP-FPM version (`--php`).
     Php(PhpVersion),
-    /// Install WordPress into a static site (`--wp`).
-    WordPress,
+    /// Install WordPress, downloaded from this archive URL, into a static
+    /// site (`--wp`).
+    WordPress(DownloadUrl),
     /// Issue a certificate and append the HTTPS block (`--ssl`).
     Ssl,
 }
@@ -39,7 +41,7 @@ impl UpdateStep {
     ///
     /// # Arguments
     ///
-    /// * `wp` - `--wp` was passed.
+    /// * `wordpress` - The archive URL when `--wp` was passed.
     /// * `ssl` - `--ssl` was passed.
     /// * `php` - The `--php` value, if any.
     ///
@@ -47,18 +49,23 @@ impl UpdateStep {
     ///
     /// The requested steps: PHP first (so the HTTPS block appended later uses
     /// the new version), then WordPress, then SSL.
-    pub(super) fn requested(wp: bool, ssl: bool, php: Option<PhpVersion>) -> Vec<Self> {
-        let rest = [(wp, Self::WordPress), (ssl, Self::Ssl)]
+    pub(super) fn requested(
+        wordpress: Option<DownloadUrl>,
+        ssl: bool,
+        php: Option<PhpVersion>,
+    ) -> Vec<Self> {
+        php.map(Self::Php)
             .into_iter()
-            .filter_map(|(wanted, step)| wanted.then_some(step));
-        php.map(Self::Php).into_iter().chain(rest).collect()
+            .chain(wordpress.map(Self::WordPress))
+            .chain(ssl.then_some(Self::Ssl))
+            .collect()
     }
 
     /// The `update` flag that requests this step (e.g. `--php 8.5`).
-    pub(super) fn flag(self) -> String {
+    pub(super) fn flag(&self) -> String {
         match self {
             Self::Php(version) => format!("--php {version}"),
-            Self::WordPress => "--wp".to_string(),
+            Self::WordPress(_) => "--wp".to_string(),
             Self::Ssl => "--ssl".to_string(),
         }
     }
@@ -75,8 +82,8 @@ impl UpdateStep {
     /// # Returns
     ///
     /// `true` for [`UpdateStep::Ssl`] after a failed PHP switch.
-    pub(super) fn blocked_by_php_failure(self, php_failed: bool) -> bool {
-        php_failed && self == Self::Ssl
+    pub(super) fn blocked_by_php_failure(&self, php_failed: bool) -> bool {
+        php_failed && *self == Self::Ssl
     }
 
     /// How a successful run of this step affects the Nginx config.
@@ -86,10 +93,10 @@ impl UpdateStep {
     /// [`NginxChange::Changed`] for steps that rewrite the site's config (a
     /// PHP switch to the version already in use is reported as unchanged by
     /// `UpdateStep::run` in `cli::commands`).
-    pub(super) fn nginx_change(self) -> NginxChange {
+    pub(super) fn nginx_change(&self) -> NginxChange {
         match self {
             Self::Php(_) | Self::Ssl => NginxChange::Changed,
-            Self::WordPress => NginxChange::Unchanged,
+            Self::WordPress(_) => NginxChange::Unchanged,
         }
     }
 }
@@ -175,30 +182,36 @@ pub(super) fn ver(s: &str) -> PhpVersion {
     PhpVersion::parse(s).expect("valid test version")
 }
 
+/// The `--wp` step with the default (wordpress.org) archive URL, for tests.
+#[cfg(test)]
+pub(super) fn wp_step() -> UpdateStep {
+    UpdateStep::WordPress(DownloadUrl::default())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn test_update_step_nginx_change_mapping() {
-        assert_eq!(UpdateStep::WordPress.nginx_change(), NginxChange::Unchanged);
+        assert_eq!(wp_step().nginx_change(), NginxChange::Unchanged);
         assert_eq!(UpdateStep::Ssl.nginx_change(), NginxChange::Changed);
     }
 
     #[test]
     fn test_requested_steps_follow_flags_in_order() {
-        assert_eq!(UpdateStep::requested(false, false, None), vec![]);
+        assert_eq!(UpdateStep::requested(None, false, None), vec![]);
         assert_eq!(
-            UpdateStep::requested(true, false, None),
-            vec![UpdateStep::WordPress]
+            UpdateStep::requested(Some(DownloadUrl::default()), false, None),
+            vec![wp_step()]
         );
         assert_eq!(
-            UpdateStep::requested(false, true, None),
+            UpdateStep::requested(None, true, None),
             vec![UpdateStep::Ssl]
         );
         assert_eq!(
-            UpdateStep::requested(true, true, None),
-            vec![UpdateStep::WordPress, UpdateStep::Ssl]
+            UpdateStep::requested(Some(DownloadUrl::default()), true, None),
+            vec![wp_step(), UpdateStep::Ssl]
         );
     }
 
@@ -211,23 +224,28 @@ mod tests {
     }
 
     #[test]
+    fn test_requested_wordpress_step_carries_its_url() {
+        let mirror = DownloadUrl::parse("https://mirror.test/wp.tar.gz").expect("valid URL");
+        assert_eq!(
+            UpdateStep::requested(Some(mirror.clone()), false, None),
+            vec![UpdateStep::WordPress(mirror)]
+        );
+    }
+
+    #[test]
     fn test_requested_steps_put_php_first() {
         let php = Some(ver("8.3"));
         assert_eq!(
-            UpdateStep::requested(false, false, php),
+            UpdateStep::requested(None, false, php),
             vec![UpdateStep::Php(ver("8.3"))]
         );
         assert_eq!(
-            UpdateStep::requested(false, true, php),
+            UpdateStep::requested(None, true, php),
             vec![UpdateStep::Php(ver("8.3")), UpdateStep::Ssl]
         );
         assert_eq!(
-            UpdateStep::requested(true, true, php),
-            vec![
-                UpdateStep::Php(ver("8.3")),
-                UpdateStep::WordPress,
-                UpdateStep::Ssl
-            ]
+            UpdateStep::requested(Some(DownloadUrl::default()), true, php),
+            vec![UpdateStep::Php(ver("8.3")), wp_step(), UpdateStep::Ssl]
         );
     }
 
@@ -235,7 +253,7 @@ mod tests {
     fn test_only_ssl_is_blocked_by_a_failed_php_switch() {
         assert!(UpdateStep::Ssl.blocked_by_php_failure(true));
         assert!(!UpdateStep::Ssl.blocked_by_php_failure(false));
-        assert!(!UpdateStep::WordPress.blocked_by_php_failure(true));
+        assert!(!wp_step().blocked_by_php_failure(true));
         assert!(!UpdateStep::Php(ver("8.3")).blocked_by_php_failure(true));
     }
 
@@ -253,11 +271,7 @@ mod tests {
 
     #[test]
     fn test_update_step_flag() {
-        let steps = [
-            UpdateStep::Php(ver("8.5")),
-            UpdateStep::WordPress,
-            UpdateStep::Ssl,
-        ];
+        let steps = [UpdateStep::Php(ver("8.5")), wp_step(), UpdateStep::Ssl];
         let flags: Vec<String> = steps.iter().map(|s| s.flag()).collect();
         assert_eq!(flags, ["--php 8.5", "--wp", "--ssl"]);
     }

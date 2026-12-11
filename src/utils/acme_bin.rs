@@ -13,11 +13,15 @@
 //!    can rewrite.
 //!
 //! The result is resolved once per process and every acme.sh invocation uses
-//! its absolute path, so the checked file is the one that runs.
+//! its absolute path. The fallback is checked with `lstat` and later executed
+//! by path, so the file could in principle be swapped in between; that is
+//! sound because only root can do it: the checked directories are root-owned
+//! and not group/world-writable, so no other user can replace or rename
+//! anything on that path, and root needs no race to run code as root.
 
 use crate::constants::ACME_SH_FALLBACK_PATH;
 use crate::utils::trust::{
-    FileFacts, FileKind, ROOT_UID, check_dir_trust, check_regular_file, trusted_parents,
+    FileFacts, FileKind, ROOT_UID, check_regular_file, first_untrusted_parent, trusted_parents,
 };
 use std::env;
 use std::ffi::OsStr;
@@ -132,7 +136,7 @@ pub fn acme_command() -> io::Result<Command> {
 ///
 /// * `path_var` - Value of `PATH` (`None` when unset).
 /// * `fallback` - Fallback script path.
-/// * `parents` - Directories that must pass [`check_dir_trust`] for the
+/// * `parents` - Directories that must pass [`crate::utils::trust::check_dir_trust`] for the
 ///   fallback to be used (its directory and that directory's parent).
 /// * `owner_uid` - Required owner of the fallback and `parents` (root).
 fn resolve_with(
@@ -218,21 +222,6 @@ fn check_fallback_facts(facts: &FileFacts, owner_uid: u32) -> Result<(), String>
         ));
     }
     Ok(())
-}
-
-/// First directory in `parents` that fails [`check_dir_trust`] (inspected
-/// with `symlink_metadata`, so a symlinked directory fails).
-///
-/// # Returns
-///
-/// The directory and the broken rule, or `None` when all pass.
-fn first_untrusted_parent(parents: &[PathBuf], owner_uid: u32) -> Option<(PathBuf, String)> {
-    parents.iter().find_map(|dir| {
-        let verdict = fs::symlink_metadata(dir)
-            .map_err(|e| format!("cannot be inspected ({e})"))
-            .and_then(|meta| check_dir_trust(&FileFacts::from_metadata(&meta), owner_uid));
-        verdict.err().map(|reason| (dir.clone(), reason))
-    })
 }
 
 /// Builds [`AcmeBinary::Untrusted`].

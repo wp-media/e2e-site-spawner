@@ -2853,23 +2853,34 @@ posts_per_page = 7
     /// works: a static site is deleted with exit 0 and leaves nothing, and a
     /// name that never existed exits 0 ("nothing to delete"). acme.sh is
     /// hidden by running e2sp with a `PATH` without `/usr/local/bin` (where
-    /// the image installs the fake); in the image that must hide it.
+    /// the image installs the fake); e2sp's fallback [`ACME_FALLBACK`] must
+    /// be absent too. In the image both must hold; elsewhere the test skips.
     #[test]
     #[ignore]
     fn test_guard_delete_without_acme_sh_as_root() {
         let _root = root_test_lock();
         const NO_ACME_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
-        let never = SslTestSite("guard-never.e2sp.test");
-        never.assert_fresh();
-        let mut life = LifecycleCleanup::fresh("guard-noacme.e2sp.test");
-        let hidden = std::process::Command::new("sh")
+        let on_path = std::process::Command::new("sh")
             .args(["-c", "command -v acme.sh"])
             .env("PATH", NO_ACME_PATH)
             .output()
-            .unwrap();
+            .unwrap()
+            .status
+            .success();
+        let at_fallback = std::fs::symlink_metadata(ACME_FALLBACK).is_ok();
         if in_e2e_image() {
-            assert!(!hidden.status.success(), "acme.sh still on {NO_ACME_PATH}");
+            assert!(!on_path, "acme.sh still on {NO_ACME_PATH}");
+            assert!(!at_fallback, "{ACME_FALLBACK} exists");
+        } else if on_path || at_fallback {
+            print_skip(
+                "test_guard_delete_without_acme_sh_as_root",
+                &format!("acme.sh is on {NO_ACME_PATH} or at {ACME_FALLBACK}"),
+            );
+            return;
         }
+        let never = SslTestSite("guard-never.e2sp.test");
+        never.assert_fresh();
+        let mut life = LifecycleCleanup::fresh("guard-noacme.e2sp.test");
         life.spawn(&["--no-wp"]);
 
         let delete = |site: &str| {
@@ -3981,8 +3992,9 @@ x67_license = "X67-LICENSE-VALUE-123"
 
     /// `delete` never reports a registered domain as not registered: with an
     /// untrusted (world-writable) fallback, and then with no acme.sh at all
-    /// while its domain conf exists, it exits 1 and the registration is kept.
-    /// Without a registration, an untrusted fallback only warns.
+    /// while its domain conf exists, it refuses before removing anything
+    /// (`--force` included, with or without a config). Without a
+    /// registration, an untrusted fallback only warns.
     #[test]
     #[ignore]
     fn test_delete_fails_closed_without_usable_acme_as_root() {
@@ -4006,9 +4018,21 @@ x67_license = "X67-LICENSE-VALUE-123"
             "{}",
             String::from_utf8_lossy(&spawned.stderr)
         );
+        let intact = vec![site.conf(), site.root(), site.ssl_root()];
+        assert_eq!(site.site_leftovers(), intact);
         let path = PathWithoutAcme::new();
+        let refused_up_front = |out: &str| {
+            assert!(
+                out.contains(&format!("✗ Cannot delete site '{}'", site.0)),
+                "{out}"
+            );
+            assert!(out.contains("Nothing was changed"), "{out}");
+            assert!(out.contains(&site.acme_conf()), "{out}");
+            assert!(!out.contains("Attempting to"), "{out}");
+            assert!(std::path::Path::new(&site.acme_conf()).is_file(), "{out}");
+        };
 
-        // An attacker-writable fallback is never run: the step fails.
+        // An attacker-writable fallback is never run: refused, nothing removed.
         let insecure = FallbackAcme::install(0o777);
         let (code, out) = path.e2sp(&["delete", site.0]);
         assert_eq!(code, Some(1), "{out}");
@@ -4016,19 +4040,25 @@ x67_license = "X67-LICENSE-VALUE-123"
             "refusing to run acme.sh at {ACME_FALLBACK}: {ACME_FALLBACK} must not be group/world-writable"
         );
         assert!(out.contains(&refusal), "{out}");
-        assert!(std::path::Path::new(&site.acme_conf()).is_file(), "{out}");
+        refused_up_front(&out);
+        assert_eq!(site.site_leftovers(), intact, "{out}");
         drop(insecure);
 
-        // No acme.sh at all, config already gone: the leftovers check fails
-        // closed too (could not check), nothing is removed.
-        let (code, out) = path.e2sp(&["delete", site.0]);
-        assert_eq!(code, Some(1), "{out}");
-        assert!(out.contains("acme.sh was not found"), "{out}");
-        assert!(out.contains(&site.acme_conf()), "{out}");
+        // No acme.sh at all: the same, and --force does not bypass it.
+        for args in [&["delete", site.0][..], &["delete", site.0, "--force"]] {
+            let (code, out) = path.e2sp(args);
+            assert_eq!(code, Some(1), "{out}");
+            assert!(out.contains("acme.sh was not found"), "{out}");
+            refused_up_front(&out);
+            assert_eq!(site.site_leftovers(), intact, "{out}");
+        }
+
+        // Without a config (leftovers), --force is refused up front too.
+        std::fs::remove_file(site.conf()).unwrap();
         let (code, out) = path.e2sp(&["delete", site.0, "--force"]);
         assert_eq!(code, Some(1), "{out}");
-        assert!(out.contains("acme.sh was not found"), "{out}");
-        assert!(std::path::Path::new(&site.acme_conf()).is_file(), "{out}");
+        refused_up_front(&out);
+        assert_eq!(site.site_leftovers(), intact[1..], "{out}");
 
         // acme.sh on PATH unregisters it; then nothing is left to fail on.
         let forced = cmd!().args(["delete", site.0, "--force"]).output().unwrap();
@@ -4038,6 +4068,7 @@ x67_license = "X67-LICENSE-VALUE-123"
             String::from_utf8_lossy(&forced.stderr)
         );
         cleanup.delete_site = false;
+        assert_eq!(site.site_leftovers(), Vec::<String>::new());
         assert!(!std::path::Path::new(&site.acme_conf()).exists());
         let _insecure = FallbackAcme::install(0o777);
         let (code, out) = path.e2sp(&["delete", site.0]);

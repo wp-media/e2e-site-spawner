@@ -11,7 +11,7 @@ use std::fmt;
 use std::fs;
 
 use crate::nginx::conf_scan::{DbDrop, db_drop_decision, site_may_use_db};
-use crate::utils::{db, ssl};
+use crate::utils::db;
 
 /// Something that still exists for a site name without an e2sp config.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,12 +87,16 @@ impl fmt::Display for Leftover {
 /// * `db_name` - The site's database name.
 /// * `configured` - Site names of every config in `conf.d`
 ///   ([`crate::nginx::conf_scan::config_site_names`]).
+/// * `acme_registration` - Whether acme.sh registers the domain
+///   ([`crate::utils::ssl::is_registered_with_acme_if_installed`], asked
+///   once by the caller, which needs the verdict too).
 pub fn find_leftovers(
     site_name: &str,
     root: &str,
     ssl_root: Option<&str>,
     db_name: &str,
     configured: &Result<Vec<String>, String>,
+    acme_registration: Result<bool, String>,
 ) -> Vec<Leftover> {
     let mut found = Vec::new();
     if path_exists(root) {
@@ -113,7 +117,7 @@ pub fn find_leftovers(
         format!("database {db_name}"),
     ));
     found.extend(checked(
-        ssl::is_registered_with_acme_if_installed(site_name),
+        acme_registration,
         Leftover::AcmeRegistration(site_name.to_string()),
         format!("acme.sh registration of {site_name}"),
     ));

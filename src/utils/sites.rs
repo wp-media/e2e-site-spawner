@@ -279,7 +279,7 @@ pub(crate) struct DownloadLimits {
 /// 1 KiB/s instead of hanging forever; 300 s per attempt still allows a slow
 /// (~140 KB/s) link. Up to 3 retries 5 s apart, none started after 300 s,
 /// ride out short wordpress.org or network blips and bound one download to
-/// ~10 min: under the CI e2e step timeout (15 min, `.github/workflows/e2e.yml`),
+/// ~10 min: under the CI e2e step timeout (30 min, `.github/workflows/e2e.yml`),
 /// so curl's own error, and the CI retry, fire first.
 ///
 /// Redirects are followed (a mirror or CDN may redirect; wordpress.org does

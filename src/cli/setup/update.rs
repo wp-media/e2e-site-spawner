@@ -524,9 +524,9 @@ fn rerun_plan(
 ) -> Rerun {
     let restored = matches!(apply, NginxApply::Restored | NginxApply::RestoreFailed);
     let mut rerun = Rerun::default();
-    for (&step, outcome) in steps.iter().zip(outcomes) {
+    for (step, outcome) in steps.iter().zip(outcomes) {
         if *outcome == Err(StepFailure::AlreadyPresent) {
-            rerun.already_present.push(step);
+            rerun.already_present.push(step.clone());
             continue;
         }
         let undone = restored && *outcome == Ok(NginxChange::Changed);
@@ -534,7 +534,7 @@ fn rerun_plan(
             rerun.flags.push(step.flag());
         }
         let certs_kept = undone || *outcome == Err(StepFailure::ConfigLeftModified);
-        if step == UpdateStep::Ssl && restored && certs_kept {
+        if *step == UpdateStep::Ssl && restored && certs_kept {
             rerun.prerequisites.push(if ssl_dir_referenced {
                 RerunPrerequisite::RemoveSslDirectoryOnceUnreferenced
             } else {
@@ -584,10 +584,10 @@ fn prerequisite_text(prerequisite: RerunPrerequisite, site_name: &str) -> String
 /// * `step` - A step that failed with [`StepFailure::AlreadyPresent`]
 ///   (only `--ssl` and `--wp` do: a `--php` switch to the current version is
 ///   an `Ok` no-op, so its arm exists for exhaustiveness only).
-fn already_present_note(step: UpdateStep) -> String {
+fn already_present_note(step: &UpdateStep) -> String {
     let why = match step {
         UpdateStep::Ssl => "the site already has an HTTPS block",
-        UpdateStep::WordPress => "the site already has a wp-config.php",
+        UpdateStep::WordPress(_) => "the site already has a wp-config.php",
         UpdateStep::Php(_) => "the site already uses that PHP version",
     };
     format!("  {} is not repeated: {why}.", step.flag())
@@ -608,7 +608,7 @@ fn skipped_setup_lines(site_name: &str, rerun: &Rerun, profile_name: &str) -> Ve
     let mut lines: Vec<String> = rerun
         .already_present
         .iter()
-        .map(|&step| already_present_note(step))
+        .map(already_present_note)
         .collect();
     if rerun.prerequisites.is_empty() {
         lines.push(format!("  Fix the cause, then run: {command}"));
@@ -688,7 +688,7 @@ fn update_ssl_outcome(steps: &[UpdateStep], outcomes: &[UpdateStepOutcome]) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::update_steps::ver;
+    use crate::cli::update_steps::{ver, wp_step};
     use crate::constants::{NGINX_HTTPS_CONFIG_MARKER, SITES_PATH};
     use crate::utils::setup_profile::{OptionValue, ResolvedSetup, Secret, resolve};
     use crate::utils::wp_cli::{PhpCliChoice, WpCliError, WpCliStep};
@@ -1164,20 +1164,20 @@ mod tests {
 
     #[test]
     fn test_update_ssl_outcome_follows_the_ssl_step() {
-        let php = UpdateStep::Php(ver("8.3"));
+        let php = || UpdateStep::Php(ver("8.3"));
         let ok = Ok(NginxChange::Changed);
         let failed = Err(StepFailure::ConfigIntact);
         assert_eq!(update_ssl_outcome(&[], &[]), SslOutcome::NotRequested);
         assert_eq!(
-            update_ssl_outcome(&[php, UpdateStep::WordPress], &[ok, failed]),
+            update_ssl_outcome(&[php(), wp_step()], &[ok, failed]),
             SslOutcome::NotRequested
         );
         assert_eq!(
-            update_ssl_outcome(&[php, UpdateStep::Ssl], &[failed, ok]),
+            update_ssl_outcome(&[php(), UpdateStep::Ssl], &[failed, ok]),
             SslOutcome::Succeeded
         );
         assert_eq!(
-            update_ssl_outcome(&[php, UpdateStep::Ssl], &[ok, failed]),
+            update_ssl_outcome(&[php(), UpdateStep::Ssl], &[ok, failed]),
             SslOutcome::Failed
         );
         assert_eq!(
@@ -1208,7 +1208,7 @@ mod tests {
         );
         let https = format!("{NGINX_HTTPS_CONFIG_MARKER}\nserver {{}}");
         let after = AfterSteps::collect(
-            &[UpdateStep::WordPress],
+            &[wp_step()],
             &[Err(StepFailure::ConfigIntact)],
             NginxApply::ReloadFailed,
             &https,
@@ -1241,11 +1241,7 @@ mod tests {
 
     /// `--php 8.5 --wp --ssl`, in step order.
     fn all_steps() -> [UpdateStep; 3] {
-        [
-            UpdateStep::Php(ver("8.5")),
-            UpdateStep::WordPress,
-            UpdateStep::Ssl,
-        ]
+        [UpdateStep::Php(ver("8.5")), wp_step(), UpdateStep::Ssl]
     }
 
     /// The re-run plan's flags.
@@ -1261,12 +1257,7 @@ mod tests {
             Rerun::default()
         );
         assert_eq!(
-            rerun_plan(
-                &[UpdateStep::WordPress],
-                &[RAN_UNCHANGED],
-                NginxApply::NotNeeded,
-                false
-            ),
+            rerun_plan(&[wp_step()], &[RAN_UNCHANGED], NginxApply::NotNeeded, false),
             Rerun::default()
         );
     }
@@ -1391,16 +1382,13 @@ mod tests {
     #[test]
     fn test_rerun_plan_omits_features_that_already_exist() {
         let plan = rerun_plan(
-            &[UpdateStep::WordPress, UpdateStep::Ssl],
+            &[wp_step(), UpdateStep::Ssl],
             &[PRESENT, PRESENT],
             NginxApply::NotNeeded,
             false,
         );
         assert!(plan.flags.is_empty() && plan.prerequisites.is_empty());
-        assert_eq!(
-            plan.already_present,
-            [UpdateStep::WordPress, UpdateStep::Ssl]
-        );
+        assert_eq!(plan.already_present, [wp_step(), UpdateStep::Ssl]);
         // Mixed with a failure that can be retried.
         let plan = rerun_plan(
             &all_steps(),
@@ -1409,7 +1397,7 @@ mod tests {
             false,
         );
         assert_eq!(plan.flags, ["--php 8.5", "--ssl"]);
-        assert_eq!(plan.already_present, [UpdateStep::WordPress]);
+        assert_eq!(plan.already_present, [wp_step()]);
     }
 
     #[test]
@@ -1468,7 +1456,7 @@ mod tests {
     #[test]
     fn test_skipped_setup_lines_explain_omitted_flags() {
         let rerun = Rerun {
-            already_present: vec![UpdateStep::WordPress, UpdateStep::Ssl],
+            already_present: vec![wp_step(), UpdateStep::Ssl],
             ..Rerun::default()
         };
         assert_eq!(

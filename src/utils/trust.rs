@@ -1,8 +1,9 @@
 //! Ownership/permission rules for files root trusts (pure, over
 //! [`FileFacts`](crate::utils::trust::FileFacts)).
 //!
-//! Shared by the setup config loader ([`crate::utils::setup_config`], D12)
-//! and the acme.sh fallback ([`crate::utils::acme_bin`]): root must never read
+//! Shared by the setup config loader ([`crate::utils::setup_config`], D12),
+//! the acme.sh fallback ([`crate::utils::acme_bin`]) and the WP-CLI phar
+//! ([`crate::utils::wp_cli::check_phar`]): root must never read
 //! or run something another user can rewrite, directly or by replacing an
 //! entry in a writable parent directory.
 
@@ -112,6 +113,26 @@ pub fn trusted_parents(path: &Path) -> Vec<PathBuf> {
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .collect()
+}
+
+/// First directory in `parents` that fails [`check_dir_trust`] (inspected
+/// with `symlink_metadata`, so a symlinked directory fails).
+///
+/// # Arguments
+///
+/// * `parents` - Directories to check, in order (see [`trusted_parents`]).
+/// * `owner_uid` - Required owner (root).
+///
+/// # Returns
+///
+/// The directory and the broken rule, or `None` when all pass.
+pub fn first_untrusted_parent(parents: &[PathBuf], owner_uid: u32) -> Option<(PathBuf, String)> {
+    parents.iter().find_map(|dir| {
+        let verdict = fs::symlink_metadata(dir)
+            .map_err(|e| format!("cannot be inspected ({e})"))
+            .and_then(|meta| check_dir_trust(&FileFacts::from_metadata(&meta), owner_uid));
+        verdict.err().map(|reason| (dir.clone(), reason))
+    })
 }
 
 #[cfg(test)]
