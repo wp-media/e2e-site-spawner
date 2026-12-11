@@ -8,6 +8,10 @@
 /// Locates the `acme.sh` executable (`PATH`, then a trusted root install).
 pub mod acme_bin;
 
+/// Runs a command under a wall-clock limit, killing its whole process group
+/// on expiry (WP-CLI, acme.sh, WordPress download/extraction).
+pub mod bounded_process;
+
 /// Database helpers for creating/dropping MySQL databases and validating names.
 pub mod db;
 

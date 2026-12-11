@@ -19,22 +19,13 @@
 //! content never appears in any error, `Display` or `Debug` output.
 //!
 //! Every step has a wall-clock limit
-//! ([`crate::utils::wp_cli::WpCliStep::timeout`]). The child leads its own
-//! process group, so on expiry the whole group (`runuser`, PHP and anything
-//! PHP started) is killed with `SIGKILL` and reaped; if e2sp itself dies,
-//! `runuser` gets `SIGTERM` (parent-death signal) and stops PHP.
-//!
-//! Known limits: a process that leaves the group (`setsid`, `setpgid`) is
-//! not killed; if it keeps the output pipes open, the step still times out
-//! and the pipe threads are detached after a short grace. If e2sp dies in
-//! the few milliseconds before `runuser` has set up its signal handling,
-//! only `runuser` dies and PHP keeps running.
-//! A detached stdin writer keeps its copy of the step's stdin (possibly a
-//! secret such as the admin password; not zeroized, like the rest of the
-//! codebase) in memory until e2sp exits. A step that exits 0 but leaves a
-//! process holding the pipes until the deadline is reported as
-//! [`crate::utils::wp_cli::WpCliError::TimedOut`], so `spawn` rolls back
-//! (fails closed on purpose).
+//! ([`crate::utils::wp_cli::WpCliStep::timeout`]), enforced by
+//! [`crate::utils::bounded_process::run`]: on expiry the whole process group
+//! (`runuser`, PHP and anything PHP started) is killed
+//! ([`crate::utils::wp_cli::WpCliError::TimedOut`], so `spawn` rolls back);
+//! if e2sp itself dies, `runuser` gets `SIGTERM` and stops PHP. Known limits
+//! (processes leaving the group, a detached stdin writer keeping the
+//! secret in memory): see that module.
 //!
 //! Pure parts (argv building, PHP CLI selection, phar and state-dir decisions,
 //! output interpretation) are separated from I/O so they are unit-testable
@@ -42,25 +33,19 @@
 
 use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
-use std::io::Read;
-use std::io::{self, Write};
-use std::os::fd::AsFd;
+use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, ExitStatus, Output, Stdio};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::process::{Command, Output};
+use std::time::Duration;
 
-use nix::errno::Errno;
-use nix::sys::prctl::set_pdeathsig;
-use nix::sys::signal::{Signal, killpg};
-use nix::unistd::{Group, Pid, User, getpid, getppid};
+use nix::unistd::{Group, User};
 
 use crate::constants::{
     ENV_BIN, PHP_CLI_DIR, RUNUSER_BIN, WEB_SERVER_GROUP, WEB_SERVER_USER, WP_CLI_LOCAL_TIMEOUT,
     WP_CLI_PATH, WP_CLI_STATE_DIR,
 };
+use crate::utils::bounded_process::{self, Input, ProcError, exit_code, timed_out_message};
 use crate::utils::php::PhpVersion;
 use crate::utils::trust::{
     FileFacts, FileKind, ROOT_UID, UntrustedDir, check_dir_trust, check_regular_file,
@@ -230,17 +215,7 @@ impl fmt::Display for WpCliError {
                 label,
                 after,
                 stderr,
-            } => {
-                write!(
-                    f,
-                    "{label} timed out after {} and was killed",
-                    fmt_limit(*after)
-                )?;
-                match stderr.trim() {
-                    "" => Ok(()),
-                    tail => write!(f, ": {tail}"),
-                }
-            }
+            } => f.write_str(&timed_out_message(label, *after, stderr)),
             Self::Unexpected { label, output } => {
                 write!(f, "{label} returned unexpected output: {output}")
             }
@@ -249,16 +224,6 @@ impl fmt::Display for WpCliError {
 }
 
 impl std::error::Error for WpCliError {}
-
-/// Formats a step limit for messages (pure): whole seconds as `N s`, else
-/// milliseconds as `N ms` (only tests use sub-second limits).
-fn fmt_limit(limit: Duration) -> String {
-    if limit.subsec_nanos() == 0 {
-        format!("{} s", limit.as_secs())
-    } else {
-        format!("{} ms", limit.as_millis())
-    }
-}
 
 /// Which PHP CLI binary runs WP-CLI (D6).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -642,69 +607,21 @@ fn sandbox_prefix(state_dir: &Path) -> Vec<String> {
     ]
 }
 
-/// How often a running step is checked for completion or expiry.
-const WAIT_POLL: Duration = Duration::from_millis(10);
-
-/// How long the pipe threads may take to drain after the step's process
-/// group was killed; past it they are detached instead of joined, so a pipe
-/// held open by a process outside the group cannot hang e2sp.
-const KILL_GRACE: Duration = Duration::from_secs(2);
-
-/// Builds the `Command` for `argv`: cwd `/`, stdout/stderr piped, stdin piped
-/// when there is data and `/dev/null` otherwise (never an inherited TTY).
-///
-/// The child leads a new process group (so a timeout can kill everything it
-/// started, see [`kill_group`]) and gets `SIGTERM` if e2sp dies first (see
-/// [`die_with_parent`]): outside the terminal's foreground group, Ctrl-C
-/// reaches only e2sp, and `runuser` forwards that `SIGTERM` to PHP.
+/// Builds the `Command` for `argv` with cwd `/`; [`bounded_process::run`]
+/// adds its stdio, process group and parent-death signal. Outside the
+/// terminal's foreground group, Ctrl-C reaches only e2sp, whose death sends
+/// `runuser` `SIGTERM`, which it forwards to PHP.
 ///
 /// # Errors
 ///
 /// [`WpCliError::Spawn`] if `argv` is empty.
-fn build_command(argv: &[String], with_stdin: bool) -> Result<Command, WpCliError> {
+fn build_command(argv: &[String]) -> Result<Command, WpCliError> {
     let (program, args) = argv
         .split_first()
         .ok_or_else(|| WpCliError::Spawn("empty command line".to_string()))?;
     let mut cmd = Command::new(program);
-    cmd.args(args)
-        .current_dir(SANDBOX_CWD)
-        .stdin(if with_stdin {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
-    let parent = getpid();
-    // SAFETY: the closure runs between fork and exec and only makes the
-    // async-signal-safe `prctl` and `getppid` syscalls; it allocates nothing.
-    unsafe {
-        cmd.pre_exec(move || die_with_parent(parent));
-    }
+    cmd.args(args).current_dir(SANDBOX_CWD);
     Ok(cmd)
-}
-
-/// In the forked child, before exec: asks for `SIGTERM` when the spawning
-/// thread exits, and fails the spawn if `parent` is already gone (it died
-/// before the request took effect, so the signal would never come).
-///
-/// The signal follows the thread that spawned the child: e2sp runs steps on
-/// its main thread, whose exit is the process's.
-/// `runuser` forwards it to its command once its handler is set up; a death
-/// of e2sp in the few milliseconds before that kills only `runuser`.
-///
-/// Runs after `fork`, so it must not allocate: errors are raw OS errors.
-///
-/// # Errors
-///
-/// The `prctl` errno, or `ESRCH` if the parent is gone.
-fn die_with_parent(parent: Pid) -> io::Result<()> {
-    set_pdeathsig(Signal::SIGTERM)?;
-    if getppid() != parent {
-        return Err(Errno::ESRCH.into());
-    }
-    Ok(())
 }
 
 /// Runs `argv` with the local limit ([`WP_CLI_LOCAL_TIMEOUT`]); see
@@ -717,12 +634,8 @@ fn execute(label: &str, argv: &[String], stdin: Option<&str>) -> Result<String, 
     execute_within(label, argv, stdin, WP_CLI_LOCAL_TIMEOUT)
 }
 
-/// Runs `argv`, feeding `stdin`, within `limit`, and interprets the result.
-///
-/// Stdin is written and stdout/stderr are read by helper threads, so large
-/// input or output cannot deadlock on full pipes, while this thread watches
-/// the clock. The step is complete when the child has exited **and** its
-/// pipes are closed (a leftover process holding them keeps it running).
+/// Runs `argv`, feeding `stdin`, within `limit` (see
+/// [`bounded_process::run`]), and interprets the result.
 ///
 /// # Arguments
 ///
@@ -751,364 +664,31 @@ fn execute_within(
     stdin: Option<&str>,
     limit: Duration,
 ) -> Result<String, WpCliError> {
-    let deadline = Instant::now()
-        .checked_add(limit)
-        .ok_or_else(|| WpCliError::Spawn(format!("time limit of {label} out of range")))?;
-    let mut child = spawn(argv, stdin.is_some())?;
-    let writer = start_stdin_writer(&mut child, label, stdin)?;
-    let pipes = start_output_readers(&mut child, label, writer)?;
-    match wait_until(deadline, || step_complete(&child, &pipes)) {
-        Ok(true) => finish(&mut child, pipes, label),
-        Ok(false) => Err(stop_timed_out(&mut child, pipes, label, limit)),
-        Err(e) => {
-            // Already reaped: skip the kill and leave the pipe threads
-            // detached (they end with the pipes).
-            if may_kill_group(&e) {
-                stop_group(&mut child, pipes);
-            }
-            Err(WpCliError::Spawn(format!("waiting for {label}: {e}")))
+    let input = stdin.map_or(Input::Null, |data| Input::Data(data.to_string()));
+    let output = bounded_process::run(label, build_command(argv)?, input, limit)
+        .map_err(WpCliError::from)?;
+    interpret_output(label, &output)
+}
+
+impl From<ProcError> for WpCliError {
+    /// Maps a runner error; a timeout keeps only stderr (stdout is WP-CLI's
+    /// regular output, not a cause).
+    fn from(err: ProcError) -> Self {
+        match err {
+            ProcError::NotFound(program) => Self::NotFound(program),
+            ProcError::Spawn(msg) => Self::Spawn(msg),
+            ProcError::TimedOut {
+                label,
+                after,
+                stderr,
+                ..
+            } => Self::TimedOut {
+                label,
+                after,
+                stderr,
+            },
         }
     }
-}
-
-/// Starts the child for `argv`.
-///
-/// # Errors
-///
-/// [`WpCliError::NotFound`] if the program does not exist, else
-/// [`WpCliError::Spawn`].
-fn spawn(argv: &[String], with_stdin: bool) -> Result<Child, WpCliError> {
-    let program = argv.first().map(String::as_str).unwrap_or_default();
-    build_command(argv, with_stdin)?
-        .spawn()
-        .map_err(|e| match e.kind() {
-            io::ErrorKind::NotFound => WpCliError::NotFound(program.to_string()),
-            _ => WpCliError::Spawn(format!("cannot start {program}: {e}")),
-        })
-}
-
-/// Starts the stdin writer for `child` when there is data.
-///
-/// A duplicate of the pipe's write end is held until the thread runs, so if
-/// it cannot start the child is killed **before** it could see an early EOF
-/// and act on empty input (e.g. an empty password).
-///
-/// # Returns
-///
-/// `None` when there is no data, else the writer's handle.
-///
-/// # Errors
-///
-/// [`WpCliError::Spawn`] if the fd cannot be duplicated or the thread cannot
-/// start (the child is killed and reaped first).
-fn start_stdin_writer(
-    child: &mut Child,
-    label: &str,
-    data: Option<&str>,
-) -> Result<Option<StdinWriter>, WpCliError> {
-    let (Some(data), Some(pipe)) = (data, child.stdin.take()) else {
-        return Ok(None);
-    };
-    let _guard = match pipe.as_fd().try_clone_to_owned() {
-        Ok(guard) => guard,
-        Err(e) => return Err(abort_child(child, label, &e)),
-    };
-    match spawn_stdin_writer(pipe, data.to_string()) {
-        Ok(handle) => Ok(Some(handle)),
-        Err(e) => Err(abort_child(child, label, &e)),
-    }
-}
-
-/// Kills and reaps `child` after stdin could not be fed.
-///
-/// # Returns
-///
-/// The [`WpCliError::Spawn`] to report (kill/wait errors are irrelevant: the
-/// child may already have exited).
-fn abort_child(child: &mut Child, label: &str, cause: &io::Error) -> WpCliError {
-    kill_group(child);
-    let _ = child.wait();
-    WpCliError::Spawn(format!("cannot feed stdin of {label}: {cause}"))
-}
-
-/// Sends `SIGKILL` to the process group `child` leads (see [`build_command`]):
-/// `runuser`, PHP and anything they started, unless it left the group.
-///
-/// Callers kill before reaping `child`: an exited but unreaped child is a
-/// zombie that keeps its pid, and so the group id, reserved, so the signal
-/// can never reach a group that reused the id. Errors are ignored: the group
-/// may hold only the zombie.
-fn kill_group(child: &mut Child) {
-    match child_pid(child) {
-        Ok(pid) => {
-            let _ = killpg(pid, Signal::SIGKILL);
-        }
-        // Unreachable on Linux (pids fit in i32); at least kill the child.
-        Err(_) => {
-            let _ = child.kill();
-        }
-    }
-}
-
-/// The pid of `child` as a [`Pid`].
-///
-/// # Errors
-///
-/// [`io::ErrorKind::Other`] if it does not fit (never on Linux).
-fn child_pid(child: &Child) -> io::Result<Pid> {
-    i32::try_from(child.id())
-        .map(Pid::from_raw)
-        .map_err(|_| io::Error::other("child pid out of range"))
-}
-
-/// Whether `child` has exited, **without reaping it** (`waitid` with
-/// `WNOWAIT`), so its pid stays reserved for [`kill_group`] until
-/// [`finish`] or [`stop_group`] reaps it.
-///
-/// Only `si_pid` is read, never the status: nix's `waitid` rejects exits by
-/// signals it does not know (e.g. realtime signals) with `EINVAL`. The
-/// status is decoded later by `Child::wait`.
-///
-/// # Errors
-///
-/// The `waitid` error; `ECHILD` means the child was already reaped (see
-/// [`may_kill_group`]).
-fn has_exited(child: &Child) -> io::Result<bool> {
-    let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
-    // SAFETY: `siginfo_t` is plain data for which all-zero bytes are valid;
-    // `waitid` only writes into the exclusive reference for this call.
-    // `si_pid` reads the field the kernel sets for an exited child and that
-    // stays 0 (from the zeroing) when `WNOHANG` finds none, as POSIX
-    // requires callers to check.
-    let exited_pid = unsafe {
-        let mut info: libc::siginfo_t = std::mem::zeroed();
-        if libc::waitid(libc::P_PID, child.id(), &mut info, flags) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        info.si_pid()
-    };
-    Ok(exited_pid != 0)
-}
-
-/// Whether the group may still be killed after waiting failed with `err`
-/// (pure).
-///
-/// `ECHILD` means the child is already reaped (e.g. e2sp inherited `SIGCHLD`
-/// ignored, so the kernel reaps automatically): its pid, and so the group
-/// id, may already be reused, so it must not be signalled.
-fn may_kill_group(err: &io::Error) -> bool {
-    err.raw_os_error() != Some(libc::ECHILD)
-}
-
-/// Handle of the stdin writer thread.
-type StdinWriter = JoinHandle<io::Result<()>>;
-
-/// Writes `data` to `pipe` on a new thread, then closes the pipe.
-///
-/// # Returns
-///
-/// The thread handle; its result is `Ok` also when the child closed stdin
-/// early (`BrokenPipe`).
-///
-/// # Errors
-///
-/// The OS error if the thread cannot be created.
-fn spawn_stdin_writer(mut pipe: ChildStdin, data: String) -> io::Result<StdinWriter> {
-    thread::Builder::new()
-        .name("wp-cli-stdin".to_string())
-        .spawn(move || match pipe.write_all(data.as_bytes()) {
-            Err(e) if e.kind() != io::ErrorKind::BrokenPipe => Err(e),
-            _ => Ok(()),
-        })
-}
-
-/// Waits for the stdin writer (if any).
-///
-/// # Errors
-///
-/// [`WpCliError::Spawn`] if writing failed (not `BrokenPipe`) or the thread
-/// panicked. The message never includes the data.
-fn join_stdin_writer(label: &str, writer: Option<StdinWriter>) -> Result<(), WpCliError> {
-    let Some(handle) = writer else {
-        return Ok(());
-    };
-    match handle.join() {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(e)) => Err(WpCliError::Spawn(format!("writing stdin of {label}: {e}"))),
-        Err(_) => Err(WpCliError::Spawn(format!(
-            "stdin writer of {label} panicked"
-        ))),
-    }
-}
-
-/// Handle of a thread draining one output pipe.
-type OutputReader = JoinHandle<io::Result<Vec<u8>>>;
-
-/// The threads moving data through a running child's pipes.
-struct PipeThreads {
-    /// Writes step stdin (if any).
-    stdin: Option<StdinWriter>,
-    /// Collects stdout.
-    stdout: OutputReader,
-    /// Collects stderr.
-    stderr: OutputReader,
-}
-
-impl PipeThreads {
-    /// Whether every thread is done (all pipes closed or drained).
-    fn finished(&self) -> bool {
-        self.stdout.is_finished()
-            && self.stderr.is_finished()
-            && self.stdin.as_ref().is_none_or(JoinHandle::is_finished)
-    }
-}
-
-/// Starts one thread per output pipe of `child`.
-///
-/// # Errors
-///
-/// [`WpCliError::Spawn`] if a pipe is missing or a thread cannot start (the
-/// child's group is killed and reaped first).
-fn start_output_readers(
-    child: &mut Child,
-    label: &str,
-    stdin: Option<StdinWriter>,
-) -> Result<PipeThreads, WpCliError> {
-    let started = match (child.stdout.take(), child.stderr.take()) {
-        (Some(out), Some(err)) => spawn_reader(out, "wp-cli-stdout")
-            .and_then(|stdout| Ok((stdout, spawn_reader(err, "wp-cli-stderr")?))),
-        _ => Err(io::Error::other("output pipes missing")),
-    };
-    match started {
-        Ok((stdout, stderr)) => Ok(PipeThreads {
-            stdin,
-            stdout,
-            stderr,
-        }),
-        Err(e) => {
-            kill_group(child);
-            let _ = child.wait();
-            Err(WpCliError::Spawn(format!(
-                "cannot read output of {label}: {e}"
-            )))
-        }
-    }
-}
-
-/// Reads `pipe` to EOF on a new thread named `name`.
-///
-/// # Errors
-///
-/// The OS error if the thread cannot be created.
-fn spawn_reader(mut pipe: impl Read + Send + 'static, name: &str) -> io::Result<OutputReader> {
-    thread::Builder::new()
-        .name(name.to_string())
-        .spawn(move || {
-            let mut buf = Vec::new();
-            pipe.read_to_end(&mut buf).map(|_| buf)
-        })
-}
-
-/// Calls `done` until it returns `true` or `deadline` passes, sleeping
-/// [`WAIT_POLL`] (at most until `deadline`) in between. `done` is always
-/// called at least once, also after the deadline.
-///
-/// # Returns
-///
-/// `true` if `done` returned `true`, `false` on expiry.
-///
-/// # Errors
-///
-/// The first error of `done`.
-fn wait_until(deadline: Instant, mut done: impl FnMut() -> io::Result<bool>) -> io::Result<bool> {
-    loop {
-        if done()? {
-            return Ok(true);
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            return Ok(false);
-        }
-        thread::sleep(WAIT_POLL.min(deadline - now));
-    }
-}
-
-/// Whether the step is complete: `child` exited (left unreaped, see
-/// [`has_exited`]) and every pipe thread finished.
-///
-/// # Errors
-///
-/// The `waitid` error.
-fn step_complete(child: &Child, pipes: &PipeThreads) -> io::Result<bool> {
-    Ok(has_exited(child)? && pipes.finished())
-}
-
-/// Kills the step's process group, reaps the child and drains the pipe
-/// threads for up to [`KILL_GRACE`] (detaching them if still blocked).
-///
-/// # Returns
-///
-/// The captured stderr when the threads finished, else `None`.
-fn stop_group(child: &mut Child, pipes: PipeThreads) -> Option<Vec<u8>> {
-    kill_group(child);
-    let _ = child.wait();
-    let grace = Instant::now() + KILL_GRACE;
-    let drained = wait_until(grace, || Ok(pipes.finished())).unwrap_or(false);
-    drained.then(|| join_reader(pipes.stderr).unwrap_or_default())
-}
-
-/// Stops a step that outlived `limit` (see [`stop_group`]).
-///
-/// # Returns
-///
-/// The [`WpCliError::TimedOut`] to report, with whatever stderr was captured.
-fn stop_timed_out(
-    child: &mut Child,
-    pipes: PipeThreads,
-    label: &str,
-    limit: Duration,
-) -> WpCliError {
-    let stderr = stop_group(child, pipes).unwrap_or_default();
-    WpCliError::TimedOut {
-        label: label.to_string(),
-        after: limit,
-        stderr: String::from_utf8_lossy(&stderr).into_owned(),
-    }
-}
-
-/// Collects the result of a complete step.
-///
-/// # Errors
-///
-/// [`WpCliError::Spawn`] if output could not be read or stdin written, else
-/// see [`interpret_output`].
-fn finish(child: &mut Child, pipes: PipeThreads, label: &str) -> Result<String, WpCliError> {
-    let status = child
-        .wait()
-        .map_err(|e| WpCliError::Spawn(format!("waiting for {label}: {e}")))?;
-    let read = |reader| {
-        join_reader(reader)
-            .map_err(|e| WpCliError::Spawn(format!("reading output of {label}: {e}")))
-    };
-    let output = Output {
-        status,
-        stdout: read(pipes.stdout)?,
-        stderr: read(pipes.stderr)?,
-    };
-    let result = interpret_output(label, &output);
-    let written = join_stdin_writer(label, pipes.stdin);
-    result.and_then(|stdout| written.map(|()| stdout))
-}
-
-/// Joins an output reader.
-///
-/// # Errors
-///
-/// The read error, or [`io::ErrorKind::Other`] if the thread panicked.
-fn join_reader(reader: OutputReader) -> io::Result<Vec<u8>> {
-    reader
-        .join()
-        .unwrap_or_else(|_| Err(io::Error::other("reader thread panicked")))
 }
 
 /// Maps a finished process to the runner result (pure).
@@ -1130,11 +710,6 @@ fn interpret_output(label: &str, output: &Output) -> Result<String, WpCliError> 
         status: exit_code(output.status),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     })
-}
-
-/// Exit code of `status`, or `-1` when the direct child was killed by a signal.
-fn exit_code(status: ExitStatus) -> i32 {
-    status.code().unwrap_or(-1)
 }
 
 // ----------------------------------------------------------------------------
@@ -1371,8 +946,13 @@ fn open_dir_nofollow(path: &Path) -> io::Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::bounded_process::{KILL_GRACE, wait_until};
+    use nix::sys::signal::Signal;
     use std::os::unix::fs::symlink;
     use std::os::unix::process::ExitStatusExt;
+    use std::process::{ExitStatus, Stdio};
+    use std::thread;
+    use std::time::Instant;
     use tempfile::TempDir;
 
     /// Secret used to prove stdin never leaks.
@@ -1564,7 +1144,7 @@ mod tests {
     #[test]
     fn command_sets_cwd_root_and_no_extra_env() {
         let argv = runner().command_argv(&step(&["cli", "version"], None));
-        let cmd = build_command(&argv, false).expect("command");
+        let cmd = build_command(&argv).expect("command");
         assert_eq!(cmd.get_program(), "/usr/sbin/runuser");
         assert_eq!(cmd.get_current_dir(), Some(Path::new("/")));
         assert_eq!(cmd.get_args().count(), argv.len() - 1);
@@ -1574,10 +1154,7 @@ mod tests {
 
     #[test]
     fn command_rejects_empty_argv() {
-        assert!(matches!(
-            build_command(&[], false),
-            Err(WpCliError::Spawn(_))
-        ));
+        assert!(matches!(build_command(&[]), Err(WpCliError::Spawn(_))));
     }
 
     // --- executor ------------------------------------------------------------
@@ -1662,31 +1239,6 @@ mod tests {
             execute("l", &argv, None),
             Err(WpCliError::NotFound("/nonexistent/e2sp-test-bin".into()))
         );
-    }
-
-    #[test]
-    fn abort_child_kills_and_reaps() {
-        let mut child = spawn(&sh("sleep 30"), true).expect("spawn");
-        let started = std::time::Instant::now();
-        let err = abort_child(&mut child, "l", &io::Error::other("boom"));
-        assert_eq!(
-            err,
-            WpCliError::Spawn("cannot feed stdin of l: boom".into())
-        );
-        assert!(started.elapsed().as_secs() < 10);
-        // Already reaped: the status is cached and reports the kill signal.
-        let status = child.try_wait().expect("try_wait").expect("exited");
-        assert_eq!(exit_code(status), -1);
-    }
-
-    #[test]
-    fn start_stdin_writer_without_data_is_none() {
-        let mut child = spawn(&sh("exit 0"), false).expect("spawn");
-        assert!(matches!(
-            start_stdin_writer(&mut child, "l", None),
-            Ok(None)
-        ));
-        child.wait().expect("wait");
     }
 
     #[test]
@@ -1819,14 +1371,6 @@ mod tests {
     }
 
     #[test]
-    fn fmt_limit_whole_seconds_or_millis() {
-        assert_eq!(fmt_limit(Duration::from_secs(900)), "900 s");
-        assert_eq!(fmt_limit(Duration::ZERO), "0 s");
-        assert_eq!(fmt_limit(Duration::from_millis(300)), "300 ms");
-        assert_eq!(fmt_limit(Duration::from_millis(1500)), "1500 ms");
-    }
-
-    #[test]
     fn timed_out_display_with_and_without_stderr() {
         let err = |stderr: &str| WpCliError::TimedOut {
             label: "install language de_DE".into(),
@@ -1845,49 +1389,6 @@ mod tests {
             err("Downloading translation…\n").to_string(),
             "install language de_DE timed out after 900 s and was killed: Downloading translation…"
         );
-    }
-
-    #[test]
-    fn wait_until_done_at_once_does_not_sleep() {
-        let started = Instant::now();
-        let deadline = started + Duration::from_secs(60);
-        assert!(wait_until(deadline, || Ok(true)).expect("ok"));
-        assert!(started.elapsed() < Duration::from_secs(1));
-    }
-
-    #[test]
-    fn wait_until_expired_deadline_checks_once() {
-        let mut calls = 0;
-        let expired = wait_until(Instant::now(), || {
-            calls += 1;
-            Ok(false)
-        });
-        assert!(!expired.expect("ok"));
-        assert_eq!(calls, 1);
-    }
-
-    #[test]
-    fn wait_until_polls_until_true_or_deadline() {
-        let mut calls = 0;
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let done = wait_until(deadline, || {
-            calls += 1;
-            Ok(calls == 3)
-        });
-        assert!(done.expect("ok"));
-        assert_eq!(calls, 3);
-
-        let started = Instant::now();
-        let never = wait_until(started + Duration::from_millis(50), || Ok(false));
-        assert!(!never.expect("ok"));
-        assert!(started.elapsed() >= Duration::from_millis(50));
-    }
-
-    #[test]
-    fn wait_until_propagates_errors() {
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let err = wait_until(deadline, || Err(io::Error::other("boom"))).unwrap_err();
-        assert_eq!(err.to_string(), "boom");
     }
 
     #[test]
@@ -1973,16 +1474,6 @@ mod tests {
     }
 
     #[test]
-    fn abort_child_kills_the_whole_group() {
-        let dir = TempDir::new().expect("tempdir");
-        let pid_file = dir.path().join("pid");
-        let mut child = spawn(&background_sleep(&pid_file, "wait"), true).expect("spawn");
-        assert!(wait_until(Instant::now() + AMPLE, || Ok(pid_file.exists())).expect("ok"));
-        abort_child(&mut child, "l", &io::Error::other("boom"));
-        assert!(dies_soon(read_pid(&pid_file)), "background sleep survived");
-    }
-
-    #[test]
     fn realtime_signal_exit_maps_like_any_signal() {
         // Signal 40 (SIGRTMIN+6 on glibc) is unknown to nix's `Signal`.
         let rt = execute("rt", &sh("kill -s 40 $$; sleep 1"), None).unwrap_err();
@@ -1992,74 +1483,6 @@ mod tests {
             matches!(rt, WpCliError::Failed { status: -1, .. }),
             "{rt:?}"
         );
-    }
-
-    #[test]
-    fn group_kill_skipped_only_when_child_is_already_reaped() {
-        assert!(!may_kill_group(&io::Error::from_raw_os_error(libc::ECHILD)));
-        assert!(may_kill_group(&io::Error::from_raw_os_error(libc::EINTR)));
-        assert!(may_kill_group(&io::Error::from_raw_os_error(libc::EINVAL)));
-        assert!(may_kill_group(&io::Error::other("x")));
-    }
-
-    #[test]
-    fn has_exited_reports_running_then_exited_without_reaping() {
-        let mut child = spawn(&sh("sleep 0.3"), false).expect("spawn");
-        assert!(!has_exited(&child).expect("running"));
-        let deadline = Instant::now() + AMPLE;
-        assert!(wait_until(deadline, || has_exited(&child)).expect("ok"));
-        // Not reaped: asking again still works and the status is intact.
-        assert!(has_exited(&child).expect("still a zombie"));
-        assert!(child.wait().expect("reap").success());
-        let gone = has_exited(&child).unwrap_err();
-        assert!(!may_kill_group(&gone), "{gone:?}");
-    }
-
-    #[test]
-    fn exited_leader_stays_unreaped_until_the_group_is_killed() {
-        // The shell exits at once, but a holder that left the group
-        // (`setsid`) keeps the pipes open, so the step never completes.
-        let dir = TempDir::new().expect("tempdir");
-        let pid_file = dir.path().join("pid");
-        let f = pid_file.display();
-        let script = sh(&format!(
-            "setsid sleep 30 & echo $! > '{f}.tmp'; mv '{f}.tmp' '{f}'; exit 0"
-        ));
-        let mut child = spawn(&script, false).expect("spawn");
-        let leader = child_pid(&child).expect("pid").as_raw();
-        let pipes = start_output_readers(&mut child, "l", None).expect("readers");
-        let done = wait_until(Instant::now() + TINY, || step_complete(&child, &pipes));
-        assert!(!done.expect("ok"), "pipes are still held");
-        // Exited but not reaped: a zombie keeps the pid and group id reserved.
-        assert!(has_exited(&child).expect("waitid"));
-        let stat = fs::read_to_string(format!("/proc/{leader}/stat")).expect("still listed");
-        assert!(
-            stat.rsplit_once(") ")
-                .is_some_and(|(_, r)| r.starts_with('Z')),
-            "{stat}"
-        );
-        let holder = read_pid(&pid_file);
-        assert!(!process_dead(holder));
-        // Release the pipes first (the holder is outside the group), then stop.
-        let _ = nix::sys::signal::kill(Pid::from_raw(holder), Signal::SIGKILL);
-        assert!(stop_group(&mut child, pipes).is_some(), "pipes drained");
-        assert!(
-            !Path::new(&format!("/proc/{leader}")).exists(),
-            "leader reaped"
-        );
-    }
-
-    #[test]
-    fn child_gets_sigterm_when_its_spawning_thread_exits() {
-        // The parent-death signal follows the spawning thread (in e2sp the
-        // main thread, i.e. the process).
-        let mut child = thread::spawn(|| spawn(&sh("sleep 30"), false).expect("spawn"))
-            .join()
-            .expect("thread");
-        let started = Instant::now();
-        let status = child.wait().expect("wait");
-        assert_eq!(status.signal(), Some(Signal::SIGTERM as i32));
-        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     /// Root-only: `runuser` drops to `www-data` and stays in e2sp's new
@@ -2105,7 +1528,9 @@ mod tests {
         )));
         let ready = pid_file.clone();
         let mut child = thread::spawn(move || {
-            let child = spawn(&argv, false).expect("spawn");
+            let child =
+                bounded_process::spawn(build_command(&argv).expect("command"), Stdio::null())
+                    .expect("spawn");
             let deadline = Instant::now() + AMPLE;
             assert!(wait_until(deadline, || Ok(ready.exists())).expect("ok"));
             child
