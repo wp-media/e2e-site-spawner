@@ -501,6 +501,31 @@ mod tests {
             .stdout(predicate::str::contains("--setup --profile qa"));
     }
 
+    /// `spawn --help` and `update --help` say WordPress installs read the
+    /// config file's download mirror and that a broken file blocks them.
+    #[test]
+    fn test_help_documents_the_download_mirror() {
+        for (args, blocks) in [
+            (
+                ["spawn", "--help"],
+                "a broken file (insecure, invalid TOML, refused URL) blocks it",
+            ),
+            (
+                ["update", "--help"],
+                "a broken file blocks it before any step",
+            ),
+        ] {
+            cmd!()
+                .args(args)
+                .assert()
+                .success()
+                .stdout(predicate::str::contains(
+                    "[wordpress] download_url in /etc/e2sp/config.toml",
+                ))
+                .stdout(predicate::str::contains(blocks));
+        }
+    }
+
     /// The privilege gate runs before the config file is read.
     #[test]
     fn test_spawn_profile_requires_privileges_before_loading_config() {

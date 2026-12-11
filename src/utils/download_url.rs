@@ -16,6 +16,7 @@
 //! root-only file and could still hold a token in its path).
 
 use std::fmt;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use crate::constants::LATEST_WORDPRESS_URL;
 
@@ -79,7 +80,7 @@ impl fmt::Display for DownloadUrlError {
                 "must not contain a query string ('?') or fragment ('#'): tokens are not supported (curl's argv is visible to every local user)"
             }
             Self::InvalidHost => {
-                "must name a host: letters, digits, '-' and '.' (or a [bracketed] IPv6 address), optionally :port"
+                "must name a host: letters, digits, '-' and '.' (a numeric one must be a dotted-quad IPv4 address; no trailing dot) or a [bracketed] IPv6 address, optionally :port"
             }
             Self::InvalidPort => "port must be a number from 1 to 65535",
             Self::MissingPath => "must include the archive's path, e.g. https://host/latest.tar.gz",
@@ -185,21 +186,28 @@ fn split_host_port(authority: &str) -> Result<(&str, Option<&str>), DownloadUrlE
     })
 }
 
-/// `[…]` holding only hex digits, `:` and `.`, with at least one `:`
-/// (syntax only; curl resolves it).
+/// `[…]` holding a valid IPv6 address (std's parser: no zone id), so a
+/// malformed one is refused here rather than by curl after the spawn
+/// started.
 fn is_ipv6_literal(host: &str) -> bool {
-    let Some(inner) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) else {
-        return false;
-    };
-    inner.contains(':')
-        && inner
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+    host.strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .is_some_and(|inner| inner.parse::<Ipv6Addr>().is_ok())
 }
 
 /// Dot-separated labels of letters, digits and inner `-` (1-63 each,
-/// ≤ 253 in all). Digit-only labels are allowed, so IPv4 addresses pass.
+/// ≤ 253 in all; no trailing dot). A name whose last label starts with a
+/// digit must be a dotted-quad IPv4 address (std's parser: no octal, hex,
+/// short or single-number forms): curl would reinterpret `0x7f.1`,
+/// `2130706433` or `1` as some other address.
 fn is_hostname(host: &str) -> bool {
+    let numeric_tld = host
+        .rsplit('.')
+        .next()
+        .is_some_and(|last| last.starts_with(|c: char| c.is_ascii_digit()));
+    if numeric_tld {
+        return host.parse::<Ipv4Addr>().is_ok();
+    }
     !host.is_empty()
         && host.len() <= HOST_MAX_LEN
         && host.split('.').all(|label| {
@@ -367,8 +375,39 @@ mod tests {
             "https://h{a,b}/a",
             "https://h[1-2]/a",
             "https://h!/a",
+            // Malformed IPv6 literals curl would only reject after the
+            // spawn started.
+            "https://[:]/a",
+            "https://[:ff0]/a",
+            "https://[fff:]/a",
+            "https://[1a0.:]/a",
+            "https://[:.:]/a",
+            "https://[::1%25eth0]/a",
+            "https://[1:2:3:4:5:6:7:8:9]/a",
+            // Numeric hosts curl would reinterpret as another address.
+            "https://0x7f.1/a",
+            "https://2130706433/a",
+            "https://1/a",
+            "https://127.1/a",
+            "https://010.0.0.1/a",
+            "https://1.2.3.256/a",
+            "https://1.2.3.4.5/a",
+            "https://a.b.1/a",
+            "https://h.123abc/a",
+            "https://0x7f000001/a",
         ] {
             refused(url, InvalidHost);
+        }
+        for url in [
+            "https://127.0.0.1/a",
+            "https://0.0.0.0/a",
+            "https://255.255.255.255:8443/a",
+            "https://123abc.example/a",
+            "https://h.x1/a",
+            "https://[2001:db8:0:0:0:0:0:1]/a",
+            "https://[::]/a",
+        ] {
+            assert!(DownloadUrl::parse(url).is_ok(), "{url}");
         }
         let long_label = format!("https://{}.example/a", "a".repeat(LABEL_MAX_LEN + 1));
         refused(&long_label, InvalidHost);

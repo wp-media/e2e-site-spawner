@@ -233,8 +233,9 @@ download_url = "https://mirror.example.com/wordpress/latest.tar.gz"   # or a pin
 ```
 
 - The archive must be a `.tar.gz` laid out like wordpress.org's (top-level `wordpress/` directory). The output names only its host (`downloaded from <host>`).
-- Validated before anything is created (exit 1 otherwise, naming the broken rule, never the URL): `https://` only; a host (letters, digits, `-`, `.`, or a `[bracketed]` IPv6 address) with an optional port; a path; printable ASCII (percent-encode the rest); ≤2048 bytes. Credentials (`user:pass@`), query strings (`?…`) and fragments (`#…`) are refused: the URL is passed to `curl` on the command line, which every local user can see (`ps`), so tokens are not supported.
-- `curl` follows up to 5 redirects, and only to `https` (`--proto =https --proto-redir =https`): a mirror that redirects to `http` fails with `curl: (1)`. Same timeouts and retries as for wordpress.org (see [Troubleshooting](#troubleshooting)).
+- Validated before anything is created (exit 1 otherwise, naming the broken rule, never the URL): `https://` only; a host (letters, digits, `-`, `.`; no trailing dot; a numeric host must be a dotted-quad IPv4 such as `10.0.0.5`, so forms like `127.1` or `2130706433` are refused; or a valid `[bracketed]` IPv6 address) with an optional port; a path; printable ASCII (percent-encode the rest); ≤2048 bytes. Credentials (`user:pass@`), query strings (`?…`) and fragments (`#…`) are refused: the URL is passed to `curl` on the command line, which every local user can see (`ps`), so tokens are not supported.
+- `curl` follows up to 5 redirects, only to `https` (`--proto =https --proto-redir =https`), possibly to another host: a mirror that redirects to `http` fails with `curl: (1)`. Same timeouts and retries as for wordpress.org (see [Troubleshooting](#troubleshooting)).
+- The archive is not checksum- or signature-verified (neither is wordpress.org's today): trust comes only from HTTPS, so use a mirror you control.
 - Setting it makes the file count as holding a secret: mode `0600` (see Permissions above).
 
 #### `delete`

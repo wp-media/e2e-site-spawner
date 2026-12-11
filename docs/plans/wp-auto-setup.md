@@ -298,7 +298,7 @@ Tests the **whole tool** in a throwaway all-in-one container laid out like a QA 
 - Network timeout for language-pack/plugin downloads (Risks).
 - Run the QA-VM checklist below.
 
-**Shipped follow-up — WordPress download mirror:** `[wordpress] download_url` in the config file (`utils::download_url::DownloadUrl`, pure validation: `https://` only, host[:port], path, printable ASCII, ≤2048 bytes; credentials, query strings and fragments refused because curl's argv is visible in `ps`, so tokens are unsupported; errors name the rule, never the URL). Validated while parsing, i.e. before any mutation; a broken file now blocks every WordPress install (user decision). curl adds `--globoff --location --max-redirs 5 --proto =https --proto-redir =https` (verified on curl 7.81, 8.5, 8.14, 8.18). Counts as a secret for D12.
+**Shipped follow-up — WordPress download mirror:** `[wordpress] download_url` in the config file (`utils::download_url::DownloadUrl`, pure validation: `https://` only, host[:port] (numeric hosts must be dotted-quad IPv4, IPv6 literals parsed by std, no trailing dot), path, printable ASCII, ≤2048 bytes; credentials, query strings and fragments refused because curl's argv is visible in `ps`, so tokens are unsupported; errors name the rule, never the URL). Validated while parsing, i.e. before any mutation; a broken file now blocks every WordPress install (user decision). curl adds `--globoff --location --max-redirs 5 --proto =https --proto-redir =https` (verified on curl 7.81, 8.5, 8.14, 8.18). Counts as a secret for D12.
 
 ### QA-VM checklist
 On a disposable QA VM with real WP-CLI, PHP, MariaDB, acme.sh and public DNS:
