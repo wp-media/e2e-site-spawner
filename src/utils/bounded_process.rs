@@ -993,6 +993,10 @@ mod tests {
     /// while other threads allocate" (value: the ready file it creates).
     const HELPER_SPAWN_LOOP_ENV: &str = "E2SP_TEST_SIGNAL_HELPER_SPAWN_LOOP";
 
+    /// Env var switching the helper to "hand a signal over to its spawn
+    /// window" (value: the directory for its pid and tid files).
+    const HELPER_HAND_OVER_ENV: &str = "E2SP_TEST_SIGNAL_HELPER_HAND_OVER";
+
     /// Full name of [`signal_helper`] for `--exact`.
     const HELPER_TEST: &str = "utils::bounded_process::tests::signal_helper";
 
@@ -1015,11 +1019,16 @@ mod tests {
     /// then signals this process. Restore mode: a run leaves every forwarded
     /// signal's disposition as it found it. SIGCHLD mode: [`reset_sigchld`]
     /// undoes an inherited `SIG_IGN`, so a run can wait for its child.
-    /// Spawn-loop mode: see [`spawn_loop_helper`].
+    /// Spawn-loop mode: see [`spawn_loop_helper`]. Hand-over mode: see
+    /// [`hand_over_helper`].
     #[test]
     fn signal_helper() {
         if let Some(ready) = std::env::var_os(HELPER_SPAWN_LOOP_ENV) {
             spawn_loop_helper(Path::new(&ready));
+        }
+        if let Some(dir) = std::env::var_os(HELPER_HAND_OVER_ENV) {
+            hand_over_helper(Path::new(&dir));
+            return;
         }
         if std::env::var_os(HELPER_RESTORE_ENV).is_some() {
             let before = signals::FORWARDED.map(disposition);
@@ -1045,6 +1054,49 @@ mod tests {
         let _ = run("helper", sh(&script), Input::Null, Duration::from_secs(60));
     }
 
+    /// Pid file of the hand-over helper's foreground `sleep` in `dir`.
+    fn hand_over_sleep_file(dir: &Path) -> std::path::PathBuf {
+        dir.join("sleep.pid")
+    }
+
+    /// Hand-over helper body, one deterministic hand-over with a real group:
+    /// opens a spawn window, spawns a shell whose FOREGROUND child is a long
+    /// `sleep` (its own group; the parent-death signal would reach only the
+    /// shell), writes the id of an idle thread to `dir/tid`, waits until the
+    /// test's signal to that thread was handed over, then tracks the group
+    /// and closes the window, which must kill the group and die of the
+    /// signal. Returns (after cleaning up) only if it did not.
+    fn hand_over_helper(dir: &Path) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            // SAFETY: `gettid` has no preconditions.
+            tx.send(unsafe { libc::gettid() }).expect("send tid");
+            loop {
+                thread::park();
+            }
+        });
+        let tid = rx.recv().expect("tid");
+        let mut forwarding = signals::Forwarding::install();
+        let window = signals::SpawnWindow::open();
+        let f = hand_over_sleep_file(dir).display().to_string();
+        let script = sh(&format!(
+            "sh -c 'echo $$ > \"{f}.tmp\" && mv \"{f}.tmp\" \"{f}\" && exec sleep 600'; echo done"
+        ));
+        let mut child = spawn_with_mask(script, Stdio::null(), window.child_mask()).expect("spawn");
+        let started = wait_until(Instant::now() + AMPLE, || Ok(Path::new(&f).exists()));
+        if started.expect("ok") {
+            let tmp = dir.join("tid.tmp");
+            fs::write(&tmp, tid.to_string()).expect("tid file");
+            fs::rename(&tmp, dir.join("tid")).expect("tid file");
+            let pending = wait_until(Instant::now() + AMPLE, || Ok(signals::signal_pending()));
+            let _ = pending.expect("ok");
+        }
+        forwarding.track(&child);
+        drop(window);
+        kill_group(&mut child);
+        let _ = reap(&mut child);
+    }
+
     /// Allocating threads in the spawn-loop helper.
     const ALLOCATORS: usize = 4;
 
@@ -1052,8 +1104,8 @@ mod tests {
     /// allocate and free 64 KiB blocks (holding malloc arena locks much of
     /// the time) while this thread starts a missing program over and over,
     /// so it is nearly always inside a spawn window, whose `fork` takes every
-    /// arena lock. A signal handled on an allocating thread with a window
-    /// open deadlocked when the handler waited for the window (F1). Writes
+    /// arena lock. A handler that waited for the window on an allocating
+    /// thread holding such a lock would deadlock that `fork`. Writes
     /// the allocators' thread ids to `ready` (atomically) after the first
     /// run, for the test to aim at.
     fn spawn_loop_helper(ready: &Path) -> ! {
@@ -1209,8 +1261,8 @@ mod tests {
 
     #[test]
     fn signal_during_spawn_windows_with_allocating_threads_kills_e2sp() {
-        // F1 regression: a handler that waited for the window on an
-        // allocating thread deadlocked `fork` (8 % of signals in the audit).
+        // A handler that waited for the window on an allocating thread
+        // holding a malloc arena lock would deadlock the spawn's `fork`.
         for round in 0..SPAWN_LOOP_ROUNDS {
             let dir = TempDir::new().expect("tempdir");
             let ready = dir.path().join("ready");
@@ -1235,6 +1287,26 @@ mod tests {
     /// Helper processes [`signal_during_spawn_windows_with_allocating_threads_kills_e2sp`]
     /// signals.
     const SPAWN_LOOP_ROUNDS: u64 = 20;
+
+    #[test]
+    fn handed_over_signal_kills_the_tracked_group_then_e2sp_dies_of_it() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut helper = Helper::start((HELPER_HAND_OVER_ENV, dir.path()), &[]);
+        let sleep = helper.wait_for_sleep(&hand_over_sleep_file(dir.path()));
+        let tid_file = dir.path().join("tid");
+        let ready = wait_until(Instant::now() + AMPLE, || Ok(tid_file.exists()));
+        assert!(ready.expect("ok"), "the helper never wrote its tid");
+        let tid = fs::read_to_string(&tid_file)
+            .expect("tid")
+            .parse()
+            .expect("tid");
+        assert!(
+            helper.signal_thread(tid, libc::SIGTERM),
+            "helper gone early"
+        );
+        assert_eq!(helper.exit_status().signal(), Some(libc::SIGTERM));
+        assert!(dies_soon(sleep), "the tracked group survived the hand-over");
+    }
 
     #[test]
     fn ignored_signal_stays_ignored() {

@@ -37,9 +37,10 @@
 //!   open → kill the group read again (a window may have tracked one since
 //!   H1), die. H3 `pending: 0 → sig` (another signal already pending:
 //!   return, its owner ensures the death). H4 a window still open → return:
-//!   its C2 follows H4, so its C3 follows H3 and takes the signal. None →
-//!   take `pending` back: done → kill the group read again (tracked at C1),
-//!   die; failed → a closer took it, return. Whoever clears a non-zero
+//!   its C2 follows H4, so its C3 follows H3 and clears the signal, unless
+//!   an earlier C3 or a take-back already did. None → take `pending` back:
+//!   done → kill the group read again (tracked at C1), die; failed → a
+//!   closer took it, return. Whoever clears a non-zero
 //!   `pending` dies and H4 makes sure someone clears it, so a handed-over
 //!   signal always ends e2sp. Cases: before the window (H2; a child forked
 //!   meanwhile still gets the parent-death signal); inside it (H3, H4 →
@@ -140,7 +141,18 @@ impl Shared {
     ///
     /// The handed-over signal e2sp must now die of, if any.
     fn close_window(&self) -> Option<libc::c_int> {
+        self.close_window_with(|| ())
+    }
+
+    /// [`Shared::close_window`], running `between` after C2 and before C3
+    /// (tests interleave a handler there).
+    ///
+    /// The order is load-bearing: C3 before C2 would let a handler offer its
+    /// signal after the swap yet still see this window open (H4) and
+    /// return, so nobody would clear it and e2sp would survive the signal.
+    fn close_window_with(&self, between: impl FnOnce()) -> Option<libc::c_int> {
         self.windows.fetch_sub(1, Ordering::SeqCst);
+        between();
         match self.pending.swap(0, Ordering::SeqCst) {
             0 => None,
             sig => Some(sig),
@@ -431,6 +443,13 @@ pub fn reset_sigchld() {
     }
 }
 
+/// Whether a signal was handed over and awaits a closing window (for the
+/// helper-process tests in the parent module).
+#[cfg(test)]
+pub(super) fn signal_pending() -> bool {
+    SHARED.pending.load(Ordering::SeqCst) != 0
+}
+
 /// Stops tracking `child`'s group; call it **before** reaping `child`.
 pub(super) fn release(child: &Child) {
     if let Ok(pid) = i32::try_from(child.id()) {
@@ -481,6 +500,20 @@ mod tests {
         assert!(shared.track(PID));
         assert_eq!(shared.close_window(), Some(libc::SIGTERM));
         assert_eq!(shared.pending.load(Ordering::SeqCst), 0, "taken");
+    }
+
+    #[test]
+    fn signal_between_the_window_count_and_the_swap_is_handled_not_lost() {
+        // No group (failed spawn), so only the window count decides. With C3
+        // before C2 the handler would hand its signal over to a closer that
+        // already swapped `pending`: nobody would die of it.
+        let shared = Shared::new();
+        shared.open_window();
+        let mut verdict = None;
+        let closed = shared.close_window_with(|| verdict = Some(signal(&shared, libc::SIGINT)));
+        assert_eq!(verdict, Some((Verdict::Die, None)), "handled at once");
+        assert_eq!(closed, None);
+        assert_eq!(shared.pending.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -582,16 +615,28 @@ mod tests {
 
     #[test]
     fn release_waits_for_a_kill_in_progress() {
-        let shared = Shared::new();
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        let shared = Arc::new(Shared::new());
         assert!(shared.track(PID));
-        std::thread::scope(|scope| {
-            shared.kill_tracked(|_| {
-                let releaser = scope.spawn(|| shared.release(PID));
-                std::thread::sleep(std::time::Duration::from_millis(50));
-                assert!(!releaser.is_finished(), "release ignored the kill");
-                // `releaser` ends once this kill does (the scope joins it).
-            });
+        let (mut releaser, mut finished_early) = (None, true);
+        // No assertion inside the kill: a panic there would leave `killing`
+        // raised and the releaser spinning.
+        shared.kill_tracked(|_| {
+            let other = Arc::clone(&shared);
+            let handle = std::thread::spawn(move || other.release(PID));
+            std::thread::sleep(Duration::from_millis(50));
+            finished_early = handle.is_finished();
+            releaser = Some(handle);
         });
+        assert!(!finished_early, "release ignored the kill in progress");
+        let releaser = releaser.expect("the kill ran");
+        // Bounded: a releaser that never ends fails (and is left detached).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !releaser.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(releaser.is_finished(), "release never ended after the kill");
         assert_eq!(shared.active.load(Ordering::SeqCst), 0);
     }
 }
