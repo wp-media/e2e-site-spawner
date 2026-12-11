@@ -3,6 +3,7 @@ name = "e2e-site-spawner"
 version = "0.2.0"
 authors = ["Sandy Figueroa <sandy@wp-media.me>"]
 edition = "2024"
+rust-version = "1.100"  # MSRV: the toolchain the project is built and tested with
 
 [[bin]]
 name = "e2sp"

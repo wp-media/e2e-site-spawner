@@ -18,9 +18,9 @@ site follows the same hardened baseline.
 - Single binary crate: entry point is `src/main.rs`, binary name `e2sp` (see
   `Cargo.toml`). There is **no library crate and no workspace** — modules are
   declared in `main.rs` and referenced via `crate::`.
-- Edition 2024. Runtime deps: `clap` (builder API), `mysql`, `colored`, `libc`,
-  `nix`, `rand`, `walkdir`, `serde` + `toml` (setup profiles). Dev deps:
-  `assert_cmd`, `predicates`, `tempfile`.
+- Edition 2024, MSRV 1.100 (`rust-version`). Runtime deps: `clap` (builder
+  API), `mysql`, `colored`, `libc`, `nix`, `rand`, `walkdir`, `serde` + `toml`
+  (setup profiles). Dev deps: `assert_cmd`, `predicates`, `tempfile`.
 - Every lifecycle command requires **root/sudo** and is enforced at runtime via
   `libc::geteuid() == 0`.
 - Paths, users, DB credentials, and service assumptions are hard-coded for the

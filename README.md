@@ -56,7 +56,7 @@ CLI for provisioning and managing WordPress or static sites on the QA LNMP serve
 
 ## Installation
 
-Install Rust by following the instructions at [rust-lang.org](https://www.rust-lang.org/tools/install), then build and install the CLI:
+Install Rust 1.100 or newer (`rust-version` in `Cargo.toml`) by following the instructions at [rust-lang.org](https://www.rust-lang.org/tools/install), then build and install the CLI:
 
 ```bash
 git clone <repository-url>
