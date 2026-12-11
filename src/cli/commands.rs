@@ -635,29 +635,24 @@ fn run_spawn_setup_or_revert(
 
 /// Stops acme.sh renewals for a site being deleted.
 ///
-/// Asks acme.sh first, so a domain that was never registered — or was
-/// already unregistered, e.g. by a failed `update --ssl` — is not reported as
-/// a failure. acme.sh's own "not issued" / "already removed" answers are
-/// tolerated too (acme.sh releases without `--info` fall back to a layout
-/// guess that may miss). A host without acme.sh (only needed for `--ssl`)
-/// has nothing registered, unless root's acme.sh home still holds the
-/// domain's conf (see
-/// [`crate::utils::ssl::is_registered_with_acme_if_installed`]): that fails
-/// the step rather than leave a renewal behind silently.
+/// Whether the domain is registered was decided before anything was removed
+/// ([`acme_delete_decision`]), so a host without a usable acme.sh never gets
+/// here with a registration. acme.sh's own "not issued" / "already removed"
+/// answers are tolerated (acme.sh releases without `--info` fall back to a
+/// layout guess that may miss).
 ///
 /// # Arguments
 ///
 /// * `site_name` - The site being deleted.
+/// * `registered` - The up-front verdict: the domain is registered.
 ///
 /// # Returns
 ///
 /// * `Ok(true)` - The domain was unregistered
-/// * `Ok(false)` - The domain was not registered (or acme.sh is not
-///   installed and holds no state for it)
-/// * `Err(String)` - acme.sh could not be run (other than not installed, or
-///   not installed but the domain conf exists), or `--remove` failed
-fn unregister_deleted_site_from_acme(site_name: &str) -> Result<bool, String> {
-    if !ssl::is_registered_with_acme_if_installed(site_name)? {
+/// * `Ok(false)` - The domain was not registered
+/// * `Err(String)` - `acme.sh --remove` could not be run or failed
+fn unregister_deleted_site_from_acme(site_name: &str, registered: bool) -> Result<bool, String> {
+    if !registered {
         return Ok(false);
     }
     match remove_site_from_acme(site_name) {
@@ -665,6 +660,41 @@ fn unregister_deleted_site_from_acme(site_name: &str) -> Result<bool, String> {
         Err(e) if is_acme_not_registered_error(&e) => Ok(false),
         Err(e) => Err(e),
     }
+}
+
+/// Decides, before `delete` removes anything, whether the domain's acme.sh
+/// registration can be handled (pure).
+///
+/// `registration` comes from
+/// [`crate::utils::ssl::is_registered_with_acme_if_installed`], which fails
+/// when a registration exists on disk but acme.sh is missing or untrusted
+/// (or acme.sh could not be run). Refusing then, instead of failing the
+/// acme step after the site was removed, keeps a re-run possible: a partial
+/// delete would leave only leftovers that a plain re-run refuses. `--force`
+/// does not bypass this: it would leave a renewal behind for a removed site.
+///
+/// # Arguments
+///
+/// * `site_name` - The site being deleted.
+/// * `registration` - Whether the domain is registered, or why that is
+///   unknown or unhandleable.
+///
+/// # Returns
+///
+/// * `Ok(bool)` - Proceed; whether the domain is registered
+/// * `Err(lines)` - The refusal (nothing was changed)
+fn acme_delete_decision(
+    site_name: &str,
+    registration: Result<bool, String>,
+) -> Result<bool, Vec<String>> {
+    registration.map_err(|e| {
+        vec![
+            format!("✗ Cannot delete site '{site_name}': {e}"),
+            format!(
+                "  Nothing was changed (--force does not bypass this); once acme.sh is fixed or the domain unregistered, re-run: e2sp delete {site_name}"
+            ),
+        ]
+    })
 }
 
 /// Whether an `acme.sh --remove` error only says the domain is not
@@ -798,7 +828,8 @@ fn name_conflict_refusal(
 /// Handles `delete` of a site name with no e2sp config
 /// ([`no_config_delete_decision`]): exits `0` when nothing of it exists,
 /// exits `1` listing its leftovers unless `force`, and returns (so `delete`
-/// removes them) when `force` is set.
+/// removes them) when `force` is set and [`acme_registered_or_refuse`]
+/// lets it.
 ///
 /// # Arguments
 ///
@@ -806,6 +837,11 @@ fn name_conflict_refusal(
 /// * `nginx_config` - Its paths (root, SSL dir).
 /// * `configured` - Site names of every config in `conf.d`.
 /// * `force` - `delete --force` was given.
+///
+/// # Returns
+///
+/// Whether acme.sh registers the domain (asked once, after the letter-case
+/// refusal, and shared with the leftovers list).
 ///
 /// A config whose name differs only in letter case (a site created before
 /// names were lowercased) always refuses, `force` or not: e2sp never acts
@@ -815,16 +851,18 @@ fn exit_unless_leftovers_forced(
     nginx_config: &nginx::config::NginxConfig,
     configured: &Result<Vec<String>, String>,
     force: bool,
-) {
+) -> bool {
     if let Some(lines) = case_variant_lines(site_name, configured) {
         refuse(&lines);
     }
+    let acme_registration = ssl::is_registered_with_acme_if_installed(site_name);
     let leftovers = find_leftovers(
         site_name,
         &nginx_config.root,
         nginx_config.ssl_root.as_deref(),
         &db::create_db_name(site_name),
         configured,
+        acme_registration.clone(),
     );
     match no_config_delete_decision(&leftovers, force) {
         NoConfigDelete::NothingToDelete => {
@@ -838,11 +876,28 @@ fn exit_unless_leftovers_forced(
         NoConfigDelete::Refuse => refuse(&leftovers_refusal(site_name, &leftovers)),
         NoConfigDelete::CleanLeftovers => {
             exit_if_dirs_used_elsewhere(site_name, nginx_config);
+            let registered = acme_registered_or_refuse(site_name, acme_registration);
             println!(
                 "⚠ Site '{site_name}' has no e2sp Nginx config; removing its leftovers (--force)."
             );
+            registered
         }
     }
+}
+
+/// [`acme_delete_decision`], exiting `1` with its refusal (nothing changed).
+///
+/// # Arguments
+///
+/// * `site_name` - The site being deleted.
+/// * `registration` - From
+///   [`crate::utils::ssl::is_registered_with_acme_if_installed`].
+///
+/// # Returns
+///
+/// Whether the domain is registered.
+fn acme_registered_or_refuse(site_name: &str, registration: Result<bool, String>) -> bool {
+    acme_delete_decision(site_name, registration).unwrap_or_else(|lines| refuse(&lines))
 }
 
 /// Exits `1` with [`case_variant_refusal`] when a config in `conf.d` differs
@@ -1039,8 +1094,9 @@ fn remove_site_configs(configs: &SiteConfigs, roles: &[ConfigRole]) -> bool {
 /// # Arguments
 ///
 /// * `site_name` - The site.
-fn unregister_acme_step(site_name: &str) -> Result<StepDone, String> {
-    match unregister_deleted_site_from_acme(site_name) {
+/// * `registered` - From [`acme_delete_decision`].
+fn unregister_acme_step(site_name: &str, registered: bool) -> Result<StepDone, String> {
+    match unregister_deleted_site_from_acme(site_name, registered) {
         Ok(true) => Ok(StepDone::Removed),
         Ok(false) => Ok(StepDone::Skipped(
             "Site is not registered with acme, skipping removal.".into(),
@@ -1348,7 +1404,8 @@ fn toggle_site_config(site_name: &str, configs: &SiteConfigs, toggle: SiteToggle
 ///
 /// * `site_name` - The name of the site to delete.
 /// * `force` - `--force`: when the site has no e2sp config, remove its
-///   leftovers anyway. Never overrides an unmanaged-config refusal.
+///   leftovers anyway. Never overrides any other refusal (unmanaged config,
+///   files used elsewhere, an acme.sh registration it cannot remove).
 ///
 /// # Process Flow
 ///
@@ -1359,11 +1416,14 @@ fn toggle_site_config(site_name: &str, configs: &SiteConfigs, toggle: SiteToggle
 ///    exits `0` if nothing of the site exists, else lists the leftovers and
 ///    exits `1` unless `force` (see `exit_unless_leftovers_forced`). It
 ///    also refuses when another config uses the site root or SSL directory
-///    (see `exit_if_dirs_used_elsewhere`)
+///    (see `exit_if_dirs_used_elsewhere`), or when the domain's acme.sh
+///    registration exists but acme.sh is missing or untrusted, or acme.sh
+///    cannot be run ([`acme_delete_decision`])
 /// 2. **Resource Removal**: Attempts to delete (continues on failure):
 ///    - Site root directory (`/var/www/html/{site_name}`)
 ///    - Every managed Nginx config (`/etc/nginx/conf.d/{site_name}.conf`
 ///      and/or `{site_name}.conf.deactivated`)
+///    - acme.sh registration (renewal), if any
 ///    - SSL certificates (`/etc/nginx/ssl/{site_name}`)
 ///    - MySQL database (`wp_{site_name}`)
 /// 3. **Post-validation**: Verifies Nginx configuration remains valid
@@ -1391,6 +1451,8 @@ fn toggle_site_config(site_name: &str, configs: &SiteConfigs, toggle: SiteToggle
 /// - Another config in `conf.d` references the site root or SSL directory
 ///   it would remove, or that cannot be checked (nothing is touched; see
 ///   `exit_if_dirs_used_elsewhere`)
+/// - The domain's acme.sh registration cannot be checked or removed
+///   (nothing is touched; see [`acme_delete_decision`])
 /// - Nginx configuration validation fails after deletion (Nginx is not
 ///   reloaded; the partial-delete message is added when a step also failed)
 /// - Nginx reload fails after deletion
@@ -1446,18 +1508,22 @@ pub fn delete_site(site_name: &str, force: bool) {
     let configs = SiteConfigs::inspect(&nginx_config.nginx_config_file_path);
     // Every site configured in conf.d: guards shared DB names and case variants.
     let configured = config_site_names(NGINX_CONF_D_PATH);
-    let managed_configs = match delete_decision(&configs) {
+    // acme.sh is asked once per path: after the files-in-use check for a
+    // managed site; without a config, after the letter-case check (the
+    // leftovers list needs it), and its refusal still precedes any removal.
+    let (managed_configs, acme_registered) = match delete_decision(&configs) {
         DeleteDecision::Proceed(roles) => {
             exit_if_dirs_used_elsewhere(site_name, &nginx_config);
-            roles
+            let registration = ssl::is_registered_with_acme_if_installed(site_name);
+            (roles, acme_registered_or_refuse(site_name, registration))
         }
         DeleteDecision::RefuseUnmanaged(role) => {
             refuse(&unmanaged_refusal(site_name, "delete", configs.path(role)))
         }
-        DeleteDecision::NoConfig => {
-            exit_unless_leftovers_forced(site_name, &nginx_config, &configured, force);
-            Vec::new()
-        }
+        DeleteDecision::NoConfig => (
+            Vec::new(),
+            exit_unless_leftovers_forced(site_name, &nginx_config, &configured, force),
+        ),
     };
 
     // Attempt to remove all resources (continue on failure, report at the end)
@@ -1472,7 +1538,7 @@ pub fn delete_site(site_name: &str, force: bool) {
         remove_site_configs(&configs, &managed_configs),
         report_delete_step(
             "Attempting to remove site from acme (Deactivate SSL renewal)",
-            unregister_acme_step(site_name),
+            unregister_acme_step(site_name, acme_registered),
         ),
         report_delete_step(
             "Attempting to remove SSL files",
@@ -1818,9 +1884,9 @@ pub fn update_site(
     let prepared = setup.map(|profile| prepare_update_setup_for(&profile, &nginx_config, wp));
     println!("Preparing to update site: {}", site_name);
     // Phase 2: Apply every requested sub-step, then reload and report once
-    let steps = UpdateStep::requested(wp, ssl, php);
+    let steps = UpdateStep::requested(wordpress, ssl, php);
     let next = WpNextSteps::for_setup(prepared.is_some());
-    let outcomes = run_update_steps(&steps, &nginx_config, next, wordpress.as_ref());
+    let outcomes = run_update_steps(&steps, &nginx_config, next);
     let summary = UpdateSummary::from_outcomes(&outcomes);
     let apply = finish_update(&nginx_config, &pre_update_config, summary);
     let setup_code = prepared.map_or(0, |prepared| {
@@ -2152,28 +2218,19 @@ impl UpdateStep {
     /// * `nginx_config` - The site being updated (built with SSL for `Ssl`,
     ///   and with the resolved PHP version).
     /// * `next` - What the `WordPress` step tells the user to do next.
-    /// * `wordpress` - Archive URL for the `WordPress` step (`Some` whenever
-    ///   [`UpdateStep::requested`] listed it).
     ///
     /// # Returns
     ///
     /// The step's Nginx impact on success, or how it failed (already reported).
     fn run(
-        self,
+        &self,
         nginx_config: &nginx::config::NginxConfig,
         next: WpNextSteps,
-        wordpress: Option<&DownloadUrl>,
     ) -> UpdateStepOutcome {
         let changed = match self {
-            Self::Php(version) => update_with_php(nginx_config, version)?,
-            Self::WordPress => {
+            Self::Php(version) => update_with_php(nginx_config, *version)?,
+            Self::WordPress(url) => {
                 refuse_existing_wordpress(nginx_config)?;
-                let url = wordpress.ok_or_else(|| {
-                    eprintln!(
-                        "✗ Internal error: --wp without a download URL; nothing was changed."
-                    );
-                    StepFailure::ConfigIntact
-                })?;
                 update_with_wordpress(nginx_config, next, url)
                     .map(|()| true)
                     .map_err(|()| StepFailure::ConfigIntact)?
@@ -2196,7 +2253,6 @@ impl UpdateStep {
 /// * `steps` - The requested steps, from [`UpdateStep::requested`].
 /// * `nginx_config` - The site being updated.
 /// * `next` - Passed to the `WordPress` step (see [`WpNextSteps`]).
-/// * `wordpress` - Archive URL for the `WordPress` step.
 ///
 /// # Returns
 ///
@@ -2205,11 +2261,10 @@ fn run_update_steps(
     steps: &[UpdateStep],
     nginx_config: &nginx::config::NginxConfig,
     next: WpNextSteps,
-    wordpress: Option<&DownloadUrl>,
 ) -> Vec<UpdateStepOutcome> {
     fold_step_outcomes(
         steps,
-        |step| step.run(nginx_config, next, wordpress),
+        |step| step.run(nginx_config, next),
         || {
             eprintln!(
                 "✗ Skipping SSL: the PHP version switch failed, so the HTTPS block would not match."
@@ -2235,12 +2290,12 @@ fn run_update_steps(
 /// One outcome per step, in order.
 fn fold_step_outcomes(
     steps: &[UpdateStep],
-    mut run: impl FnMut(UpdateStep) -> UpdateStepOutcome,
+    mut run: impl FnMut(&UpdateStep) -> UpdateStepOutcome,
     mut on_skip: impl FnMut(),
 ) -> Vec<UpdateStepOutcome> {
     let mut php_failed = false;
     let mut outcomes = Vec::with_capacity(steps.len());
-    for &step in steps {
+    for step in steps {
         let outcome = if step.blocked_by_php_failure(php_failed) {
             on_skip();
             Err(StepFailure::ConfigIntact)
@@ -3678,7 +3733,7 @@ fn remove_ssl_directory(ssl_root: &str) -> SslDirCleanup {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::update_steps::ver;
+    use crate::cli::update_steps::{ver, wp_step};
     use tempfile::TempDir;
 
     /// Renders features as plain labels for assertions.
@@ -4071,14 +4126,14 @@ mod tests {
     /// outcomes, the steps actually run and the number of skips reported.
     fn fold_with(
         steps: &[UpdateStep],
-        stub: impl Fn(UpdateStep) -> UpdateStepOutcome,
+        stub: impl Fn(&UpdateStep) -> UpdateStepOutcome,
     ) -> (Vec<UpdateStepOutcome>, Vec<UpdateStep>, usize) {
         let mut ran = Vec::new();
         let mut skips = 0;
         let outcomes = fold_step_outcomes(
             steps,
             |step| {
-                ran.push(step);
+                ran.push(step.clone());
                 stub(step)
             },
             || skips += 1,
@@ -4088,7 +4143,7 @@ mod tests {
 
     #[test]
     fn test_fold_runs_every_step_when_php_succeeds() {
-        let steps = UpdateStep::requested(true, true, Some(ver("8.3")));
+        let steps = UpdateStep::requested(Some(DownloadUrl::default()), true, Some(ver("8.3")));
         let (outcomes, ran, skips) = fold_with(&steps, |_| CHANGED);
         assert_eq!(outcomes, vec![CHANGED; 3]);
         assert_eq!(ran, steps);
@@ -4097,24 +4152,21 @@ mod tests {
 
     #[test]
     fn test_fold_skips_ssl_but_runs_wordpress_after_php_failure() {
-        let steps = UpdateStep::requested(true, true, Some(ver("8.3")));
+        let steps = UpdateStep::requested(Some(DownloadUrl::default()), true, Some(ver("8.3")));
         for php_failure in [FAILED, LEFT_MODIFIED] {
             let (outcomes, ran, skips) = fold_with(&steps, |step| match step {
                 UpdateStep::Php(_) => php_failure,
                 _ => UNCHANGED,
             });
             assert_eq!(outcomes, vec![php_failure, UNCHANGED, FAILED]);
-            assert_eq!(
-                ran,
-                vec![UpdateStep::Php(ver("8.3")), UpdateStep::WordPress]
-            );
+            assert_eq!(ran, vec![UpdateStep::Php(ver("8.3")), wp_step()]);
             assert_eq!(skips, 1);
         }
     }
 
     #[test]
     fn test_fold_keeps_running_after_non_php_failures() {
-        let steps = UpdateStep::requested(true, true, None);
+        let steps = UpdateStep::requested(Some(DownloadUrl::default()), true, None);
         let (outcomes, ran, skips) = fold_with(&steps, |_| FAILED);
         assert_eq!(outcomes, vec![FAILED, FAILED]);
         assert_eq!(ran, steps);
@@ -4234,6 +4286,42 @@ mod tests {
             "Failed to execute acme.sh: No such file or directory"
         ));
         assert!(!is_acme_not_registered_error(""));
+    }
+
+    #[test]
+    fn test_acme_delete_decision_proceeds_with_the_known_registration() {
+        assert_eq!(acme_delete_decision("a.test", Ok(true)), Ok(true));
+        assert_eq!(acme_delete_decision("a.test", Ok(false)), Ok(false));
+    }
+
+    #[test]
+    fn test_acme_delete_decision_refuses_an_unhandleable_registration() {
+        let cause = "acme.sh was not found (…), but /root/.acme.sh/a.test_ecc/a.test.conf registers 'a.test' for renewal";
+        let lines = acme_delete_decision("a.test", Err(cause.into())).unwrap_err();
+
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0], format!("✗ Cannot delete site 'a.test': {cause}"));
+        assert!(lines[1].contains("Nothing was changed"), "{lines:?}");
+        assert!(lines[1].contains("--force does not bypass"), "{lines:?}");
+        assert!(
+            lines[1].ends_with("re-run: e2sp delete a.test"),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn test_unregister_acme_step_never_runs_acme_sh_for_an_unregistered_domain() {
+        // acme.sh is not installed on dev hosts: any run would be an Err.
+        assert_eq!(
+            unregister_deleted_site_from_acme("a.test", false),
+            Ok(false)
+        );
+        assert_eq!(
+            unregister_acme_step("a.test", false),
+            Ok(StepDone::Skipped(
+                "Site is not registered with acme, skipping removal.".into()
+            ))
+        );
     }
 
     #[test]

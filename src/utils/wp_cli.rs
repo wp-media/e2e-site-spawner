@@ -41,7 +41,7 @@
 //! without root.
 
 use std::fmt;
-use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions};
+use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::Read;
 use std::io::{self, Write};
 use std::os::fd::AsFd;
@@ -62,6 +62,10 @@ use crate::constants::{
     WP_CLI_PATH, WP_CLI_STATE_DIR,
 };
 use crate::utils::php::PhpVersion;
+use crate::utils::trust::{
+    FileFacts, FileKind, ROOT_UID, UntrustedDir, check_dir_trust, check_regular_file,
+    first_untrusted_parent, trusted_parents,
+};
 
 /// `PATH` given to the sandboxed process (no root-specific entries).
 const SANDBOX_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
@@ -90,9 +94,6 @@ const ROOT_DIR_MODE: u32 = 0o755;
 
 /// Mode of the `www-data`-owned `home/` and `cache/` leaves.
 const LEAF_DIR_MODE: u32 = 0o700;
-
-/// Group/world-write permission bits.
-const GROUP_OR_WORLD_WRITE: u32 = 0o022;
 
 /// World-read permission bit (`www-data` reads the root-owned phar through it).
 const WORLD_READ: u32 = 0o004;
@@ -157,6 +158,16 @@ pub enum WpCliError {
     NotFound(String),
     /// A file or directory fails a safety check (symlink, owner, mode, type).
     Insecure(String),
+    /// A parent directory of the WP-CLI phar fails the trust rule
+    /// ([`check_phar`]); its fix differs from reinstalling the phar.
+    InsecureParent {
+        /// The failing directory.
+        dir: PathBuf,
+        /// Which kind of rule it breaks (selects the fix).
+        fault: ParentFault,
+        /// What is wrong, naming the phar, the directory and the rule.
+        message: String,
+    },
     /// A filesystem inspection or change failed.
     Io(String),
     /// The process could not be started, fed or waited for.
@@ -200,7 +211,9 @@ impl fmt::Display for WpCliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotFound(msg) => write!(f, "not found: {msg}"),
-            Self::Insecure(msg) => write!(f, "refusing unsafe path: {msg}"),
+            Self::Insecure(msg) | Self::InsecureParent { message: msg, .. } => {
+                write!(f, "refusing unsafe path: {msg}")
+            }
             Self::Io(msg) => write!(f, "filesystem error: {msg}"),
             Self::Spawn(msg) => write!(f, "could not run command: {msg}"),
             Self::Failed {
@@ -290,55 +303,6 @@ pub fn select_php_cli(version: PhpVersion, dir: &Path) -> PhpCliChoice {
     }
 }
 
-/// File type as seen by `lstat` (symlinks are not followed).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EntryKind {
-    /// Regular file.
-    File,
-    /// Directory.
-    Dir,
-    /// Symbolic link.
-    Symlink,
-    /// Anything else (socket, fifo, device).
-    Other,
-}
-
-/// The `lstat` facts the safety decisions need.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct EntryFacts {
-    /// Entry type (symlinks not followed).
-    kind: EntryKind,
-    /// Owner UID.
-    uid: u32,
-    /// Permission bits (`st_mode & 0o7777`).
-    mode: u32,
-}
-
-impl EntryFacts {
-    /// Extracts the facts from `symlink_metadata` output.
-    ///
-    /// # Arguments
-    ///
-    /// * `meta` - Metadata obtained with [`fs::symlink_metadata`].
-    fn from_metadata(meta: &Metadata) -> Self {
-        let ft = meta.file_type();
-        let kind = if ft.is_symlink() {
-            EntryKind::Symlink
-        } else if ft.is_dir() {
-            EntryKind::Dir
-        } else if ft.is_file() {
-            EntryKind::File
-        } else {
-            EntryKind::Other
-        };
-        Self {
-            kind,
-            uid: meta.uid(),
-            mode: meta.mode() & 0o7777,
-        }
-    }
-}
-
 /// `lstat`s `path`.
 ///
 /// # Returns
@@ -348,9 +312,9 @@ impl EntryFacts {
 /// # Errors
 ///
 /// [`WpCliError::Io`] for any error other than "not found".
-fn inspect(path: &Path) -> Result<Option<EntryFacts>, WpCliError> {
+fn inspect(path: &Path) -> Result<Option<FileFacts>, WpCliError> {
     match fs::symlink_metadata(path) {
-        Ok(meta) => Ok(Some(EntryFacts::from_metadata(&meta))),
+        Ok(meta) => Ok(Some(FileFacts::from_metadata(&meta))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(WpCliError::Io(format!(
             "cannot inspect {}: {e}",
@@ -359,43 +323,44 @@ fn inspect(path: &Path) -> Result<Option<EntryFacts>, WpCliError> {
     }
 }
 
-/// Decides whether the phar described by `facts` is safe to run (pure).
+/// Decides whether the phar described by `facts` is safe to run (pure): the
+/// shared trust rule ([`check_regular_file`]) plus world-readable, since
+/// `www-data`'s PHP reads it.
 ///
 /// # Arguments
 ///
 /// * `path` - Shown in messages.
 /// * `facts` - `lstat` facts, or `None` if the file is missing.
+/// * `owner_uid` - Required owner (root).
 ///
 /// # Errors
 ///
 /// * [`WpCliError::NotFound`] if missing.
-/// * [`WpCliError::Insecure`] if a symlink, not a regular file, not
-///   root-owned, group/world-writable, or not world-readable (`www-data`
-///   could not read it).
-fn evaluate_phar(path: &Path, facts: Option<EntryFacts>) -> Result<(), WpCliError> {
+/// * [`WpCliError::Insecure`] if a symlink, not a regular file, not owned
+///   by `owner_uid`, group/world-writable, or not world-readable.
+fn evaluate_phar(path: &Path, facts: Option<FileFacts>, owner_uid: u32) -> Result<(), WpCliError> {
     let shown = path.display();
     let Some(facts) = facts else {
         return Err(WpCliError::NotFound(format!("WP-CLI phar {shown}")));
     };
-    let insecure = |why: &str| Err(WpCliError::Insecure(format!("WP-CLI phar {shown} {why}")));
-    match facts {
-        EntryFacts {
-            kind: EntryKind::Symlink,
-            ..
-        } => insecure("is a symlink"),
-        EntryFacts { kind, .. } if kind != EntryKind::File => insecure("is not a regular file"),
-        EntryFacts { uid, .. } if uid != 0 => insecure("is not owned by root"),
-        EntryFacts { mode, .. } if mode & GROUP_OR_WORLD_WRITE != 0 => {
-            insecure("is group/world-writable")
-        }
-        EntryFacts { mode, .. } if mode & WORLD_READ == 0 => {
-            insecure("is not world-readable (www-data cannot read it)")
-        }
-        _ => Ok(()),
+    let insecure = |why: &str| WpCliError::Insecure(format!("WP-CLI phar {shown} {why}"));
+    if facts.kind == FileKind::Symlink {
+        return Err(insecure("is a symlink"));
     }
+    check_regular_file(&facts, owner_uid).map_err(|why| insecure(&why))?;
+    if facts.mode & WORLD_READ == 0 {
+        return Err(insecure(&format!(
+            "is not world-readable (mode {:04o}; www-data cannot read it)",
+            facts.mode
+        )));
+    }
+    Ok(())
 }
 
-/// Checks the WP-CLI phar at `path` (symlinks refused, never followed).
+/// Checks the WP-CLI phar at `path` (symlinks refused, never followed) and
+/// its two parent directories ([`trusted_parents`]: `/usr/local/bin`,
+/// `/usr/local`), which must be root-owned and not group/world-writable, so
+/// no other user can replace it.
 ///
 /// # Arguments
 ///
@@ -403,9 +368,67 @@ fn evaluate_phar(path: &Path, facts: Option<EntryFacts>) -> Result<(), WpCliErro
 ///
 /// # Errors
 ///
-/// See [`evaluate_phar`]; [`WpCliError::Io`] if it cannot be inspected.
+/// See [`check_phar_with`].
 pub fn check_phar(path: &Path) -> Result<(), WpCliError> {
-    evaluate_phar(path, inspect(path)?)
+    check_phar_with(path, &trusted_parents(path), ROOT_UID)
+}
+
+/// [`check_phar`] with explicit parent directories and owner (testable
+/// without root).
+///
+/// # Arguments
+///
+/// * `path` - The phar.
+/// * `parents` - Directories that must pass
+///   [`crate::utils::trust::check_dir_trust`].
+/// * `owner_uid` - Required owner of the phar and `parents`.
+///
+/// # Errors
+///
+/// See [`evaluate_phar`]; [`WpCliError::InsecureParent`] for the first
+/// failing parent; [`WpCliError::Io`] if the phar cannot be inspected.
+fn check_phar_with(path: &Path, parents: &[PathBuf], owner_uid: u32) -> Result<(), WpCliError> {
+    evaluate_phar(path, inspect(path)?, owner_uid)?;
+    match first_untrusted_parent(parents, owner_uid) {
+        Some(UntrustedDir { dir, facts, reason }) => Err(WpCliError::InsecureParent {
+            message: format!(
+                "WP-CLI phar {}: directory {} {reason}",
+                path.display(),
+                dir.display()
+            ),
+            fault: ParentFault::of(facts.as_ref()),
+            dir,
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Why a parent directory of the phar is untrusted, as far as the fix goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParentFault {
+    /// A real directory with the wrong owner or group/world-write bits:
+    /// `chown`/`chmod` fixes it.
+    OwnerOrMode,
+    /// Not a real directory (a symlink or another file type): `chown` and
+    /// `chmod` would follow a symlink and fix nothing.
+    NotADirectory,
+    /// It could not be inspected (e.g. permission denied, missing).
+    Uninspectable,
+}
+
+impl ParentFault {
+    /// Classifies a failing directory from its `lstat` facts (pure).
+    ///
+    /// # Arguments
+    ///
+    /// * `facts` - The facts, or `None` when it could not be inspected.
+    pub fn of(facts: Option<&FileFacts>) -> Self {
+        match facts {
+            None => Self::Uninspectable,
+            Some(f) if f.kind == FileKind::Directory => Self::OwnerOrMode,
+            Some(_) => Self::NotADirectory,
+        }
+    }
 }
 
 /// Runs WP-CLI for one site as the web server user.
@@ -1166,7 +1189,7 @@ struct StateOwners {
 fn decide_dir(
     path: &Path,
     role: DirRole,
-    facts: Option<EntryFacts>,
+    facts: Option<FileFacts>,
     owners: StateOwners,
 ) -> Result<DirAction, WpCliError> {
     let shown = path.display();
@@ -1178,17 +1201,16 @@ fn decide_dir(
         };
     };
     match facts.kind {
-        EntryKind::Symlink => return insecure("is a symlink"),
-        EntryKind::File | EntryKind::Other => return insecure("is not a directory"),
-        EntryKind::Dir => {}
+        FileKind::Symlink => return insecure("is a symlink"),
+        FileKind::Regular | FileKind::Other => return insecure("is not a directory"),
+        FileKind::Directory => {}
     }
     match role {
         DirRole::WebOwned if facts.uid == owners.web_uid || facts.uid == owners.root_uid => {
             Ok(DirAction::Reapply)
         }
         DirRole::WebOwned => insecure("has an unexpected owner"),
-        _ if facts.uid != owners.root_uid => insecure("is not owned by root"),
-        _ if facts.mode & GROUP_OR_WORLD_WRITE != 0 => insecure("is group/world-writable"),
+        _ if let Err(why) = check_dir_trust(&facts, owners.root_uid) => insecure(&why),
         DirRole::Anchor => Ok(DirAction::Keep),
         DirRole::RootOwned => Ok(DirAction::Reapply),
     }
@@ -1397,8 +1419,8 @@ mod tests {
     }
 
     /// Shorthand for `lstat` facts.
-    fn facts(kind: EntryKind, uid: u32, mode: u32) -> Option<EntryFacts> {
-        Some(EntryFacts { kind, uid, mode })
+    fn facts(kind: FileKind, uid: u32, mode: u32) -> Option<FileFacts> {
+        Some(FileFacts { kind, uid, mode })
     }
 
     /// Owners where "root" is uid 0 and www-data is 33.
@@ -2165,35 +2187,77 @@ mod tests {
         let p = Path::new("/usr/local/bin/wp");
         let insecure = |r: Result<(), WpCliError>| matches!(r, Err(WpCliError::Insecure(_)));
         assert!(matches!(
-            evaluate_phar(p, None),
+            evaluate_phar(p, None, 0),
             Err(WpCliError::NotFound(_))
         ));
         assert!(insecure(evaluate_phar(
             p,
-            facts(EntryKind::Symlink, 0, 0o777)
-        )));
-        assert!(insecure(evaluate_phar(p, facts(EntryKind::Dir, 0, 0o755))));
-        assert!(insecure(evaluate_phar(
-            p,
-            facts(EntryKind::Other, 0, 0o755)
+            facts(FileKind::Symlink, 0, 0o777),
+            0
         )));
         assert!(insecure(evaluate_phar(
             p,
-            facts(EntryKind::File, 1000, 0o755)
+            facts(FileKind::Directory, 0, 0o755),
+            0
         )));
-        assert!(insecure(evaluate_phar(p, facts(EntryKind::File, 0, 0o775))));
-        assert!(insecure(evaluate_phar(p, facts(EntryKind::File, 0, 0o757))));
-        assert!(insecure(evaluate_phar(p, facts(EntryKind::File, 0, 0o750))));
-        assert_eq!(evaluate_phar(p, facts(EntryKind::File, 0, 0o755)), Ok(()));
-        assert_eq!(evaluate_phar(p, facts(EntryKind::File, 0, 0o644)), Ok(()));
+        assert!(insecure(evaluate_phar(
+            p,
+            facts(FileKind::Other, 0, 0o755),
+            0
+        )));
+        assert!(insecure(evaluate_phar(
+            p,
+            facts(FileKind::Regular, 1000, 0o755),
+            0
+        )));
+        assert!(insecure(evaluate_phar(
+            p,
+            facts(FileKind::Regular, 0, 0o775),
+            0
+        )));
+        assert!(insecure(evaluate_phar(
+            p,
+            facts(FileKind::Regular, 0, 0o757),
+            0
+        )));
+        assert!(insecure(evaluate_phar(
+            p,
+            facts(FileKind::Regular, 0, 0o750),
+            0
+        )));
+        assert_eq!(
+            evaluate_phar(p, facts(FileKind::Regular, 0, 0o755), 0),
+            Ok(())
+        );
+        assert_eq!(
+            evaluate_phar(p, facts(FileKind::Regular, 0, 0o644), 0),
+            Ok(())
+        );
     }
 
     #[test]
-    fn phar_error_names_path_and_reason() {
-        let err = evaluate_phar(Path::new("/x/wp"), facts(EntryKind::File, 5, 0o755)).unwrap_err();
+    fn phar_errors_name_path_and_rule() {
+        let p = Path::new("/x/wp");
+        let message = |facts| evaluate_phar(p, facts, 0).unwrap_err().to_string();
         assert_eq!(
-            err.to_string(),
-            "refusing unsafe path: WP-CLI phar /x/wp is not owned by root"
+            message(facts(FileKind::Regular, 5, 0o755)),
+            "refusing unsafe path: WP-CLI phar /x/wp must be owned by uid 0, not uid 5"
+        );
+        assert_eq!(
+            message(facts(FileKind::Regular, 0, 0o775)),
+            "refusing unsafe path: WP-CLI phar /x/wp must not be group/world-writable (mode 0775)"
+        );
+        assert_eq!(
+            message(facts(FileKind::Regular, 0, 0o750)),
+            "refusing unsafe path: WP-CLI phar /x/wp is not world-readable (mode 0750; www-data cannot read it)"
+        );
+        assert_eq!(
+            message(facts(FileKind::Symlink, 0, 0o777)),
+            "refusing unsafe path: WP-CLI phar /x/wp is a symlink"
+        );
+        assert_eq!(
+            message(facts(FileKind::Directory, 0, 0o755)),
+            "refusing unsafe path: WP-CLI phar /x/wp is not a regular file"
         );
     }
 
@@ -2207,20 +2271,124 @@ mod tests {
         assert!(err.to_string().contains("is a symlink"), "{err}");
     }
 
+    /// A phar in `<tmp>/local/bin` (both dirs 0755) for [`check_phar_with`],
+    /// owned by the current user.
+    fn phar_tree() -> (TempDir, PathBuf, Vec<PathBuf>) {
+        let tmp = TempDir::new().expect("tempdir");
+        let bin = tmp.path().join("local").join("bin");
+        fs::create_dir_all(&bin).expect("mkdir");
+        let parents = vec![bin.clone(), tmp.path().join("local")];
+        for dir in &parents {
+            fs::set_permissions(dir, Permissions::from_mode(0o755)).expect("chmod");
+        }
+        let phar = make_file(&bin, "wp", 0o755);
+        (tmp, phar, parents)
+    }
+
     #[test]
-    fn check_phar_on_real_files() {
-        let dir = TempDir::new().expect("tempdir");
+    fn check_phar_with_accepts_trusted_phar_and_parents() {
+        let (_tmp, phar, parents) = phar_tree();
+        assert_eq!(check_phar_with(&phar, &parents, me()), Ok(()));
+        let missing = parents[0].join("none");
         assert!(matches!(
-            check_phar(&dir.path().join("wp")),
+            check_phar_with(&missing, &parents, me()),
             Err(WpCliError::NotFound(_))
         ));
-        let file = make_file(dir.path(), "wp", 0o755);
-        let expected = if nix::unistd::getuid().is_root() {
-            Ok(())
-        } else {
-            evaluate_phar(&file, facts(EntryKind::File, 1, 0o755))
+    }
+
+    #[test]
+    fn check_phar_with_refuses_a_writable_parent() {
+        let (_tmp, phar, parents) = phar_tree();
+        // Legacy Debian `/usr/local` layout (root:staff 2775).
+        fs::set_permissions(&parents[1], Permissions::from_mode(0o2775)).expect("chmod");
+        let err = check_phar_with(&phar, &parents, me()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "refusing unsafe path: WP-CLI phar {}: directory {} must not be group/world-writable (mode 2775)",
+                phar.display(),
+                parents[1].display()
+            )
+        );
+        assert!(
+            matches!(
+                &err,
+                WpCliError::InsecureParent { dir, fault: ParentFault::OwnerOrMode, .. }
+                    if *dir == parents[1]
+            ),
+            "{err:?}"
+        );
+        // The phar's own directory is checked first.
+        fs::set_permissions(&parents[0], Permissions::from_mode(0o757)).expect("chmod");
+        let err = check_phar_with(&phar, &parents, me()).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!("directory {} must not", parents[0].display())),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn check_phar_with_refuses_a_symlinked_parent() {
+        let (tmp, phar, parents) = phar_tree();
+        let link = tmp.path().join("bin-link");
+        symlink(&parents[0], &link).expect("symlink");
+        let err = check_phar_with(&phar, std::slice::from_ref(&link), me()).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("is not a directory (symlinks are refused)"),
+            "{err}"
+        );
+        assert!(
+            matches!(
+                &err,
+                WpCliError::InsecureParent { dir, fault: ParentFault::NotADirectory, .. }
+                    if *dir == link
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn check_phar_with_reports_an_uninspectable_parent() {
+        let (tmp, phar, _parents) = phar_tree();
+        let missing = tmp.path().join("missing");
+        let err = check_phar_with(&phar, std::slice::from_ref(&missing), me()).unwrap_err();
+        assert!(err.to_string().contains("cannot be inspected"), "{err}");
+        assert!(
+            matches!(
+                &err,
+                WpCliError::InsecureParent { dir, fault: ParentFault::Uninspectable, .. }
+                    if *dir == missing
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn parent_fault_of_each_kind() {
+        let f = |kind| FileFacts {
+            kind,
+            uid: 0,
+            mode: 0o777,
         };
-        assert_eq!(check_phar(&file), expected);
+        assert_eq!(ParentFault::of(None), ParentFault::Uninspectable);
+        assert_eq!(
+            ParentFault::of(Some(&f(FileKind::Directory))),
+            ParentFault::OwnerOrMode
+        );
+        for kind in [FileKind::Symlink, FileKind::Regular, FileKind::Other] {
+            assert_eq!(
+                ParentFault::of(Some(&f(kind))),
+                ParentFault::NotADirectory,
+                "{kind:?}"
+            );
+        }
+    }
+
+    /// Current uid.
+    fn me() -> u32 {
+        nix::unistd::getuid().as_raw()
     }
 
     // --- state dir -------------------------------------------------------------
@@ -2268,7 +2436,7 @@ mod tests {
     fn decide_refuses_symlinks_and_non_dirs_for_every_role() {
         let p = Path::new("/d");
         for role in [DirRole::Anchor, DirRole::RootOwned, DirRole::WebOwned] {
-            for kind in [EntryKind::Symlink, EntryKind::File, EntryKind::Other] {
+            for kind in [FileKind::Symlink, FileKind::Regular, FileKind::Other] {
                 let r = decide_dir(p, role, facts(kind, 0, 0o755), OWNERS);
                 assert!(
                     matches!(r, Err(WpCliError::Insecure(_))),
@@ -2285,7 +2453,7 @@ mod tests {
             decide_dir(
                 p,
                 DirRole::WebOwned,
-                facts(EntryKind::Dir, uid, mode),
+                facts(FileKind::Directory, uid, mode),
                 OWNERS,
             )
         };
@@ -2298,7 +2466,8 @@ mod tests {
     #[test]
     fn decide_root_owned_and_anchor() {
         let p = Path::new("/d");
-        let d = |role, uid, mode| decide_dir(p, role, facts(EntryKind::Dir, uid, mode), OWNERS);
+        let d =
+            |role, uid, mode| decide_dir(p, role, facts(FileKind::Directory, uid, mode), OWNERS);
         assert_eq!(d(DirRole::RootOwned, 0, 0o755), Ok(DirAction::Reapply));
         assert_eq!(d(DirRole::RootOwned, 0, 0o700), Ok(DirAction::Reapply));
         assert_eq!(d(DirRole::Anchor, 0, 0o755), Ok(DirAction::Keep));

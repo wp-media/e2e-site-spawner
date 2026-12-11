@@ -186,7 +186,9 @@ impl<'de> Visitor<'de> for ProfileVisitor {
 impl ConfigFile {
     /// Whether the file may hold a secret: a profile sets `admin_password`
     /// or at least one custom option (values can be license keys), or
-    /// `download_url` is set (a private mirror's path may embed a token).
+    /// `download_url` is set (treated as sensitive: it may reveal internal
+    /// hosts/paths; tokens are never allowed in it, see
+    /// [`crate::utils::download_url`]).
     /// The file must then be unreadable by group/others (D12). An empty
     /// `options` table holds no value, so it does not count. Extend this for
     /// every new field that may hold a secret (e.g. P7's plugin `source` URLs).

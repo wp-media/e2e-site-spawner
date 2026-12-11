@@ -6,14 +6,15 @@
 //! `https://` only, a plain host (optional port), a path, printable ASCII,
 //! at most [`DOWNLOAD_URL_MAX_LEN`](crate::utils::download_url::DOWNLOAD_URL_MAX_LEN) bytes. Refused outright:
 //! - credentials (`user:pass@`) and query strings / fragments: argv is
-//!   visible to every local user (`ps`, `/proc/<pid>/cmdline`) and a
-//!   validator cannot tell a token from a harmless parameter, so tokens are
-//!   not supported (a static mirror needs none);
+//!   visible to every local user (`ps`, `/proc/<pid>/cmdline`) during the
+//!   download, so a token or credential must never appear anywhere in the
+//!   URL, path included (a static mirror needs none); a validator cannot
+//!   tell a token from a harmless parameter, so these are refused outright;
 //! - anything that could read as a curl option (a leading `-` fails the
 //!   `https://` rule).
 //!
 //! Errors name the broken rule only, never the URL (it comes from a
-//! root-only file and could still hold a token in its path).
+//! root-only file and may reveal internal hosts/paths).
 
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};

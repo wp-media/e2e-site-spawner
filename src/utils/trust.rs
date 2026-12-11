@@ -1,8 +1,9 @@
 //! Ownership/permission rules for files root trusts (pure, over
 //! [`FileFacts`](crate::utils::trust::FileFacts)).
 //!
-//! Shared by the setup config loader ([`crate::utils::setup_config`], D12)
-//! and the acme.sh fallback ([`crate::utils::acme_bin`]): root must never read
+//! Shared by the setup config loader ([`crate::utils::setup_config`], D12),
+//! the acme.sh fallback ([`crate::utils::acme_bin`]) and the WP-CLI phar
+//! ([`crate::utils::wp_cli::check_phar`]): root must never read
 //! or run something another user can rewrite, directly or by replacing an
 //! entry in a writable parent directory.
 
@@ -112,6 +113,47 @@ pub fn trusted_parents(path: &Path) -> Vec<PathBuf> {
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .collect()
+}
+
+/// A parent directory that fails [`check_dir_trust`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UntrustedDir {
+    /// The directory.
+    pub dir: PathBuf,
+    /// Its `lstat` facts; `None` when it could not be inspected.
+    pub facts: Option<FileFacts>,
+    /// The broken rule (or the inspection error), without the path.
+    pub reason: String,
+}
+
+/// First directory in `parents` that fails [`check_dir_trust`] (inspected
+/// with `symlink_metadata`, so a symlinked directory fails).
+///
+/// # Arguments
+///
+/// * `parents` - Directories to check, in order (see [`trusted_parents`]).
+/// * `owner_uid` - Required owner (root).
+///
+/// # Returns
+///
+/// The first failing directory, or `None` when all pass.
+pub fn first_untrusted_parent(parents: &[PathBuf], owner_uid: u32) -> Option<UntrustedDir> {
+    parents.iter().find_map(|dir| {
+        let untrusted = |facts, reason| UntrustedDir {
+            dir: dir.clone(),
+            facts,
+            reason,
+        };
+        match fs::symlink_metadata(dir) {
+            Err(e) => Some(untrusted(None, format!("cannot be inspected ({e})"))),
+            Ok(meta) => {
+                let facts = FileFacts::from_metadata(&meta);
+                check_dir_trust(&facts, owner_uid)
+                    .err()
+                    .map(|reason| untrusted(Some(facts), reason))
+            }
+        }
+    })
 }
 
 #[cfg(test)]
