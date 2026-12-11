@@ -21,7 +21,8 @@
 
 use crate::constants::ACME_SH_FALLBACK_PATH;
 use crate::utils::trust::{
-    FileFacts, FileKind, ROOT_UID, check_regular_file, first_untrusted_parent, trusted_parents,
+    FileFacts, FileKind, ROOT_UID, UntrustedDir, check_regular_file, first_untrusted_parent,
+    trusted_parents,
 };
 use std::env;
 use std::ffi::OsStr;
@@ -198,7 +199,7 @@ fn probe_fallback(fallback: &Path, parents: &[PathBuf], owner_uid: u32) -> AcmeB
         return untrusted(fallback, fallback, reason);
     }
     match first_untrusted_parent(parents, owner_uid) {
-        Some((dir, reason)) => untrusted(fallback, &dir, reason),
+        Some(UntrustedDir { dir, reason, .. }) => untrusted(fallback, &dir, reason),
         None => AcmeBinary::Found(fallback.to_path_buf()),
     }
 }

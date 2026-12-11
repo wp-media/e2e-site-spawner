@@ -63,8 +63,8 @@ use crate::constants::{
 };
 use crate::utils::php::PhpVersion;
 use crate::utils::trust::{
-    FileFacts, FileKind, ROOT_UID, check_dir_trust, check_regular_file, first_untrusted_parent,
-    trusted_parents,
+    FileFacts, FileKind, ROOT_UID, UntrustedDir, check_dir_trust, check_regular_file,
+    first_untrusted_parent, trusted_parents,
 };
 
 /// `PATH` given to the sandboxed process (no root-specific entries).
@@ -163,6 +163,8 @@ pub enum WpCliError {
     InsecureParent {
         /// The failing directory.
         dir: PathBuf,
+        /// Which kind of rule it breaks (selects the fix).
+        fault: ParentFault,
         /// What is wrong, naming the phar, the directory and the rule.
         message: String,
     },
@@ -388,15 +390,44 @@ pub fn check_phar(path: &Path) -> Result<(), WpCliError> {
 fn check_phar_with(path: &Path, parents: &[PathBuf], owner_uid: u32) -> Result<(), WpCliError> {
     evaluate_phar(path, inspect(path)?, owner_uid)?;
     match first_untrusted_parent(parents, owner_uid) {
-        Some((dir, why)) => Err(WpCliError::InsecureParent {
+        Some(UntrustedDir { dir, facts, reason }) => Err(WpCliError::InsecureParent {
             message: format!(
-                "WP-CLI phar {}: directory {} {why}",
+                "WP-CLI phar {}: directory {} {reason}",
                 path.display(),
                 dir.display()
             ),
+            fault: ParentFault::of(facts.as_ref()),
             dir,
         }),
         None => Ok(()),
+    }
+}
+
+/// Why a parent directory of the phar is untrusted, as far as the fix goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParentFault {
+    /// A real directory with the wrong owner or group/world-write bits:
+    /// `chown`/`chmod` fixes it.
+    OwnerOrMode,
+    /// Not a real directory (a symlink or another file type): `chown` and
+    /// `chmod` would follow a symlink and fix nothing.
+    NotADirectory,
+    /// It could not be inspected (e.g. permission denied, missing).
+    Uninspectable,
+}
+
+impl ParentFault {
+    /// Classifies a failing directory from its `lstat` facts (pure).
+    ///
+    /// # Arguments
+    ///
+    /// * `facts` - The facts, or `None` when it could not be inspected.
+    pub fn of(facts: Option<&FileFacts>) -> Self {
+        match facts {
+            None => Self::Uninspectable,
+            Some(f) if f.kind == FileKind::Directory => Self::OwnerOrMode,
+            Some(_) => Self::NotADirectory,
+        }
     }
 }
 
@@ -2279,6 +2310,14 @@ mod tests {
                 parents[1].display()
             )
         );
+        assert!(
+            matches!(
+                &err,
+                WpCliError::InsecureParent { dir, fault: ParentFault::OwnerOrMode, .. }
+                    if *dir == parents[1]
+            ),
+            "{err:?}"
+        );
         // The phar's own directory is checked first.
         fs::set_permissions(&parents[0], Permissions::from_mode(0o757)).expect("chmod");
         let err = check_phar_with(&phar, &parents, me()).unwrap_err();
@@ -2294,12 +2333,57 @@ mod tests {
         let (tmp, phar, parents) = phar_tree();
         let link = tmp.path().join("bin-link");
         symlink(&parents[0], &link).expect("symlink");
-        let err = check_phar_with(&phar, &[link], me()).unwrap_err();
+        let err = check_phar_with(&phar, std::slice::from_ref(&link), me()).unwrap_err();
         assert!(
             err.to_string()
                 .contains("is not a directory (symlinks are refused)"),
             "{err}"
         );
+        assert!(
+            matches!(
+                &err,
+                WpCliError::InsecureParent { dir, fault: ParentFault::NotADirectory, .. }
+                    if *dir == link
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn check_phar_with_reports_an_uninspectable_parent() {
+        let (tmp, phar, _parents) = phar_tree();
+        let missing = tmp.path().join("missing");
+        let err = check_phar_with(&phar, std::slice::from_ref(&missing), me()).unwrap_err();
+        assert!(err.to_string().contains("cannot be inspected"), "{err}");
+        assert!(
+            matches!(
+                &err,
+                WpCliError::InsecureParent { dir, fault: ParentFault::Uninspectable, .. }
+                    if *dir == missing
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn parent_fault_of_each_kind() {
+        let f = |kind| FileFacts {
+            kind,
+            uid: 0,
+            mode: 0o777,
+        };
+        assert_eq!(ParentFault::of(None), ParentFault::Uninspectable);
+        assert_eq!(
+            ParentFault::of(Some(&f(FileKind::Directory))),
+            ParentFault::OwnerOrMode
+        );
+        for kind in [FileKind::Symlink, FileKind::Regular, FileKind::Other] {
+            assert_eq!(
+                ParentFault::of(Some(&f(kind))),
+                ParentFault::NotADirectory,
+                "{kind:?}"
+            );
+        }
     }
 
     /// Current uid.

@@ -1508,7 +1508,9 @@ pub fn delete_site(site_name: &str, force: bool) {
     let configs = SiteConfigs::inspect(&nginx_config.nginx_config_file_path);
     // Every site configured in conf.d: guards shared DB names and case variants.
     let configured = config_site_names(NGINX_CONF_D_PATH);
-    // acme.sh is asked once per path, after the refusals unrelated to it.
+    // acme.sh is asked once per path: after the files-in-use check for a
+    // managed site; without a config, after the letter-case check (the
+    // leftovers list needs it), and its refusal still precedes any removal.
     let (managed_configs, acme_registered) = match delete_decision(&configs) {
         DeleteDecision::Proceed(roles) => {
             exit_if_dirs_used_elsewhere(site_name, &nginx_config);

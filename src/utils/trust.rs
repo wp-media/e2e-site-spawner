@@ -115,6 +115,17 @@ pub fn trusted_parents(path: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// A parent directory that fails [`check_dir_trust`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UntrustedDir {
+    /// The directory.
+    pub dir: PathBuf,
+    /// Its `lstat` facts; `None` when it could not be inspected.
+    pub facts: Option<FileFacts>,
+    /// The broken rule (or the inspection error), without the path.
+    pub reason: String,
+}
+
 /// First directory in `parents` that fails [`check_dir_trust`] (inspected
 /// with `symlink_metadata`, so a symlinked directory fails).
 ///
@@ -125,13 +136,23 @@ pub fn trusted_parents(path: &Path) -> Vec<PathBuf> {
 ///
 /// # Returns
 ///
-/// The directory and the broken rule, or `None` when all pass.
-pub fn first_untrusted_parent(parents: &[PathBuf], owner_uid: u32) -> Option<(PathBuf, String)> {
+/// The first failing directory, or `None` when all pass.
+pub fn first_untrusted_parent(parents: &[PathBuf], owner_uid: u32) -> Option<UntrustedDir> {
     parents.iter().find_map(|dir| {
-        let verdict = fs::symlink_metadata(dir)
-            .map_err(|e| format!("cannot be inspected ({e})"))
-            .and_then(|meta| check_dir_trust(&FileFacts::from_metadata(&meta), owner_uid));
-        verdict.err().map(|reason| (dir.clone(), reason))
+        let untrusted = |facts, reason| UntrustedDir {
+            dir: dir.clone(),
+            facts,
+            reason,
+        };
+        match fs::symlink_metadata(dir) {
+            Err(e) => Some(untrusted(None, format!("cannot be inspected ({e})"))),
+            Ok(meta) => {
+                let facts = FileFacts::from_metadata(&meta);
+                check_dir_trust(&facts, owner_uid)
+                    .err()
+                    .map(|reason| untrusted(Some(facts), reason))
+            }
+        }
     })
 }
 

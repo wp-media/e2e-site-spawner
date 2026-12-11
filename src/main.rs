@@ -30,7 +30,7 @@ use crate::utils::download_url::DownloadUrl;
 use crate::utils::php::PhpVersion;
 use crate::utils::setup_config::{ConfigError, LoadedConfig, load_config};
 use crate::utils::setup_profile::NamedProfile;
-use crate::utils::wp_cli::{WpCliError, check_phar};
+use crate::utils::wp_cli::{ParentFault, WpCliError, check_phar};
 use cli::commands::{
     activate_site, deactivate_site, delete_site, list_sites, spawn_site, update_site,
 };
@@ -262,34 +262,47 @@ fn require_wp_cli() {
 ///
 /// The cause, then how to fix it ([`wp_cli_fix_lines`]).
 fn wp_cli_missing_lines(error: &WpCliError) -> Vec<String> {
-    let mut lines = vec![
-        format!("✗ WP-CLI is required for --setup: {error}"),
-        String::new(),
-    ];
-    lines.extend(wp_cli_fix_lines(error));
+    let fix = wp_cli_fix_lines(error);
+    let mut lines = vec![format!("✗ WP-CLI is required for --setup: {error}")];
+    if !fix.is_empty() {
+        lines.push(String::new());
+        lines.extend(fix);
+    }
     lines
 }
 
-/// The fix for a refused phar (pure): for an unsafe parent directory, the
-/// commands that make it root-owned and not group/world-writable (the phar
-/// itself is fine); otherwise the install commands
-/// ([`wp_cli_install_commands`]).
+/// The fix for a refused phar (pure). For an unsafe parent directory the
+/// phar itself is fine: a wrong owner/mode gets the `chown`/`chmod` that
+/// fixes it, a symlink or non-directory a note that it must be a real
+/// directory (`chown`/`chmod` would follow a symlink), and a directory that
+/// could not be inspected no fix (the error says why). Any other error gets
+/// the install commands ([`wp_cli_install_commands`]).
 ///
 /// # Arguments
 ///
 /// * `error` - Why [`check_phar`] refused [`WP_CLI_PATH`].
 fn wp_cli_fix_lines(error: &WpCliError) -> Vec<String> {
     let (title, commands) = match error {
-        WpCliError::InsecureParent { dir, .. } => (
-            format!(
-                "Make {} root-owned and not group/world-writable:",
-                dir.display()
+        WpCliError::InsecureParent { dir, fault, .. } => match fault {
+            ParentFault::OwnerOrMode => (
+                format!(
+                    "Make {} root-owned and not group/world-writable:",
+                    dir.display()
+                ),
+                vec![format!(
+                    "sudo chown root:root {0} && sudo chmod go-w {0}",
+                    dir.display()
+                )],
             ),
-            vec![format!(
-                "sudo chown root:root {0} && sudo chmod go-w {0}",
-                dir.display()
-            )],
-        ),
+            ParentFault::NotADirectory => (
+                format!(
+                    "{} must be a real directory (not a symlink), root-owned and not group/world-writable.",
+                    dir.display()
+                ),
+                Vec::new(),
+            ),
+            ParentFault::Uninspectable => return Vec::new(),
+        },
         _ => (
             format!("Install it (official phar) at {WP_CLI_PATH}:"),
             wp_cli_install_commands(),
@@ -678,6 +691,7 @@ mod tests {
     fn wp_cli_missing_lines_fix_an_unsafe_parent_dir_not_the_phar() {
         let error = WpCliError::InsecureParent {
             dir: Path::new("/usr/local").to_path_buf(),
+            fault: ParentFault::OwnerOrMode,
             message: "WP-CLI phar /usr/local/bin/wp: directory /usr/local must not be group/world-writable (mode 2775)".into(),
         };
         assert_eq!(
@@ -693,6 +707,39 @@ mod tests {
             error
                 .to_string()
                 .starts_with("refusing unsafe path: WP-CLI phar")
+        );
+    }
+
+    /// An [`WpCliError::InsecureParent`] for `/usr/local` with `fault`.
+    fn parent_error(fault: ParentFault) -> WpCliError {
+        WpCliError::InsecureParent {
+            dir: Path::new("/usr/local").to_path_buf(),
+            fault,
+            message: "WP-CLI phar /usr/local/bin/wp: directory /usr/local …".into(),
+        }
+    }
+
+    #[test]
+    fn wp_cli_fix_lines_never_suggest_chmod_for_a_symlinked_parent() {
+        let error = parent_error(ParentFault::NotADirectory);
+        assert_eq!(
+            wp_cli_missing_lines(&error),
+            vec![
+                format!("✗ WP-CLI is required for --setup: {error}"),
+                String::new(),
+                "/usr/local must be a real directory (not a symlink), root-owned and not group/world-writable."
+                    .to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn wp_cli_fix_lines_give_no_fix_for_an_uninspectable_parent() {
+        let error = parent_error(ParentFault::Uninspectable);
+        assert!(wp_cli_fix_lines(&error).is_empty());
+        assert_eq!(
+            wp_cli_missing_lines(&error),
+            vec![format!("✗ WP-CLI is required for --setup: {error}")]
         );
     }
 
