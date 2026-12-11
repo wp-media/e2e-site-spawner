@@ -27,10 +27,11 @@ use std::{fs, io, io::Write};
 use crate::cli::commands::SpawnSteps;
 use crate::cli::commands::{REMOVE_NGINX_CONFIG, REMOVE_SITE_DIRECTORY, REMOVE_SSL_DIRECTORY};
 use crate::constants::{
-    ENV_BIN, RUNUSER_BIN, WEB_SERVER_GROUP, WEB_SERVER_USER, WP_CONFIG_E2SP_MARKER,
-    WP_UPLOADS_PERMISSIONS, WP_UPLOADS_RELATIVE_PATH,
+    ENV_BIN, RUNUSER_BIN, WEB_SERVER_GROUP, WEB_SERVER_USER, WORDPRESS_EXTRACT_TIMEOUT,
+    WP_CONFIG_E2SP_MARKER, WP_UPLOADS_PERMISSIONS, WP_UPLOADS_RELATIVE_PATH,
 };
 use crate::nginx;
+use crate::utils::bounded_process::{self, Input, ProcError, timed_out_message};
 use crate::utils::db;
 use crate::utils::download_url::DownloadUrl;
 use crate::utils::sites;
@@ -275,6 +276,28 @@ pub(crate) struct DownloadLimits {
     pub(crate) protocols: &'static str,
 }
 
+impl DownloadLimits {
+    /// Wall-clock backstop for the whole curl run (pure): the latest start of
+    /// a retry (`retry_window_secs` plus one `retry_delay_secs` per retry),
+    /// plus one full attempt (`max_time_secs`), plus
+    /// [`CURL_BACKSTOP_MARGIN_SECS`]. curl's own limits always fire first;
+    /// this only ends a curl that ignores them (it is killed, see
+    /// [`crate::utils::bounded_process::run`]).
+    fn backstop(&self) -> std::time::Duration {
+        // Saturating: never overflows, whatever the limits.
+        let secs = u64::from(self.retries)
+            .saturating_mul(u64::from(self.retry_delay_secs))
+            .saturating_add(u64::from(self.retry_window_secs))
+            .saturating_add(u64::from(self.max_time_secs))
+            .saturating_add(CURL_BACKSTOP_MARGIN_SECS);
+        std::time::Duration::from_secs(secs)
+    }
+}
+
+/// Slack added to [`DownloadLimits::backstop`] for process start-up and
+/// curl's own timer granularity.
+const CURL_BACKSTOP_MARGIN_SECS: u64 = 60;
+
 /// Limits for `latest.tar.gz` (~40 MB). A stall is cut after 60 s under
 /// 1 KiB/s instead of hanging forever; 300 s per attempt still allows a slow
 /// (~140 KB/s) link. Up to 3 retries 5 s apart, none started after 300 s,
@@ -319,6 +342,8 @@ struct DownloadTools {
     tar_prefix: &'static [&'static str],
     /// Extractor, called through [`tar_extract_argv`].
     tar: &'static str,
+    /// Wall-clock limit of the extraction (prefix included).
+    extract_timeout: std::time::Duration,
 }
 
 /// The real tools. `tar` runs as the web server user with a clean
@@ -337,6 +362,7 @@ const SYSTEM_TOOLS: DownloadTools = DownloadTools {
         "PATH=/usr/bin:/bin",
     ],
     tar: "tar",
+    extract_timeout: WORDPRESS_EXTRACT_TIMEOUT,
 };
 
 /// Whether a directory owned by `owner` with `mode` is a safe parent for the
@@ -445,8 +471,8 @@ fn download_dir_name(pid: u32, token: u64) -> String {
 /// Why running an external tool failed.
 #[derive(Debug)]
 enum ToolError {
-    /// The program could not be started (e.g. not installed).
-    Spawn(io::Error),
+    /// The program could not be started, fed or read (e.g. not installed).
+    Spawn(String),
     /// The program ran and exited unsuccessfully; `stderr` is its trimmed stderr.
     Exit {
         /// Exit status (`exit status: N` or a signal).
@@ -454,6 +480,24 @@ enum ToolError {
         /// The program's stderr, trailing whitespace trimmed.
         stderr: String,
     },
+    /// The program outlived its limit; its process group was killed.
+    TimedOut {
+        /// The limit that expired.
+        after: std::time::Duration,
+        /// stderr captured before the kill (lossy UTF-8).
+        stderr: String,
+    },
+}
+
+impl From<ProcError> for ToolError {
+    /// Maps a bounded-run error; a timeout keeps only stderr (curl and tar
+    /// report problems there; curl's stdout is empty with `--output`).
+    fn from(err: ProcError) -> Self {
+        match err {
+            ProcError::TimedOut { after, stderr, .. } => Self::TimedOut { after, stderr },
+            other => Self::Spawn(other.to_string()),
+        }
+    }
 }
 
 /// Builds the `curl` argv that downloads `url` to `dest`.
@@ -532,25 +576,26 @@ fn tar_extract_argv(tools: DownloadTools, dest: &Path) -> Vec<OsString> {
 }
 
 /// Runs `argv` directly (no shell, so paths are never interpreted) from `/`,
-/// with `stdin` (or `/dev/null`), capturing stderr for the error.
+/// with `stdin` (or `/dev/null`), within `limit` (see
+/// [`crate::utils::bounded_process::run`]), capturing stderr for the error.
 ///
 /// # Errors
 ///
 /// [`ToolError::Spawn`] if `argv` is empty or cannot start,
-/// [`ToolError::Exit`] on a non-zero exit.
-fn run_tool(argv: &[OsString], stdin: Option<fs::File>) -> Result<(), ToolError> {
-    let (program, args) = argv.split_first().ok_or_else(|| {
-        ToolError::Spawn(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "empty command line",
-        ))
-    })?;
-    let output = process::Command::new(program)
-        .args(args)
-        .current_dir("/")
-        .stdin(stdin.map_or_else(process::Stdio::null, process::Stdio::from))
-        .output()
-        .map_err(ToolError::Spawn)?;
+/// [`ToolError::TimedOut`] if it outlives `limit` (its process group is
+/// killed), [`ToolError::Exit`] on a non-zero exit.
+fn run_tool(
+    argv: &[OsString],
+    stdin: Option<fs::File>,
+    limit: std::time::Duration,
+) -> Result<(), ToolError> {
+    let (program, args) = argv
+        .split_first()
+        .ok_or_else(|| ToolError::Spawn("empty command line".to_string()))?;
+    let mut cmd = process::Command::new(program);
+    cmd.args(args).current_dir("/");
+    let input = stdin.map_or(Input::Null, Input::File);
+    let output = bounded_process::run(&program.to_string_lossy(), cmd, input, limit)?;
     if output.status.success() {
         return Ok(());
     }
@@ -566,12 +611,17 @@ fn run_tool(argv: &[OsString], stdin: Option<fs::File>) -> Result<(), ToolError>
 ///
 /// The `Command failed with status exit status: N:` text is matched by the CI
 /// e2e retry (`.github/workflows/e2e.yml`, `WP_DOWNLOAD_NET_ERROR`): keep both
-/// in sync, and keep the text unique to the download.
+/// in sync, and keep the text unique to the download. A backstop timeout
+/// ([`DownloadLimits::backstop`]) deliberately does not match it: curl
+/// ignoring its own limits is no network blip.
 fn download_error(error: ToolError) -> FileCreationError {
     FileCreationError::FileWriteFailed(match error {
         ToolError::Spawn(e) => format!("Failed to execute curl: {e}"),
         ToolError::Exit { status, stderr } => {
             format!("Command failed with status {status}: {stderr}")
+        }
+        ToolError::TimedOut { after, stderr } => {
+            timed_out_message("Downloading WordPress (curl)", after, &stderr)
         }
     })
 }
@@ -582,6 +632,9 @@ fn extract_error(error: ToolError) -> FileCreationError {
         ToolError::Spawn(e) => format!("Failed to execute tar: {e}"),
         ToolError::Exit { status, stderr } => {
             format!("Extracting the WordPress archive failed with status {status}: {stderr}")
+        }
+        ToolError::TimedOut { after, stderr } => {
+            timed_out_message("Extracting the WordPress archive", after, &stderr)
         }
     })
 }
@@ -601,14 +654,19 @@ fn fetch_and_unpack(
 ) -> Result<(), FileCreationError> {
     let mut curl = vec![OsString::from(tools.curl)];
     curl.extend(curl_download_args(url, archive, limits));
-    run_tool(&curl, None).map_err(download_error)?;
+    run_tool(&curl, None, limits.backstop()).map_err(download_error)?;
     let file = fs::File::open(archive).map_err(|e| {
         FileCreationError::FileWriteFailed(format!(
             "Cannot open downloaded archive {}: {e}",
             archive.display()
         ))
     })?;
-    run_tool(&tar_extract_argv(tools, site_root), Some(file)).map_err(extract_error)
+    run_tool(
+        &tar_extract_argv(tools, site_root),
+        Some(file),
+        tools.extract_timeout,
+    )
+    .map_err(extract_error)
 }
 
 /// Combines the install result with the download directory's removal: the
@@ -694,7 +752,8 @@ fn download_and_extract(
 /// [`FileCreationError::FileWriteFailed`] if the download fails after all
 /// retries (network, HTTP error, timeout), the directory is not writable, the
 /// archive cannot be extracted (including where the web server user cannot
-/// write), or `curl`/`tar`/`runuser` are missing;
+/// write) or the extraction outlives [`WORDPRESS_EXTRACT_TIMEOUT`] (killed),
+/// or `curl`/`tar`/`runuser` are missing;
 /// [`FileCreationError::InsufficientPermissions`] if `/tmp` is not a
 /// root-owned, sticky (or not world-writable) directory.
 pub fn put_wordpress_in_site_directory(
@@ -2836,7 +2895,11 @@ require_once ABSPATH . 'wp-settings.php';
         curl: "curl",
         tar_prefix: &[],
         tar: "tar",
+        extract_timeout: WORDPRESS_EXTRACT_TIMEOUT,
     };
+
+    /// Limit for direct [`run_tool`] calls that must complete.
+    const TOOL_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 
     /// Returns a `file://` URL for `path`.
     fn file_url(path: &Path) -> String {
@@ -3097,9 +3160,9 @@ require_once ABSPATH . 'wp-settings.php';
 
     #[test]
     fn run_tool_reports_spawn_failure() {
-        let err = run_tool(&["e2sp-no-such-program-xyz".into()], None).unwrap_err();
+        let err = run_tool(&["e2sp-no-such-program-xyz".into()], None, TOOL_LIMIT).unwrap_err();
         assert!(matches!(err, ToolError::Spawn(_)), "{err:?}");
-        let err = run_tool(&[], None).unwrap_err();
+        let err = run_tool(&[], None, TOOL_LIMIT).unwrap_err();
         assert!(matches!(err, ToolError::Spawn(_)), "{err:?}");
     }
 
@@ -3113,16 +3176,16 @@ require_once ABSPATH . 'wp-settings.php';
             "-c".into(),
             r#"[ "$(cat)" = hello ] && [ "$(pwd)" = / ]"#.into(),
         ];
-        assert!(run_tool(&argv, Some(fs::File::open(&input).unwrap())).is_ok());
+        assert!(run_tool(&argv, Some(fs::File::open(&input).unwrap()), TOOL_LIMIT).is_ok());
         // Without stdin it reads /dev/null (empty), never a TTY.
         let argv: Vec<OsString> = vec!["sh".into(), "-c".into(), r#"[ -z "$(cat)" ]"#.into()];
-        assert!(run_tool(&argv, None).is_ok());
+        assert!(run_tool(&argv, None, TOOL_LIMIT).is_ok());
     }
 
     #[test]
     fn run_tool_reports_exit_status_and_trimmed_stderr() {
         let args: Vec<OsString> = vec!["sh".into(), "-c".into(), "echo boom >&2; exit 3".into()];
-        match run_tool(&args, None).unwrap_err() {
+        match run_tool(&args, None, TOOL_LIMIT).unwrap_err() {
             ToolError::Exit { status, stderr } => {
                 assert_eq!(status.code(), Some(3));
                 assert_eq!(stderr, "boom");
@@ -3133,7 +3196,110 @@ require_once ABSPATH . 'wp-settings.php';
 
     #[test]
     fn run_tool_succeeds_on_zero_exit() {
-        assert!(run_tool(&["true".into()], None).is_ok());
+        assert!(run_tool(&["true".into()], None, TOOL_LIMIT).is_ok());
+    }
+
+    #[test]
+    fn run_tool_times_out_and_keeps_stderr() {
+        let limit = std::time::Duration::from_secs(1);
+        let args: Vec<OsString> = vec!["sh".into(), "-c".into(), "echo slow >&2; sleep 30".into()];
+        let started = std::time::Instant::now();
+        match run_tool(&args, None, limit).unwrap_err() {
+            ToolError::TimedOut { after, stderr } => {
+                assert_eq!(after, limit);
+                assert_eq!(stderr, "slow\n");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn tool_error_from_proc_error() {
+        let after = std::time::Duration::from_secs(2);
+        let timed_out = ProcError::TimedOut {
+            label: "tar".into(),
+            after,
+            stdout: "ignored".into(),
+            stderr: "e".into(),
+        };
+        assert!(matches!(
+            ToolError::from(timed_out),
+            ToolError::TimedOut { after: a, stderr } if a == after && stderr == "e"
+        ));
+        assert!(matches!(
+            ToolError::from(ProcError::NotFound("tar".into())),
+            ToolError::Spawn(m) if m == "cannot start tar: not found"
+        ));
+        assert!(matches!(
+            ToolError::from(ProcError::Spawn("boom".into())),
+            ToolError::Spawn(m) if m == "boom"
+        ));
+    }
+
+    #[test]
+    fn timed_out_tools_are_reported_and_never_retried_by_ci() {
+        let timed_out = || ToolError::TimedOut {
+            after: std::time::Duration::from_secs(675),
+            stderr: "curl: (28) x\n".into(),
+        };
+        let download = download_error(timed_out()).to_string();
+        assert!(
+            download.contains(
+                "Downloading WordPress (curl) timed out after 675 s and was killed: curl: (28) x"
+            ),
+            "{download}"
+        );
+        assert!(!ci_would_retry(&download), "{download}");
+        let extract = extract_error(timed_out()).to_string();
+        assert!(
+            extract
+                .contains("Extracting the WordPress archive timed out after 675 s and was killed"),
+            "{extract}"
+        );
+        assert!(!ci_would_retry(&extract), "{extract}");
+    }
+
+    #[test]
+    fn download_backstop_outlasts_every_curl_limit() {
+        // Production: 300 s window + 3 × 5 s delays + 300 s attempt + 60 s.
+        assert_eq!(
+            WORDPRESS_DOWNLOAD_LIMITS.backstop(),
+            std::time::Duration::from_secs(675)
+        );
+        assert_eq!(TEST_LIMITS.backstop(), std::time::Duration::from_secs(70));
+        let max = DownloadLimits {
+            max_time_secs: u32::MAX,
+            retries: u32::MAX,
+            retry_delay_secs: u32::MAX,
+            retry_window_secs: u32::MAX,
+            ..TEST_LIMITS
+        };
+        // Saturates instead of overflowing with every limit at u32::MAX.
+        assert!(max.backstop() > std::time::Duration::from_secs(u64::from(u32::MAX)));
+    }
+
+    #[test]
+    fn hung_extraction_is_killed_and_cleaned_up() {
+        let f = DownloadFixture::new();
+        let url = file_url(&fake_wordpress_tarball(f.src.path()));
+        let tools = DownloadTools {
+            // A "tar" that never finishes.
+            tar_prefix: &["sh", "-c", "sleep 30"],
+            extract_timeout: std::time::Duration::from_secs(1),
+            ..TEST_TOOLS
+        };
+        let started = std::time::Instant::now();
+        let msg = f
+            .run_with(f.site.path(), &url, tools)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            msg.contains("Extracting the WordPress archive timed out after 1 s and was killed"),
+            "{msg}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        f.assert_temp_clean();
     }
 
     #[test]

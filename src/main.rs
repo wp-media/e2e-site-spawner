@@ -191,15 +191,15 @@ fn require_acme_sh() {
     process::exit(1);
 }
 
-/// Runs the resolved `acme.sh --version` (see [`utils::acme_bin::acme_command`]).
+/// Runs the resolved `acme.sh --version` (see [`utils::acme_bin::acme_command`])
+/// within [`constants::ACME_LOCAL_TIMEOUT`].
 ///
 /// # Errors
 ///
 /// Why acme.sh is unusable: not found, untrusted fallback, failed to start,
-/// or a non-zero exit.
+/// timed out, or a non-zero exit.
 fn check_acme_sh() -> Result<(), String> {
-    let output = utils::acme_bin::acme_command()
-        .and_then(|mut acme| acme.arg("--version").output())
+    let output = utils::ssl::run_acme(&["--version"], constants::ACME_LOCAL_TIMEOUT)
         .map_err(|e| e.to_string())?;
     if output.status.success() {
         return Ok(());

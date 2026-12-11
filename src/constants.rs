@@ -511,6 +511,36 @@ pub const WP_CLI_LOCAL_TIMEOUT: Duration = Duration::from_secs(300);
 /// limits fire first and bounds everything else.
 pub const WP_CLI_NETWORK_TIMEOUT: Duration = Duration::from_secs(900);
 
+/// Wall-clock limit of the WordPress archive extraction (`tar` as the web
+/// server user, see [`crate::utils::sites::put_wordpress_in_site_directory`]).
+///
+/// Purely local (~40 MB gzip into the site root): seconds normally, so this
+/// only ends a hang (e.g. a stuck filesystem); on expiry the extraction's
+/// process group is killed and `spawn` rolls back. The download before it is
+/// bounded by curl's own limits plus a backstop derived from them.
+pub const WORDPRESS_EXTRACT_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Wall-clock limit of `acme.sh --issue` (see [`crate::utils::ssl::generate_ssl`]).
+///
+/// An HTTP-01 issuance normally takes well under a minute, and acme.sh's own
+/// bounded retries (acme.sh 3.1.8: up to 20 attempts per CA request with
+/// 2/5/10/20 s backoff, 30 authorization polls 2 s apart, 10 finalize and
+/// 30 certificate polls) end most failures within minutes. But its CA
+/// requests run `curl` without `--max-time`, so a stalled connection never
+/// ends, and it honours a CA `Retry-After` of up to 600 s. 900 s lets
+/// acme.sh report its own failures first and still ends a true hang; on
+/// expiry its process group is killed and the SSL step fails (rollback).
+pub const ACME_ISSUE_TIMEOUT: Duration = Duration::from_secs(900);
+
+/// Wall-clock limit of the local acme.sh commands (`--version`, `--info`,
+/// `--install-cert`, `--remove`).
+///
+/// They only read or write acme.sh's own files, except that
+/// `--install-cert` runs the reload command (`systemctl reload nginx`): a
+/// second or so normally; this only stops a hang, e.g. in a rollback that
+/// would otherwise never finish.
+pub const ACME_LOCAL_TIMEOUT: Duration = Duration::from_secs(300);
+
 // ===== WordPress setup profile defaults (`--setup`, built-in `default` profile) =====
 //
 // Used by `crate::utils::setup_profile::resolve` for every field a profile

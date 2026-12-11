@@ -18,17 +18,27 @@
 //! - Domain must be pointing to the server
 //! - Port 80 must be accessible for domain validation
 //! - Proper permissions for certificate directories
+//!
+//! Every acme.sh run is bounded ([`crate::utils::ssl::run_acme`]):
+//! [`crate::constants::ACME_ISSUE_TIMEOUT`] for `--issue`,
+//! [`crate::constants::ACME_LOCAL_TIMEOUT`] for the rest. A run that
+//! outlives its limit is killed with everything it started and fails like
+//! any other acme.sh error, so callers roll back as usual.
 
-use crate::constants::{ACME_CONFIG_HOME, ACME_SH_FALLBACK_PATH};
+use crate::constants::{
+    ACME_CONFIG_HOME, ACME_ISSUE_TIMEOUT, ACME_LOCAL_TIMEOUT, ACME_SH_FALLBACK_PATH,
+};
 use crate::nginx;
 use crate::utils::acme_bin::{AcmeBinary, acme_binary, acme_command};
+use crate::utils::bounded_process::{self, Input};
 use crate::utils::fs_atomic::rename_noreplace;
 use crate::utils::sites::get_sudo_user;
 use colored::*;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
+use std::time::Duration;
 
 /// File name acme.sh gives to the issued full chain inside a certificate
 /// directory (`CERT_FULLCHAIN_PATH` in acme.sh).
@@ -314,24 +324,23 @@ fn install_certificate(site_name: &str, ssl_root: &str) -> Result<(), String> {
         ssl_root
     );
 
-    let install_output = acme_command()
-        .and_then(|mut acme| {
-            acme.args([
-                "--install-cert",
-                "-d",
-                site_name,
-                "--key-file",
-                &privkey_path,
-                "--fullchain-file",
-                &fullchain_path,
-                "--reloadcmd",
-                &reloadcmd,
-                "--server",
-                "letsencrypt",
-            ])
-            .output()
-        })
-        .map_err(acme_execution_error)?;
+    let install_output = run_acme(
+        &[
+            "--install-cert",
+            "-d",
+            site_name,
+            "--key-file",
+            &privkey_path,
+            "--fullchain-file",
+            &fullchain_path,
+            "--reloadcmd",
+            &reloadcmd,
+            "--server",
+            "letsencrypt",
+        ],
+        ACME_LOCAL_TIMEOUT,
+    )
+    .map_err(acme_execution_error)?;
 
     if !install_output.status.success() {
         return Err(format!(
@@ -394,7 +403,8 @@ fn nginx_certificate_paths(ssl_root: &str) -> (String, String) {
     )
 }
 
-/// Runs `acme.sh --issue` for a domain and returns its combined output.
+/// Runs `acme.sh --issue` for a domain (within [`ACME_ISSUE_TIMEOUT`]) and
+/// returns its combined output.
 ///
 /// A non-zero exit status is deliberately **not** treated as an error here:
 /// acme.sh also exits non-zero when it simply declines to act, for instance when
@@ -412,8 +422,18 @@ fn nginx_certificate_paths(ssl_root: &str) -> (String, String) {
 /// # Returns
 ///
 /// * `Ok(String)` - acme.sh's stdout followed by its stderr
-/// * `Err(String)` - acme.sh could not be executed at all
+/// * `Err(String)` - acme.sh could not be executed at all, or timed out (it
+///   was killed; whatever it saved, e.g. the domain conf, is left for the
+///   caller's rollback)
 fn run_acme_issue(site_name: &str, webroot: &str, force: bool) -> Result<String, String> {
+    issue_output(run_acme(
+        &issue_args(site_name, webroot, force),
+        ACME_ISSUE_TIMEOUT,
+    ))
+}
+
+/// The `acme.sh --issue` argv after the program (pure); see [`run_acme_issue`].
+fn issue_args<'a>(site_name: &'a str, webroot: &'a str, force: bool) -> Vec<&'a str> {
     let mut args = vec![
         "--issue",
         "-d",
@@ -423,20 +443,72 @@ fn run_acme_issue(site_name: &str, webroot: &str, force: bool) -> Result<String,
         "--server",
         "letsencrypt",
     ];
-
     if force {
         args.push("--force");
     }
+    args
+}
 
-    let output = acme_command()
-        .and_then(|mut acme| acme.args(&args).output())
-        .map_err(acme_execution_error)?;
-
+/// Maps an `acme.sh --issue` run to [`run_acme_issue`]'s result (pure).
+///
+/// # Errors
+///
+/// [`acme_execution_error`] of a start failure or timeout.
+fn issue_output(result: io::Result<Output>) -> Result<String, String> {
+    let output = result.map_err(acme_execution_error)?;
     Ok(format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     ))
+}
+
+/// Runs the resolved acme.sh (see [`crate::utils::acme_bin::acme_command`])
+/// with `args`, stdin `/dev/null`, within `limit` (see
+/// [`crate::utils::bounded_process::run`]).
+///
+/// # Arguments
+///
+/// * `args` - Arguments after the program; the first names the run in
+///   errors (`acme.sh <args[0]>`)
+/// * `limit` - [`ACME_ISSUE_TIMEOUT`] or [`ACME_LOCAL_TIMEOUT`]
+///
+/// # Returns
+///
+/// The finished run, whatever its exit status.
+///
+/// # Errors
+///
+/// * [`io::ErrorKind::NotFound`] / [`io::ErrorKind::PermissionDenied`] when
+///   acme.sh is missing or untrusted (from `acme_command`), or not found at
+///   start
+/// * [`io::ErrorKind::TimedOut`] when it outlived `limit` and was killed (the
+///   message carries the output captured before the kill)
+/// * Any other start, feed or read failure
+pub fn run_acme(args: &[&str], limit: Duration) -> io::Result<Output> {
+    let mut acme = acme_command()?;
+    acme.args(args);
+    run_acme_command(acme, args, limit)
+}
+
+/// [`run_acme`] on a prepared `acme` command (args already added; tests add
+/// env to drive the fake acme.sh).
+///
+/// # Errors
+///
+/// See [`run_acme`].
+fn run_acme_command(acme: Command, args: &[&str], limit: Duration) -> io::Result<Output> {
+    let label = acme_run_label(args);
+    Ok(bounded_process::run(&label, acme, Input::Null, limit)?)
+}
+
+/// Names an acme.sh run in errors (pure): `acme.sh <first arg>`, e.g.
+/// `acme.sh --issue` (never the domain or paths that follow).
+fn acme_run_label(args: &[&str]) -> String {
+    match args.first() {
+        Some(command) => format!("acme.sh {command}"),
+        None => "acme.sh".to_string(),
+    }
 }
 
 /// Builds the error reported when an issuance attempt produced no certificate.
@@ -706,8 +778,7 @@ fn acme_info(site_name: &str) -> Result<String, String> {
 ///
 /// * `site_name` - Domain (certificate name) to query
 fn run_acme_info(site_name: &str) -> io::Result<String> {
-    let output =
-        acme_command().and_then(|mut acme| acme.args(["--info", "-d", site_name]).output())?;
+    let output = run_acme(&["--info", "-d", site_name], ACME_LOCAL_TIMEOUT)?;
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
@@ -723,11 +794,14 @@ fn run_acme_info(site_name: &str) -> io::Result<String> {
 /// * `Ok(stdout)` - acme.sh ran
 /// * `Err(AcmeUnusable::Missing)` - `NotFound` when spawning it (resolved,
 ///   then gone)
+/// * `Err(AcmeUnusable::Hung)` - It outlived [`ACME_LOCAL_TIMEOUT`] and was
+///   killed
 /// * `Err(AcmeUnusable::Unstartable)` - Any other spawn error (e.g.
 ///   `ENOEXEC`, `EACCES`); the caller falls back to the on-disk check
 fn info_or_unusable(result: io::Result<String>) -> Result<String, AcmeUnusable> {
     result.map_err(|e| match e.kind() {
         io::ErrorKind::NotFound => AcmeUnusable::Missing,
+        io::ErrorKind::TimedOut => AcmeUnusable::Hung(e.to_string()),
         _ => AcmeUnusable::Unstartable(e.to_string()),
     })
 }
@@ -820,16 +894,22 @@ fn is_certificate_expiring(cert_path: &Path, within_secs: u64) -> bool {
         .unwrap_or(false)
 }
 
-/// Builds the error reported when the acme.sh binary cannot be executed.
+/// Builds the error reported when an acme.sh run failed before producing a
+/// result.
 ///
 /// # Arguments
 ///
-/// * `error` - The spawn error returned by [`std::process::Command::output`]
+/// * `error` - From [`run_acme`]
 ///
 /// # Returns
 ///
-/// The user-facing error message, including where to get acme.sh.
+/// For a timeout, its message (`acme.sh <command> timed out after N s and
+/// was killed: <output>`); otherwise the start error plus where to get
+/// acme.sh.
 fn acme_execution_error(error: io::Error) -> String {
+    if error.kind() == io::ErrorKind::TimedOut {
+        return error.to_string();
+    }
     format!(
         "Failed to execute acme.sh: {}. \
         Please ensure acme.sh is installed for root, on root's PATH or at {}: \
@@ -855,8 +935,7 @@ fn acme_execution_error(error: io::Error) -> String {
 /// }
 /// ```
 pub fn remove_site_from_acme(site_name: &str) -> Result<(), String> {
-    let remove_output = acme_command()
-        .and_then(|mut acme| acme.args(["--remove", "-d", site_name]).output())
+    let remove_output = run_acme(&["--remove", "-d", site_name], ACME_LOCAL_TIMEOUT)
         .map_err(acme_execution_error)?;
     if !remove_output.status.success() {
         let stderr = String::from_utf8_lossy(&remove_output.stderr);
@@ -932,12 +1011,12 @@ pub fn is_registered_with_acme(site_name: &str) -> Result<bool, String> {
 /// [`is_registered_with_acme`] for `delete`, which must work on hosts
 /// without a usable acme.sh. When acme.sh is not installed (neither on
 /// `PATH` nor at [`crate::constants::ACME_SH_FALLBACK_PATH`]) or only an
-/// untrusted fallback exists, or acme.sh cannot be started (e.g. `ENOEXEC`),
-/// the domain counts as not registered unless root's acme.sh home still
+/// untrusted fallback exists, or acme.sh cannot be started (e.g. `ENOEXEC`)
+/// or does not answer within [`ACME_LOCAL_TIMEOUT`], the domain counts as not registered unless root's acme.sh home still
 /// holds its domain conf: then a registration exists that e2sp cannot
 /// remove, so this fails closed instead of letting `delete` report it as
 /// absent (see [`registration_without_usable_acme`]). Without a domain conf,
-/// an untrusted or unstartable acme.sh only prints a warning.
+/// an untrusted, unstartable or hung acme.sh only prints a warning.
 ///
 /// # Arguments
 ///
@@ -973,6 +1052,9 @@ enum AcmeUnusable {
     /// Resolved but could not be started (spawn error other than
     /// `NotFound`); holds the error.
     Unstartable(String),
+    /// Started but outlived its limit and was killed; holds the timeout
+    /// message.
+    Hung(String),
 }
 
 impl AcmeUnusable {
@@ -1005,7 +1087,8 @@ impl AcmeUnusable {
 ///
 /// * `Ok(None)` - Not registered (acme.sh missing, no domain conf)
 /// * `Ok(Some(warning))` - Not registered, but an untrusted fallback (it
-///   names the file and the broken rule) or a start error is worth a warning
+///   names the file and the broken rule), a start error or a timeout is
+///   worth a warning
 ///
 /// # Errors
 ///
@@ -1021,6 +1104,7 @@ fn registration_without_usable_acme(
         }
         AcmeUnusable::Untrusted(message) => format!("acme.sh cannot be used ({message})"),
         AcmeUnusable::Unstartable(error) => format!("acme.sh could not be started ({error})"),
+        AcmeUnusable::Hung(error) => format!("acme.sh did not answer ({error})"),
     };
     match (orphan_conf, cause) {
         (Some(conf), _) => Err(format!(
@@ -1029,7 +1113,10 @@ fn registration_without_usable_acme(
             conf.display()
         )),
         (None, AcmeUnusable::Missing) => Ok(None),
-        (None, AcmeUnusable::Untrusted(_) | AcmeUnusable::Unstartable(_)) => Ok(Some(format!(
+        (
+            None,
+            AcmeUnusable::Untrusted(_) | AcmeUnusable::Unstartable(_) | AcmeUnusable::Hung(_),
+        ) => Ok(Some(format!(
             "{why}; no acme.sh registration of '{site_name}' in {ACME_CONFIG_HOME}, treating it as not registered"
         ))),
     }
@@ -1382,6 +1469,174 @@ mod tests {
     // and run only against the offline fake of the Docker e2e image
     // (docker/common/fake-acme.sh); see `tests/support/mod.rs`.
     use crate::test_support::{fake_acme_or_skip, root_test_lock};
+
+    // ===== Bounded acme.sh runs =====
+
+    /// `/bin/sh -c <script>` standing in for acme.sh.
+    fn fake_acme(script: &str) -> Command {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", script]);
+        cmd
+    }
+
+    #[test]
+    fn test_issue_args_with_and_without_force() {
+        let base = [
+            "--issue",
+            "-d",
+            "a.test",
+            "--webroot",
+            "/var/www/html/a.test",
+            "--server",
+            "letsencrypt",
+        ];
+        assert_eq!(issue_args("a.test", "/var/www/html/a.test", false), base);
+        let mut forced = base.to_vec();
+        forced.push("--force");
+        assert_eq!(issue_args("a.test", "/var/www/html/a.test", true), forced);
+    }
+
+    #[test]
+    fn test_acme_run_label_names_only_the_command() {
+        assert_eq!(
+            acme_run_label(&issue_args("a.test", "/w", true)),
+            "acme.sh --issue"
+        );
+        assert_eq!(acme_run_label(&[]), "acme.sh");
+    }
+
+    #[test]
+    fn test_run_acme_command_returns_output_whatever_the_status() {
+        let out = run_acme_command(
+            fake_acme("echo log; echo err >&2; exit 2"),
+            &["--issue"],
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert_eq!(issue_output(Ok(out)), Ok("log\nerr\n".to_string()));
+    }
+
+    #[test]
+    fn test_run_acme_command_times_out_with_output_and_label() {
+        let started = std::time::Instant::now();
+        let err = run_acme_command(
+            fake_acme("echo Pending; sleep 30"),
+            &["--issue", "-d", "a.test"],
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(10));
+        // No install hint: acme.sh ran, it just did not finish.
+        assert_eq!(
+            issue_output(Err(err)),
+            Err("acme.sh --issue timed out after 1 s and was killed: Pending".to_string())
+        );
+    }
+
+    #[test]
+    fn test_acme_execution_error_start_failure_keeps_install_hint() {
+        let msg = acme_execution_error(io::Error::new(io::ErrorKind::NotFound, "gone"));
+        assert!(msg.starts_with("Failed to execute acme.sh: gone."), "{msg}");
+        assert!(msg.contains(ACME_SH_FALLBACK_PATH), "{msg}");
+    }
+
+    #[test]
+    fn test_info_or_unusable_maps_timeout_to_hung() {
+        let timed_out = io::Error::new(io::ErrorKind::TimedOut, "acme.sh --info timed out");
+        assert_eq!(
+            info_or_unusable(Err(timed_out)),
+            Err(AcmeUnusable::Hung("acme.sh --info timed out".into()))
+        );
+    }
+
+    #[test]
+    fn test_registration_without_usable_acme_hung_warns_or_fails_closed() {
+        let cause =
+            AcmeUnusable::Hung("acme.sh --info timed out after 300 s and was killed".into());
+        let warning = registration_without_usable_acme(&cause, None, "example.com")
+            .unwrap()
+            .expect("a warning");
+        assert!(
+            warning.contains("acme.sh did not answer (acme.sh --info timed out after 300 s"),
+            "{warning}"
+        );
+        let conf = Path::new("/root/.acme.sh/example.com_ecc/example.com.conf");
+        let err = registration_without_usable_acme(&cause, Some(conf), "example.com").unwrap_err();
+        assert!(err.contains("did not answer"), "{err}");
+        assert!(err.contains("acme.sh --remove -d example.com"), "{err}");
+    }
+
+    /// Removes a directory when dropped (best effort), e.g. a test's acme.sh
+    /// certificate dir.
+    struct RemoveDirOnDrop(PathBuf);
+
+    impl Drop for RemoveDirOnDrop {
+        /// Removes the directory, ignoring errors.
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Root + fake acme.sh (`E2SP_FAKE_ACME_FAIL=hang`): a hung `--issue` is
+    /// killed with its whole process group at the limit and fails like any
+    /// acme.sh error; the domain conf it saved before hanging is then rolled
+    /// back (`--remove`), as `spawn`/`update` do after a failed SSL step.
+    #[test]
+    #[ignore] // Runs `acme.sh --issue`: only against the e2sp fake (Docker e2e image)
+    fn test_acme_issue_timeout_kills_and_rolls_back_as_root() {
+        let _root = root_test_lock();
+        if !fake_acme_or_skip("test_acme_issue_timeout_kills_and_rolls_back_as_root") {
+            return;
+        }
+        let site = "issue-timeout.e2sp.test";
+        let cert_dir = Path::new(ACME_CONFIG_HOME).join(format!("{site}_ecc"));
+        assert!(!cert_dir.exists(), "leftover {}", cert_dir.display());
+        let _cleanup = RemoveDirOnDrop(cert_dir.clone());
+        let webroot = TempDir::new().unwrap();
+        let webroot = webroot.path().to_str().unwrap();
+        assert!(!is_registered_with_acme(site).unwrap());
+
+        let args = issue_args(site, webroot, false);
+        let mut acme = acme_command().unwrap();
+        acme.args(&args).env("E2SP_FAKE_ACME_FAIL", "hang");
+        let limit = Duration::from_secs(3);
+        let started = std::time::Instant::now();
+        let err = issue_output(run_acme_command(acme, &args, limit)).unwrap_err();
+
+        assert!(
+            started.elapsed() < limit + crate::utils::bounded_process::KILL_GRACE,
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(
+            err.starts_with("acme.sh --issue timed out after 3 s and was killed: Pending"),
+            "{err}"
+        );
+        let pid = fs::read_to_string(cert_dir.join("hang.pid")).unwrap();
+        let stat = format!("/proc/{}/stat", pid.trim());
+        let gone = crate::utils::bounded_process::wait_until(
+            std::time::Instant::now() + Duration::from_secs(5),
+            || {
+                Ok(fs::read_to_string(&stat).map_or(true, |st| {
+                    st.rsplit_once(") ")
+                        .is_some_and(|(_, r)| r.starts_with('Z'))
+                }))
+            },
+        )
+        .unwrap();
+        assert!(gone, "the fake's background sleep {} survived", pid.trim());
+
+        // The conf saved before the hang is this run's registration: removed.
+        assert!(is_registered_with_acme(site).unwrap());
+        assert_eq!(
+            rollback_acme_registration(site, false),
+            Ok(AcmeRollbackAction::Unregister)
+        );
+        assert!(!is_registered_with_acme(site).unwrap());
+        assert!(cert_dir.join(format!("{site}.conf.removed")).is_file());
+    }
 
     // ===== acme.sh registration rollback Tests =====
 
