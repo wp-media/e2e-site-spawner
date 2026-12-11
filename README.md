@@ -339,7 +339,7 @@ sudo e2sp list
 | Nginx config | `/etc/nginx/conf.d/<site>.conf` | HTTP block is always present; HTTPS block is appended when SSL is enabled. |
 | PHP-FPM socket | `/var/run/php/php<X.Y>-fpm.sock` | Referenced by every `fastcgi_pass` in the site config (HTTP and HTTPS). `X.Y` is `--php` (default `8.5`); the socket must exist before spawning. `update --php X.Y` switches it later. |
 | SSL material | `/etc/nginx/ssl/<site>/` | Contains `privkey.pem` and `fullchain.pem`. Created only when SSL is requested. |
-| Database | `wp_<site>` | Created through the MySQL root account and granted to the `wordpress` user with password `pleaseadvise` (see `src/constants.rs`). |
+| Database | `wp_<site>` | Created through the MySQL root account and granted to the `wordpress` user with password `pleaseadvise` (see `src/constants.rs`). Dropping it (`delete`, rollback) also revokes that grant. |
 | WordPress install | site DB + site root | Only with `spawn --setup` / `update --setup`: admin user, title, URL, locale, timezone, permalinks, search-engine visibility and custom options from the [setup profile](#setup-profiles), applied by WP-CLI as `www-data`. Without it, the install wizard is left to the user. |
 | WP-CLI state | `/var/cache/e2sp/wp-cli/{home,cache}` | Only with `--setup`. Shared by all sites (parent root-owned `0755`, leaves `www-data` `0700`); created on first use and kept on `delete`/rollback. |
 
@@ -458,6 +458,7 @@ Because the release is assembled as a draft, any failure before the final step l
 - **`update --wp` fails extracting WordPress (`Permission denied`)** – WordPress is extracted as `www-data`, so a root-owned subdirectory added by hand to a static site blocks it (fail closed: the update is reverted). `chown -R www-data:www-data` that directory, then re-run.
 - **Nginx validation failures** – inspect `nginx -t` output. The tool cancels the operation if validation fails before or after file changes.
 - **Database errors** – ensure the MySQL root user can create databases without a password or update `src/constants.rs` to match your environment.
+- **`Lock wait timeout (error 1205 …)`** / **`No answer from the MySQL server within 120 s`** – another session held a lock (e.g. an open transaction, a running import), or the server hung. A lock-wait timeout applied nothing; after a no-answer timeout e2sp ends its session, but the statement may have taken effect, and the message says what to do. `spawn` is reverted, though a database whose `CREATE` timed out may remain; `delete` has already removed everything else. Once the lock is released (`SHOW PROCESSLIST` shows the holder), `e2sp delete <site> --force` drops a remaining database; if a timed-out `DROP` did complete, run the `REVOKE` the message prints.
 
 ## License
 
