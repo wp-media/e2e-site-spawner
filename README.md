@@ -181,7 +181,7 @@ Flags:
 
 #### Setup profiles
 
-The optional root-owned config file `/etc/e2sp/config.toml` holds setup profiles and the [WordPress download mirror](#wordpress-download-mirror). It is read once per run, and only by runs that install WordPress (`spawn` without `--no-wp`, `update --wp`) or use `--setup`; a broken file stops those runs (exit 1, nothing changed) until it is fixed or moved away.
+The optional root-owned config file `/etc/e2sp/config.toml` holds setup profiles and the [WordPress download mirror](#wordpress-download-mirror). It is read once per run, and only by runs that install WordPress (`spawn` without `--no-wp`, `update --wp`) or use `--setup`; a broken file stops those runs (exit 1, nothing changed) until it is fixed or moved away. They load it before checking the site name or whether the site exists, so a broken file is reported first.
 
 `--setup` takes its values from a profile. Without a config file only the built-in `default` (table above) exists. The optional file `/etc/e2sp/config.toml` overrides `default` and adds named profiles for `--profile NAME`:
 
@@ -216,7 +216,7 @@ posts_per_page = 20
 - **Precedence:** each unset field falls back to the **built-in** default, never to the file's `[profiles.default]` (no inheritance). `{site}` is allowed only in `title` and `admin_email`.
 - **Resolution:** no file → only the built-in `default` (any other `--profile` exits 1). File present → `[profiles.NAME]`, or the built-in `default` when the file does not define it; an unknown name exits 1 listing the available ones.
 - **Strict parsing:** unknown keys, wrong types and invalid profile names are errors (exit 1). Errors show only line/column and the reason: a wrong-typed value is named by its type, never quoted, so no value (including `admin_password` and option values) is printed; key names (e.g. an unknown field) may be.
-- **Permissions** (checked before anything is created; violations exit 1): the file must be a regular file (symlinks refused) owned by root and not group/world-writable; if any profile sets `admin_password` or a non-empty `[…options]` table (values may be license keys), or `download_url` is set (a private mirror's path may embed a token), it must not be group/world-readable either (0644 is refused; use 0600). An empty `[…options]` table does not count. `/etc/e2sp` and `/etc` must be root-owned directories that are not group/world-writable.
+- **Permissions** (checked before anything is created; violations exit 1): the file must be a regular file (symlinks refused) owned by root and not group/world-writable; if any profile sets `admin_password` or a non-empty `[…options]` table (values may be license keys), or `download_url` is set (treated as sensitive: it may reveal internal hosts/paths), it must not be group/world-readable either (0644 is refused; use 0600). An empty `[…options]` table does not count. `/etc/e2sp` and `/etc` must be root-owned directories that are not group/world-writable.
 
   ```bash
   sudo install -d -o root -g root -m 0755 /etc/e2sp
@@ -233,10 +233,11 @@ download_url = "https://mirror.example.com/wordpress/latest.tar.gz"   # or a pin
 ```
 
 - The archive must be a `.tar.gz` laid out like wordpress.org's (top-level `wordpress/` directory). The output names only its host (`downloaded from <host>`).
-- Validated before anything is created (exit 1 otherwise, naming the broken rule, never the URL): `https://` only; a host (letters, digits, `-`, `.`; no trailing dot; a numeric host must be a dotted-quad IPv4 such as `10.0.0.5`, so forms like `127.1` or `2130706433` are refused; or a valid `[bracketed]` IPv6 address) with an optional port; a path; printable ASCII (percent-encode the rest); ≤2048 bytes. Credentials (`user:pass@`), query strings (`?…`) and fragments (`#…`) are refused: the URL is passed to `curl` on the command line, which every local user can see (`ps`), so tokens are not supported.
+- Validated before anything is created (exit 1 otherwise, naming the broken rule, never the URL): `https://` only; a host (letters, digits, `-`, `.`; no trailing dot; a numeric host must be a dotted-quad IPv4 such as `10.0.0.5`, so forms like `127.1` or `2130706433` are refused; or a valid `[bracketed]` IPv6 address) with an optional port; a path; printable ASCII (percent-encode the rest); ≤2048 bytes. Credentials (`user:pass@`), query strings (`?…`) and fragments (`#…`) are refused. Never put tokens or credentials anywhere in the URL, path included: it is passed to `curl` on the command line, visible to every local user (`ps`) during the download.
 - `curl` follows up to 5 redirects, only to `https` (`--proto =https --proto-redir =https`), possibly to another host: a mirror that redirects to `http` fails with `curl: (1)`. Same timeouts and retries as for wordpress.org (see [Troubleshooting](#troubleshooting)).
 - The archive is not checksum- or signature-verified (neither is wordpress.org's today): trust comes only from HTTPS, so use a mirror you control.
-- Setting it makes the file count as holding a secret: mode `0600` (see Permissions above).
+- Only the core archive comes from the mirror: language packs (`locale` other than `en_US`) still come from wordpress.org (bounded by the 900 s step limit).
+- Setting it makes the file sensitive (internal hosts/paths): mode `0600` (see Permissions above).
 
 #### `delete`
 

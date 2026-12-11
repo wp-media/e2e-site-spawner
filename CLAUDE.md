@@ -39,7 +39,7 @@ thin command layer that calls small, focused, mostly-pure helpers.
 
 ```text
 src/
-├── main.rs                  # Entry point: clap dispatch, privilege gate, acme.sh / WP-CLI / profile prechecks
+├── main.rs                  # Entry point: clap dispatch, privilege gate, acme.sh / WP-CLI prechecks, config file load (profiles + download URL)
 ├── constants.rs             # All paths, DB settings, templates, markers
 ├── assets/                  # Templates embedded at compile time (include_str!)
 │   ├── http.conf.template   #   placeholders: !{{site_name}}!, !{{site_path}}!, !{{php_fpm_socket}}!
