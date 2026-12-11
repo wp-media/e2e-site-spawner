@@ -55,6 +55,7 @@ use crate::nginx::{
     append_to_nginx_file, create_nginx_file, ensure_regular_nginx_file, overwrite_nginx_file,
 };
 use crate::utils::db;
+use crate::utils::download_url::DownloadUrl;
 use crate::utils::fs_atomic::rename_noreplace;
 use crate::utils::leftovers::{
     Leftover, NoConfigDelete, find_leftovers, no_config_delete_decision,
@@ -210,12 +211,14 @@ pub const REMOVE_SSL_DIRECTORY: [SpawnSteps; 2] =
 ///
 /// * `site_name` - The name of the site to create. Must be a valid domain name.
 /// * `ssl` - If `true`, generates SSL certificates and configures HTTPS.
-/// * `no_wp` - If `true`, creates a static site without WordPress installation.
+/// * `wordpress` - `Some(url)` installs WordPress downloaded from `url`
+///   (wordpress.org or the configured mirror, validated by `main` before
+///   anything is created); `None` (`--no-wp`) creates a static site.
 /// * `php` - PHP-FPM version written into `fastcgi_pass`; its socket must exist.
 /// * `setup` - `Some(profile)` (`--setup`, loaded by `main` from the config
 ///   file or the built-ins) also installs and configures WordPress through
 ///   WP-CLI; `None` leaves the install wizard to the user.
-///   Never `Some` together with `no_wp` (clap enforces it).
+///   Never `Some` together with a `None` `wordpress` (clap enforces it).
 ///
 /// # Process Flow
 ///
@@ -300,16 +303,16 @@ pub const REMOVE_SSL_DIRECTORY: [SpawnSteps; 2] =
 ///
 /// ```no_run
 /// // Create a WordPress site with SSL
-/// spawn_site("example.local", true, false, PhpVersion::default_version(), None);
+/// spawn_site("example.local", true, Some(DownloadUrl::default()), PhpVersion::default_version(), None);
 ///
 /// // Create a static site without SSL or WordPress, served by PHP-FPM 8.3
 /// // (static sites still need a live PHP-FPM socket)
 /// let php = PhpVersion::parse("8.3").expect("8.3 is a valid PHP version");
-/// spawn_site("static.local", false, true, php, None);
+/// spawn_site("static.local", false, None, php, None);
 ///
 /// // Create a fully installed WordPress site (no wizard)
 /// let setup = NamedProfile { name: "default".into(), profile: SetupProfile::default() };
-/// spawn_site("wp.local", false, false, php, Some(setup));
+/// spawn_site("wp.local", false, Some(DownloadUrl::default()), php, Some(setup));
 /// ```
 ///
 /// # See Also
@@ -319,7 +322,7 @@ pub const REMOVE_SSL_DIRECTORY: [SpawnSteps; 2] =
 pub fn spawn_site(
     site_name: &str,
     ssl: bool,
-    no_wp: bool,
+    wordpress: Option<DownloadUrl>,
     php: PhpVersion,
     setup: Option<NamedProfile>,
 ) {
@@ -358,7 +361,12 @@ pub fn spawn_site(
         eprintln!("✗ Validation failed: {}", e);
         process::exit(1);
     });
-    exit_on_name_conflict(site_name, NewSiteAction::Spawn { wp: !no_wp });
+    exit_on_name_conflict(
+        site_name,
+        NewSiteAction::Spawn {
+            wp: wordpress.is_some(),
+        },
+    );
     exit_unless_fpm_available(nginx_config.php_version);
     let setup = setup.map(|profile| prepare_spawn_setup(&profile, site_name, &nginx_config));
 
@@ -366,10 +374,12 @@ pub fn spawn_site(
         ssl::print_ssl_warning(site_name);
     }
 
-    if no_wp {
-        println!("WordPress will not be installed on this site.");
-    } else {
-        println!("WordPress will be installed on this site.");
+    match &wordpress {
+        Some(url) => println!(
+            "WordPress will be installed on this site (downloaded from {}).",
+            url.host()
+        ),
+        None => println!("WordPress will not be installed on this site."),
     }
 
     // Phase 2: Create HTTP configuration
@@ -483,11 +493,11 @@ pub fn spawn_site(
         let current_user = get_sudo_user();
         sites::set_path_owner_recursive(Some(&current_user), Some("root"), ssl_root).unwrap_or(());
     }
-    if !no_wp {
+    if let Some(url) = &wordpress {
         println!("Installing WordPress on the site.");
 
         // Download and extract WordPress
-        match sites::put_wordpress_in_site_directory(nginx_config.root.as_str()) {
+        match sites::put_wordpress_in_site_directory(nginx_config.root.as_str(), url) {
             Ok(()) => {
                 println!("✓ WordPress installed successfully in site directory");
             }
@@ -1699,7 +1709,9 @@ pub fn activate_site(site_name: &str) {
 /// # Arguments
 ///
 /// * `site_name` - The name of the site to update.
-/// * `wp` - If `true`, installs WordPress on an existing static site.
+/// * `wordpress` - `Some(url)` (`--wp`) installs WordPress, downloaded from
+///   `url` (wordpress.org or the configured mirror, validated by `main`
+///   before any step), on an existing static site.
 /// * `ssl` - If `true`, generates SSL certificates and enables HTTPS.
 /// * `php` - If `Some`, rewrites every `fastcgi_pass` to that PHP-FPM version.
 /// * `setup` - `Some(profile)` (`--setup`, loaded by `main` from `--profile`
@@ -1762,25 +1774,26 @@ pub fn activate_site(site_name: &str) {
 ///
 /// ```no_run
 /// // Add WordPress to a static site
-/// update_site("static.example.com", true, false, None, None);
+/// update_site("static.example.com", Some(DownloadUrl::default()), false, None, None);
 ///
 /// // Enable SSL on an HTTP-only site, keeping its PHP version
-/// update_site("http-only.example.com", false, true, None, None);
+/// update_site("http-only.example.com", None, true, None, None);
 ///
 /// // Move a site to PHP-FPM 8.5
-/// update_site("legacy.example.com", false, false, PhpVersion::parse("8.5").ok(), None);
+/// update_site("legacy.example.com", None, false, PhpVersion::parse("8.5").ok(), None);
 ///
 /// // Add WordPress to a static site and install it (no wizard)
 /// let setup = NamedProfile { name: "default".into(), profile: SetupProfile::default() };
-/// update_site("static.example.com", true, false, None, Some(setup));
+/// update_site("static.example.com", Some(DownloadUrl::default()), false, None, Some(setup));
 /// ```
 pub fn update_site(
     site_name: &str,
-    wp: bool,
+    wordpress: Option<DownloadUrl>,
     ssl: bool,
     php: Option<PhpVersion>,
     setup: Option<NamedProfile>,
 ) {
+    let wp = wordpress.is_some();
     if !update_requested(wp, ssl, php, setup.is_some()) {
         println!("No updates specified for site '{}'. Exiting.", site_name);
         process::exit(0);
@@ -1807,7 +1820,7 @@ pub fn update_site(
     // Phase 2: Apply every requested sub-step, then reload and report once
     let steps = UpdateStep::requested(wp, ssl, php);
     let next = WpNextSteps::for_setup(prepared.is_some());
-    let outcomes = run_update_steps(&steps, &nginx_config, next);
+    let outcomes = run_update_steps(&steps, &nginx_config, next, wordpress.as_ref());
     let summary = UpdateSummary::from_outcomes(&outcomes);
     let apply = finish_update(&nginx_config, &pre_update_config, summary);
     let setup_code = prepared.map_or(0, |prepared| {
@@ -2139,6 +2152,8 @@ impl UpdateStep {
     /// * `nginx_config` - The site being updated (built with SSL for `Ssl`,
     ///   and with the resolved PHP version).
     /// * `next` - What the `WordPress` step tells the user to do next.
+    /// * `wordpress` - Archive URL for the `WordPress` step (`Some` whenever
+    ///   [`UpdateStep::requested`] listed it).
     ///
     /// # Returns
     ///
@@ -2147,12 +2162,19 @@ impl UpdateStep {
         self,
         nginx_config: &nginx::config::NginxConfig,
         next: WpNextSteps,
+        wordpress: Option<&DownloadUrl>,
     ) -> UpdateStepOutcome {
         let changed = match self {
             Self::Php(version) => update_with_php(nginx_config, version)?,
             Self::WordPress => {
                 refuse_existing_wordpress(nginx_config)?;
-                update_with_wordpress(nginx_config, next)
+                let url = wordpress.ok_or_else(|| {
+                    eprintln!(
+                        "✗ Internal error: --wp without a download URL; nothing was changed."
+                    );
+                    StepFailure::ConfigIntact
+                })?;
+                update_with_wordpress(nginx_config, next, url)
                     .map(|()| true)
                     .map_err(|()| StepFailure::ConfigIntact)?
             }
@@ -2174,6 +2196,7 @@ impl UpdateStep {
 /// * `steps` - The requested steps, from [`UpdateStep::requested`].
 /// * `nginx_config` - The site being updated.
 /// * `next` - Passed to the `WordPress` step (see [`WpNextSteps`]).
+/// * `wordpress` - Archive URL for the `WordPress` step.
 ///
 /// # Returns
 ///
@@ -2182,10 +2205,11 @@ fn run_update_steps(
     steps: &[UpdateStep],
     nginx_config: &nginx::config::NginxConfig,
     next: WpNextSteps,
+    wordpress: Option<&DownloadUrl>,
 ) -> Vec<UpdateStepOutcome> {
     fold_step_outcomes(
         steps,
-        |step| step.run(nginx_config, next),
+        |step| step.run(nginx_config, next, wordpress),
         || {
             eprintln!(
                 "✗ Skipping SSL: the PHP version switch failed, so the HTTPS block would not match."
@@ -2885,6 +2909,7 @@ pub fn list_sites() {
 /// * `nginx_config` - The Nginx configuration object containing site details and paths.
 /// * `next` - Hint printed on success: the browser wizard, or (with
 ///   `--setup`) a note that WP-CLI finishes the install after the update.
+/// * `url` - The validated archive URL (wordpress.org or the mirror).
 ///
 /// # Returns
 ///
@@ -2977,7 +3002,7 @@ pub fn list_sites() {
 ///     false,  // SSL configuration
 /// );
 ///
-/// match update_with_wordpress(&nginx_config, WpNextSteps::Wizard) {
+/// match update_with_wordpress(&nginx_config, WpNextSteps::Wizard, &DownloadUrl::default()) {
 ///     Ok(()) => println!("WordPress installed successfully"),
 ///     Err(()) => eprintln!("Failed to install WordPress"),
 /// }
@@ -3035,6 +3060,7 @@ pub fn list_sites() {
 fn update_with_wordpress(
     nginx_config: &nginx::config::NginxConfig,
     next: WpNextSteps,
+    url: &DownloadUrl,
 ) -> Result<(), ()> {
     let site_name = &nginx_config.site_name;
 
@@ -3062,9 +3088,10 @@ fn update_with_wordpress(
     println!("Attempting to install WordPress on this site...");
     println!("  Site directory: {}", nginx_config.root);
     println!("  Database name: {}", db_name);
+    println!("  Download from: {}", url.host());
 
     // Step 1: Download and extract WordPress files to site directory
-    match put_wordpress_in_site_directory(nginx_config.root.as_str()) {
+    match put_wordpress_in_site_directory(nginx_config.root.as_str(), url) {
         Ok(()) => {
             println!("✓ WordPress files installed successfully in site directory");
         }

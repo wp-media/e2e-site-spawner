@@ -1,21 +1,27 @@
-//! Loads named setup profiles from the optional root-owned TOML config file
-//! ([`crate::constants::E2SP_CONFIG_PATH`]).
+//! Loads the optional root-owned TOML config file
+//! ([`crate::constants::E2SP_CONFIG_PATH`]): named setup profiles
+//! (`[profiles.<name>]`) and the WordPress download mirror
+//! (`[wordpress] download_url`).
+//!
+//! It is read and parsed once per run ([`load_config`](crate::utils::setup_config::load_config)); profiles and the
+//! download URL both come from that one
+//! [`LoadedConfig`](crate::utils::setup_config::LoadedConfig).
 //!
 //! The file drives what a root tool executes and may hold secrets (an admin
-//! password, option values such as license keys), so it is trusted only when
-//! (D12):
+//! password, option values such as license keys, a mirror URL), so it is
+//! trusted only when (D12):
 //! - it is opened once with `O_NOFOLLOW` (a symlink is refused), checked with
 //!   `fstat` on that fd and read from the same fd (no check/use race);
 //! - it is a regular file owned by root, not group/world-writable, and not
 //!   group/world-readable when any profile sets `admin_password` or a
-//!   non-empty `options` table (see
+//!   non-empty `options` table, or `download_url` is set (see
 //!   [`ConfigFile::has_secrets`](crate::utils::setup_config::ConfigFile::has_secrets));
 //! - its two parent directories (`/etc/e2sp`, `/etc`) are real directories
 //!   owned by root and not group/world-writable.
 //!
 //! The trust rules and profile selection are pure functions over
 //! [`FileFacts`](crate::utils::trust::FileFacts) / [`ConfigFile`](crate::utils::setup_config::ConfigFile); the I/O lives in
-//! [`load_profile_with`](crate::utils::setup_config::load_profile_with),
+//! [`load_config_with`](crate::utils::setup_config::load_config_with),
 //! which takes the path, parent chain and expected owner so tests can run
 //! against a `TempDir` as a regular user.
 //!
@@ -35,8 +41,9 @@ use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer};
 
 use crate::constants::DEFAULT_SETUP_PROFILE;
+use crate::utils::download_url::DownloadUrl;
 use crate::utils::setup_profile::{SetupProfile, validate_profile_name};
-use crate::utils::toml_safe::refuse_non_tables;
+use crate::utils::toml_safe::{TomlKind, read_kind, refuse_non_tables, type_error};
 use crate::utils::trust::{
     FileFacts, ROOT_UID, check_dir_trust, check_regular_file, trusted_parents,
 };
@@ -47,13 +54,72 @@ const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 /// Group- and world-read permission bits.
 const GROUP_WORLD_READ: u32 = 0o044;
 
-/// The whole config file: `[profiles.<name>]` tables, nothing else.
+/// The whole config file: `[profiles.<name>]` tables and the `[wordpress]`
+/// table, nothing else.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigFile {
     /// Profiles by name; absent → none (an empty file is valid).
     #[serde(default, deserialize_with = "deserialize_profiles")]
     pub profiles: BTreeMap<String, SetupProfile>,
+    /// `[wordpress]` download settings; absent → defaults.
+    #[serde(default, deserialize_with = "deserialize_wordpress")]
+    pub wordpress: WordpressSettings,
+}
+
+/// The `[wordpress]` table: where every WordPress install (`spawn`,
+/// `update --wp`) downloads the archive from.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WordpressSettings {
+    /// Mirror of the archive (a `.tar.gz` whose top-level directory is
+    /// `wordpress/`, like wordpress.org's); absent → wordpress.org's latest.
+    /// Validated by [`DownloadUrl::parse`] while parsing.
+    #[serde(default, deserialize_with = "deserialize_download_url")]
+    pub download_url: Option<DownloadUrl>,
+}
+
+/// Deserializes `[wordpress]` (a table) without quoting a wrong-typed value.
+fn deserialize_wordpress<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<WordpressSettings, D::Error> {
+    deserializer.deserialize_any(WordpressVisitor)
+}
+
+/// Visitor for the `[wordpress]` table.
+struct WordpressVisitor;
+
+impl<'de> Visitor<'de> for WordpressVisitor {
+    type Value = WordpressSettings;
+
+    /// Used only by serde's own errors (none reachable for TOML input).
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a wordpress table")
+    }
+
+    /// Deserializes the table's entries as [`WordpressSettings`].
+    fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        WordpressSettings::deserialize(de::value::MapAccessDeserializer::new(map))
+    }
+
+    refuse_non_tables!("wordpress");
+}
+
+/// Deserializes `download_url`: a string passing [`DownloadUrl::parse`].
+/// Errors name the type or the broken rule, never the value (it may hold a
+/// token).
+fn deserialize_download_url<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<DownloadUrl>, D::Error> {
+    match read_kind(deserializer)? {
+        TomlKind::Str(url) => DownloadUrl::parse(&url)
+            .map(Some)
+            .map_err(|e| de::Error::custom(format!("wordpress.download_url {e}"))),
+        other => Err(type_error(
+            "wordpress.download_url: expected a string",
+            &other,
+        )),
+    }
 }
 
 /// Deserializes `profiles` (a table of tables) without ever quoting a
@@ -118,15 +184,18 @@ impl<'de> Visitor<'de> for ProfileVisitor {
 }
 
 impl ConfigFile {
-    /// Whether any profile may hold a secret: it sets `admin_password` or
-    /// at least one custom option (values can be license keys). The file must
-    /// then be unreadable by group/others (D12). An empty `options` table
-    /// holds no value, so it does not count. Extend this for every new field
-    /// that may hold a secret (e.g. P7's plugin `source` URLs).
+    /// Whether the file may hold a secret: a profile sets `admin_password`
+    /// or at least one custom option (values can be license keys), or
+    /// `download_url` is set (a private mirror's path may embed a token).
+    /// The file must then be unreadable by group/others (D12). An empty
+    /// `options` table holds no value, so it does not count. Extend this for
+    /// every new field that may hold a secret (e.g. P7's plugin `source` URLs).
     pub fn has_secrets(&self) -> bool {
-        self.profiles
-            .values()
-            .any(|profile| profile.admin_password.is_some() || !profile.options.is_empty())
+        self.wordpress.download_url.is_some()
+            || self
+                .profiles
+                .values()
+                .any(|profile| profile.admin_password.is_some() || !profile.options.is_empty())
     }
 }
 
@@ -214,7 +283,7 @@ pub fn check_file_trust(
     check_regular_file(facts, owner_uid)?;
     if has_secrets && facts.mode & GROUP_WORLD_READ != 0 {
         return Err(format!(
-            "sets admin_password or custom options but is group/world-readable (mode {:04o}); use mode 0600",
+            "sets admin_password, custom options or download_url but is group/world-readable (mode {:04o}); use mode 0600",
             facts.mode
         ));
     }
@@ -305,6 +374,7 @@ pub fn select_profile(config: ConfigFile, name: &str) -> Result<SetupProfile, Co
 
 /// Profile `name` when the config file does not exist (pure): `default` →
 /// built-ins; anything else → [`ConfigError::NoConfigFile`].
+/// The file's other settings default independently (see [`LoadedConfig`]).
 fn profile_without_file(name: &str) -> Result<SetupProfile, ConfigError> {
     if name == DEFAULT_SETUP_PROFILE {
         return Ok(SetupProfile::default());
@@ -314,37 +384,67 @@ fn profile_without_file(name: &str) -> Result<SetupProfile, ConfigError> {
     })
 }
 
-/// Loads profile `name` from the config file at `path` with the production
-/// trust policy: owner root, parents from [`trusted_parents`].
-///
-/// # Errors
-/// See [`load_profile_with`].
-pub fn load_profile(path: &Path, name: &str) -> Result<SetupProfile, ConfigError> {
-    load_profile_with(path, &trusted_parents(path), ROOT_UID, name)
+/// The config file as loaded for one run: D12-checked and parsed once, or
+/// absent. Every setting falls back to its default independently.
+#[derive(Debug, Default)]
+pub struct LoadedConfig {
+    /// The parsed file; `None` when it does not exist.
+    file: Option<ConfigFile>,
 }
 
-/// Loads profile `name` from `path`, trusting it only if it and every dir in
+impl LoadedConfig {
+    /// Where to download WordPress from: `[wordpress] download_url`, else
+    /// [`crate::constants::LATEST_WORDPRESS_URL`].
+    pub fn download_url(&self) -> DownloadUrl {
+        self.file
+            .as_ref()
+            .and_then(|file| file.wordpress.download_url.clone())
+            .unwrap_or_default()
+    }
+
+    /// Setup profile `name` (see [`select_profile`]; without a file, only
+    /// `default`, as the built-ins).
+    ///
+    /// # Errors
+    /// [`ConfigError::InvalidProfileNames`], [`ConfigError::UnknownProfile`],
+    /// [`ConfigError::NoConfigFile`].
+    pub fn into_profile(self, name: &str) -> Result<SetupProfile, ConfigError> {
+        match self.file {
+            Some(file) => select_profile(file, name),
+            None => profile_without_file(name),
+        }
+    }
+}
+
+/// Loads the config file at `path` with the production trust policy: owner
+/// root, parents from [`trusted_parents`].
+///
+/// # Errors
+/// See [`load_config_with`].
+pub fn load_config(path: &Path) -> Result<LoadedConfig, ConfigError> {
+    load_config_with(path, &trusted_parents(path), ROOT_UID)
+}
+
+/// Loads the config file at `path`, trusting it only if it and every dir in
 /// `parents` are owned by `owner_uid` and pass the D12 rules.
 ///
-/// A missing file is not an error for `default` (built-ins are returned).
-/// The file is opened once (`O_NOFOLLOW | O_NONBLOCK`: a symlink fails with
+/// A missing file is not an error (every setting then defaults). The file
+/// is opened once (`O_NOFOLLOW | O_NONBLOCK`: a symlink fails with
 /// `ELOOP`, a FIFO cannot block), checked via `fstat` on that fd and read
 /// from it.
 ///
 /// # Errors
 /// [`ConfigError::Insecure`] (symlink, not regular, wrong owner, writable,
-/// readable with a password or options, untrusted parent), [`ConfigError::Unreadable`]
-/// (I/O, over 1 MiB), [`ConfigError::Parse`] (TOML/schema/UTF-8),
-/// [`ConfigError::InvalidProfileNames`], [`ConfigError::UnknownProfile`],
-/// [`ConfigError::NoConfigFile`].
-pub fn load_profile_with(
+/// readable with a password, options or `download_url`, untrusted parent),
+/// [`ConfigError::Unreadable`] (I/O, over 1 MiB), [`ConfigError::Parse`]
+/// (TOML/schema/UTF-8, an invalid `download_url`).
+pub fn load_config_with(
     path: &Path,
     parents: &[PathBuf],
     owner_uid: u32,
-    name: &str,
-) -> Result<SetupProfile, ConfigError> {
+) -> Result<LoadedConfig, ConfigError> {
     let Some(file) = open_no_follow(path)? else {
-        return profile_without_file(name);
+        return Ok(LoadedConfig::default());
     };
     let meta = file.metadata().map_err(|e| unreadable(path, &e))?;
     let facts = FileFacts::from_metadata(&meta);
@@ -353,7 +453,7 @@ pub fn load_profile_with(
     check_parents(parents, owner_uid)?;
     let config = parse_config(&read_limited(file, path)?)?;
     check_file_trust(&facts, owner_uid, config.has_secrets()).map_err(|r| insecure(path, &r))?;
-    select_profile(config, name)
+    Ok(LoadedConfig { file: Some(config) })
 }
 
 /// Opens `path` read-only without following a final symlink.
@@ -488,7 +588,7 @@ posts_per_page = 20
         );
         assert_eq!(
             reason(facts(FileKind::Regular, 0, 0o644), true),
-            "sets admin_password or custom options but is group/world-readable (mode 0644); use mode 0600"
+            "sets admin_password, custom options or download_url but is group/world-readable (mode 0644); use mode 0600"
         );
     }
 
@@ -790,6 +890,137 @@ posts_per_page = 20
         assert_eq!(escape_controls("a\u{1b}[31mé\n"), "a\\u{1b}[31mé\\n");
     }
 
+    // ===== [wordpress] section (pure) =====
+
+    /// A mirror URL whose path holds a token-like marker.
+    const MIRROR: &str = "https://mirror.example/Tk-unique-PATH-55/wp.tar.gz";
+
+    /// The parse error message for `text` (must fail with Parse).
+    fn parse_message(text: &str) -> String {
+        match parse_config(text) {
+            Err(ConfigError::Parse(msg)) => msg,
+            other => panic!("{text}: expected Parse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn wordpress_download_url_is_parsed_and_validated() {
+        let config = parse_config(&format!("[wordpress]\ndownload_url = \"{MIRROR}\"\n"))
+            .expect("mirror parses");
+        let url = config.wordpress.download_url.as_ref().expect("set");
+        assert_eq!(url.as_str(), MIRROR);
+        // Dotted keys and an empty table are the same schema.
+        let dotted =
+            parse_config(&format!("wordpress.download_url = \"{MIRROR}\"")).expect("dotted parses");
+        assert_eq!(dotted.wordpress.download_url.as_ref(), Some(url));
+        for text in ["", "[wordpress]\n", "[profiles.qa]\n"] {
+            let config = parse_config(text).expect(text);
+            assert!(config.wordpress.download_url.is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn wordpress_section_is_strict_and_typed_without_values() {
+        let cases = [
+            (
+                "[wordpress]\nmirror = \"x\"".to_string(),
+                "line 2, column 1: unknown field `mirror`",
+            ),
+            (
+                "[wordpress]\ndownload_url = 5".to_string(),
+                "line 2, column 16: wordpress.download_url: expected a string, got integer",
+            ),
+            (
+                "[wordpress]\ndownload_url = [\"https://h/a\"]".to_string(),
+                "line 2, column 16: wordpress.download_url: expected a string, got array",
+            ),
+            (
+                "wordpress = \"https://h/a\"".to_string(),
+                "line 1, column 13: wordpress must be a table, got string",
+            ),
+            (
+                "[[wordpress]]\ndownload_url = \"https://h/a\"".to_string(),
+                "line 1, column 1: wordpress must be a table, got array",
+            ),
+            (
+                "[wordpress]\ndownload_url = \"http://h/a\"".to_string(),
+                "line 2, column 16: wordpress.download_url must start with https:// (other schemes are refused)",
+            ),
+        ];
+        for (text, expected) in cases {
+            let msg = parse_message(&text);
+            assert!(msg.starts_with(expected), "{text}: {msg}");
+        }
+    }
+
+    #[test]
+    fn invalid_download_urls_are_never_echoed() {
+        let token = "Tk-unique-SECRET-77";
+        for url in [
+            format!("http://h/{token}"),
+            format!("https://u:{token}@h/a"),
+            format!("https://h/a?t={token}"),
+            format!("https://h/{token} x"),
+            format!("https://h:{token}/a"),
+            format!("file:///{token}"),
+        ] {
+            let msg = parse_message(&format!("[wordpress]\ndownload_url = \"{url}\""));
+            assert!(msg.contains("wordpress.download_url "), "{msg}");
+            assert!(!msg.contains(token) && !msg.contains("Tk-"), "{msg}");
+        }
+        let msg = parse_message(&format!("[wordpress]\ndownload_url = {token}"));
+        assert!(!msg.contains("Tk-"), "{msg}");
+    }
+
+    #[test]
+    fn has_secrets_counts_any_download_url() {
+        let url_only =
+            parse_config(&format!("[wordpress]\ndownload_url = \"{MIRROR}\"")).expect("parses");
+        assert!(url_only.has_secrets());
+        let default_url = format!(
+            "[wordpress]\ndownload_url = \"{}\"",
+            crate::constants::LATEST_WORDPRESS_URL
+        );
+        assert!(parse_config(&default_url).expect("parses").has_secrets());
+        assert!(!parse_config("[wordpress]\n").expect("parses").has_secrets());
+    }
+
+    #[test]
+    fn loaded_config_defaults_each_setting_independently() {
+        let missing = LoadedConfig::default();
+        assert_eq!(missing.download_url(), DownloadUrl::default());
+        assert!(missing.into_profile("default").is_ok());
+
+        let profiles_only = LoadedConfig {
+            file: Some(parse_config(EXAMPLE).expect("parses")),
+        };
+        assert_eq!(profiles_only.download_url(), DownloadUrl::default());
+        assert!(profiles_only.into_profile("rocket").is_ok());
+
+        let both = LoadedConfig {
+            file: Some(
+                parse_config(&format!(
+                    "{EXAMPLE}\n[wordpress]\ndownload_url = \"{MIRROR}\"\n"
+                ))
+                .expect("parses"),
+            ),
+        };
+        assert_eq!(both.download_url().as_str(), MIRROR);
+        let rocket = both.into_profile("rocket").expect("rocket");
+        assert_eq!(rocket.locale.as_deref(), Some("fr_FR"));
+
+        let url_only = LoadedConfig {
+            file: Some(parse_config(&format!("wordpress.download_url = \"{MIRROR}\"")).unwrap()),
+        };
+        assert_eq!(
+            url_only.into_profile("qa").expect_err("not defined"),
+            ConfigError::UnknownProfile {
+                name: "qa".into(),
+                available: vec!["default".into()],
+            }
+        );
+    }
+
     // ===== Selection & precedence (pure) =====
 
     #[test]
@@ -930,7 +1161,7 @@ posts_per_page = 20
 
     /// Loads `name` from `path` trusting `dir` and `uid`.
     fn load(dir: &TempDir, uid: u32, path: &Path, name: &str) -> Result<SetupProfile, ConfigError> {
-        load_profile_with(path, &[dir.path().to_path_buf()], uid, name)
+        load_config_with(path, &[dir.path().to_path_buf()], uid)?.into_profile(name)
     }
 
     #[test]
@@ -1062,7 +1293,7 @@ posts_per_page = 20
 
         let link = dir.path().join("link");
         symlink(dir.path(), &link).expect("symlink");
-        let err = load_profile_with(&path, &[link], uid, "default").expect_err("symlinked parent");
+        let err = load_config_with(&path, &[link], uid).expect_err("symlinked parent");
         assert!(
             err.to_string()
                 .contains("is not a directory (symlinks are refused)"),
@@ -1085,6 +1316,34 @@ posts_per_page = 20
             "{err}"
         );
         assert!(!err.to_string().contains(PASSWORD), "{err}");
+    }
+
+    #[test]
+    fn io_download_url_needs_a_private_file_and_one_read_serves_both() {
+        let (dir, uid, path) = sandbox();
+        let text =
+            format!("[profiles.qa]\ntitle = \"QA\"\n[wordpress]\ndownload_url = \"{MIRROR}\"\n");
+        for mode in [0o644, 0o640, 0o604] {
+            write(&path, &text, mode);
+            let err = load_config_with(&path, &[dir.path().to_path_buf()], uid)
+                .expect_err("url + readable");
+            let msg = err.to_string();
+            assert!(matches!(err, ConfigError::Insecure(_)), "{msg}");
+            assert!(msg.contains("download_url"), "{msg}");
+            assert!(!msg.contains("Tk-"), "{msg}");
+        }
+        write(&path, &text, 0o600);
+        let config = load_config_with(&path, &[dir.path().to_path_buf()], uid).expect("loads");
+        assert_eq!(config.download_url().as_str(), MIRROR);
+        let profile = config.into_profile("qa").expect("qa");
+        assert_eq!(profile.title.as_deref(), Some("QA"));
+    }
+
+    #[test]
+    fn io_missing_file_gives_the_default_download_url() {
+        let (dir, uid, path) = sandbox();
+        let config = load_config_with(&path, &[dir.path().to_path_buf()], uid).expect("missing");
+        assert_eq!(config.download_url(), DownloadUrl::default());
     }
 
     #[test]
@@ -1115,7 +1374,7 @@ posts_per_page = 20
         // (the uid-0 path itself is exercised by the pure matrix above).
         let (_dir, uid, path) = sandbox();
         write(&path, "", 0o600);
-        let result = load_profile(&path, "default");
+        let result = load_config(&path);
         if uid == ROOT_UID {
             return; // running as root: nothing to assert about ownership here
         }

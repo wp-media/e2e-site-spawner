@@ -182,7 +182,7 @@ pub fn build_cli() -> Command {
         .subcommand(
             Command::new("spawn")
                 .about("Creates a new site with Nginx configuration")
-                .long_about("Creates a new site with Nginx configuration. By default, creates a WordPress site with database. Refuses (exit 1, nothing created) a name whose site directory, .conf or .conf.deactivated already exists, a name differing only in letter case from a configured site, and (WordPress only) a name whose database name belongs to another configured site ('.' and '-' both become '_')")
+                .long_about(format!("Creates a new site with Nginx configuration. By default, creates a WordPress site with database, downloaded from wordpress.org or the mirror set by [wordpress] download_url in {E2SP_CONFIG_PATH}: a WordPress spawn reads that file before creating anything, and a broken file (insecure, invalid TOML, refused URL) blocks it (exit 1); --no-wp does not read it. Refuses (exit 1, nothing created) a name whose site directory, .conf or .conf.deactivated already exists, a name differing only in letter case from a configured site, and (WordPress only) a name whose database name belongs to another configured site ('.' and '-' both become '_')"))
                 .after_help("EXAMPLES:\n    \
                     e2sp spawn example.e2e.rocketlabsqa.ovh               # Create a WordPress site with database\n    \
                     e2sp spawn example.e2e.rocketlabsqa.ovh --ssl         # Create a WordPress site with SSL\n    \
@@ -282,7 +282,7 @@ pub fn build_cli() -> Command {
                 .arg(
                     Arg::new("wp")
                         .long("wp")
-                        .help("Install WordPress on an existing non-WP site")
+                        .help(format!("Install WordPress on an existing non-WP site (from wordpress.org or [wordpress] download_url in {E2SP_CONFIG_PATH}; a broken file blocks it before any step)"))
                         .action(clap::ArgAction::SetTrue),
                 )
                 .arg(

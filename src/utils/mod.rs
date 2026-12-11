@@ -38,6 +38,9 @@ pub mod setup_profile;
 /// WordPress setup: plans WP-CLI steps from a resolved profile and runs them.
 pub mod wp_setup;
 
+/// Validated WordPress archive URL (wordpress.org or a configured mirror).
+pub mod download_url;
+
 /// Loads setup profiles from the root-owned config file (trust checks + TOML).
 pub mod setup_config;
 

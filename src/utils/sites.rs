@@ -32,6 +32,7 @@ use crate::constants::{
 };
 use crate::nginx;
 use crate::utils::db;
+use crate::utils::download_url::DownloadUrl;
 use crate::utils::sites;
 use crate::utils::ssl;
 use nix::unistd::{Gid, Group, Uid};
@@ -247,7 +248,8 @@ fn revert_acme_registration(site_name: &str, registered_before: bool) {
     }
 }
 
-/// `curl` transfer limits for a download (see [`WORDPRESS_DOWNLOAD_LIMITS`]).
+/// `curl` transfer limits and protocol policy for a download (see
+/// [`WORDPRESS_DOWNLOAD_LIMITS`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DownloadLimits {
     /// `--connect-timeout`: seconds allowed to establish the connection.
@@ -266,6 +268,11 @@ pub(crate) struct DownloadLimits {
     /// `--retry-max-time`: no retry starts after this many seconds, so the
     /// whole download ends within about this plus [`Self::max_time_secs`].
     pub(crate) retry_window_secs: u32,
+    /// `--max-redirs`: redirects followed (`--location`) before giving up.
+    pub(crate) max_redirects: u32,
+    /// `--proto` and `--proto-redir`: the only protocols curl may use, for
+    /// the URL and for every redirect target (curl syntax, e.g. `=https`).
+    pub(crate) protocols: &'static str,
 }
 
 /// Limits for `latest.tar.gz` (~40 MB). A stall is cut after 60 s under
@@ -274,6 +281,10 @@ pub(crate) struct DownloadLimits {
 /// ride out short wordpress.org or network blips and bound one download to
 /// ~10 min: under the CI e2e step timeout (15 min, `.github/workflows/e2e.yml`),
 /// so curl's own error, and the CI retry, fire first.
+///
+/// Redirects are followed (a mirror or CDN may redirect; wordpress.org does
+/// not), at most 5, and only to `https`: a configured mirror can never send
+/// root's curl to `http`, `file` or another protocol.
 pub(crate) const WORDPRESS_DOWNLOAD_LIMITS: DownloadLimits = DownloadLimits {
     connect_timeout_secs: 30,
     stall_bytes_per_sec: 1024,
@@ -282,6 +293,8 @@ pub(crate) const WORDPRESS_DOWNLOAD_LIMITS: DownloadLimits = DownloadLimits {
     retries: 3,
     retry_delay_secs: 5,
     retry_window_secs: 300,
+    max_redirects: 5,
+    protocols: "=https",
 };
 
 /// File name of the archive inside the private download directory.
@@ -452,12 +465,30 @@ enum ToolError {
 /// partial-transfer / HTTP/2 stream errors (curl 56/18/92) actually seen from
 /// wordpress.org. It is safe here: a GET is idempotent and curl truncates the
 /// `--output` file before each retry. A 4xx is thus retried too, costing at
-/// most `retries × retry_delay_secs`. All flags exist since curl 7.71.
+/// most `retries × retry_delay_secs`.
+///
+/// `--location` follows redirects, bounded by `--max-redirs`; `--proto` and
+/// `--proto-redir` restrict the URL and every redirect to
+/// `limits.protocols` (a refused one fails with curl exit 1, never retried
+/// by CI). `--globoff` keeps `{}`/`[]` in a mirror's path literal instead of
+/// curl's URL globbing (several downloads). All flags exist since curl 7.71
+/// (checked on 7.81, 8.5, 8.14 and 8.18).
 fn curl_download_args(url: &str, dest: &Path, limits: &DownloadLimits) -> Vec<OsString> {
-    let mut args: Vec<OsString> = ["--fail", "--silent", "--show-error", "--retry-all-errors"]
-        .iter()
-        .map(OsString::from)
-        .collect();
+    let mut args: Vec<OsString> = [
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--retry-all-errors",
+        "--globoff",
+        "--location",
+        "--proto",
+        limits.protocols,
+        "--proto-redir",
+        limits.protocols,
+    ]
+    .iter()
+    .map(OsString::from)
+    .collect();
     for (flag, value) in [
         ("--connect-timeout", limits.connect_timeout_secs),
         ("--speed-limit", limits.stall_bytes_per_sec),
@@ -466,6 +497,7 @@ fn curl_download_args(url: &str, dest: &Path, limits: &DownloadLimits) -> Vec<Os
         ("--retry", limits.retries),
         ("--retry-delay", limits.retry_delay_secs),
         ("--retry-max-time", limits.retry_window_secs),
+        ("--max-redirs", limits.max_redirects),
     ] {
         args.push(flag.into());
         args.push(value.to_string().into());
@@ -634,9 +666,10 @@ fn download_and_extract(
     with_cleanup(installed, dir.remove(), &dir_path)
 }
 
-/// Downloads and extracts the latest WordPress into the specified site directory.
+/// Downloads and extracts WordPress into the specified site directory.
 ///
-/// Downloads [`crate::constants::LATEST_WORDPRESS_URL`] with `curl` (bounded
+/// Downloads `url` (wordpress.org's latest or the configured mirror, see
+/// [`crate::utils::setup_config::LoadedConfig::download_url`]) with `curl` (bounded
 /// timeouts and retries, see [`WORDPRESS_DOWNLOAD_LIMITS`]) into a fresh
 /// `0700` directory under `/tmp` (never the site root, see `PrivateDir`;
 /// `/tmp` must pass `check_temp_parent`), extracts it as the web server user
@@ -645,11 +678,12 @@ fn download_and_extract(
 /// # Arguments
 ///
 /// * `site_path` - The directory path where WordPress should be installed
+/// * `url` - The validated archive URL
 ///
 /// # Examples
 ///
 /// ```ignore
-/// match put_wordpress_in_site_directory("/var/www/mysite") {
+/// match put_wordpress_in_site_directory("/var/www/mysite", &DownloadUrl::default()) {
 ///     Ok(()) => println!("WordPress installed successfully"),
 ///     Err(e) => eprintln!("Installation failed: {}", e),
 /// }
@@ -663,12 +697,15 @@ fn download_and_extract(
 /// write), or `curl`/`tar`/`runuser` are missing;
 /// [`FileCreationError::InsufficientPermissions`] if `/tmp` is not a
 /// root-owned, sticky (or not world-writable) directory.
-pub fn put_wordpress_in_site_directory(site_path: &str) -> Result<(), FileCreationError> {
+pub fn put_wordpress_in_site_directory(
+    site_path: &str,
+    url: &DownloadUrl,
+) -> Result<(), FileCreationError> {
     let parent = Path::new(DOWNLOAD_PARENT);
     check_temp_parent(parent, DOWNLOAD_PARENT_OWNER)?;
     download_and_extract(
         Path::new(site_path),
-        crate::constants::LATEST_WORDPRESS_URL,
+        url.as_str(),
         &WORDPRESS_DOWNLOAD_LIMITS,
         parent,
         SYSTEM_TOOLS,
@@ -2734,6 +2771,8 @@ require_once ABSPATH . 'wp-settings.php';
         retries: 0,
         retry_delay_secs: 0,
         retry_window_secs: 0,
+        max_redirects: 0,
+        protocols: "=file",
     };
 
     /// Mirrors the CI retry pattern `WP_DOWNLOAD_NET_ERROR` in
@@ -2836,6 +2875,12 @@ require_once ABSPATH . 'wp-settings.php';
             "--silent",
             "--show-error",
             "--retry-all-errors",
+            "--globoff",
+            "--location",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
             "--connect-timeout",
             "30",
             "--speed-limit",
@@ -2850,6 +2895,8 @@ require_once ABSPATH . 'wp-settings.php';
             "5",
             "--retry-max-time",
             "300",
+            "--max-redirs",
+            "5",
             "--output",
             "/tmp/d/wordpress.tar.gz",
             "https://example.org/a.tar.gz",
@@ -2956,6 +3003,42 @@ require_once ABSPATH . 'wp-settings.php';
                 path.display()
             );
         }
+    }
+
+    #[test]
+    fn https_only_policy_refuses_other_protocols_before_any_file_is_written() {
+        // The production protocol policy, on a local file:// source that the
+        // test limits would accept: curl must refuse it (exit 1), so a
+        // mirror can never make root's curl read a file or use plain http.
+        let f = DownloadFixture::new();
+        let url = file_url(&fake_wordpress_tarball(f.src.path()));
+        let limits = DownloadLimits {
+            protocols: WORDPRESS_DOWNLOAD_LIMITS.protocols,
+            ..TEST_LIMITS
+        };
+        let err = download_and_extract(f.site.path(), &url, &limits, f.tmp.path(), TEST_TOOLS)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Command failed with status exit status: 1: curl: (1)"),
+            "{err}"
+        );
+        assert!(!ci_would_retry(&err), "{err}");
+        assert!(fs::read_dir(f.site.path()).unwrap().next().is_none());
+        f.assert_temp_clean();
+        assert_eq!(WORDPRESS_DOWNLOAD_LIMITS.protocols, "=https");
+    }
+
+    #[test]
+    fn curl_download_args_keep_the_url_last_and_literal() {
+        let url = DownloadUrl::parse("https://m.example/wp-{a,b}[1-2].tar.gz").unwrap();
+        let args = curl_download_args(url.as_str(), Path::new("/d/w.tar.gz"), &TEST_LIMITS);
+        assert_eq!(args.last(), Some(&OsString::from(url.as_str())));
+        assert!(args.contains(&OsString::from("--globoff")));
+        let proto = args.iter().position(|a| a == "--proto").unwrap();
+        let redir = args.iter().position(|a| a == "--proto-redir").unwrap();
+        assert_eq!(args[proto + 1], "=file");
+        assert_eq!(args[redir + 1], "=file");
     }
 
     #[test]
@@ -3280,7 +3363,8 @@ require_once ABSPATH . 'wp-settings.php';
         fs::create_dir(&site_path).unwrap();
         set_path_permissions(&site_path, 0o777).unwrap();
 
-        put_wordpress_in_site_directory(site_path.to_str().unwrap()).unwrap();
+        put_wordpress_in_site_directory(site_path.to_str().unwrap(), &DownloadUrl::default())
+            .unwrap();
 
         assert!(site_path.join("wp-config-sample.php").exists());
         assert!(site_path.join("wp-admin").is_dir());
