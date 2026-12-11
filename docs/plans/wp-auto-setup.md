@@ -1,6 +1,6 @@
 # Plan — Automatic WordPress setup (`--setup`) and plugin provisioning
 
-**Status (2026-12-10):** P0–P6.9, P8 and the [shipped follow-ups](#shipped-follow-ups) merged into `feat/wp-auto-setup`; P7 (plugins) waits for approval. Last E2E data point: GHA CI run on `ee0d4b2`, 77/77 ignored tests green. Open items: [Follow-ups](#follow-ups), incl. the [QA-VM checklist](#qa-vm-checklist).
+**Status (2026-12-11):** P0–P6.9, P8 and the [shipped follow-ups](#shipped-follow-ups) merged into `feat/wp-auto-setup`; P7 (plugins) waits for approval. Last E2E data point: GHA CI run on `48cd464`, 88/88 ignored tests green. Open items: [Follow-ups](#follow-ups), incl. the [QA-VM checklist](#qa-vm-checklist).
 
 ## TLDR
 
