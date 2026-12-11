@@ -458,6 +458,7 @@ Because the release is assembled as a draft, any failure before the final step l
 - **`update --wp` fails extracting WordPress (`Permission denied`)** – WordPress is extracted as `www-data`, so a root-owned subdirectory added by hand to a static site blocks it (fail closed: the update is reverted). `chown -R www-data:www-data` that directory, then re-run.
 - **Nginx validation failures** – inspect `nginx -t` output. The tool cancels the operation if validation fails before or after file changes.
 - **Database errors** – ensure the MySQL root user can create databases without a password or update `src/constants.rs` to match your environment.
+- **`Lock wait timed out after 60 s`** / **`No answer from the MySQL server within 120 s`** – another session held a lock on the database (e.g. an open transaction, a running import), or the server hung. Nothing was changed by a lock-wait timeout; e2sp ends its own timed-out session. `spawn` is reverted; `delete` has already removed everything else, so re-run `e2sp delete <site> --force` once the lock is released (`SHOW PROCESSLIST` shows the holder).
 
 ## License
 

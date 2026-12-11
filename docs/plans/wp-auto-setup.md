@@ -300,13 +300,14 @@ Tests the **whole tool** in a throwaway all-in-one container laid out like a QA 
 
 ## Follow-ups
 - Run the QA-VM checklist below.
-- Bound the remaining unbounded steps: acme.sh `--issue`, the WordPress tar extraction under `runuser`, MySQL `CREATE`/`DROP DATABASE` (no lock-wait limit).
+- Bound the remaining unbounded steps: acme.sh `--issue`, the WordPress tar extraction under `runuser`.
 - arm64 E2E leg; Apache flavour (needs e2sp Apache support first): **deferred** (user decision: arm64 not needed soon).
 
 ### Shipped follow-ups
 - **`list` symlinks** (`f36219b`): a symlinked config (also dangling or to a directory) is listed as `not managed by e2sp (symlink)`, never followed or hidden.
 - **acme.sh outside `PATH`** (`a7d18ba`): `utils::acme_bin` (see [Risks](#risks--mitigations)); `delete` refuses up front (exit 1, nothing removed, `--force` never bypasses it) when the site has an acme.sh registration (`/root/.acme.sh/<site>[_ecc]/<site>.conf`) but no usable acme.sh; without one, an untrusted fallback only warns.
 - **WP-CLI timeouts** (`1f8f502`, `ce27635`, `0e68ff1`): see Risks "Hung WP-CLI step".
+- **MySQL limits** (`utils::db`): every connection sets `lock_wait_timeout` = 60 s (MDL waits of `CREATE`/`DROP DATABASE`; defaults: MariaDB 1 day, MySQL 1 year) and 120 s client read/write timeouts (Unix socket included; TCP connect 10 s). Errors `DbError::LockWaitTimeout` (1205, nothing changed) / `IoTimeout` (on it the session is `KILL`ed, else the abandoned statement would still run once unblocked; verified on MariaDB 11.8 for `GRANT`, whose grant-table waits ignore `lock_wait_timeout`). A failed `GRANT` drops the database just created (was leaked: spawn records it only on success). Normal failure paths: spawn rollback; `delete` drops the DB last, so files/configs/SSL are already gone, nginx still reloads, exit 1 with the partial-delete hint (re-run with `--force`). Not bounded: a Unix-socket `connect` (no limit in mysql 26).
 - **Refactor** (`e2d0ef9`, `de18ab9`): `cli/update_steps.rs`; rerun planning moved to `cli/setup/update.rs`. No behaviour change.
 - **WordPress download mirror** (`399addb`, `941034c`): `[wordpress] download_url` (`utils::download_url`): `https://` only, host[:port] (numeric hosts dotted-quad IPv4, IPv6 literals parsed by std, no trailing dot), path, printable ASCII, ≤2048 bytes; credentials, query strings and fragments refused. Never put tokens or credentials anywhere in the URL (path included): it is visible in `ps` during the download. Treated as sensitive (internal hosts/paths): the file must be 0600 (D12), errors name the rule, never the URL. Validated while parsing, before any mutation; a broken file blocks every WordPress install (user decision). curl adds `--globoff --location --max-redirs 5 --proto =https --proto-redir =https` (verified on curl 7.81, 8.5, 8.14, 8.18). Covers only the core archive: language packs still come from wordpress.org.
 

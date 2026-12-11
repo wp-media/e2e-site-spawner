@@ -440,6 +440,41 @@ pub const DB_CHARSET: &str = "utf8mb4";
 /// provides the best balance of performance and compatibility.
 pub const DB_COLLATION: &str = "utf8mb4_general_ci";
 
+/// Server-side limit, in seconds, of every lock wait of e2sp's own MySQL
+/// session (`SET SESSION lock_wait_timeout`, sent on connect).
+///
+/// Bounds the metadata-lock waits of `CREATE`/`DROP DATABASE` (e.g. another
+/// session's open transaction on a table of the database), which otherwise
+/// last a day (MariaDB default) or a year (MySQL). On expiry the server
+/// answers error 1205 ([`crate::utils::db::DbError::LockWaitTimeout`]) and
+/// the statement changes nothing. 60 s outlasts any brief lock of a QA site
+/// yet fails a stuck one while the operator still waits. MariaDB opens the
+/// grant tables without this limit (`GRANT` keeps waiting), so
+/// [`DB_IO_TIMEOUT`] is the backstop there.
+pub const DB_LOCK_WAIT_TIMEOUT_SECS: u32 = 60;
+
+/// Client-side limit of each read or write on the MySQL connection: bounds a
+/// hung server and the waits `lock_wait_timeout` does not cover
+/// ([`crate::utils::db::DbError::IoTimeout`]).
+///
+/// Twice [`DB_LOCK_WAIT_TIMEOUT_SECS`], so a lock wait ends with the server's
+/// clear error 1205 first, with 60 s left for the statement itself (dropping
+/// a QA WordPress database takes well under a second).
+pub const DB_IO_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Limit of the TCP connect, used only when no MySQL Unix socket exists. A
+/// Unix-socket connect has no limit in the mysql crate; the handshake after
+/// it is bounded by [`DB_IO_TIMEOUT`].
+pub const DB_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+// The read timeout must leave the server's lock-wait error time to arrive,
+// and the mysql crate rejects zero timeouts.
+const _: () = assert!(
+    DB_LOCK_WAIT_TIMEOUT_SECS >= 1
+        && (DB_LOCK_WAIT_TIMEOUT_SECS as u64) < DB_IO_TIMEOUT.as_secs()
+        && DB_CONNECT_TIMEOUT.as_secs() >= 1
+);
+
 /// PHP version used for new sites when no `--php` option is given.
 ///
 /// Must be in the strict `X.Y` form accepted by

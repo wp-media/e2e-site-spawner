@@ -28,9 +28,13 @@
 //! assert_eq!(db_name, "wp_example_com");
 //! ```
 
-use crate::constants::{DB_CHARSET, DB_COLLATION, DB_HOST, DB_ROOT_USER, DB_USER};
+use crate::constants::{
+    DB_CHARSET, DB_COLLATION, DB_CONNECT_TIMEOUT, DB_HOST, DB_IO_TIMEOUT,
+    DB_LOCK_WAIT_TIMEOUT_SECS, DB_ROOT_USER, DB_USER,
+};
 use mysql::prelude::*;
 use mysql::*;
+use std::time::Duration;
 
 /// Custom error type for database operations.
 ///
@@ -48,6 +52,19 @@ pub enum DbError {
     PermissionDenied(String),
     /// The provided database name violates naming rules
     InvalidDatabaseName(String),
+    /// The server gave up a lock wait after `limit_secs` (error 1205): another
+    /// session holds a lock on the database; the statement changed nothing.
+    LockWaitTimeout {
+        /// The session's `lock_wait_timeout`, in seconds.
+        limit_secs: u32,
+    },
+    /// No answer from the server within `limit_secs` (client read/write
+    /// timeout): server hung, overloaded, or a wait `lock_wait_timeout` does
+    /// not bound. The statement's outcome on the server is unknown.
+    IoTimeout {
+        /// The client read/write timeout, in seconds.
+        limit_secs: u64,
+    },
 }
 
 impl std::fmt::Display for DbError {
@@ -58,6 +75,16 @@ impl std::fmt::Display for DbError {
             DbError::DatabaseExists(db) => write!(f, "Database '{}' already exists", db),
             DbError::PermissionDenied(msg) => write!(f, "Permission denied: {}", msg),
             DbError::InvalidDatabaseName(msg) => write!(f, "Invalid database name: {}", msg),
+            DbError::LockWaitTimeout { limit_secs } => write!(
+                f,
+                "Lock wait timed out after {limit_secs} s: another session holds a lock on the \
+                 database (e.g. an open transaction); nothing was changed, retry once it is released"
+            ),
+            DbError::IoTimeout { limit_secs } => write!(
+                f,
+                "No answer from the MySQL server within {limit_secs} s (hung, overloaded or \
+                 waiting for a lock); check the server and whether the statement took effect"
+            ),
         }
     }
 }
@@ -65,15 +92,60 @@ impl std::fmt::Display for DbError {
 impl std::error::Error for DbError {}
 
 impl From<mysql::Error> for DbError {
-    /// Converts MySQL errors into appropriate DbError variants.
-    ///
-    /// Maps specific MySQL error codes to semantic error types:
-    /// - 1007: Database exists
-    /// - 1044, 1045: Access/permission denied
-    /// - Others: Generic MySQL error
+    /// Converts a MySQL error with the production limits
+    /// ([`DbLimits::PRODUCTION`]); see [`DbLimits::classify`].
     fn from(err: mysql::Error) -> Self {
+        DbLimits::PRODUCTION.classify(err)
+    }
+}
+
+/// Time limits of one e2sp MySQL session: every connection gets them
+/// ([`bounded_opts`]), so no statement can block e2sp forever.
+///
+/// Production code uses [`DbLimits::PRODUCTION`] only; tests build short
+/// limits directly (the fields are private, there is no runtime override).
+#[derive(Debug, Clone, Copy)]
+struct DbLimits {
+    /// Server-side `lock_wait_timeout`, in seconds (≥ 1).
+    lock_wait_secs: u32,
+    /// Client read/write timeout per I/O call (non-zero).
+    io: Duration,
+    /// TCP connect timeout (non-zero; TCP fallback only).
+    connect: Duration,
+}
+
+impl DbLimits {
+    /// The limits from `constants` ([`DB_LOCK_WAIT_TIMEOUT_SECS`],
+    /// [`DB_IO_TIMEOUT`], [`DB_CONNECT_TIMEOUT`]).
+    const PRODUCTION: DbLimits = DbLimits {
+        lock_wait_secs: DB_LOCK_WAIT_TIMEOUT_SECS,
+        io: DB_IO_TIMEOUT,
+        connect: DB_CONNECT_TIMEOUT,
+    };
+
+    /// The statement that applies [`DbLimits::lock_wait_secs`] to the session.
+    fn lock_wait_statement(&self) -> String {
+        format!("SET SESSION lock_wait_timeout = {}", self.lock_wait_secs)
+    }
+
+    /// Maps a MySQL error to a [`DbError`], naming these limits on timeouts.
+    ///
+    /// - 1205 (`ER_LOCK_WAIT_TIMEOUT`): [`DbError::LockWaitTimeout`]
+    /// - client read/write timeout ([`is_io_timeout`]): [`DbError::IoTimeout`]
+    /// - 1007: [`DbError::DatabaseExists`]; 1044, 1045:
+    ///   [`DbError::PermissionDenied`]
+    /// - anything else: [`DbError::MySqlError`]
+    fn classify(&self, err: mysql::Error) -> DbError {
+        if is_io_timeout(&err) {
+            return DbError::IoTimeout {
+                limit_secs: self.io.as_secs(),
+            };
+        }
         match err {
             mysql::Error::MySqlError(ref e) => match e.code {
+                1205 => DbError::LockWaitTimeout {
+                    limit_secs: self.lock_wait_secs,
+                },
                 1007 => DbError::DatabaseExists(e.message.clone()),
                 1044 | 1045 => DbError::PermissionDenied(e.message.clone()),
                 _ => DbError::MySqlError(e.message.clone()),
@@ -81,6 +153,104 @@ impl From<mysql::Error> for DbError {
             _ => DbError::MySqlError(err.to_string()),
         }
     }
+}
+
+/// Whether `err` is an expired client read/write timeout.
+///
+/// The OS reports `SO_RCVTIMEO`/`SO_SNDTIMEO` expiry as `WouldBlock` (EAGAIN,
+/// Linux) or `TimedOut`; the mysql crate wraps it as `IoError` (socket
+/// writes) or inside `CodecError` (packet reads), whose `io::Error` is only
+/// reachable through `source()`.
+fn is_io_timeout(err: &mysql::Error) -> bool {
+    use std::error::Error as _;
+    let io = match err {
+        mysql::Error::IoError(e) => Some(e),
+        mysql::Error::CodecError(e) => e.source().and_then(|s| s.downcast_ref::<std::io::Error>()),
+        _ => None,
+    };
+    io.is_some_and(|e| {
+        matches!(
+            e.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        )
+    })
+}
+
+/// Runs `statement` on `conn`, mapping its error with `limits`
+/// ([`DbLimits::classify`]). On a client timeout the server may still be
+/// running the abandoned statement (and would apply it later), so the
+/// session is killed first ([`kill_session`]).
+///
+/// # Arguments
+///
+/// * `conn` - The connection.
+/// * `limits` - Its session's limits.
+/// * `statement` - The statement(s) to run on `conn`.
+///
+/// # Errors
+///
+/// The mapped error of `statement`.
+fn run_bounded<T>(
+    conn: &mut Conn,
+    limits: &DbLimits,
+    statement: impl FnOnce(&mut Conn) -> mysql::Result<T>,
+) -> Result<T, DbError> {
+    let id = conn.connection_id();
+    statement(conn).map_err(|e| {
+        let err = limits.classify(e);
+        if matches!(err, DbError::IoTimeout { .. }) {
+            kill_session(id, limits);
+        }
+        err
+    })
+}
+
+/// Ends server session `id` (`KILL CONNECTION`, which also aborts a lock
+/// wait) from a new connection, so a statement e2sp gave up on cannot take
+/// effect later. Best effort: a failure is reported on stderr.
+///
+/// # Arguments
+///
+/// * `id` - The server's connection id of the abandoned session.
+/// * `limits` - Limits of the killing session.
+fn kill_session(id: u32, limits: &DbLimits) {
+    let killed = create_connection_with(&DbConfig::default(), limits).and_then(|mut conn| {
+        session_gone_is_ok(conn.query_drop(format!("KILL CONNECTION {id}")))
+            .map_err(|e| limits.classify(e))
+    });
+    if let Err(e) = killed {
+        eprintln!(
+            "✗ Could not end the timed-out MySQL session {id}: {e}. Its statement may still take effect."
+        );
+    }
+}
+
+/// Treats error 1094 (`ER_NO_SUCH_THREAD`: the session already ended) of a
+/// `KILL` as success.
+///
+/// # Arguments
+///
+/// * `result` - The `KILL` result.
+fn session_gone_is_ok(result: mysql::Result<()>) -> mysql::Result<()> {
+    match result {
+        Err(mysql::Error::MySqlError(ref e)) if e.code == 1094 => Ok(()),
+        other => other,
+    }
+}
+
+/// Applies `limits` to connection options: client read/write and TCP connect
+/// timeouts, and the session's `lock_wait_timeout` (run on connect by the
+/// mysql crate, so a connection never exists without it).
+///
+/// # Arguments
+///
+/// * `opts` - Options naming the server and user.
+/// * `limits` - The limits to apply.
+fn bounded_opts(opts: OptsBuilder, limits: &DbLimits) -> OptsBuilder {
+    opts.read_timeout(Some(limits.io))
+        .write_timeout(Some(limits.io))
+        .tcp_connect_timeout(Some(limits.connect))
+        .init(vec![limits.lock_wait_statement()])
 }
 
 /// Configuration for database connection.
@@ -189,6 +359,9 @@ impl Default for DbConfig {
 /// - User lacks CREATE privileges
 /// - Database exists and `should_retry` is false
 /// - All retry attempts (up to _20) are exhausted
+/// - A statement exceeds a session limit ([`DbError::LockWaitTimeout`],
+///   [`DbError::IoTimeout`]); if the database was created but its grant
+///   failed, it is dropped again (see [`create_database_with`])
 ///
 /// # Security
 ///
@@ -196,12 +369,24 @@ impl Default for DbConfig {
 /// in DB_USER constant. Ensure this user is properly configured with
 /// limited host access (typically 'localhost' only).
 pub fn create_wordpress_database(db_name: &str, should_retry: bool) -> Result<String, DbError> {
-    // Validate database name
-    validate_db_name(db_name)?;
+    create_wordpress_database_with(db_name, should_retry, &DbLimits::PRODUCTION)
+}
 
-    // Create connection
-    let config = DbConfig::default();
-    let mut conn = create_connection(&config)?;
+/// [`create_wordpress_database`] with explicit session `limits` (short ones
+/// in tests).
+///
+/// # Arguments
+///
+/// * `db_name` - The desired name for the database.
+/// * `should_retry` - Try `_1`..`_20` suffixes when the name is taken.
+/// * `limits` - Time limits of the session.
+fn create_wordpress_database_with(
+    db_name: &str,
+    should_retry: bool,
+    limits: &DbLimits,
+) -> Result<String, DbError> {
+    validate_db_name(db_name)?;
+    let mut conn = create_connection_with(&DbConfig::default(), limits)?;
 
     let mut suffix: u32 = 0;
     let max_retries: u32 = 20;
@@ -221,10 +406,8 @@ pub fn create_wordpress_database(db_name: &str, should_retry: bool) -> Result<St
 
         validate_db_name(&current_db_name)?;
 
-        // Check if this database exists - pass the connection
-        if !database_exists(&current_db_name, Some(&mut conn))? {
-            // Database doesn't exist, we can create it
-            create_database(&mut conn, &current_db_name)?;
+        if !schema_exists(&mut conn, &current_db_name, limits)? {
+            create_database_with(&mut conn, &current_db_name, limits)?;
             if suffix > 0 {
                 println!(
                     "  Note: Original name '{}' was taken, used suffix _{}",
@@ -252,156 +435,193 @@ pub fn create_wordpress_database(db_name: &str, should_retry: bool) -> Result<St
     }
 }
 
-/// Creates a connection to MySQL/MariaDB server.
-///
-/// Establishes a connection using the provided configuration parameters.
-/// For root user connections, uses Unix socket authentication which is
-/// the default on modern MySQL/MariaDB installations.
+/// MySQL/MariaDB Unix sockets, in lookup order: Debian/Ubuntu, macOS,
+/// CentOS/RHEL, alternative.
+const SOCKET_PATHS: [&str; 4] = [
+    "/var/run/mysqld/mysqld.sock",
+    "/tmp/mysql.sock",
+    "/var/lib/mysql/mysql.sock",
+    "/var/run/mysql/mysql.sock",
+];
+
+/// [`create_connection_with`] the production limits
+/// ([`DbLimits::PRODUCTION`]).
 ///
 /// # Arguments
 ///
-/// * `config` - Database configuration containing connection parameters
+/// * `config` - Server and user.
 ///
-/// # Returns
+/// # Errors
 ///
-/// * `Ok(Conn)` - An active database connection
-/// * `Err(DbError)` - If connection failed
-///
-/// # Connection Strategy
-///
-/// - For root user: Uses Unix socket authentication (no password)
-/// - For other users: Uses TCP/IP with password authentication
-/// - Socket path auto-detection for different systems
-///
-/// # Unix Socket Authentication
-///
-/// Modern MySQL/MariaDB installations use unix_socket/auth_socket plugin
-/// for root by default. This requires:
-/// - Process must run as system root (via sudo)
-/// - Connection via Unix socket (not TCP)
-/// - No password needed (OS user verification)
+/// See [`create_connection_with`].
 fn create_connection(config: &DbConfig) -> Result<Conn, DbError> {
-    // For root user, use Unix socket authentication
-    if config.user == "root" {
-        // Try common socket paths
-        let socket_paths = [
-            "/var/run/mysqld/mysqld.sock", // Ubuntu/Debian default
-            "/tmp/mysql.sock",             // macOS default
-            "/var/lib/mysql/mysql.sock",   // CentOS/RHEL default
-            "/var/run/mysql/mysql.sock",   // Alternative path
-        ];
-
-        // Find the first existing socket
-        let socket_path = socket_paths
-            .iter()
-            .find(|path| std::path::Path::new(path).exists());
-
-        match socket_path {
-            Some(socket) => {
-                // Use socket authentication for root
-                let opts = OptsBuilder::new()
-                    .socket(Some(*socket))
-                    .user(Some(&config.user))
-                    // No password needed for socket auth
-                    .db_name(None::<String>);
-
-                Conn::new(opts).map_err(|e| {
-                    // Provide helpful error message
-                    if e.to_string().contains("Access denied") {
-                        DbError::ConnectionError(format!(
-                            "Access denied for root@localhost. Make sure you're running with 'sudo'. Error: {}",
-                            e
-                        ))
-                    } else {
-                        DbError::ConnectionError(e.to_string())
-                    }
-                })
-            }
-            None => {
-                // Fallback to TCP connection if no socket found
-                // This will likely fail with modern MySQL/MariaDB but provides better error
-                let opts = OptsBuilder::new()
-                    .ip_or_hostname(Some(&config.host))
-                    .tcp_port(config.port)
-                    .user(Some(&config.user))
-                    .pass(config.password.as_deref());
-
-                Conn::new(opts).map_err(|e| {
-                    DbError::ConnectionError(format!(
-                        "Failed to connect as root. Unix socket not found and TCP connection failed. \
-                        Make sure you're running with 'sudo' and MySQL is running. Error: {}",
-                        e
-                    ))
-                })
-            }
-        }
-    } else {
-        // For non-root users, use standard TCP connection
-        let opts = OptsBuilder::new()
-            .ip_or_hostname(Some(&config.host))
-            .tcp_port(config.port)
-            .user(Some(&config.user))
-            .pass(config.password.as_deref())
-            .prefer_socket(false); // Use TCP for non-root users
-
-        Conn::new(opts).map_err(|e| DbError::ConnectionError(e.to_string()))
-    }
+    create_connection_with(config, &DbLimits::PRODUCTION)
 }
 
-/// Creates a database and grants privileges to WordPress user.
+/// Creates a connection to the MySQL/MariaDB server, bounded by `limits`
+/// ([`bounded_opts`]).
 ///
-/// Internal function that executes the actual SQL commands to:
-/// 1. Create the database with UTF8MB4 encoding
-/// 2. Grant all privileges to WordPress user
-/// 3. Flush privileges to apply changes immediately
+/// Root uses Unix-socket authentication (no password; the process must run
+/// as system root, i.e. via sudo) on the first existing [`SOCKET_PATHS`]
+/// entry, else falls back to TCP (which then likely fails, with a hint).
+/// Other users connect over TCP with their password.
 ///
 /// # Arguments
 ///
-/// * `conn` - Active database connection with CREATE privileges
-/// * `db_name` - Name of the database to create
+/// * `config` - Server and user.
+/// * `limits` - Time limits of the session.
 ///
-/// # Returns
+/// # Errors
 ///
-/// * `Ok(())` - If database was created and privileges granted successfully
-/// * `Err(DbError)` - If any operation failed
+/// [`DbError::IoTimeout`] if the server does not answer in time, else
+/// [`DbError::ConnectionError`] (also when the session limit cannot be set).
+fn create_connection_with(config: &DbConfig, limits: &DbLimits) -> Result<Conn, DbError> {
+    let socket = SOCKET_PATHS
+        .into_iter()
+        .find(|path| std::path::Path::new(path).exists());
+    Conn::new(connection_opts(config, socket, limits))
+        .map_err(|e| connection_error(config, socket, limits, e))
+}
+
+/// Connection options for `config`: the Unix `socket` for root when one
+/// exists, else TCP; always bounded by `limits` ([`bounded_opts`]).
 ///
-/// # SQL Operations
+/// # Arguments
 ///
-/// Executes the following SQL commands:
+/// * `config` - Server and user.
+/// * `socket` - The MySQL Unix socket found, if any.
+/// * `limits` - Time limits of the session.
+fn connection_opts(config: &DbConfig, socket: Option<&str>, limits: &DbLimits) -> OptsBuilder {
+    let opts = OptsBuilder::new().user(Some(&config.user));
+    let opts = match (config.user == DB_ROOT_USER, socket) {
+        // Socket auth: no password, no default database.
+        (true, Some(socket)) => opts.socket(Some(socket)).db_name(None::<String>),
+        (true, None) => opts
+            .ip_or_hostname(Some(&config.host))
+            .tcp_port(config.port)
+            .pass(config.password.as_deref()),
+        (false, _) => opts
+            .ip_or_hostname(Some(&config.host))
+            .tcp_port(config.port)
+            .pass(config.password.as_deref())
+            .prefer_socket(false),
+    };
+    bounded_opts(opts, limits)
+}
+
+/// Maps a failed connect to a [`DbError`] with a hint for root.
+///
+/// # Arguments
+///
+/// * `config` - Server and user.
+/// * `socket` - The Unix socket used, if any.
+/// * `limits` - The session's limits (named by [`DbError::IoTimeout`]).
+/// * `err` - The connect error.
+fn connection_error(
+    config: &DbConfig,
+    socket: Option<&str>,
+    limits: &DbLimits,
+    err: mysql::Error,
+) -> DbError {
+    if is_io_timeout(&err) {
+        return limits.classify(err);
+    }
+    let message = match (config.user == DB_ROOT_USER, socket) {
+        (true, Some(_)) if err.to_string().contains("Access denied") => format!(
+            "Access denied for root@localhost. Make sure you're running with 'sudo'. Error: {err}"
+        ),
+        (true, None) => format!(
+            "Failed to connect as root. Unix socket not found and TCP connection failed. \
+             Make sure you're running with 'sudo' and MySQL is running. Error: {err}"
+        ),
+        _ => err.to_string(),
+    };
+    DbError::ConnectionError(message)
+}
+
+/// [`create_database_with`] the production limits ([`DbLimits::PRODUCTION`]);
+/// tests only (production goes through [`create_wordpress_database`]).
+///
+/// # Arguments
+///
+/// * `conn` - Connection with CREATE privileges.
+/// * `db_name` - Name of the database to create.
+///
+/// # Errors
+///
+/// See [`create_database_with`].
+#[cfg(test)]
+fn create_database(conn: &mut Conn, db_name: &str) -> Result<(), DbError> {
+    create_database_with(conn, db_name, &DbLimits::PRODUCTION)
+}
+
+/// Creates a database and grants the WordPress user all privileges on it:
+///
 /// ```sql
 /// CREATE DATABASE `db_name` CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;
 /// GRANT ALL PRIVILEGES ON `db_name`.* TO 'wordpress'@'localhost';
 /// FLUSH PRIVILEGES;
 /// ```
 ///
+/// All or nothing: when the grant fails after the database was created, the
+/// database is dropped again ([`undo_create`]), so a caller that records only
+/// successes (spawn's rollback) never leaks it.
+///
+/// # Arguments
+///
+/// * `conn` - Connection with CREATE privileges.
+/// * `db_name` - Name of the database to create.
+/// * `limits` - The session's limits (for error mapping and the cleanup).
+///
 /// # Errors
 ///
-/// Returns an error if:
-/// - Database already exists (MySQL error 1007)
-/// - User lacks CREATE privilege
-/// - WordPress user doesn't exist
-/// - Any SQL command fails
-fn create_database(conn: &mut Conn, db_name: &str) -> Result<(), DbError> {
-    let create_query = format!(
-        "CREATE DATABASE `{}` CHARACTER SET {} COLLATE {}",
-        db_name, DB_CHARSET, DB_COLLATION
-    );
+/// Any failed statement, e.g. 1007 (exists), a missing WordPress user, or a
+/// timeout ([`DbError::LockWaitTimeout`], [`DbError::IoTimeout`]).
+fn create_database_with(conn: &mut Conn, db_name: &str, limits: &DbLimits) -> Result<(), DbError> {
+    let create_query =
+        format!("CREATE DATABASE `{db_name}` CHARACTER SET {DB_CHARSET} COLLATE {DB_COLLATION}");
+    run_bounded(conn, limits, |c| c.exec_drop(&create_query, ()))?;
+    grant_privileges(conn, db_name, limits).map_err(|e| undo_create(db_name, limits, e))
+}
 
-    conn.exec_drop(&create_query, ()).map_err(DbError::from)?;
+/// Grants the WordPress user ([`DB_USER`]@[`DB_HOST`]) all privileges on
+/// `db_name` and flushes privileges.
+///
+/// # Arguments
+///
+/// * `conn` - Connection with GRANT privileges.
+/// * `db_name` - The database.
+/// * `limits` - The session's limits (for error mapping).
+///
+/// # Errors
+///
+/// The first failed statement.
+fn grant_privileges(conn: &mut Conn, db_name: &str, limits: &DbLimits) -> Result<(), DbError> {
+    let grant_query = format!("GRANT ALL PRIVILEGES ON `{db_name}`.* TO '{DB_USER}'@'{DB_HOST}'");
+    run_bounded(conn, limits, |c| c.exec_drop(&grant_query, ()))?;
+    run_bounded(conn, limits, |c| c.exec_drop("FLUSH PRIVILEGES", ()))
+}
 
-    // Grant privileges to WordPress user
-    let grant_query = format!(
-        "GRANT ALL PRIVILEGES ON `{}`.* TO '{}'@'{}'",
-        db_name, DB_USER, DB_HOST
-    );
-
-    conn.exec_drop(&grant_query, ()).map_err(DbError::from)?;
-
-    // Flush privileges to ensure they take effect immediately
-    conn.exec_drop("FLUSH PRIVILEGES", ())
-        .map_err(DbError::from)?;
-
-    Ok(())
+/// Drops `db_name`, just created, after its grant failed with `err`, on a
+/// fresh connection (`err` may have broken the current one). A failed drop is
+/// reported on stderr (the database must be dropped manually).
+///
+/// # Arguments
+///
+/// * `db_name` - The database [`create_database_with`] created.
+/// * `limits` - The session's limits.
+/// * `err` - The grant error.
+///
+/// # Returns
+///
+/// `err`, unchanged: the operation failed either way.
+fn undo_create(db_name: &str, limits: &DbLimits, err: DbError) -> DbError {
+    if let Err(drop_err) = drop_database_with(db_name, limits) {
+        eprintln!(
+            "✗ Database '{db_name}' was created but not granted, and dropping it failed: {drop_err}. Drop it manually."
+        );
+    }
+    err
 }
 
 /// Validates that a database name contains only valid characters.
@@ -512,20 +732,34 @@ pub fn validate_db_name(name: &str) -> Result<(), DbError> {
 /// - Database name is invalid
 /// - Connection to MySQL fails
 /// - User lacks DROP privilege
+/// - Another session holds a lock on the database past
+///   [`DB_LOCK_WAIT_TIMEOUT_SECS`] ([`DbError::LockWaitTimeout`]; nothing is
+///   dropped), or the server does not answer within [`DB_IO_TIMEOUT`]
+///   ([`DbError::IoTimeout`])
 ///
 /// # Warning
 ///
 /// This operation is **destructive** and **permanent**. All tables,
 /// data, and stored procedures in the database will be lost.
 pub fn drop_database(db_name: &str) -> Result<(), DbError> {
+    drop_database_with(db_name, &DbLimits::PRODUCTION)
+}
+
+/// [`drop_database`] with explicit session `limits` (short ones in tests).
+///
+/// # Arguments
+///
+/// * `db_name` - The database to drop.
+/// * `limits` - Time limits of the session.
+///
+/// # Errors
+///
+/// See [`drop_database`].
+fn drop_database_with(db_name: &str, limits: &DbLimits) -> Result<(), DbError> {
     validate_db_name(db_name)?;
-
-    let config = DbConfig::default();
-    let mut conn = create_connection(&config)?;
-    let drop_query = format!("DROP DATABASE IF EXISTS `{}`", db_name);
-    conn.exec_drop(&drop_query, ()).map_err(DbError::from)?;
-
-    Ok(())
+    let mut conn = create_connection_with(&DbConfig::default(), limits)?;
+    let drop_query = format!("DROP DATABASE IF EXISTS `{db_name}`");
+    run_bounded(&mut conn, limits, |c| c.exec_drop(&drop_query, ()))
 }
 
 /// Checks if a database exists.
@@ -587,23 +821,32 @@ pub fn drop_database(db_name: &str) -> Result<(), DbError> {
 /// - User lacks privilege to query information schema
 pub fn database_exists(db_name: &str, conn: Option<&mut Conn>) -> Result<bool, DbError> {
     validate_db_name(db_name)?;
+    let limits = &DbLimits::PRODUCTION;
+    match conn {
+        Some(conn) => schema_exists(conn, db_name, limits),
+        None => schema_exists(
+            &mut create_connection(&DbConfig::default())?,
+            db_name,
+            limits,
+        ),
+    }
+}
 
-    // Create a new connection if none provided
-    #[allow(unused)]
-    let mut owned_conn: Option<Conn> = None;
-    let conn = match conn {
-        Some(existing) => existing,
-        None => {
-            let config = DbConfig::default();
-            owned_conn = Some(create_connection(&config)?);
-            owned_conn.as_mut().unwrap()
-        }
-    };
-
+/// Whether `INFORMATION_SCHEMA.SCHEMATA` lists `db_name` (no validation).
+///
+/// # Arguments
+///
+/// * `conn` - Connection to query on.
+/// * `db_name` - The database name.
+/// * `limits` - The session's limits (for error mapping).
+///
+/// # Errors
+///
+/// The failed query.
+fn schema_exists(conn: &mut Conn, db_name: &str, limits: &DbLimits) -> Result<bool, DbError> {
     let query = "SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = ?";
-    let result: Vec<String> = conn.exec(query, (db_name,)).map_err(DbError::from)?;
-
-    Ok(!result.is_empty())
+    let rows: Vec<String> = run_bounded(conn, limits, |c| c.exec(query, (db_name,)))?;
+    Ok(!rows.is_empty())
 }
 
 /// Creates a database name from a site name.
@@ -642,8 +885,6 @@ pub fn database_exists(db_name: &str, conn: Option<&mut Conn>) -> Result<bool, D
 pub fn create_db_name(site_name: &str) -> String {
     format!("wp_{}", site_name.replace(['.', '-'], "_"))
 }
-
-// use std::time::Duration;
 
 #[cfg(test)]
 mod tests {
@@ -837,6 +1078,209 @@ mod tests {
         }
     }
 
+    // ===== Session limits (pure) =====
+
+    /// Short limits for tests (2 s lock wait, 5 s I/O, 3 s connect).
+    const SHORT: DbLimits = DbLimits {
+        lock_wait_secs: 2,
+        io: Duration::from_secs(5),
+        connect: Duration::from_secs(3),
+    };
+
+    /// A server error with `code`.
+    fn server_error(code: u16) -> mysql::Error {
+        mysql::Error::MySqlError(mysql::MySqlError {
+            state: "HY000".to_string(),
+            code,
+            message: format!("server message {code}"),
+        })
+    }
+
+    #[test]
+    fn test_production_limits_come_from_constants() {
+        let p = DbLimits::PRODUCTION;
+        assert_eq!(p.lock_wait_secs, DB_LOCK_WAIT_TIMEOUT_SECS);
+        assert_eq!(p.io, DB_IO_TIMEOUT);
+        assert_eq!(p.connect, DB_CONNECT_TIMEOUT);
+    }
+
+    #[test]
+    fn test_lock_wait_statement() {
+        assert_eq!(
+            SHORT.lock_wait_statement(),
+            "SET SESSION lock_wait_timeout = 2"
+        );
+    }
+
+    /// Asserts `opts` carries every limit of `limits`.
+    fn assert_bounded(opts: &Opts, limits: &DbLimits) {
+        assert_eq!(opts.get_read_timeout(), Some(&limits.io));
+        assert_eq!(opts.get_write_timeout(), Some(&limits.io));
+        assert_eq!(opts.get_tcp_connect_timeout(), Some(limits.connect));
+        assert_eq!(opts.get_init(), vec![limits.lock_wait_statement()]);
+    }
+
+    #[test]
+    fn test_bounded_opts_sets_every_limit_and_keeps_the_rest() {
+        let opts = Opts::from(bounded_opts(
+            OptsBuilder::new().user(Some("u")).socket(Some("/s")),
+            &SHORT,
+        ));
+        assert_bounded(&opts, &SHORT);
+        assert_eq!(opts.get_user(), Some("u"));
+        assert_eq!(opts.get_socket(), Some("/s"));
+    }
+
+    #[test]
+    fn test_connection_opts_root_with_socket() {
+        let opts = Opts::from(connection_opts(
+            &DbConfig::default(),
+            Some("/run/mysqld/mysqld.sock"),
+            &SHORT,
+        ));
+        assert_eq!(opts.get_socket(), Some("/run/mysqld/mysqld.sock"));
+        assert_eq!(opts.get_user(), Some(DB_ROOT_USER));
+        assert_eq!(opts.get_pass(), None);
+        assert_eq!(opts.get_db_name(), None);
+        assert_bounded(&opts, &SHORT);
+    }
+
+    #[test]
+    fn test_connection_opts_root_without_socket_uses_tcp() {
+        let opts = Opts::from(connection_opts(&DbConfig::default(), None, &SHORT));
+        assert_eq!(opts.get_socket(), None);
+        assert_eq!(opts.get_ip_or_hostname(), DB_HOST);
+        assert_eq!(opts.get_tcp_port(), 3306);
+        assert_eq!(opts.get_user(), Some(DB_ROOT_USER));
+        assert_bounded(&opts, &SHORT);
+    }
+
+    #[test]
+    fn test_connection_opts_non_root_uses_tcp_even_with_socket() {
+        let config = DbConfig {
+            host: "db.test".to_string(),
+            port: 3307,
+            user: "app".to_string(),
+            password: Some("pw".to_string()),
+        };
+        let opts = Opts::from(connection_opts(&config, Some("/s"), &SHORT));
+        assert_eq!(opts.get_socket(), None);
+        assert_eq!(opts.get_ip_or_hostname(), "db.test");
+        assert_eq!(opts.get_tcp_port(), 3307);
+        assert_eq!(opts.get_user(), Some("app"));
+        assert_eq!(opts.get_pass(), Some("pw"));
+        assert!(!opts.get_prefer_socket());
+        assert_bounded(&opts, &SHORT);
+    }
+
+    #[test]
+    fn test_is_io_timeout() {
+        use std::io::{Error as IoError, ErrorKind};
+        for kind in [ErrorKind::WouldBlock, ErrorKind::TimedOut] {
+            // Socket writes fail as `IoError`, packet reads as `CodecError`.
+            assert!(is_io_timeout(&mysql::Error::IoError(IoError::from(kind))));
+            assert!(is_io_timeout(&mysql::Error::CodecError(
+                IoError::from(kind).into()
+            )));
+        }
+        for kind in [ErrorKind::ConnectionReset, ErrorKind::UnexpectedEof] {
+            assert!(!is_io_timeout(&mysql::Error::IoError(IoError::from(kind))));
+            assert!(!is_io_timeout(&mysql::Error::CodecError(
+                IoError::from(kind).into()
+            )));
+        }
+        assert!(!is_io_timeout(&server_error(1205)));
+    }
+
+    #[test]
+    fn test_classify_names_the_limit_of_each_timeout() {
+        assert!(matches!(
+            SHORT.classify(server_error(1205)),
+            DbError::LockWaitTimeout { limit_secs: 2 }
+        ));
+        let read =
+            mysql::Error::CodecError(std::io::Error::from(std::io::ErrorKind::WouldBlock).into());
+        assert!(matches!(
+            SHORT.classify(read),
+            DbError::IoTimeout { limit_secs: 5 }
+        ));
+        // `From` uses the production limits.
+        assert!(matches!(
+            DbError::from(server_error(1205)),
+            DbError::LockWaitTimeout { limit_secs } if limit_secs == DB_LOCK_WAIT_TIMEOUT_SECS
+        ));
+    }
+
+    #[test]
+    fn test_classify_keeps_the_other_mappings() {
+        assert!(matches!(
+            SHORT.classify(server_error(1007)),
+            DbError::DatabaseExists(_)
+        ));
+        assert!(matches!(
+            SHORT.classify(server_error(1045)),
+            DbError::PermissionDenied(_)
+        ));
+        match SHORT.classify(server_error(1213)) {
+            DbError::MySqlError(msg) => assert_eq!(msg, "server message 1213"),
+            other => panic!("expected MySqlError, got {other:?}"),
+        }
+        let reset =
+            mysql::Error::IoError(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+        assert!(matches!(SHORT.classify(reset), DbError::MySqlError(_)));
+    }
+
+    #[test]
+    fn test_session_gone_is_ok() {
+        assert!(session_gone_is_ok(Ok(())).is_ok());
+        assert!(session_gone_is_ok(Err(server_error(1094))).is_ok());
+        assert!(matches!(
+            session_gone_is_ok(Err(server_error(1095))),
+            Err(mysql::Error::MySqlError(e)) if e.code == 1095
+        ));
+    }
+
+    #[test]
+    fn test_timeout_errors_display_the_limit_and_cause() {
+        let lock = DbError::LockWaitTimeout { limit_secs: 60 }.to_string();
+        assert!(lock.contains("after 60 s"), "{lock}");
+        assert!(lock.contains("nothing was changed"), "{lock}");
+        let io = DbError::IoTimeout { limit_secs: 120 }.to_string();
+        assert!(io.contains("within 120 s"), "{io}");
+        assert!(io.contains("whether the statement took effect"), "{io}");
+    }
+
+    #[test]
+    fn test_connection_error_hints() {
+        let root = DbConfig::default();
+        let timeout =
+            || mysql::Error::IoError(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+        assert!(matches!(
+            connection_error(&root, Some("/s"), &SHORT, timeout()),
+            DbError::IoTimeout { limit_secs: 5 }
+        ));
+        let denied = connection_error(&root, Some("/s"), &SHORT, server_error(1698)).to_string();
+        assert!(!denied.contains("sudo"), "{denied}"); // not an "Access denied" message
+        let denied = mysql::Error::MySqlError(mysql::MySqlError {
+            state: "28000".to_string(),
+            code: 1698,
+            message: "Access denied for user 'root'@'localhost'".to_string(),
+        });
+        let msg = connection_error(&root, Some("/s"), &SHORT, denied).to_string();
+        assert!(msg.contains("running with 'sudo'"), "{msg}");
+        let refused =
+            || mysql::Error::IoError(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+        let msg = connection_error(&root, None, &SHORT, refused()).to_string();
+        assert!(msg.contains("Unix socket not found"), "{msg}");
+        let app = DbConfig {
+            user: "app".to_string(),
+            ..DbConfig::default()
+        };
+        let msg = connection_error(&app, None, &SHORT, refused()).to_string();
+        assert!(msg.starts_with("Connection failed: "), "{msg}");
+        assert!(!msg.contains("sudo"), "{msg}");
+    }
+
     // ===== Configuration Tests =====
 
     #[test]
@@ -1007,6 +1451,106 @@ mod tests {
             }
             other => panic!("expected DatabaseExists after 20 retries, got {other:?}"),
         }
+    }
+
+    // ===== Session limits under real locks (require MySQL) =====
+    // Short limits ([`SHORT`]) through the `_with` helpers: production code
+    // has no override, and the 60 s production limit is too slow for a test.
+    // A second connection holds the lock; it is declared after the
+    // [`DropDbs`] guard, so it is dropped (lock released) before cleanup.
+
+    /// Runs `f`, returning its result and how long it took.
+    fn timed<T>(f: impl FnOnce() -> T) -> (T, std::time::Duration) {
+        let start = std::time::Instant::now();
+        let out = f();
+        (out, start.elapsed())
+    }
+
+    /// Asserts `elapsed` waited for `limit` (minus timer slack) but ended well
+    /// before [`SHORT`]'s I/O limit could add up.
+    fn assert_waited(elapsed: Duration, limit: Duration) {
+        assert!(elapsed >= limit - Duration::from_millis(200), "{elapsed:?}");
+        assert!(elapsed < limit + Duration::from_secs(3), "{elapsed:?}");
+    }
+
+    #[test]
+    #[ignore] // Requires root + MySQL server
+    fn test_drop_database_lock_wait_times_out() {
+        let _root = root_test_lock();
+        let db_name = unique_test_db_name("wp_test_lockdrop");
+        let _cleanup = DropDbs(vec![db_name.clone()]);
+        create_wordpress_database(&db_name, false).unwrap();
+        let mut holder = create_connection(&DbConfig::default()).unwrap();
+        holder
+            .query_drop(format!("CREATE TABLE `{db_name}`.t (i INT) ENGINE=InnoDB"))
+            .unwrap();
+        // An open transaction that read the table holds its metadata lock.
+        holder.query_drop("START TRANSACTION").unwrap();
+        holder
+            .query_drop(format!("SELECT * FROM `{db_name}`.t"))
+            .unwrap();
+
+        let (result, elapsed) = timed(|| drop_database_with(&db_name, &SHORT));
+        assert!(
+            matches!(result, Err(DbError::LockWaitTimeout { limit_secs: 2 })),
+            "{result:?}"
+        );
+        assert_waited(elapsed, Duration::from_secs(2));
+        // Nothing was dropped; once the lock is released the drop works.
+        assert!(database_exists(&db_name, None).unwrap());
+        drop(holder);
+        drop_database_with(&db_name, &SHORT).unwrap();
+        assert!(!database_exists(&db_name, None).unwrap());
+    }
+
+    #[test]
+    #[ignore] // Requires root + MySQL server; briefly takes the global read lock
+    fn test_create_database_lock_wait_times_out() {
+        let _root = root_test_lock();
+        let db_name = unique_test_db_name("wp_test_lockcreate");
+        let _cleanup = DropDbs(vec![db_name.clone()]);
+        let mut holder = create_connection(&DbConfig::default()).unwrap();
+        holder.query_drop("FLUSH TABLES WITH READ LOCK").unwrap();
+
+        let (result, elapsed) = timed(|| create_wordpress_database_with(&db_name, false, &SHORT));
+        assert!(
+            matches!(result, Err(DbError::LockWaitTimeout { limit_secs: 2 })),
+            "{result:?}"
+        );
+        assert_waited(elapsed, Duration::from_secs(2));
+        drop(holder);
+        assert!(!database_exists(&db_name, None).unwrap());
+    }
+
+    #[test]
+    #[ignore] // Requires root + MySQL server; briefly write-locks mysql.db
+    fn test_create_database_drops_it_when_the_grant_times_out() {
+        let _root = root_test_lock();
+        let db_name = unique_test_db_name("wp_test_lockgrant");
+        let _cleanup = DropDbs(vec![db_name.clone()]);
+        let mut holder = create_connection(&DbConfig::default()).unwrap();
+        // GRANT writes mysql.db; MariaDB waits for it beyond
+        // `lock_wait_timeout`, so the client I/O limit ends the wait.
+        holder.query_drop("LOCK TABLES mysql.db WRITE").unwrap();
+
+        let (result, elapsed) = timed(|| create_wordpress_database_with(&db_name, false, &SHORT));
+        // MariaDB: I/O limit; a server bounding the wait answers 1205 first.
+        let limit = match result {
+            Err(DbError::IoTimeout { limit_secs: 5 }) => SHORT.io,
+            Err(DbError::LockWaitTimeout { limit_secs: 2 }) => Duration::from_secs(2),
+            other => panic!("expected a timeout, got {other:?}"),
+        };
+        assert_waited(elapsed, limit);
+        // The created database was dropped again, while the lock is held.
+        assert!(!database_exists(&db_name, None).unwrap());
+        holder.query_drop("UNLOCK TABLES").unwrap();
+        // The abandoned GRANT was killed: it did not run on unlock (a
+        // still-queued one would within milliseconds).
+        std::thread::sleep(Duration::from_secs(1));
+        let grants: Vec<String> = holder
+            .exec("SELECT Db FROM mysql.db WHERE Db = ?", (&db_name,))
+            .unwrap();
+        assert!(grants.is_empty(), "{grants:?}");
     }
 
     // ===== Unit Tests for Private Functions (via public interface) =====

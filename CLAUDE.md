@@ -59,7 +59,7 @@ src/
 │   └── utils.rs             # create/append config files, reload, managed-marker checks
 └── utils/
     ├── acme_bin.rs          # locate acme.sh: PATH, else trusted /root/.acme.sh/acme.sh
-    ├── db.rs                # MySQL create/drop/exists (DbError), db-name derivation
+    ├── db.rs                # MySQL create/drop/exists (DbError), bounded sessions (lock-wait + I/O limits), db-name derivation
     ├── download_url.rs      # DownloadUrl: wordpress.org or [wordpress] mirror, strict https validation
     ├── fs_atomic.rs         # rename_noreplace (atomic, never overwrites)
     ├── leftovers.rs         # leftovers of a name without e2sp config (delete --force)
@@ -259,8 +259,8 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 739 unit + 48 integration pass; 77
-are `#[ignore]`d (24 unit + 53 integration: root / Nginx / MySQL / WP-CLI /
+**zero warnings**. `cargo test --locked`: 751 unit + 48 integration pass; 80
+are `#[ignore]`d (27 unit + 53 integration: root / Nginx / MySQL / WP-CLI /
 network / acme.sh), all green in the Docker e2e stack. **Keep it green — do
 not introduce new fmt/clippy violations, test failures, or rustdoc warnings.**
 
