@@ -966,8 +966,9 @@ mod tests {
     #[test]
     fn child_gets_sigterm_when_its_spawning_thread_exits() {
         // The parent-death signal follows the spawning thread (in e2sp the
-        // main thread, i.e. the process).
-        let mut child = thread::spawn(|| spawn(sh("sleep 30"), Stdio::null()).expect("spawn"))
+        // main thread, i.e. the process). `exec`: a forked `sleep` would
+        // outlive the shell the signal kills.
+        let mut child = thread::spawn(|| spawn(sh("exec sleep 30"), Stdio::null()).expect("spawn"))
             .join()
             .expect("thread");
         let started = Instant::now();
@@ -987,6 +988,10 @@ mod tests {
 
     /// Env var switching the helper to "reset an ignored `SIGCHLD`, then run".
     const HELPER_SIGCHLD_ENV: &str = "E2SP_TEST_SIGNAL_HELPER_SIGCHLD";
+
+    /// Env var switching the helper to "spawn a missing program in a loop
+    /// while other threads allocate" (value: the ready file it creates).
+    const HELPER_SPAWN_LOOP_ENV: &str = "E2SP_TEST_SIGNAL_HELPER_SPAWN_LOOP";
 
     /// Full name of [`signal_helper`] for `--exact`.
     const HELPER_TEST: &str = "utils::bounded_process::tests::signal_helper";
@@ -1010,8 +1015,12 @@ mod tests {
     /// then signals this process. Restore mode: a run leaves every forwarded
     /// signal's disposition as it found it. SIGCHLD mode: [`reset_sigchld`]
     /// undoes an inherited `SIG_IGN`, so a run can wait for its child.
+    /// Spawn-loop mode: see [`spawn_loop_helper`].
     #[test]
     fn signal_helper() {
+        if let Some(ready) = std::env::var_os(HELPER_SPAWN_LOOP_ENV) {
+            spawn_loop_helper(Path::new(&ready));
+        }
         if std::env::var_os(HELPER_RESTORE_ENV).is_some() {
             let before = signals::FORWARDED.map(disposition);
             run("helper", sh("true"), Input::Null, AMPLE).expect("ran");
@@ -1034,6 +1043,47 @@ mod tests {
             "sh -c 'echo $$ > \"{f}.tmp\" && mv \"{f}.tmp\" \"{f}\" && exec sleep 600'; echo done"
         );
         let _ = run("helper", sh(&script), Input::Null, Duration::from_secs(60));
+    }
+
+    /// Allocating threads in the spawn-loop helper.
+    const ALLOCATORS: usize = 4;
+
+    /// Spawn-loop helper body (never returns): [`ALLOCATORS`] threads
+    /// allocate and free 64 KiB blocks (holding malloc arena locks much of
+    /// the time) while this thread starts a missing program over and over,
+    /// so it is nearly always inside a spawn window, whose `fork` takes every
+    /// arena lock. A signal handled on an allocating thread with a window
+    /// open deadlocked when the handler waited for the window (F1). Writes
+    /// the allocators' thread ids to `ready` (atomically) after the first
+    /// run, for the test to aim at.
+    fn spawn_loop_helper(ready: &Path) -> ! {
+        let (tids, rx) = std::sync::mpsc::channel();
+        for _ in 0..ALLOCATORS {
+            let tids = tids.clone();
+            thread::spawn(move || {
+                // SAFETY: `gettid` has no preconditions.
+                tids.send(unsafe { libc::gettid() }).expect("send tid");
+                loop {
+                    let block: Vec<u8> = Vec::with_capacity(64 << 10);
+                    std::hint::black_box(block);
+                }
+            });
+        }
+        let tids: Vec<String> = rx.iter().take(ALLOCATORS).map(|t| t.to_string()).collect();
+        // A large env makes `spawn` allocate (and so the window last) longer
+        // before its `fork`: the moment the deadlock needed.
+        let missing = || {
+            let mut cmd = Command::new("/nonexistent/e2sp-test-bin");
+            cmd.envs((0..2000).map(|i| (format!("E2SP_T{i}"), "v")));
+            cmd
+        };
+        let _ = run("helper", missing(), Input::Null, AMPLE);
+        let tmp = ready.with_extension("tmp");
+        fs::write(&tmp, tids.join(" ")).expect("ready file");
+        fs::rename(&tmp, ready).expect("ready file");
+        loop {
+            let _ = run("helper", missing(), Input::Null, AMPLE);
+        }
     }
 
     /// A running helper ([`signal_helper`]). Dropping it kills the helper
@@ -1094,6 +1144,24 @@ mod tests {
             );
         }
 
+        /// Sends `sig` to thread `tid` of the helper only (`tgkill`), so its
+        /// handler runs on that thread.
+        ///
+        /// # Returns
+        ///
+        /// `false` if the thread is gone (`ESRCH`: an earlier signal already
+        /// ended the helper); any other failure panics.
+        fn signal_thread(&self, tid: libc::pid_t, sig: libc::c_int) -> bool {
+            let pid = self.child.id() as libc::pid_t;
+            // SAFETY: plain `tgkill` of a thread of our own child process.
+            if unsafe { libc::syscall(libc::SYS_tgkill, pid, tid, sig) } == 0 {
+                return true;
+            }
+            let err = io::Error::last_os_error();
+            assert_eq!(err.raw_os_error(), Some(libc::ESRCH), "tgkill {tid}: {err}");
+            false
+        }
+
         /// Waits up to [`AMPLE`] for the helper to exit (killing it on expiry).
         fn exit_status(&mut self) -> ExitStatus {
             let deadline = Instant::now() + AMPLE;
@@ -1138,6 +1206,35 @@ mod tests {
             assert!(dies_soon(sleep), "foreground sleep survived signal {sig}");
         }
     }
+
+    #[test]
+    fn signal_during_spawn_windows_with_allocating_threads_kills_e2sp() {
+        // F1 regression: a handler that waited for the window on an
+        // allocating thread deadlocked `fork` (8 % of signals in the audit).
+        for round in 0..SPAWN_LOOP_ROUNDS {
+            let dir = TempDir::new().expect("tempdir");
+            let ready = dir.path().join("ready");
+            let mut helper = Helper::start((HELPER_SPAWN_LOOP_ENV, &ready), &[]);
+            let started = wait_until(Instant::now() + AMPLE, || Ok(ready.exists()));
+            assert!(started.expect("ok"), "round {round}: helper never ran");
+            let tids = fs::read_to_string(&ready).expect("tids");
+            let tids: Vec<libc::pid_t> = tids.split(' ').map(|t| t.parse().expect("tid")).collect();
+            // Vary the moment within the spawn loop's cycle; aim at every
+            // allocating thread, so one is likely inside malloc.
+            thread::sleep(Duration::from_millis(round % 7 * 3));
+            let sent: Vec<bool> = tids
+                .iter()
+                .map(|&tid| helper.signal_thread(tid, libc::SIGTERM))
+                .collect();
+            assert!(sent[0], "round {round}: helper gone before any signal");
+            let status = helper.exit_status();
+            assert_eq!(status.signal(), Some(libc::SIGTERM), "round {round}");
+        }
+    }
+
+    /// Helper processes [`signal_during_spawn_windows_with_allocating_threads_kills_e2sp`]
+    /// signals.
+    const SPAWN_LOOP_ROUNDS: u64 = 20;
 
     #[test]
     fn ignored_signal_stays_ignored() {

@@ -23,11 +23,31 @@
 //!   group id is not known yet. The spawning thread blocks the forwarded
 //!   signals for that window ([`SpawnWindow`]; the child gets the prior mask
 //!   back before exec), so a signal aimed at it stays pending and is handled
-//!   once the group is tracked. A handler running meanwhile on another
-//!   thread (the pipe threads of an earlier run, test harness threads) waits
-//!   until the window closes, then reads the group id again
-//!   ([`tracked_pgid`]). The pipe threads of a run are started after the
-//!   window, unblocked: any thread may run the handler.
+//!   once the group is tracked. A handler on another thread (pipe threads
+//!   of an earlier run, test harness threads; a run's own pipe threads start
+//!   after the window, unblocked) must never wait for the window: its thread
+//!   may hold a lock the spawn needs (a malloc arena lock, which `fork`
+//!   takes), a deadlock only `SIGKILL` ended. It hands the signal over
+//!   instead ([`Shared::on_signal`]); the closing window kills the group and
+//!   dies of it ([`SpawnWindow`]'s `Drop`).
+//! - Hand-over protocol ([`Shared`]; all atomics `SeqCst`, so one total
+//!   order). Closer, on the spawning thread: C1 track the group, C2
+//!   `windows -= 1`, C3 `pending.swap(0)`; non-zero: kill the group, die
+//!   of it. Handler: H1 a group is tracked → kill it, die. H2 no window
+//!   open → kill the group read again (a window may have tracked one since
+//!   H1), die. H3 `pending: 0 → sig` (another signal already pending:
+//!   return, its owner ensures the death). H4 a window still open → return:
+//!   its C2 follows H4, so its C3 follows H3 and takes the signal. None →
+//!   take `pending` back: done → kill the group read again (tracked at C1),
+//!   die; failed → a closer took it, return. Whoever clears a non-zero
+//!   `pending` dies and H4 makes sure someone clears it, so a handed-over
+//!   signal always ends e2sp. Cases: before the window (H2; a child forked
+//!   meanwhile still gets the parent-death signal); inside it (H3, H4 →
+//!   C3); as it closes (H4 take-back); after tracking (H1); several signals
+//!   (the first handed over wins); on the spawning thread once unblocked
+//!   (H1, or H2 after a failed spawn). No step waits; the only wait,
+//!   [`Shared::release`] for a kill in progress, is in normal context and
+//!   bounded.
 //! - [`reset_sigchld`]: an inherited ignored `SIGCHLD` would make the kernel
 //!   reap children by itself (no zombie keeps the group id reserved, and
 //!   every `wait` fails); e2sp resets it at start.
@@ -39,16 +59,151 @@ use std::sync::{Mutex, PoisonError};
 /// Signals that end e2sp by default and are forwarded to the run's group.
 pub(super) const FORWARDED: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
 
-/// Process group of the tracked run, `0` when none. Read by the handler.
-static ACTIVE_PGID: AtomicI32 = AtomicI32::new(0);
+/// State shared by the handler and normal code: lock-free atomics only, all
+/// `SeqCst` (see the hand-over protocol in the module docs).
+struct Shared {
+    /// Process group of the tracked run, `0` when none.
+    active: AtomicI32,
+    /// Callers of [`Shared::kill_tracked`] between reading `active` and
+    /// finishing their kill (see [`Shared::release`]).
+    killing: AtomicUsize,
+    /// Open [`SpawnWindow`]s.
+    windows: AtomicUsize,
+    /// Signal handed over to the next closing window, `0` when none.
+    pending: AtomicI32,
+}
 
-/// Handlers currently between reading [`ACTIVE_PGID`] and finishing their
-/// `killpg` (see [`release`]).
-static IN_HANDLER: AtomicUsize = AtomicUsize::new(0);
+/// What the handler does after [`Shared::on_signal`].
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    /// The tracked group (if any) was killed: die of the signal now.
+    Die,
+    /// Handed over to an open window, which dies of it: just return.
+    HandedOver,
+}
 
-/// Open [`SpawnWindow`]s: a handler that finds no tracked group waits while
-/// this is non-zero.
-static SPAWNING: AtomicUsize = AtomicUsize::new(0);
+/// Outcome of [`Shared::offer`].
+#[derive(Debug, PartialEq, Eq)]
+enum Offer {
+    /// A group is tracked or no window is open: handle the signal here.
+    Declined,
+    /// This signal is now pending: check that a closer will see it
+    /// ([`Shared::offer_stands`]).
+    Made,
+    /// Another signal is pending already: its owner ensures e2sp dies.
+    AlreadyPending,
+}
+
+impl Shared {
+    /// No run tracked, no window, nothing pending.
+    const fn new() -> Self {
+        Self {
+            active: AtomicI32::new(0),
+            killing: AtomicUsize::new(0),
+            windows: AtomicUsize::new(0),
+            pending: AtomicI32::new(0),
+        }
+    }
+
+    /// Makes `pid` the tracked group unless one is tracked already.
+    ///
+    /// # Returns
+    ///
+    /// Whether `pid` is now tracked.
+    fn track(&self, pid: i32) -> bool {
+        self.active
+            .compare_exchange(0, pid, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    /// Stops tracking `pid` (if tracked), then waits until no
+    /// [`Shared::kill_tracked`] is between reading it and its kill, so no
+    /// signal can follow the reap and hit a reused group id. Bounded: that
+    /// section never blocks (atomics and one `killpg`).
+    fn release(&self, pid: i32) {
+        let _ = self
+            .active
+            .compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst);
+        while self.killing.load(Ordering::SeqCst) != 0 {
+            std::hint::spin_loop();
+        }
+    }
+
+    /// Announces an open window.
+    fn open_window(&self) {
+        self.windows.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Closes a window (steps C2, C3), after its run was tracked (C1).
+    ///
+    /// # Returns
+    ///
+    /// The handed-over signal e2sp must now die of, if any.
+    fn close_window(&self) -> Option<libc::c_int> {
+        self.windows.fetch_sub(1, Ordering::SeqCst);
+        match self.pending.swap(0, Ordering::SeqCst) {
+            0 => None,
+            sig => Some(sig),
+        }
+    }
+
+    /// The handler's decision for `sig`: hands it over to an open window, or
+    /// calls `kill` with the tracked group (if any; read after the window
+    /// check) and returns [`Verdict::Die`]. Never waits.
+    fn on_signal(&self, sig: libc::c_int, kill: impl FnOnce(i32)) -> Verdict {
+        let handed_over = match self.offer(sig) {
+            Offer::Declined => false,
+            Offer::Made => self.offer_stands(sig),
+            Offer::AlreadyPending => true,
+        };
+        if handed_over {
+            return Verdict::HandedOver;
+        }
+        self.kill_tracked(kill);
+        Verdict::Die
+    }
+
+    /// Steps H1–H3: makes `sig` pending if no group is tracked while a
+    /// window is open.
+    fn offer(&self, sig: libc::c_int) -> Offer {
+        if self.active.load(Ordering::SeqCst) != 0 || self.windows.load(Ordering::SeqCst) == 0 {
+            return Offer::Declined;
+        }
+        match self
+            .pending
+            .compare_exchange(0, sig, Ordering::SeqCst, Ordering::SeqCst)
+        {
+            Ok(_) => Offer::Made,
+            Err(_) => Offer::AlreadyPending,
+        }
+    }
+
+    /// Step H4, after [`Offer::Made`]: whether a closer takes `sig` (a
+    /// window is still open, or one took it already). If every window closed
+    /// without taking it, takes it back: the caller must handle it.
+    fn offer_stands(&self, sig: libc::c_int) -> bool {
+        if self.windows.load(Ordering::SeqCst) != 0 {
+            return true;
+        }
+        self.pending
+            .compare_exchange(sig, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+    }
+
+    /// Calls `kill` with the tracked group, if any, marked as killing for
+    /// [`Shared::release`].
+    fn kill_tracked(&self, kill: impl FnOnce(i32)) {
+        self.killing.fetch_add(1, Ordering::SeqCst);
+        let pgid = self.active.load(Ordering::SeqCst);
+        if pgid > 0 {
+            kill(pgid);
+        }
+        self.killing.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The process-wide [`Shared`] state.
+static SHARED: Shared = Shared::new();
 
 /// Handler installation shared by overlapping runs.
 struct Installed {
@@ -90,10 +245,7 @@ impl Forwarding {
         let Ok(pid) = i32::try_from(child.id()) else {
             return;
         };
-        if ACTIVE_PGID
-            .compare_exchange(0, pid, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-        {
+        if SHARED.track(pid) {
             self.tracked = Some(pid);
         }
     }
@@ -104,7 +256,7 @@ impl Drop for Forwarding {
     /// this was the last guard.
     fn drop(&mut self) {
         if let Some(pid) = self.tracked {
-            release_pid(pid);
+            SHARED.release(pid);
         }
         let mut state = INSTALLED.lock().unwrap_or_else(PoisonError::into_inner);
         state.users = state.users.saturating_sub(1);
@@ -152,26 +304,52 @@ fn take_over(sig: libc::c_int) -> Option<(libc::c_int, libc::sigaction)> {
 
 /// The handler: `SIGKILL`s the tracked group (if any), restores the default
 /// disposition and re-raises `sig`, so e2sp dies of it (exit status
-/// "killed by signal", as without the handler).
+/// "killed by signal", as without the handler); or hands `sig` over to an
+/// open [`SpawnWindow`] and returns (see the module docs).
 ///
-/// Async-signal-safe: lock-free atomics, `killpg`, `signal`, `raise`; no
-/// allocation, lock or output. `sig` stays blocked while the handler runs,
-/// so the re-raised signal is delivered (and kills e2sp) on return.
+/// Async-signal-safe and wait-free: lock-free atomics, `killpg`, `signal`,
+/// `raise`; no allocation, lock, output or waiting. `sig` stays blocked
+/// while the handler runs, so the re-raised signal is delivered (and kills
+/// e2sp) on return.
 extern "C" fn kill_group_then_die(sig: libc::c_int) {
-    IN_HANDLER.fetch_add(1, Ordering::SeqCst);
-    let pgid = tracked_pgid();
-    if pgid > 0 {
-        // SAFETY: async-signal-safe syscall; `pgid` is an unreaped child's
-        // group (see `release`).
-        unsafe {
-            libc::killpg(pgid, libc::SIGKILL);
-        }
+    if SHARED.on_signal(sig, sigkill_group) == Verdict::HandedOver {
+        return;
     }
-    IN_HANDLER.fetch_sub(1, Ordering::SeqCst);
     // SAFETY: both are async-signal-safe.
     unsafe {
         libc::signal(sig, libc::SIG_DFL);
         libc::raise(sig);
+    }
+}
+
+/// `SIGKILL`s process group `pgid` (async-signal-safe; errors ignored: the
+/// group may hold only an unreaped zombie).
+fn sigkill_group(pgid: i32) {
+    // SAFETY: async-signal-safe syscall; `pgid` is an unreaped child's group
+    // (see `Shared::release`).
+    unsafe {
+        libc::killpg(pgid, libc::SIGKILL);
+    }
+}
+
+/// Kills the tracked group (if any), then makes e2sp die of `sig`, a signal
+/// handed over to the spawn window just closed on this thread: default
+/// disposition, `sig` unblocked (the caller's mask may block it), raised.
+///
+/// `_exit(128 + sig)`, the shell's code for it, only if `raise` returned,
+/// which a default fatal disposition never allows.
+fn die_of_handed_over(sig: libc::c_int) -> ! {
+    SHARED.kill_tracked(sigkill_group);
+    // SAFETY: plain signal-state calls on valid, exclusively borrowed sets;
+    // `_exit` ends the process without running any more Rust code.
+    unsafe {
+        libc::signal(sig, libc::SIG_DFL);
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, sig);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+        libc::raise(sig);
+        libc::_exit(128 + sig)
     }
 }
 
@@ -180,8 +358,7 @@ extern "C" fn kill_group_then_die(sig: libc::c_int) {
 /// [`Forwarding`] guard, so it is dropped (unblocking) first.
 pub(super) struct SpawnWindow {
     /// The thread's mask before blocking; `None` if blocking failed (then
-    /// the window is not announced either: a handler on this thread must
-    /// never wait for it).
+    /// the window is not announced either: no signal is handed over to it).
     prior: Option<libc::sigset_t>,
 }
 
@@ -202,7 +379,7 @@ impl SpawnWindow {
         if !blocked {
             return Self { prior: None };
         }
-        SPAWNING.fetch_add(1, Ordering::SeqCst);
+        SHARED.open_window();
         Self { prior: Some(prior) }
     }
 
@@ -213,15 +390,22 @@ impl SpawnWindow {
 }
 
 impl Drop for SpawnWindow {
-    /// Closes the window, then restores the thread's mask: a signal that
-    /// arrived meanwhile is handled now, with the group tracked.
+    /// Closes the window (after tracking, or after a failed spawn) and
+    /// restores the thread's mask: a signal aimed at this thread meanwhile
+    /// is handled now, with the group tracked. If a handler on another
+    /// thread handed a signal over, kills the group and dies of it instead
+    /// of returning.
     fn drop(&mut self) {
-        if let Some(prior) = self.prior {
-            SPAWNING.fetch_sub(1, Ordering::SeqCst);
-            // SAFETY: restores the mask read by `pthread_sigmask` in `open`.
-            unsafe {
-                libc::pthread_sigmask(libc::SIG_SETMASK, &prior, std::ptr::null_mut());
-            }
+        let Some(prior) = self.prior else {
+            return;
+        };
+        let handed_over = SHARED.close_window();
+        // SAFETY: restores the mask read by `pthread_sigmask` in `open`.
+        unsafe {
+            libc::pthread_sigmask(libc::SIG_SETMASK, &prior, std::ptr::null_mut());
+        }
+        if let Some(sig) = handed_over {
+            die_of_handed_over(sig);
         }
     }
 }
@@ -247,81 +431,167 @@ pub fn reset_sigchld() {
     }
 }
 
-/// The group the handler must kill: [`ACTIVE_PGID`], waiting while a
-/// [`SpawnWindow`] is open on another thread (the spawning thread blocks the
-/// signals, so it is never the caller). Async-signal-safe (atomics only).
-///
-/// The group id is read again **after** the window is seen closed: tracking
-/// happens before the window closes, so a value read before could be stale
-/// (`0`) although the group is tracked by now.
-fn tracked_pgid() -> i32 {
-    loop {
-        let pgid = ACTIVE_PGID.load(Ordering::SeqCst);
-        if pgid != 0 {
-            return pgid;
-        }
-        if SPAWNING.load(Ordering::SeqCst) == 0 {
-            return ACTIVE_PGID.load(Ordering::SeqCst);
-        }
-        std::hint::spin_loop();
-    }
-}
-
 /// Stops tracking `child`'s group; call it **before** reaping `child`.
 pub(super) fn release(child: &Child) {
     if let Ok(pid) = i32::try_from(child.id()) {
-        release_pid(pid);
-    }
-}
-
-/// Clears [`ACTIVE_PGID`] if it holds `pid`, then waits until no handler is
-/// between reading it and its `killpg` (a handler on another thread), so no
-/// signal can follow the reap and hit a reused group id.
-fn release_pid(pid: i32) {
-    let _ = ACTIVE_PGID.compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst);
-    while IN_HANDLER.load(Ordering::SeqCst) != 0 {
-        std::hint::spin_loop();
+        SHARED.release(pid);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    /// A group id for the tests (they use their own [`Shared`]).
+    const PID: i32 = 4242;
+
+    /// Runs [`Shared::on_signal`] for `sig` on `shared`.
+    ///
+    /// # Returns
+    ///
+    /// The verdict and the group `kill` was called with, if it was.
+    fn signal(shared: &Shared, sig: libc::c_int) -> (Verdict, Option<i32>) {
+        let killed = Cell::new(None);
+        let verdict = shared.on_signal(sig, |pgid| killed.set(Some(pgid)));
+        (verdict, killed.get())
+    }
 
     #[test]
-    fn tracked_pgid_waits_for_an_open_window_then_rereads() {
-        // A pid no test child can have (pids are positive and < 2^22).
-        let fake = i32::MAX - 11;
-        SPAWNING.fetch_add(1, Ordering::SeqCst);
-        let waiter = std::thread::spawn(tracked_pgid);
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        // Track, then close the window, in the order `run` uses.
-        let tracked = ACTIVE_PGID
-            .compare_exchange(0, fake, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok();
-        SPAWNING.fetch_sub(1, Ordering::SeqCst);
-        let seen = waiter.join().expect("waiter");
-        if tracked {
-            release_pid(fake);
-        }
-        // Another test's run may have been tracked meanwhile; either way the
-        // handler never ends the wait with "no group" while one is tracked.
-        assert_ne!(seen, 0);
+    fn signal_without_window_or_group_dies_without_killing() {
+        let shared = Shared::new();
+        assert_eq!(signal(&shared, libc::SIGTERM), (Verdict::Die, None));
+        assert_eq!(shared.pending.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn signal_after_tracking_kills_the_group_even_with_a_window_open() {
+        let shared = Shared::new();
+        shared.open_window();
+        assert!(shared.track(PID));
+        assert_eq!(signal(&shared, libc::SIGINT), (Verdict::Die, Some(PID)));
+        assert_eq!(shared.close_window(), None, "nothing handed over");
+    }
+
+    #[test]
+    fn signal_inside_the_window_is_handed_over_to_the_closer() {
+        let shared = Shared::new();
+        shared.open_window();
+        assert_eq!(signal(&shared, libc::SIGTERM), (Verdict::HandedOver, None));
+        assert!(shared.track(PID));
+        assert_eq!(shared.close_window(), Some(libc::SIGTERM));
+        assert_eq!(shared.pending.load(Ordering::SeqCst), 0, "taken");
+    }
+
+    #[test]
+    fn closing_without_a_signal_hands_nothing_over() {
+        let shared = Shared::new();
+        shared.open_window();
+        assert_eq!(shared.close_window(), None);
+        assert_eq!(shared.windows.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn first_handed_over_signal_wins() {
+        let shared = Shared::new();
+        shared.open_window();
+        assert_eq!(signal(&shared, libc::SIGHUP).0, Verdict::HandedOver);
+        assert_eq!(signal(&shared, libc::SIGTERM).0, Verdict::HandedOver);
+        assert_eq!(shared.close_window(), Some(libc::SIGHUP));
+    }
+
+    #[test]
+    fn offer_taken_by_a_closer_before_the_check_stands() {
+        // The window closes between H3 and H4: its C3 took the signal.
+        let shared = Shared::new();
+        shared.open_window();
+        assert_eq!(shared.offer(libc::SIGTERM), Offer::Made);
+        assert!(shared.track(PID));
+        assert_eq!(shared.close_window(), Some(libc::SIGTERM));
+        assert!(shared.offer_stands(libc::SIGTERM));
+    }
+
+    #[test]
+    fn offer_after_the_last_close_is_taken_back_and_kills_the_new_group() {
+        // H1/H2 saw no group and an open window, which then tracked its group
+        // and closed (C3 found nothing) before H3 stored the signal.
+        let shared = Shared::new();
+        shared.open_window();
+        assert!(shared.track(PID));
+        assert_eq!(shared.close_window(), None);
+        shared.pending.store(libc::SIGTERM, Ordering::SeqCst);
+        assert!(!shared.offer_stands(libc::SIGTERM), "nobody would take it");
+        assert_eq!(shared.pending.load(Ordering::SeqCst), 0, "taken back");
+        let killed = Cell::new(None);
+        shared.kill_tracked(|pgid| killed.set(Some(pgid)));
+        assert_eq!(killed.get(), Some(PID));
+    }
+
+    #[test]
+    fn offer_stands_while_another_window_is_open() {
+        let shared = Shared::new();
+        shared.open_window();
+        shared.open_window();
+        assert_eq!(shared.offer(libc::SIGINT), Offer::Made);
+        assert_eq!(shared.close_window(), Some(libc::SIGINT));
+        assert!(shared.offer_stands(libc::SIGINT));
+        assert_eq!(shared.close_window(), None);
+    }
+
+    #[test]
+    fn offer_declined_without_window_or_with_a_group() {
+        let shared = Shared::new();
+        assert_eq!(shared.offer(libc::SIGTERM), Offer::Declined);
+        shared.open_window();
+        assert!(shared.track(PID));
+        assert_eq!(shared.offer(libc::SIGTERM), Offer::Declined);
+        assert_eq!(shared.pending.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn kill_tracked_skips_no_group_and_leaves_no_killer_behind() {
+        let shared = Shared::new();
+        shared.kill_tracked(|_| panic!("no group to kill"));
+        assert!(shared.track(PID));
+        let seen = Cell::new(0);
+        shared.kill_tracked(|pgid| {
+            assert_eq!(shared.killing.load(Ordering::SeqCst), 1, "marked");
+            seen.set(pgid);
+        });
+        assert_eq!(seen.get(), PID);
+        assert_eq!(shared.killing.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn track_keeps_the_first_group() {
+        let shared = Shared::new();
+        assert!(shared.track(PID));
+        assert!(!shared.track(PID + 1));
+        assert_eq!(shared.active.load(Ordering::SeqCst), PID);
     }
 
     #[test]
     fn release_clears_only_its_own_pid() {
-        // A pid no test child can have (pids are positive and < 2^22).
-        let pid = i32::MAX - 7;
-        if ACTIVE_PGID
-            .compare_exchange(0, pid, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return; // Another test's run is tracked: nothing to check safely.
-        }
-        release_pid(pid - 1);
-        assert_eq!(ACTIVE_PGID.load(Ordering::SeqCst), pid);
-        release_pid(pid);
-        assert_ne!(ACTIVE_PGID.load(Ordering::SeqCst), pid);
+        let shared = Shared::new();
+        assert!(shared.track(PID));
+        shared.release(PID - 1);
+        assert_eq!(shared.active.load(Ordering::SeqCst), PID);
+        shared.release(PID);
+        assert_eq!(shared.active.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn release_waits_for_a_kill_in_progress() {
+        let shared = Shared::new();
+        assert!(shared.track(PID));
+        std::thread::scope(|scope| {
+            shared.kill_tracked(|_| {
+                let releaser = scope.spawn(|| shared.release(PID));
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                assert!(!releaser.is_finished(), "release ignored the kill");
+                // `releaser` ends once this kill does (the scope joins it).
+            });
+        });
+        assert_eq!(shared.active.load(Ordering::SeqCst), 0);
     }
 }
