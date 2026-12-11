@@ -711,8 +711,8 @@ fn run_acme_info(site_name: &str) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// Maps an `acme.sh --info` run for checks that tolerate a host without
-/// acme.sh (it is only required for `--ssl`).
+/// Maps an `acme.sh --info` run for checks that tolerate a host without a
+/// usable acme.sh (it is only required for `--ssl`) (pure).
 ///
 /// # Arguments
 ///
@@ -720,16 +720,16 @@ fn run_acme_info(site_name: &str) -> io::Result<String> {
 ///
 /// # Returns
 ///
-/// * `Ok(Some(stdout))` - acme.sh ran
-/// * `Ok(None)` - acme.sh is not installed (`NotFound` when spawning it):
-///   nothing can be registered with it
-/// * `Err(String)` - Any other spawn error (fail closed)
-fn info_unless_acme_missing(result: io::Result<String>) -> Result<Option<String>, String> {
-    match result {
-        Ok(info) => Ok(Some(info)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(acme_execution_error(e)),
-    }
+/// * `Ok(stdout)` - acme.sh ran
+/// * `Err(AcmeUnusable::Missing)` - `NotFound` when spawning it (resolved,
+///   then gone)
+/// * `Err(AcmeUnusable::Unstartable)` - Any other spawn error (e.g.
+///   `ENOEXEC`, `EACCES`); the caller falls back to the on-disk check
+fn info_or_unusable(result: io::Result<String>) -> Result<String, AcmeUnusable> {
+    result.map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => AcmeUnusable::Missing,
+        _ => AcmeUnusable::Unstartable(e.to_string()),
+    })
 }
 
 /// Extracts the `DOMAIN_CONF=` path from `acme.sh --info` output.
@@ -932,11 +932,12 @@ pub fn is_registered_with_acme(site_name: &str) -> Result<bool, String> {
 /// [`is_registered_with_acme`] for `delete`, which must work on hosts
 /// without a usable acme.sh. When acme.sh is not installed (neither on
 /// `PATH` nor at [`crate::constants::ACME_SH_FALLBACK_PATH`]) or only an
-/// untrusted fallback exists, the domain counts as not registered unless
-/// root's acme.sh home still holds its domain conf: then a registration
-/// exists that e2sp cannot remove, so this fails closed instead of letting
-/// `delete` report it as absent (see [`registration_without_usable_acme`]).
-/// An untrusted fallback without a domain conf only prints a warning.
+/// untrusted fallback exists, or acme.sh cannot be started (e.g. `ENOEXEC`),
+/// the domain counts as not registered unless root's acme.sh home still
+/// holds its domain conf: then a registration exists that e2sp cannot
+/// remove, so this fails closed instead of letting `delete` report it as
+/// absent (see [`registration_without_usable_acme`]). Without a domain conf,
+/// an untrusted or unstartable acme.sh only prints a warning.
 ///
 /// # Arguments
 ///
@@ -945,15 +946,13 @@ pub fn is_registered_with_acme(site_name: &str) -> Result<bool, String> {
 /// # Returns
 ///
 /// * `Ok(bool)` - Whether the domain is registered
-/// * `Err(String)` - acme.sh failed to run, or is unusable while the domain
-///   conf exists
+/// * `Err(String)` - acme.sh is unusable while the domain conf exists
 pub fn is_registered_with_acme_if_installed(site_name: &str) -> Result<bool, String> {
     let cause = match AcmeUnusable::of(acme_binary()) {
         Some(cause) => cause,
-        None => match info_unless_acme_missing(run_acme_info(site_name))? {
-            Some(info) => return Ok(domain_conf_exists(&info, site_name)),
-            // Resolved, then gone before it could be spawned.
-            None => AcmeUnusable::Missing,
+        None => match info_or_unusable(run_acme_info(site_name)) {
+            Ok(info) => return Ok(domain_conf_exists(&info, site_name)),
+            Err(cause) => cause,
         },
     };
     let orphan = orphaned_domain_conf(Path::new(ACME_CONFIG_HOME), site_name);
@@ -971,6 +970,9 @@ enum AcmeUnusable {
     /// Only an untrusted fallback exists; holds
     /// [`AcmeBinary::untrusted_message`].
     Untrusted(String),
+    /// Resolved but could not be started (spawn error other than
+    /// `NotFound`); holds the error.
+    Unstartable(String),
 }
 
 impl AcmeUnusable {
@@ -1002,8 +1004,8 @@ impl AcmeUnusable {
 /// # Returns
 ///
 /// * `Ok(None)` - Not registered (acme.sh missing, no domain conf)
-/// * `Ok(Some(warning))` - Not registered, but the untrusted fallback is
-///   worth a warning (it names the file and the broken rule)
+/// * `Ok(Some(warning))` - Not registered, but an untrusted fallback (it
+///   names the file and the broken rule) or a start error is worth a warning
 ///
 /// # Errors
 ///
@@ -1018,6 +1020,7 @@ fn registration_without_usable_acme(
             format!("acme.sh was not found (not on root's PATH, not at {ACME_SH_FALLBACK_PATH})")
         }
         AcmeUnusable::Untrusted(message) => format!("acme.sh cannot be used ({message})"),
+        AcmeUnusable::Unstartable(error) => format!("acme.sh could not be started ({error})"),
     };
     match (orphan_conf, cause) {
         (Some(conf), _) => Err(format!(
@@ -1026,7 +1029,7 @@ fn registration_without_usable_acme(
             conf.display()
         )),
         (None, AcmeUnusable::Missing) => Ok(None),
-        (None, AcmeUnusable::Untrusted(_)) => Ok(Some(format!(
+        (None, AcmeUnusable::Untrusted(_) | AcmeUnusable::Unstartable(_)) => Ok(Some(format!(
             "{why}; no acme.sh registration of '{site_name}' in {ACME_CONFIG_HOME}, treating it as not registered"
         ))),
     }
@@ -1883,16 +1886,41 @@ mod tests {
     }
 
     #[test]
-    fn test_info_unless_acme_missing_maps_only_not_found_to_none() {
+    fn test_info_or_unusable_maps_each_spawn_outcome() {
         assert_eq!(
-            info_unless_acme_missing(Ok("DOMAIN_CONF=/x".into())),
-            Ok(Some("DOMAIN_CONF=/x".into()))
+            info_or_unusable(Ok("DOMAIN_CONF=/x".into())),
+            Ok("DOMAIN_CONF=/x".into())
         );
         let missing = io::Error::new(io::ErrorKind::NotFound, "no acme.sh");
-        assert_eq!(info_unless_acme_missing(Err(missing)), Ok(None));
-        let denied = io::Error::new(io::ErrorKind::PermissionDenied, "denied");
-        let err = info_unless_acme_missing(Err(denied)).unwrap_err();
-        assert!(err.contains("Failed to execute acme.sh: denied"), "{err}");
+        assert_eq!(info_or_unusable(Err(missing)), Err(AcmeUnusable::Missing));
+        let noexec = io::Error::from_raw_os_error(libc::ENOEXEC);
+        assert_eq!(
+            info_or_unusable(Err(noexec)),
+            Err(AcmeUnusable::Unstartable(
+                io::Error::from_raw_os_error(libc::ENOEXEC).to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn test_registration_without_usable_acme_unstartable_warns_or_fails_closed() {
+        let cause = AcmeUnusable::Unstartable("Exec format error (os error 8)".into());
+        let warning = registration_without_usable_acme(&cause, None, "example.com")
+            .unwrap()
+            .expect("a warning");
+        assert!(
+            warning.contains("acme.sh could not be started (Exec format error (os error 8))"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("treating it as not registered"),
+            "{warning}"
+        );
+        let conf = Path::new("/root/.acme.sh/example.com_ecc/example.com.conf");
+        let err = registration_without_usable_acme(&cause, Some(conf), "example.com").unwrap_err();
+        assert!(err.contains("could not be started"), "{err}");
+        assert!(err.contains(&conf.display().to_string()), "{err}");
+        assert!(err.contains("acme.sh --remove -d example.com"), "{err}");
     }
 
     #[test]

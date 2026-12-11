@@ -4058,6 +4058,7 @@ x67_license = "X67-LICENSE-VALUE-123"
         let (code, out) = path.e2sp(&["delete", site.0, "--force"]);
         assert_eq!(code, Some(1), "{out}");
         refused_up_front(&out);
+        assert!(!out.contains("removing its leftovers"), "{out}");
         assert_eq!(site.site_leftovers(), intact[1..], "{out}");
 
         // acme.sh on PATH unregisters it; then nothing is left to fail on.

@@ -260,15 +260,44 @@ fn require_wp_cli() {
 ///
 /// # Returns
 ///
-/// The cause, then the install commands (see [`wp_cli_install_commands`]).
+/// The cause, then how to fix it ([`wp_cli_fix_lines`]).
 fn wp_cli_missing_lines(error: &WpCliError) -> Vec<String> {
     let mut lines = vec![
         format!("✗ WP-CLI is required for --setup: {error}"),
         String::new(),
-        format!("Install it (official phar) at {WP_CLI_PATH}:"),
     ];
-    lines.extend(wp_cli_install_commands().iter().map(|c| format!("  {c}")));
+    lines.extend(wp_cli_fix_lines(error));
     lines
+}
+
+/// The fix for a refused phar (pure): for an unsafe parent directory, the
+/// commands that make it root-owned and not group/world-writable (the phar
+/// itself is fine); otherwise the install commands
+/// ([`wp_cli_install_commands`]).
+///
+/// # Arguments
+///
+/// * `error` - Why [`check_phar`] refused [`WP_CLI_PATH`].
+fn wp_cli_fix_lines(error: &WpCliError) -> Vec<String> {
+    let (title, commands) = match error {
+        WpCliError::InsecureParent { dir, .. } => (
+            format!(
+                "Make {} root-owned and not group/world-writable:",
+                dir.display()
+            ),
+            vec![format!(
+                "sudo chown root:root {0} && sudo chmod go-w {0}",
+                dir.display()
+            )],
+        ),
+        _ => (
+            format!("Install it (official phar) at {WP_CLI_PATH}:"),
+            wp_cli_install_commands(),
+        ),
+    };
+    std::iter::once(title)
+        .chain(commands.iter().map(|c| format!("  {c}")))
+        .collect()
 }
 
 /// Official WP-CLI phar install commands
@@ -643,6 +672,28 @@ mod tests {
             .map(|c| format!("  {c}"))
             .collect();
         assert_eq!(lines[3..], indented[..]);
+    }
+
+    #[test]
+    fn wp_cli_missing_lines_fix_an_unsafe_parent_dir_not_the_phar() {
+        let error = WpCliError::InsecureParent {
+            dir: Path::new("/usr/local").to_path_buf(),
+            message: "WP-CLI phar /usr/local/bin/wp: directory /usr/local must not be group/world-writable (mode 2775)".into(),
+        };
+        assert_eq!(
+            wp_cli_missing_lines(&error),
+            vec![
+                format!("✗ WP-CLI is required for --setup: {error}"),
+                String::new(),
+                "Make /usr/local root-owned and not group/world-writable:".to_string(),
+                "  sudo chown root:root /usr/local && sudo chmod go-w /usr/local".to_string(),
+            ]
+        );
+        assert!(
+            error
+                .to_string()
+                .starts_with("refusing unsafe path: WP-CLI phar")
+        );
     }
 
     #[test]

@@ -158,6 +158,14 @@ pub enum WpCliError {
     NotFound(String),
     /// A file or directory fails a safety check (symlink, owner, mode, type).
     Insecure(String),
+    /// A parent directory of the WP-CLI phar fails the trust rule
+    /// ([`check_phar`]); its fix differs from reinstalling the phar.
+    InsecureParent {
+        /// The failing directory.
+        dir: PathBuf,
+        /// What is wrong, naming the phar, the directory and the rule.
+        message: String,
+    },
     /// A filesystem inspection or change failed.
     Io(String),
     /// The process could not be started, fed or waited for.
@@ -201,7 +209,9 @@ impl fmt::Display for WpCliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotFound(msg) => write!(f, "not found: {msg}"),
-            Self::Insecure(msg) => write!(f, "refusing unsafe path: {msg}"),
+            Self::Insecure(msg) | Self::InsecureParent { message: msg, .. } => {
+                write!(f, "refusing unsafe path: {msg}")
+            }
             Self::Io(msg) => write!(f, "filesystem error: {msg}"),
             Self::Spawn(msg) => write!(f, "could not run command: {msg}"),
             Self::Failed {
@@ -373,16 +383,19 @@ pub fn check_phar(path: &Path) -> Result<(), WpCliError> {
 ///
 /// # Errors
 ///
-/// See [`evaluate_phar`]; [`WpCliError::Insecure`] naming the first failing
-/// parent; [`WpCliError::Io`] if the phar cannot be inspected.
+/// See [`evaluate_phar`]; [`WpCliError::InsecureParent`] for the first
+/// failing parent; [`WpCliError::Io`] if the phar cannot be inspected.
 fn check_phar_with(path: &Path, parents: &[PathBuf], owner_uid: u32) -> Result<(), WpCliError> {
     evaluate_phar(path, inspect(path)?, owner_uid)?;
     match first_untrusted_parent(parents, owner_uid) {
-        Some((dir, why)) => Err(WpCliError::Insecure(format!(
-            "WP-CLI phar {}: directory {} {why}",
-            path.display(),
-            dir.display()
-        ))),
+        Some((dir, why)) => Err(WpCliError::InsecureParent {
+            message: format!(
+                "WP-CLI phar {}: directory {} {why}",
+                path.display(),
+                dir.display()
+            ),
+            dir,
+        }),
         None => Ok(()),
     }
 }

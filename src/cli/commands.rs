@@ -828,16 +828,20 @@ fn name_conflict_refusal(
 /// Handles `delete` of a site name with no e2sp config
 /// ([`no_config_delete_decision`]): exits `0` when nothing of it exists,
 /// exits `1` listing its leftovers unless `force`, and returns (so `delete`
-/// removes them) when `force` is set.
+/// removes them) when `force` is set and [`acme_registered_or_refuse`]
+/// lets it.
 ///
 /// # Arguments
 ///
 /// * `site_name` - The site.
 /// * `nginx_config` - Its paths (root, SSL dir).
 /// * `configured` - Site names of every config in `conf.d`.
-/// * `acme_registration` - From
-///   [`crate::utils::ssl::is_registered_with_acme_if_installed`].
 /// * `force` - `delete --force` was given.
+///
+/// # Returns
+///
+/// Whether acme.sh registers the domain (asked once, after the letter-case
+/// refusal, and shared with the leftovers list).
 ///
 /// A config whose name differs only in letter case (a site created before
 /// names were lowercased) always refuses, `force` or not: e2sp never acts
@@ -846,12 +850,12 @@ fn exit_unless_leftovers_forced(
     site_name: &str,
     nginx_config: &nginx::config::NginxConfig,
     configured: &Result<Vec<String>, String>,
-    acme_registration: &Result<bool, String>,
     force: bool,
-) {
+) -> bool {
     if let Some(lines) = case_variant_lines(site_name, configured) {
         refuse(&lines);
     }
+    let acme_registration = ssl::is_registered_with_acme_if_installed(site_name);
     let leftovers = find_leftovers(
         site_name,
         &nginx_config.root,
@@ -872,11 +876,28 @@ fn exit_unless_leftovers_forced(
         NoConfigDelete::Refuse => refuse(&leftovers_refusal(site_name, &leftovers)),
         NoConfigDelete::CleanLeftovers => {
             exit_if_dirs_used_elsewhere(site_name, nginx_config);
+            let registered = acme_registered_or_refuse(site_name, acme_registration);
             println!(
                 "⚠ Site '{site_name}' has no e2sp Nginx config; removing its leftovers (--force)."
             );
+            registered
         }
     }
+}
+
+/// [`acme_delete_decision`], exiting `1` with its refusal (nothing changed).
+///
+/// # Arguments
+///
+/// * `site_name` - The site being deleted.
+/// * `registration` - From
+///   [`crate::utils::ssl::is_registered_with_acme_if_installed`].
+///
+/// # Returns
+///
+/// Whether the domain is registered.
+fn acme_registered_or_refuse(site_name: &str, registration: Result<bool, String>) -> bool {
+    acme_delete_decision(site_name, registration).unwrap_or_else(|lines| refuse(&lines))
 }
 
 /// Exits `1` with [`case_variant_refusal`] when a config in `conf.d` differs
@@ -1487,29 +1508,21 @@ pub fn delete_site(site_name: &str, force: bool) {
     let configs = SiteConfigs::inspect(&nginx_config.nginx_config_file_path);
     // Every site configured in conf.d: guards shared DB names and case variants.
     let configured = config_site_names(NGINX_CONF_D_PATH);
-    // Asked once: the leftovers check and the acme step share the verdict.
-    let acme_registration = ssl::is_registered_with_acme_if_installed(site_name);
-    let managed_configs = match delete_decision(&configs) {
+    // acme.sh is asked once per path, after the refusals unrelated to it.
+    let (managed_configs, acme_registered) = match delete_decision(&configs) {
         DeleteDecision::Proceed(roles) => {
             exit_if_dirs_used_elsewhere(site_name, &nginx_config);
-            roles
+            let registration = ssl::is_registered_with_acme_if_installed(site_name);
+            (roles, acme_registered_or_refuse(site_name, registration))
         }
         DeleteDecision::RefuseUnmanaged(role) => {
             refuse(&unmanaged_refusal(site_name, "delete", configs.path(role)))
         }
-        DeleteDecision::NoConfig => {
-            exit_unless_leftovers_forced(
-                site_name,
-                &nginx_config,
-                &configured,
-                &acme_registration,
-                force,
-            );
-            Vec::new()
-        }
+        DeleteDecision::NoConfig => (
+            Vec::new(),
+            exit_unless_leftovers_forced(site_name, &nginx_config, &configured, force),
+        ),
     };
-    let acme_registered =
-        acme_delete_decision(site_name, acme_registration).unwrap_or_else(|lines| refuse(&lines));
 
     // Attempt to remove all resources (continue on failure, report at the end)
     let db_name = db::create_db_name(site_name);
