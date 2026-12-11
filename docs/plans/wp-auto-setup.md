@@ -1,6 +1,6 @@
 # Plan — Automatic WordPress setup (`--setup`) and plugin provisioning
 
-**Status (2026-12-11):** P0–P6.9, P8 and the [shipped follow-ups](#shipped-follow-ups) merged into `feat/wp-auto-setup`; P7 (plugins) waits for approval. Last E2E data point: GHA CI run on `48cd464`, 88/88 ignored tests green. Open items: [Follow-ups](#follow-ups), incl. the [QA-VM checklist](#qa-vm-checklist).
+**Status (2026-12-11):** P0–P6.9, P8 and the [shipped follow-ups](#shipped-follow-ups) merged into `feat/wp-auto-setup`; P7 (plugins) waits for approval. Last E2E data point: GHA CI run on `48cd464`, 88/88 ignored tests green. Open items: [Follow-ups](#follow-ups), incl. the [QA-VM checklist](#qa-vm-checklist) and [approved items A–D](#approved-waiting-for-the-users-go-2026-12-11).
 
 ## TLDR
 
@@ -301,6 +301,21 @@ Tests the **whole tool** in a throwaway all-in-one container laid out like a QA 
 ## Follow-ups
 - Run the QA-VM checklist below.
 - arm64 E2E leg; Apache flavour (needs e2sp Apache support first): **deferred** (user decision: arm64 not needed soon).
+
+### Approved, waiting for the user's go (2026-12-11)
+Do not start until the user says so. Each one gets its own worktree, implementation, fresh audit, and merge.
+- **A. `update --ssl` switches WordPress to `https`:** on an already-installed WP site, `update --ssl` currently leaves `siteurl`/`home` on `http://` (see [Out of scope](#out-of-scope-noted)). Fix it by updating both options through WP-CLI. This is a deliberate behaviour change.
+- **B. Bound the MySQL Unix-socket `connect()`:** it is the last unbounded step (mysql 26.0.1 has no option for it). Research first: is a non-blocking pre-connect probe with a time limit sound? Report before implementing.
+- **C. MySQL 8 leg in the Docker e2e:** check the lock-wait/1205 and REVOKE behaviour on real MySQL, which is so far verified on MariaDB only. CI takes a few minutes longer.
+- **D. Real ACME (Pebble) leg in the Docker e2e:** real `acme.sh` against Pebble, with **no e2sp behaviour change**.
+  - e2sp keeps `--server letsencrypt`; the image routes that host to Pebble and trusts Pebble's CA.
+  - `*.e2sp.test` must resolve inside the image for HTTP-01.
+  - A real-acme test mode is needed next to `fake_acme_or_skip`. The fake stays for the fail/hang tests.
+  - Pebble and acme.sh are pinned with checksums.
+  - Also answers whether a killed `--issue` leaves an HTTP-01 token in the webroot.
+- Not chosen:
+  - SHA-1 check of the WordPress download.
+  - Exact-name grants: `_` in a grant's DB name is a wildcard, so the shared `wordpress` user's grant on `wp_a_b` also matches `wpXaXb`. This was already the case before this work.
 
 ### Shipped follow-ups
 - **`list` symlinks** (`f36219b`): a symlinked config (also dangling or to a directory) is listed as `not managed by e2sp (symlink)`, never followed or hidden.
