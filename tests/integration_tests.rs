@@ -872,6 +872,24 @@ mod tests {
         !out.stdout.is_empty()
     }
 
+    /// Returns whether `mysql.db` holds the `wordpress@localhost` grant on
+    /// database `name`. Panics if MariaDB cannot be queried.
+    fn wordpress_grant_exists(name: &str) -> bool {
+        let out = std::process::Command::new("mariadb")
+            .args(["-N", "-e"])
+            .arg(format!(
+                "SELECT 1 FROM mysql.db WHERE Db = '{name}' AND User = 'wordpress' AND Host = 'localhost'"
+            ))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        !out.stdout.is_empty()
+    }
+
     /// Cleans up an SSL test on drop (also after a panic). Built only after
     /// [`SslTestSite::assert_fresh`], so it removes only what the test made:
     /// `e2sp delete` once `delete_site` is set (after a successful spawn),
@@ -1458,6 +1476,24 @@ mod tests {
             assert_eq!(list_line(site.0), None);
         }
         assert_static_index_not_served(stat.site.0);
+    }
+
+    /// `delete` of a WordPress site also revokes the `wordpress` user's grant
+    /// on its database (`DROP DATABASE` keeps it, so a later database of the
+    /// same name would inherit it). Downloads wordpress.org.
+    #[test]
+    #[ignore]
+    fn test_lifecycle_delete_revokes_db_grant_as_root() {
+        let _root = root_test_lock();
+        let mut wp = LifecycleCleanup::fresh("life-grant.e2sp.test");
+        let db = wp.site.db_name();
+        assert!(!wordpress_grant_exists(&db), "stale grant on {db}");
+
+        wp.spawn(&[]);
+        assert!(wordpress_grant_exists(&db));
+        wp.delete();
+        assert!(!database_exists(&db));
+        assert!(!wordpress_grant_exists(&db));
     }
 
     /// One static site through every state change: `deactivate` (config
@@ -3243,6 +3279,25 @@ x67_license = "X67-LICENSE-VALUE-123"
 
         x67_spawn_setup_failure(&mut ssl, &["--ssl"]);
         assert_rolled_back(&ssl.site);
+    }
+
+    /// A spawn reverted after its database was created (failing setup step)
+    /// also revokes the `wordpress` user's grant on that database.
+    #[test]
+    #[ignore]
+    fn test_x67_setup_failure_revokes_db_grant_as_root() {
+        let _root = root_test_lock();
+        if !x67_may_run("test_x67_setup_failure_revokes_db_grant_as_root", true) {
+            return;
+        }
+        let mut guard = x67_guard("x67-grant.e2sp.test");
+        let db = guard.site.db_name();
+        assert!(!wordpress_grant_exists(&db), "stale grant on {db}");
+        let _config = ConfigFileGuard::install(X67_PROFILE_TOML);
+
+        x67_spawn_setup_failure(&mut guard, &[]);
+        assert!(!database_exists(&db));
+        assert!(!wordpress_grant_exists(&db));
     }
 
     // ===== END P6.7 =====

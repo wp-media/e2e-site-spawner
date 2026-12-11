@@ -52,15 +52,18 @@ pub enum DbError {
     PermissionDenied(String),
     /// The provided database name violates naming rules
     InvalidDatabaseName(String),
-    /// The server gave up a lock wait after `limit_secs` (error 1205): another
-    /// session holds a lock on the database; the statement changed nothing.
+    /// The server gave up a lock wait (error 1205): another session holds a
+    /// lock; the statement was not applied. Usually e2sp's own
+    /// `lock_wait_timeout` (`limit_secs`), but on MySQL an InnoDB row-lock
+    /// wait (`innodb_lock_wait_timeout`) returns 1205 too.
     LockWaitTimeout {
-        /// The session's `lock_wait_timeout`, in seconds.
+        /// The `lock_wait_timeout` e2sp set for the session, in seconds.
         limit_secs: u32,
     },
-    /// No answer from the server within `limit_secs` (client read/write
+    /// No answer to a statement within `limit_secs` (client read/write
     /// timeout): server hung, overloaded, or a wait `lock_wait_timeout` does
-    /// not bound. The statement's outcome on the server is unknown.
+    /// not bound. e2sp kills the session ([`run_bounded`]), but the statement
+    /// may already have taken effect (e.g. a database created).
     IoTimeout {
         /// The client read/write timeout, in seconds.
         limit_secs: u64,
@@ -77,13 +80,15 @@ impl std::fmt::Display for DbError {
             DbError::InvalidDatabaseName(msg) => write!(f, "Invalid database name: {}", msg),
             DbError::LockWaitTimeout { limit_secs } => write!(
                 f,
-                "Lock wait timed out after {limit_secs} s: another session holds a lock on the \
-                 database (e.g. an open transaction); nothing was changed, retry once it is released"
+                "Lock wait timeout (error 1205; e2sp sets lock_wait_timeout = {limit_secs} s): \
+                 another session holds a lock (e.g. an open transaction); the statement was not \
+                 applied, retry once the lock is released"
             ),
             DbError::IoTimeout { limit_secs } => write!(
                 f,
                 "No answer from the MySQL server within {limit_secs} s (hung, overloaded or \
-                 waiting for a lock); check the server and whether the statement took effect"
+                 waiting for a lock); e2sp ended its session, but the statement may have taken \
+                 effect: a database left behind is removed by `e2sp delete <site> --force`"
             ),
         }
     }
@@ -157,23 +162,21 @@ impl DbLimits {
 
 /// Whether `err` is an expired client read/write timeout.
 ///
-/// The OS reports `SO_RCVTIMEO`/`SO_SNDTIMEO` expiry as `WouldBlock` (EAGAIN,
-/// Linux) or `TimedOut`; the mysql crate wraps it as `IoError` (socket
-/// writes) or inside `CodecError` (packet reads), whose `io::Error` is only
-/// reachable through `source()`.
+/// Linux reports `SO_RCVTIMEO`/`SO_SNDTIMEO` expiry as EAGAIN (`WouldBlock`).
+/// mysql 26 does every packet read and write through mysql_common's
+/// `MySyncFramed`, which wraps it in `CodecError` (the `io::Error` is only
+/// reachable through `source()`). Not a limit of ours, so not matched:
+/// `ETIMEDOUT` (`TimedOut`: TCP retransmission/keepalive gave up, a dead
+/// connection) and a TCP connect timeout (`DriverError::ConnectTimeout`).
 fn is_io_timeout(err: &mysql::Error) -> bool {
     use std::error::Error as _;
-    let io = match err {
-        mysql::Error::IoError(e) => Some(e),
-        mysql::Error::CodecError(e) => e.source().and_then(|s| s.downcast_ref::<std::io::Error>()),
-        _ => None,
+    let mysql::Error::CodecError(codec) = err else {
+        return false;
     };
-    io.is_some_and(|e| {
-        matches!(
-            e.kind(),
-            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-        )
-    })
+    codec
+        .source()
+        .and_then(|s| s.downcast_ref::<std::io::Error>())
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
 }
 
 /// Runs `statement` on `conn`, mapping its error with `limits`
@@ -215,8 +218,11 @@ fn run_bounded<T>(
 /// * `limits` - Limits of the killing session.
 fn kill_session(id: u32, limits: &DbLimits) {
     let killed = create_connection_with(&DbConfig::default(), limits).and_then(|mut conn| {
-        session_gone_is_ok(conn.query_drop(format!("KILL CONNECTION {id}")))
-            .map_err(|e| limits.classify(e))
+        ok_if_server_error(
+            conn.query_drop(format!("KILL CONNECTION {id}")),
+            ER_NO_SUCH_THREAD,
+        )
+        .map_err(|e| limits.classify(e))
     });
     if let Err(e) = killed {
         eprintln!(
@@ -225,15 +231,22 @@ fn kill_session(id: u32, limits: &DbLimits) {
     }
 }
 
-/// Treats error 1094 (`ER_NO_SUCH_THREAD`: the session already ended) of a
-/// `KILL` as success.
+/// `KILL` of a session that already ended.
+const ER_NO_SUCH_THREAD: u16 = 1094;
+
+/// `REVOKE` of a grant that does not exist.
+const ER_NONEXISTING_GRANT: u16 = 1141;
+
+/// Treats server error `code` as success: the statement's goal already holds
+/// (e.g. [`ER_NO_SUCH_THREAD`], [`ER_NONEXISTING_GRANT`]).
 ///
 /// # Arguments
 ///
-/// * `result` - The `KILL` result.
-fn session_gone_is_ok(result: mysql::Result<()>) -> mysql::Result<()> {
+/// * `result` - The statement's result.
+/// * `code` - The server error code that means "already done".
+fn ok_if_server_error(result: mysql::Result<()>, code: u16) -> mysql::Result<()> {
     match result {
-        Err(mysql::Error::MySqlError(ref e)) if e.code == 1094 => Ok(()),
+        Err(mysql::Error::MySqlError(ref e)) if e.code == code => Ok(()),
         other => other,
     }
 }
@@ -515,7 +528,7 @@ fn connection_opts(config: &DbConfig, socket: Option<&str>, limits: &DbLimits) -
 ///
 /// * `config` - Server and user.
 /// * `socket` - The Unix socket used, if any.
-/// * `limits` - The session's limits (named by [`DbError::IoTimeout`]).
+/// * `limits` - The session's limits (the handshake's read timeout).
 /// * `err` - The connect error.
 fn connection_error(
     config: &DbConfig,
@@ -523,8 +536,12 @@ fn connection_error(
     limits: &DbLimits,
     err: mysql::Error,
 ) -> DbError {
+    // No statement was sent yet: unlike `IoTimeout`, nothing can have taken effect.
     if is_io_timeout(&err) {
-        return limits.classify(err);
+        return DbError::ConnectionError(format!(
+            "no answer from the MySQL server within {} s (hung or overloaded)",
+            limits.io.as_secs()
+        ));
     }
     let message = match (config.user == DB_ROOT_USER, socket) {
         (true, Some(_)) if err.to_string().contains("Access denied") => format!(
@@ -563,9 +580,11 @@ fn create_database(conn: &mut Conn, db_name: &str) -> Result<(), DbError> {
 /// FLUSH PRIVILEGES;
 /// ```
 ///
-/// All or nothing: when the grant fails after the database was created, the
-/// database is dropped again ([`undo_create`]), so a caller that records only
-/// successes (spawn's rollback) never leaks it.
+/// When `GRANT`/`FLUSH PRIVILEGES` fails after the database was created, it is
+/// dropped again ([`undo_create`]), since callers record only successes
+/// (spawn's rollback). A `CREATE` that times out ([`DbError::IoTimeout`]) is
+/// not undone: e2sp cannot prove it created the database (it may be
+/// another's), so it may remain; the error names `delete --force`.
 ///
 /// # Arguments
 ///
@@ -602,15 +621,17 @@ fn grant_privileges(conn: &mut Conn, db_name: &str, limits: &DbLimits) -> Result
     run_bounded(conn, limits, |c| c.exec_drop("FLUSH PRIVILEGES", ()))
 }
 
-/// Drops `db_name`, just created, after its grant failed with `err`, on a
-/// fresh connection (`err` may have broken the current one). A failed drop is
-/// reported on stderr (the database must be dropped manually).
+/// Drops `db_name`, just created, after setting up its privileges
+/// (`GRANT`/`FLUSH PRIVILEGES`) failed with `err`, on a fresh connection
+/// (`err` may have broken the current one); [`drop_database_with`] also
+/// revokes a grant that was applied. A failed drop is reported on stderr (the
+/// database must be dropped manually).
 ///
 /// # Arguments
 ///
 /// * `db_name` - The database [`create_database_with`] created.
 /// * `limits` - The session's limits.
-/// * `err` - The grant error.
+/// * `err` - The `GRANT`/`FLUSH PRIVILEGES` error.
 ///
 /// # Returns
 ///
@@ -618,7 +639,7 @@ fn grant_privileges(conn: &mut Conn, db_name: &str, limits: &DbLimits) -> Result
 fn undo_create(db_name: &str, limits: &DbLimits, err: DbError) -> DbError {
     if let Err(drop_err) = drop_database_with(db_name, limits) {
         eprintln!(
-            "✗ Database '{db_name}' was created but not granted, and dropping it failed: {drop_err}. Drop it manually."
+            "✗ Database '{db_name}' was created but setting up its privileges failed, and dropping it failed: {drop_err}. Drop it manually."
         );
     }
     err
@@ -710,10 +731,10 @@ pub fn validate_db_name(name: &str) -> Result<(), DbError> {
 ///
 /// # SQL Operation
 ///
-/// Executes: `DROP DATABASE IF EXISTS db_name`
-///
-/// The `IF EXISTS` clause ensures the operation succeeds even if
-/// the database doesn't exist, making it idempotent.
+/// Executes `DROP DATABASE IF EXISTS db_name`, then revokes the WordPress
+/// user's grant on it ([`revoke_wordpress_grant`]). Both are idempotent, so
+/// the call is too. A failed revoke does not fail the drop: it is reported on
+/// stderr with the `REVOKE` to run.
 ///
 /// # Examples
 ///
@@ -759,7 +780,68 @@ fn drop_database_with(db_name: &str, limits: &DbLimits) -> Result<(), DbError> {
     validate_db_name(db_name)?;
     let mut conn = create_connection_with(&DbConfig::default(), limits)?;
     let drop_query = format!("DROP DATABASE IF EXISTS `{db_name}`");
-    run_bounded(&mut conn, limits, |c| c.exec_drop(&drop_query, ()))
+    run_bounded(&mut conn, limits, |c| c.exec_drop(&drop_query, ()))?;
+    if let Err(e) = revoke_wordpress_grant(&mut conn, db_name, limits) {
+        eprintln!(
+            "⚠ Database '{db_name}' was dropped, but revoking its grant failed ({}). As MySQL root, run: {}",
+            revoke_failure_reason(&e),
+            revoke_statement(db_name)
+        );
+    }
+    Ok(())
+}
+
+/// Why a `REVOKE` failed, for [`drop_database_with`]'s warning: a timeout is
+/// named without [`DbError::IoTimeout`]'s leftover-database hint (the
+/// database is already gone).
+///
+/// # Arguments
+///
+/// * `err` - The `REVOKE` error.
+fn revoke_failure_reason(err: &DbError) -> String {
+    match err {
+        DbError::IoTimeout { limit_secs } => {
+            format!("no answer from the MySQL server within {limit_secs} s")
+        }
+        other => other.to_string(),
+    }
+}
+
+/// `REVOKE` of the WordPress user's ([`DB_USER`]@[`DB_HOST`]) grant on
+/// `db_name` (the one [`grant_privileges`] gives).
+///
+/// # Arguments
+///
+/// * `db_name` - The database (validated).
+fn revoke_statement(db_name: &str) -> String {
+    format!("REVOKE ALL PRIVILEGES ON `{db_name}`.* FROM '{DB_USER}'@'{DB_HOST}'")
+}
+
+/// Revokes the WordPress user's grant on `db_name`; no such grant
+/// ([`ER_NONEXISTING_GRANT`]) is success.
+///
+/// `DROP DATABASE` keeps grants (`mysql.db` rows), so without this a later
+/// database of the same name would silently inherit them. Run after the
+/// drop: if the drop fails, the still-existing database keeps working.
+///
+/// # Arguments
+///
+/// * `conn` - Connection with GRANT privileges.
+/// * `db_name` - The database (validated).
+/// * `limits` - The session's limits.
+///
+/// # Errors
+///
+/// The failed `REVOKE` (e.g. a timeout).
+fn revoke_wordpress_grant(
+    conn: &mut Conn,
+    db_name: &str,
+    limits: &DbLimits,
+) -> Result<(), DbError> {
+    let revoke = revoke_statement(db_name);
+    run_bounded(conn, limits, |c| {
+        ok_if_server_error(c.query_drop(&revoke), ER_NONEXISTING_GRANT)
+    })
 }
 
 /// Checks if a database exists.
@@ -1173,22 +1255,31 @@ mod tests {
         assert_bounded(&opts, &SHORT);
     }
 
+    /// A packet read/write failing with `kind`, as mysql 26 reports it.
+    fn codec_error(kind: std::io::ErrorKind) -> mysql::Error {
+        mysql::Error::CodecError(std::io::Error::from(kind).into())
+    }
+
     #[test]
     fn test_is_io_timeout() {
         use std::io::{Error as IoError, ErrorKind};
-        for kind in [ErrorKind::WouldBlock, ErrorKind::TimedOut] {
-            // Socket writes fail as `IoError`, packet reads as `CodecError`.
-            assert!(is_io_timeout(&mysql::Error::IoError(IoError::from(kind))));
-            assert!(is_io_timeout(&mysql::Error::CodecError(
-                IoError::from(kind).into()
-            )));
+        // Packet reads and writes both time out as `CodecError(WouldBlock)`.
+        assert!(is_io_timeout(&codec_error(ErrorKind::WouldBlock)));
+        // ETIMEDOUT is a dead TCP connection, not our limit; `IoError` is
+        // never a packet read/write.
+        for kind in [
+            ErrorKind::TimedOut,
+            ErrorKind::ConnectionReset,
+            ErrorKind::UnexpectedEof,
+        ] {
+            assert!(!is_io_timeout(&codec_error(kind)), "{kind:?}");
         }
-        for kind in [ErrorKind::ConnectionReset, ErrorKind::UnexpectedEof] {
-            assert!(!is_io_timeout(&mysql::Error::IoError(IoError::from(kind))));
-            assert!(!is_io_timeout(&mysql::Error::CodecError(
-                IoError::from(kind).into()
-            )));
-        }
+        assert!(!is_io_timeout(&mysql::Error::IoError(IoError::from(
+            ErrorKind::WouldBlock
+        ))));
+        assert!(!is_io_timeout(&mysql::Error::DriverError(
+            mysql::DriverError::ConnectTimeout
+        )));
         assert!(!is_io_timeout(&server_error(1205)));
     }
 
@@ -1198,10 +1289,8 @@ mod tests {
             SHORT.classify(server_error(1205)),
             DbError::LockWaitTimeout { limit_secs: 2 }
         ));
-        let read =
-            mysql::Error::CodecError(std::io::Error::from(std::io::ErrorKind::WouldBlock).into());
         assert!(matches!(
-            SHORT.classify(read),
+            SHORT.classify(codec_error(std::io::ErrorKind::WouldBlock)),
             DbError::IoTimeout { limit_secs: 5 }
         ));
         // `From` uses the production limits.
@@ -1231,34 +1320,67 @@ mod tests {
     }
 
     #[test]
-    fn test_session_gone_is_ok() {
-        assert!(session_gone_is_ok(Ok(())).is_ok());
-        assert!(session_gone_is_ok(Err(server_error(1094))).is_ok());
-        assert!(matches!(
-            session_gone_is_ok(Err(server_error(1095))),
-            Err(mysql::Error::MySqlError(e)) if e.code == 1095
-        ));
+    fn test_ok_if_server_error() {
+        for code in [ER_NO_SUCH_THREAD, ER_NONEXISTING_GRANT] {
+            assert!(ok_if_server_error(Ok(()), code).is_ok());
+            assert!(ok_if_server_error(Err(server_error(code)), code).is_ok());
+            // Another server error, or a client error, still fails.
+            assert!(matches!(
+                ok_if_server_error(Err(server_error(1095)), code),
+                Err(mysql::Error::MySqlError(e)) if e.code == 1095
+            ));
+            assert!(
+                ok_if_server_error(Err(codec_error(std::io::ErrorKind::WouldBlock)), code).is_err()
+            );
+        }
+        assert_eq!((ER_NO_SUCH_THREAD, ER_NONEXISTING_GRANT), (1094, 1141));
+    }
+
+    #[test]
+    fn test_revoke_failure_reason() {
+        let timeout = revoke_failure_reason(&DbError::IoTimeout { limit_secs: 5 });
+        assert_eq!(timeout, "no answer from the MySQL server within 5 s");
+        let lock = revoke_failure_reason(&DbError::LockWaitTimeout { limit_secs: 2 });
+        assert_eq!(lock, DbError::LockWaitTimeout { limit_secs: 2 }.to_string());
+        let other = revoke_failure_reason(&DbError::MySqlError("x".into()));
+        assert_eq!(other, "MySQL error: x");
+    }
+
+    #[test]
+    fn test_revoke_statement() {
+        assert_eq!(
+            revoke_statement("wp_a_b"),
+            "REVOKE ALL PRIVILEGES ON `wp_a_b`.* FROM 'wordpress'@'localhost'"
+        );
     }
 
     #[test]
     fn test_timeout_errors_display_the_limit_and_cause() {
         let lock = DbError::LockWaitTimeout { limit_secs: 60 }.to_string();
-        assert!(lock.contains("after 60 s"), "{lock}");
-        assert!(lock.contains("nothing was changed"), "{lock}");
+        // Names e2sp's limit without claiming it was the one that expired.
+        assert!(lock.contains("lock_wait_timeout = 60 s"), "{lock}");
+        assert!(!lock.contains("after"), "{lock}");
+        assert!(lock.contains("not applied"), "{lock}");
         let io = DbError::IoTimeout { limit_secs: 120 }.to_string();
         assert!(io.contains("within 120 s"), "{io}");
-        assert!(io.contains("whether the statement took effect"), "{io}");
+        assert!(io.contains("may have taken effect"), "{io}");
+        assert!(io.contains("e2sp delete <site> --force"), "{io}");
     }
 
     #[test]
     fn test_connection_error_hints() {
         let root = DbConfig::default();
-        let timeout =
-            || mysql::Error::IoError(std::io::Error::from(std::io::ErrorKind::WouldBlock));
-        assert!(matches!(
-            connection_error(&root, Some("/s"), &SHORT, timeout()),
-            DbError::IoTimeout { limit_secs: 5 }
-        ));
+        // A handshake timeout: no statement was sent, so no "took effect" hint.
+        let msg = connection_error(
+            &root,
+            Some("/s"),
+            &SHORT,
+            codec_error(std::io::ErrorKind::WouldBlock),
+        );
+        assert!(
+            matches!(&msg, DbError::ConnectionError(m) if m.contains("within 5 s") && !m.contains("effect")),
+            "{msg:?}"
+        );
         let denied = connection_error(&root, Some("/s"), &SHORT, server_error(1698)).to_string();
         assert!(!denied.contains("sudo"), "{denied}"); // not an "Access denied" message
         let denied = mysql::Error::MySqlError(mysql::MySqlError {
@@ -1534,10 +1656,12 @@ mod tests {
         holder.query_drop("LOCK TABLES mysql.db WRITE").unwrap();
 
         let (result, elapsed) = timed(|| create_wordpress_database_with(&db_name, false, &SHORT));
-        // MariaDB: I/O limit; a server bounding the wait answers 1205 first.
+        // MariaDB: the I/O limit, twice: the GRANT, then the undo's REVOKE
+        // (also blocked by the locked mysql.db; it only warns). A server
+        // bounding these waits answers 1205 first.
         let limit = match result {
-            Err(DbError::IoTimeout { limit_secs: 5 }) => SHORT.io,
-            Err(DbError::LockWaitTimeout { limit_secs: 2 }) => Duration::from_secs(2),
+            Err(DbError::IoTimeout { limit_secs: 5 }) => SHORT.io * 2,
+            Err(DbError::LockWaitTimeout { limit_secs: 2 }) => Duration::from_secs(2) * 2,
             other => panic!("expected a timeout, got {other:?}"),
         };
         assert_waited(elapsed, limit);
@@ -1551,6 +1675,74 @@ mod tests {
             .exec("SELECT Db FROM mysql.db WHERE Db = ?", (&db_name,))
             .unwrap();
         assert!(grants.is_empty(), "{grants:?}");
+    }
+
+    // ===== Grant cleanup (require MySQL) =====
+
+    /// Whether `mysql.db` holds the WordPress user's grant on `db_name`.
+    fn wordpress_grant_exists(db_name: &str) -> bool {
+        let mut conn = create_connection(&DbConfig::default()).unwrap();
+        let rows: Vec<String> = conn
+            .exec(
+                "SELECT Db FROM mysql.db WHERE Db = ? AND User = ? AND Host = ?",
+                (db_name, DB_USER, DB_HOST),
+            )
+            .unwrap();
+        !rows.is_empty()
+    }
+
+    #[test]
+    #[ignore] // Requires root + MySQL server
+    fn test_drop_database_revokes_the_wordpress_grant() {
+        let _root = root_test_lock();
+        let db_name = unique_test_db_name("wp_test_revoke");
+        let _cleanup = DropDbs(vec![db_name.clone()]);
+        assert!(!wordpress_grant_exists(&db_name));
+
+        create_wordpress_database(&db_name, false).unwrap();
+        assert!(wordpress_grant_exists(&db_name));
+        drop_database(&db_name).unwrap();
+        assert!(!database_exists(&db_name, None).unwrap());
+        // DROP DATABASE alone keeps the grant: a new database of the same
+        // name would inherit it.
+        assert!(!wordpress_grant_exists(&db_name));
+        // Neither database nor grant left (1141 on REVOKE): still success.
+        drop_database(&db_name).unwrap();
+    }
+
+    #[test]
+    #[ignore] // Requires root + MySQL server
+    fn test_drop_database_without_a_grant() {
+        let _root = root_test_lock();
+        let db_name = unique_test_db_name("wp_test_nogrant");
+        let _cleanup = DropDbs(vec![db_name.clone()]);
+        let mut conn = create_connection(&DbConfig::default()).unwrap();
+        conn.query_drop(format!("CREATE DATABASE `{db_name}`"))
+            .unwrap();
+        assert!(!wordpress_grant_exists(&db_name));
+
+        drop_database(&db_name).unwrap();
+        assert!(!database_exists(&db_name, None).unwrap());
+    }
+
+    #[test]
+    #[ignore] // Requires root + MySQL server
+    fn test_undo_create_drops_the_database_and_its_grant() {
+        let _root = root_test_lock();
+        let db_name = unique_test_db_name("wp_test_undo");
+        let _cleanup = DropDbs(vec![db_name.clone()]);
+        // As after a GRANT that applied and a FLUSH PRIVILEGES that failed.
+        let mut conn = create_connection(&DbConfig::default()).unwrap();
+        create_database(&mut conn, &db_name).unwrap();
+        assert!(wordpress_grant_exists(&db_name));
+
+        let err = undo_create(&db_name, &SHORT, DbError::MySqlError("flush failed".into()));
+        assert!(
+            matches!(&err, DbError::MySqlError(m) if m == "flush failed"),
+            "{err:?}"
+        );
+        assert!(!database_exists(&db_name, None).unwrap());
+        assert!(!wordpress_grant_exists(&db_name));
     }
 
     // ===== Unit Tests for Private Functions (via public interface) =====
