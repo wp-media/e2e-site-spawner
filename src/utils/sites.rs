@@ -277,17 +277,21 @@ pub(crate) struct DownloadLimits {
 }
 
 impl DownloadLimits {
-    /// Wall-clock backstop for the whole curl run (pure): the latest start of
-    /// a retry (`retry_window_secs` plus one `retry_delay_secs` per retry),
-    /// plus one full attempt (`max_time_secs`), plus
+    /// Wall-clock backstop for the whole curl run (pure).
+    ///
+    /// curl (`tool_operate.c`, checked on master and 8.18) decides on a
+    /// retry only while less than `retry_window_secs` have passed since the
+    /// first attempt, then sleeps `retry_delay_secs` (a `Retry-After` that
+    /// would end past the window cancels the retry), and an attempt lasts at
+    /// most `max_time_secs`. So the last attempt starts before window +
+    /// delay and ends before window + delay + max time; plus
     /// [`CURL_BACKSTOP_MARGIN_SECS`]. curl's own limits always fire first;
     /// this only ends a curl that ignores them (it is killed, see
     /// [`crate::utils::bounded_process::run`]).
     fn backstop(&self) -> std::time::Duration {
         // Saturating: never overflows, whatever the limits.
-        let secs = u64::from(self.retries)
-            .saturating_mul(u64::from(self.retry_delay_secs))
-            .saturating_add(u64::from(self.retry_window_secs))
+        let secs = u64::from(self.retry_window_secs)
+            .saturating_add(u64::from(self.retry_delay_secs))
             .saturating_add(u64::from(self.max_time_secs))
             .saturating_add(CURL_BACKSTOP_MARGIN_SECS);
         std::time::Duration::from_secs(secs)
@@ -3240,13 +3244,13 @@ require_once ABSPATH . 'wp-settings.php';
     #[test]
     fn timed_out_tools_are_reported_and_never_retried_by_ci() {
         let timed_out = || ToolError::TimedOut {
-            after: std::time::Duration::from_secs(675),
+            after: std::time::Duration::from_secs(665),
             stderr: "curl: (28) x\n".into(),
         };
         let download = download_error(timed_out()).to_string();
         assert!(
             download.contains(
-                "Downloading WordPress (curl) timed out after 675 s and was killed: curl: (28) x"
+                "Downloading WordPress (curl) timed out after 665 s and was killed: curl: (28) x"
             ),
             "{download}"
         );
@@ -3254,7 +3258,7 @@ require_once ABSPATH . 'wp-settings.php';
         let extract = extract_error(timed_out()).to_string();
         assert!(
             extract
-                .contains("Extracting the WordPress archive timed out after 675 s and was killed"),
+                .contains("Extracting the WordPress archive timed out after 665 s and was killed"),
             "{extract}"
         );
         assert!(!ci_would_retry(&extract), "{extract}");
@@ -3262,10 +3266,10 @@ require_once ABSPATH . 'wp-settings.php';
 
     #[test]
     fn download_backstop_outlasts_every_curl_limit() {
-        // Production: 300 s window + 3 × 5 s delays + 300 s attempt + 60 s.
+        // Production: 300 s window + 5 s delay + 300 s attempt + 60 s.
         assert_eq!(
             WORDPRESS_DOWNLOAD_LIMITS.backstop(),
-            std::time::Duration::from_secs(675)
+            std::time::Duration::from_secs(665)
         );
         assert_eq!(TEST_LIMITS.backstop(), std::time::Duration::from_secs(70));
         let max = DownloadLimits {

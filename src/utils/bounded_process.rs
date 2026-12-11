@@ -14,16 +14,20 @@
 //! - the child leads its own process group, so on expiry the whole group
 //!   (e.g. `runuser` and the command it runs, or `acme.sh` and its `curl`)
 //!   is killed with `SIGKILL` and reaped;
-//! - if e2sp dies first (e.g. Ctrl-C, which no longer reaches the child's
-//!   group), the direct child gets `SIGTERM` (parent-death signal).
+//! - Ctrl-C, `SIGTERM` or a hangup to e2sp (which no longer reach the
+//!   child's group directly) first `SIGKILL` the whole group, then e2sp dies
+//!   of the signal as before (handler in the `signals` submodule: only for
+//!   signals not ignored at start; no rollback);
+//! - if e2sp dies otherwise (e.g. `SIGKILL`), the direct child gets
+//!   `SIGTERM` (parent-death signal).
 //!
 //! Known limits: a process that leaves the group (`setsid`, `setpgid`) is
 //! not killed; if it keeps the output pipes open, the run still times out
 //! and the pipe threads are detached after
-//! [`crate::utils::bounded_process::KILL_GRACE`]. On e2sp's death only the
-//! direct child is signalled: `runuser` forwards the `SIGTERM` to its
-//! command (unless e2sp dies in the few milliseconds before `runuser` has
-//! set up its handler); a shell script such as acme.sh (no `trap`) dies but
+//! [`crate::utils::bounded_process::KILL_GRACE`]. When e2sp dies without a
+//! forwarded signal (e.g. `SIGKILL`), only the direct child is signalled:
+//! `runuser` forwards the `SIGTERM` to its command (unless it has not set up
+//! its handler yet); a shell script such as acme.sh (no `trap`) dies but
 //! leaves its current child (e.g. `curl`) running until it ends on its own.
 //! A detached stdin writer keeps its copy of the data (possibly a secret; not
 //! zeroized, like the rest of the codebase) in memory until e2sp exits. A run
@@ -44,6 +48,8 @@ use nix::errno::Errno;
 use nix::sys::prctl::set_pdeathsig;
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::{Pid, getpid, getppid};
+
+mod signals;
 
 /// How often a running command is checked for completion or expiry.
 pub const WAIT_POLL: Duration = Duration::from_millis(10);
@@ -128,6 +134,23 @@ impl fmt::Display for ProcError {
 
 impl std::error::Error for ProcError {}
 
+impl ProcError {
+    /// The same error with any captured output dropped (pure), for commands
+    /// whose output may hold secrets: a timeout then shows only the label and
+    /// the limit.
+    pub fn without_output(self) -> Self {
+        match self {
+            Self::TimedOut { label, after, .. } => Self::TimedOut {
+                label,
+                after,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            other => other,
+        }
+    }
+}
+
 impl From<ProcError> for io::Error {
     /// Keeps the kind callers branch on: [`io::ErrorKind::NotFound`],
     /// [`io::ErrorKind::TimedOut`], else [`io::ErrorKind::Other`]; the
@@ -198,7 +221,9 @@ pub fn run(label: &str, cmd: Command, input: Input, limit: Duration) -> Result<O
         .checked_add(limit)
         .ok_or_else(|| ProcError::Spawn(format!("time limit of {label} out of range")))?;
     let (stdin, data) = split_input(input);
+    let mut forwarding = signals::Forwarding::install();
     let mut child = spawn(cmd, stdin)?;
+    forwarding.track(&child);
     let writer = start_stdin_writer(&mut child, label, data)?;
     let pipes = start_output_readers(&mut child, label, writer)?;
     match wait_until(deadline, || run_complete(&child, &pipes)) {
@@ -209,6 +234,8 @@ pub fn run(label: &str, cmd: Command, input: Input, limit: Duration) -> Result<O
             // detached (they end with the pipes).
             if may_kill_group(&e) {
                 stop_group(&mut child, pipes);
+            } else {
+                signals::release(&child);
             }
             Err(ProcError::Spawn(format!("waiting for {label}: {e}")))
         }
@@ -316,7 +343,7 @@ fn start_stdin_writer(
 /// child may already have exited).
 fn abort_child(child: &mut Child, label: &str, cause: &io::Error) -> ProcError {
     kill_group(child);
-    let _ = child.wait();
+    let _ = reap(child);
     ProcError::Spawn(format!("cannot feed stdin of {label}: {cause}"))
 }
 
@@ -476,7 +503,7 @@ fn start_output_readers(
         }),
         Err(e) => {
             kill_group(child);
-            let _ = child.wait();
+            let _ = reap(child);
             Err(ProcError::Spawn(format!(
                 "cannot read output of {label}: {e}"
             )))
@@ -544,7 +571,7 @@ fn run_complete(child: &Child, pipes: &PipeThreads) -> io::Result<bool> {
 /// failed to read is empty), else `None`.
 fn stop_group(child: &mut Child, pipes: PipeThreads) -> Option<(Vec<u8>, Vec<u8>)> {
     kill_group(child);
-    let _ = child.wait();
+    let _ = reap(child);
     let grace = Instant::now() + KILL_GRACE;
     let drained = wait_until(grace, || Ok(pipes.finished())).unwrap_or(false);
     drained.then(|| {
@@ -582,9 +609,7 @@ fn stop_timed_out(
 /// [`ProcError::Spawn`] if waiting or reading failed, or the command exited
 /// 0 while writing its stdin failed (see [`run`]).
 fn finish(child: &mut Child, pipes: PipeThreads, label: &str) -> Result<Output, ProcError> {
-    let status = child
-        .wait()
-        .map_err(|e| ProcError::Spawn(format!("waiting for {label}: {e}")))?;
+    let status = reap(child).map_err(|e| ProcError::Spawn(format!("waiting for {label}: {e}")))?;
     let read = |reader| {
         join_reader(reader).map_err(|e| ProcError::Spawn(format!("reading output of {label}: {e}")))
     };
@@ -598,6 +623,18 @@ fn finish(child: &mut Child, pipes: PipeThreads, label: &str) -> Result<Output, 
         Err(e) if output.status.success() => Err(e),
         _ => Ok(output),
     }
+}
+
+/// Reaps `child` after it stopped being the group the signal handler may
+/// kill (see the `signals` submodule): once reaped, its pid and group id may
+/// be reused.
+///
+/// # Errors
+///
+/// The `wait` error.
+fn reap(child: &mut Child) -> io::Result<ExitStatus> {
+    signals::release(child);
+    child.wait()
 }
 
 /// Joins an output reader.
@@ -908,6 +945,134 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10));
     }
 
+    // --- fatal signals to e2sp (helper process) ---------------------------------
+
+    /// Env var with the pid file of the helper's grandchild (see
+    /// [`signal_helper`]); its presence turns the helper on.
+    const HELPER_PIDFILE_ENV: &str = "E2SP_TEST_SIGNAL_HELPER_PIDFILE";
+
+    /// Env var switching the helper to "check the dispositions are restored".
+    const HELPER_RESTORE_ENV: &str = "E2SP_TEST_SIGNAL_HELPER_RESTORE";
+
+    /// Full name of [`signal_helper`] for `--exact`.
+    const HELPER_TEST: &str = "utils::bounded_process::tests::signal_helper";
+
+    /// Current disposition of `sig` (`sa_sigaction`).
+    fn disposition(sig: libc::c_int) -> libc::sighandler_t {
+        // SAFETY: all-zero `sigaction` is valid; a null `act` only queries.
+        let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::sigaction(sig, std::ptr::null(), &mut old) },
+            0
+        );
+        old.sa_sigaction
+    }
+
+    /// Body of the helper process the signal tests start (this test binary
+    /// re-run with `--exact` on this test); a no-op in normal test runs.
+    ///
+    /// Helper mode: runs a shell whose FOREGROUND child (pid written to the
+    /// pid file) is a long `sleep`, like acme.sh running `curl`; the test
+    /// then signals this process. Restore mode: checks a run leaves every
+    /// forwarded signal's disposition as it found it.
+    #[test]
+    fn signal_helper() {
+        if std::env::var_os(HELPER_RESTORE_ENV).is_some() {
+            let before = signals::FORWARDED.map(disposition);
+            run("helper", sh("true"), Input::Null, AMPLE).expect("ran");
+            assert_eq!(signals::FORWARDED.map(disposition), before);
+            return;
+        }
+        let Some(pidfile) = std::env::var_os(HELPER_PIDFILE_ENV) else {
+            return;
+        };
+        let f = Path::new(&pidfile).display().to_string();
+        let script = format!(
+            "sh -c 'echo $$ > \"{f}.tmp\" && mv \"{f}.tmp\" \"{f}\" && exec sleep 600'; echo done"
+        );
+        let _ = run("helper", sh(&script), Input::Null, Duration::from_secs(60));
+    }
+
+    /// Starts the helper ([`signal_helper`]) with `env` set and `ignored`
+    /// signals set to `SIG_IGN` (as `nohup` does for `SIGHUP`).
+    fn start_helper(env: (&str, &Path), ignored: &'static [libc::c_int]) -> Child {
+        let mut cmd = Command::new(std::env::current_exe().expect("test binary"));
+        cmd.args([HELPER_TEST, "--exact", "--nocapture", "--test-threads=1"])
+            .env(env.0, env.1)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: only the async-signal-safe `signal` between fork and exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                for &sig in ignored {
+                    libc::signal(sig, libc::SIG_IGN);
+                }
+                Ok(())
+            });
+        }
+        cmd.spawn().expect("helper")
+    }
+
+    /// Waits up to [`AMPLE`] for `child` to exit (killing it on expiry).
+    fn exit_status(child: &mut Child) -> ExitStatus {
+        let deadline = Instant::now() + AMPLE;
+        let exited = wait_until(deadline, || child.try_wait().map(|s| s.is_some()));
+        if !exited.expect("try_wait") {
+            let _ = child.kill();
+        }
+        child.wait().expect("wait")
+    }
+
+    /// Sends `sig` to the helper process (only to it, not its group).
+    fn signal(child: &Child, sig: libc::c_int) {
+        // SAFETY: plain `kill` of our own child process.
+        assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, sig) }, 0);
+    }
+
+    #[test]
+    fn fatal_signal_kills_the_whole_group_then_e2sp_dies_of_it() {
+        for sig in signals::FORWARDED {
+            let dir = TempDir::new().expect("tempdir");
+            let pid_file = dir.path().join("sleep.pid");
+            let mut helper = start_helper((HELPER_PIDFILE_ENV, &pid_file), &[]);
+            assert!(wait_until(Instant::now() + AMPLE, || Ok(pid_file.exists())).expect("ok"));
+            let sleep = read_pid(&pid_file);
+            signal(&helper, sig);
+            assert_eq!(exit_status(&mut helper).signal(), Some(sig), "signal {sig}");
+            assert!(dies_soon(sleep), "foreground sleep survived signal {sig}");
+        }
+    }
+
+    #[test]
+    fn ignored_signal_stays_ignored() {
+        let dir = TempDir::new().expect("tempdir");
+        let pid_file = dir.path().join("sleep.pid");
+        let mut helper = start_helper((HELPER_PIDFILE_ENV, &pid_file), &[libc::SIGHUP]);
+        assert!(wait_until(Instant::now() + AMPLE, || Ok(pid_file.exists())).expect("ok"));
+        let sleep = read_pid(&pid_file);
+        signal(&helper, libc::SIGHUP);
+        thread::sleep(Duration::from_millis(300));
+        assert!(
+            helper.try_wait().expect("try_wait").is_none(),
+            "SIGHUP acted on"
+        );
+        assert!(!process_dead(sleep), "group killed on an ignored SIGHUP");
+        signal(&helper, libc::SIGTERM);
+        assert_eq!(exit_status(&mut helper).signal(), Some(libc::SIGTERM));
+        assert!(dies_soon(sleep), "foreground sleep survived SIGTERM");
+    }
+
+    #[test]
+    fn dispositions_are_restored_after_a_run() {
+        const NONE: &[libc::c_int] = &[];
+        const HUP: &[libc::c_int] = &[libc::SIGHUP];
+        for ignored in [NONE, HUP] {
+            let mut helper = start_helper((HELPER_RESTORE_ENV, Path::new("1")), ignored);
+            assert!(exit_status(&mut helper).success(), "ignored {ignored:?}");
+        }
+    }
+
     // --- internals -------------------------------------------------------------
 
     #[test]
@@ -1107,6 +1272,21 @@ mod tests {
             timed_out("out\n", "err\n").to_string(),
             "l timed out after 5 s and was killed: out\nerr"
         );
+    }
+
+    #[test]
+    fn without_output_drops_only_captured_output() {
+        let timed_out = ProcError::TimedOut {
+            label: "l".into(),
+            after: Duration::from_secs(1),
+            stdout: SECRET.into(),
+            stderr: SECRET.into(),
+        };
+        let quiet = timed_out.without_output();
+        assert_eq!(quiet.to_string(), "l timed out after 1 s and was killed");
+        assert!(!format!("{quiet:?}").contains(SECRET));
+        let spawn = ProcError::Spawn("boom".into());
+        assert_eq!(spawn.clone().without_output(), spawn);
     }
 
     #[test]

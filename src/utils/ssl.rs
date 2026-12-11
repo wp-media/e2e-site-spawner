@@ -483,23 +483,54 @@ fn issue_output(result: io::Result<Output>) -> Result<String, String> {
 ///   acme.sh is missing or untrusted (from `acme_command`), or not found at
 ///   start
 /// * [`io::ErrorKind::TimedOut`] when it outlived `limit` and was killed (the
-///   message carries the output captured before the kill)
+///   message carries the output captured before the kill: acme.sh's log,
+///   which these commands also print on failure; see [`run_acme_quiet`])
 /// * Any other start, feed or read failure
 pub fn run_acme(args: &[&str], limit: Duration) -> io::Result<Output> {
     let mut acme = acme_command()?;
     acme.args(args);
-    run_acme_command(acme, args, limit)
+    run_acme_command(acme, args, limit, TimeoutOutput::Show)
 }
 
-/// [`run_acme`] on a prepared `acme` command (args already added; tests add
-/// env to drive the fake acme.sh).
+/// [`run_acme`] whose timeout message never carries the captured output:
+/// for `--info`, whose output is the domain conf (it may hold deploy-hook
+/// `SAVED_*` credentials).
 ///
 /// # Errors
 ///
 /// See [`run_acme`].
-fn run_acme_command(acme: Command, args: &[&str], limit: Duration) -> io::Result<Output> {
+fn run_acme_quiet(args: &[&str], limit: Duration) -> io::Result<Output> {
+    let mut acme = acme_command()?;
+    acme.args(args);
+    run_acme_command(acme, args, limit, TimeoutOutput::Hide)
+}
+
+/// Whether a timeout message may show what acme.sh printed before the kill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimeoutOutput {
+    /// Show it: acme.sh's log, no secrets at its default log level.
+    Show,
+    /// Drop it ([`bounded_process::ProcError::without_output`]).
+    Hide,
+}
+
+/// [`run_acme`] on a prepared `acme` command (args already added; tests add
+/// env to drive the fake acme.sh), with the timeout output policy `output`.
+///
+/// # Errors
+///
+/// See [`run_acme`].
+fn run_acme_command(
+    acme: Command,
+    args: &[&str],
+    limit: Duration,
+    output: TimeoutOutput,
+) -> io::Result<Output> {
     let label = acme_run_label(args);
-    Ok(bounded_process::run(&label, acme, Input::Null, limit)?)
+    bounded_process::run(&label, acme, Input::Null, limit).map_err(|e| match output {
+        TimeoutOutput::Show => io::Error::from(e),
+        TimeoutOutput::Hide => io::Error::from(e.without_output()),
+    })
 }
 
 /// Names an acme.sh run in errors (pure): `acme.sh <first arg>`, e.g.
@@ -778,7 +809,7 @@ fn acme_info(site_name: &str) -> Result<String, String> {
 ///
 /// * `site_name` - Domain (certificate name) to query
 fn run_acme_info(site_name: &str) -> io::Result<String> {
-    let output = run_acme(&["--info", "-d", site_name], ACME_LOCAL_TIMEOUT)?;
+    let output = run_acme_quiet(&["--info", "-d", site_name], ACME_LOCAL_TIMEOUT)?;
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
@@ -1511,6 +1542,7 @@ mod tests {
             fake_acme("echo log; echo err >&2; exit 2"),
             &["--issue"],
             Duration::from_secs(10),
+            TimeoutOutput::Show,
         )
         .unwrap();
         assert_eq!(out.status.code(), Some(2));
@@ -1524,6 +1556,7 @@ mod tests {
             fake_acme("echo Pending; sleep 30"),
             &["--issue", "-d", "a.test"],
             Duration::from_secs(1),
+            TimeoutOutput::Show,
         )
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
@@ -1533,6 +1566,31 @@ mod tests {
             issue_output(Err(err)),
             Err("acme.sh --issue timed out after 1 s and was killed: Pending".to_string())
         );
+    }
+
+    #[test]
+    fn test_run_acme_command_quiet_timeout_never_echoes_output() {
+        let secret = "SAVED_CF_Token='s3cr3t'";
+        let err = run_acme_command(
+            fake_acme(&format!(
+                "echo \"{secret}\"; echo \"{secret}\" >&2; sleep 30"
+            )),
+            &["--info", "-d", "a.test"],
+            Duration::from_secs(1),
+            TimeoutOutput::Hide,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(
+            err.to_string(),
+            "acme.sh --info timed out after 1 s and was killed"
+        );
+        let unusable = info_or_unusable(Err(err)).unwrap_err();
+        assert!(!format!("{unusable:?}").contains("s3cr3t"), "{unusable:?}");
+        let warning = registration_without_usable_acme(&unusable, None, "a.test")
+            .unwrap()
+            .expect("a warning");
+        assert!(!warning.contains("s3cr3t"), "{warning}");
     }
 
     #[test]
@@ -1603,7 +1661,8 @@ mod tests {
         acme.args(&args).env("E2SP_FAKE_ACME_FAIL", "hang");
         let limit = Duration::from_secs(3);
         let started = std::time::Instant::now();
-        let err = issue_output(run_acme_command(acme, &args, limit)).unwrap_err();
+        let err =
+            issue_output(run_acme_command(acme, &args, limit, TimeoutOutput::Show)).unwrap_err();
 
         assert!(
             started.elapsed() < limit + crate::utils::bounded_process::KILL_GRACE,

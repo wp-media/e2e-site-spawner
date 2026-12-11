@@ -60,6 +60,7 @@ src/
 └── utils/
     ├── acme_bin.rs          # locate acme.sh: PATH, else trusted /root/.acme.sh/acme.sh
     ├── bounded_process.rs   # run a command under a wall-clock limit (own process group, SIGKILL on expiry, parent-death SIGTERM): WP-CLI, acme.sh, curl/tar
+    ├── bounded_process/signals.rs # SIGINT/TERM/HUP to e2sp: SIGKILL the run's group, then die of the signal
     ├── db.rs                # MySQL create/drop/exists (DbError), db-name derivation
     ├── download_url.rs      # DownloadUrl: wordpress.org or [wordpress] mirror, strict https validation
     ├── fs_atomic.rs         # rename_noreplace (atomic, never overwrites)
@@ -261,8 +262,8 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 775 unit + 48 integration pass; 78
-are `#[ignore]`d (25 unit + 53 integration: root / Nginx / MySQL / WP-CLI /
+**zero warnings**. `cargo test --locked`: 782 unit + 48 integration pass; 79
+are `#[ignore]`d (25 unit + 54 integration: root / Nginx / MySQL / WP-CLI /
 network / acme.sh), all green in the Docker e2e stack. **Keep it green — do
 not introduce new fmt/clippy violations, test failures, or rustdoc warnings.**
 

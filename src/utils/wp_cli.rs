@@ -23,7 +23,8 @@
 //! [`crate::utils::bounded_process::run`]: on expiry the whole process group
 //! (`runuser`, PHP and anything PHP started) is killed
 //! ([`crate::utils::wp_cli::WpCliError::TimedOut`], so `spawn` rolls back);
-//! if e2sp itself dies, `runuser` gets `SIGTERM` and stops PHP. Known limits
+//! Ctrl-C/`SIGTERM`/`SIGHUP` to e2sp kill that group before e2sp dies; on
+//! any other death `runuser` gets `SIGTERM` and stops PHP. Known limits
 //! (processes leaving the group, a detached stdin writer keeping the
 //! secret in memory): see that module.
 //!

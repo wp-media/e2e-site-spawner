@@ -29,9 +29,9 @@
 # Env: E2SP_FAKE_ACME_FAIL  inject a failure: `issue` (verification fails
 #                           after the domain conf is saved, no cert),
 #                           `install` (files installed, then "Reload error")
-#                           or `hang` (--issue saves the conf, starts a
-#                           background `sleep` (pid in <D>_ecc/hang.pid) and
-#                           waits for it: a hung issuance for e2sp's timeout).
+#                           or `hang` (--issue saves the conf, then runs a
+#                           foreground `sleep 600` (pid in <D>_ecc/hang.pid):
+#                           a hung issuance, for e2sp's timeout and Ctrl-C).
 #                           Unset/empty = none; other values: exit 1 (except
 #                           for --version, so a bad value fails the tests
 #                           instead of turning the fake into "not the fake").
@@ -211,11 +211,11 @@ cmd_issue() {
     fi
     if [ "$FAIL" = hang ]; then
         echo "Pending, The CA is processing your order, please just wait. (1/30)"
-        # A grandchild in the same process group, pid written atomically.
-        sleep 600 &
-        echo $! >"$DOMAIN_PATH/hang.pid.tmp"
-        mv "$DOMAIN_PATH/hang.pid.tmp" "$DOMAIN_PATH/hang.pid"
-        wait
+        # A FOREGROUND child, like acme.sh's curl (a background job of a
+        # non-interactive shell ignores SIGINT and would hide signal bugs):
+        # it writes its pid atomically, then becomes the sleep.
+        # shellcheck disable=SC2016 # $$ and $1 belong to the inner shell.
+        sh -c 'echo $$ >"$1.tmp" && mv "$1.tmp" "$1" && exec sleep 600' sh "$DOMAIN_PATH/hang.pid"
         return 1
     fi
     verify_http01

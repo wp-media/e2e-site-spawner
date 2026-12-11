@@ -1179,6 +1179,90 @@ mod tests {
 
     // ===== END P6.3 =====
 
+    // ===== BEGIN proc-timeouts: Ctrl-C during a bounded run (Docker e2e) =====
+
+    /// Polls `done` every 50 ms for up to `secs` seconds.
+    fn poll_for(secs: u64, mut done: impl FnMut() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+        while std::time::Instant::now() < deadline {
+            if done() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        done()
+    }
+
+    /// Whether `pid` is gone or a zombie.
+    fn pid_dead(pid: &str) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
+            stat.rsplit_once(") ")
+                .is_some_and(|(_, rest)| rest.starts_with('Z'))
+        })
+    }
+
+    /// Ctrl-C (`SIGINT` to e2sp only, as the terminal does once the child
+    /// leads its own group) while `acme.sh --issue` hangs on a FOREGROUND
+    /// child (fake `hang` mode, like acme.sh's `curl`): e2sp kills the whole
+    /// acme.sh group, then dies of `SIGINT`, as before the runner existed.
+    /// No rollback on Ctrl-C (unchanged): the cleanup deletes the site.
+    #[test]
+    #[ignore]
+    fn test_sigint_during_acme_issue_kills_its_group_as_root() {
+        let _root = root_test_lock();
+        if !fake_acme_or_skip("test_sigint_during_acme_issue_kills_its_group_as_root") {
+            return;
+        }
+        let site = SslTestSite("sigint-issue.e2sp.test");
+        site.assert_fresh();
+        let _cleanup = SslCleanup {
+            site: SslTestSite(site.0),
+            delete_site: true,
+        };
+        let mut e2sp = std::process::Command::new(env!("CARGO_BIN_EXE_e2sp"))
+            .args(["spawn", site.0, "--no-wp", "--ssl"])
+            .env(FAKE_ACME_FAIL_ENV, "hang")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid_file = format!("{}/hang.pid", site.acme_dir());
+        let hanging = poll_for(60, || {
+            std::path::Path::new(&pid_file).exists() || e2sp.try_wait().unwrap().is_some()
+        });
+        if !hanging || !std::path::Path::new(&pid_file).exists() {
+            let _ = e2sp.kill();
+            panic!("acme.sh never hung: e2sp {:?}", e2sp.wait());
+        }
+        let sleep = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .to_string();
+        assert!(!pid_dead(&sleep));
+
+        // SAFETY: plain `kill` of our own child process.
+        assert_eq!(
+            unsafe { libc::kill(e2sp.id() as libc::pid_t, libc::SIGINT) },
+            0
+        );
+        assert!(
+            poll_for(10, || e2sp.try_wait().unwrap().is_some()),
+            "e2sp kept running"
+        );
+        let status = e2sp.wait().unwrap();
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            Some(libc::SIGINT)
+        );
+        assert!(
+            poll_for(5, || pid_dead(&sleep)),
+            "acme.sh's sleep {sleep} survived Ctrl-C"
+        );
+    }
+
+    // ===== END proc-timeouts =====
+
     // ===== BEGIN P6.4: full site lifecycle (Docker e2e) =====
     // Self-contained block (helpers + tests): keep additions from other phases
     // outside it. Reuses `SslTestSite` (paths, leftovers, `assert_fresh`) and
