@@ -237,25 +237,12 @@ pub const HTML_DEFAULT_INDEX_FILE: &str = include_str!("./assets/default-index.h
 // WordPress Configuration Constants
 // ============================================================================
 
-/// URL for downloading the latest WordPress release.
+/// Default WordPress archive: the latest stable release from wordpress.org
+/// (a `.tar.gz` whose top-level directory is `wordpress/`).
 ///
-/// Points to the official WordPress.org download for the latest stable version.
-/// This archive is downloaded and extracted when creating new WordPress sites.
-///
-/// # Format
-/// - File type: tar.gz archive
-/// - Contents: Complete WordPress installation
-/// - Version: Always the latest stable release
-///
-/// # Network Requirements
-/// - Requires internet connectivity
-/// - May be blocked by corporate firewalls
-/// - Consider using a local mirror for air-gapped environments
-///
-/// # Alternative Sources
-/// For specific versions, use:
-/// - `https://wordpress.org/wordpress-{version}.tar.gz`
-/// - Example: `https://wordpress.org/wordpress-6.4.1.tar.gz`
+/// Used unless `[wordpress] download_url` in [`E2SP_CONFIG_PATH`] names a
+/// mirror (see [`crate::utils::download_url::DownloadUrl`]). A pinned
+/// release lives at `https://wordpress.org/wordpress-{version}.tar.gz`.
 pub const LATEST_WORDPRESS_URL: &str = "https://wordpress.org/latest.tar.gz";
 
 /// Media uploads directory, relative to the WordPress site root.
@@ -533,13 +520,15 @@ pub const WP_CLI_NETWORK_TIMEOUT: Duration = Duration::from_secs(900);
 /// Name of the built-in setup profile used when `--profile` is not given.
 pub const DEFAULT_SETUP_PROFILE: &str = "default";
 
-/// Optional setup-profile config file (`[profiles.<name>]` tables).
+/// Optional config file: `[profiles.<name>]` setup profiles and the
+/// `[wordpress]` download settings.
 ///
-/// Loaded by [`crate::utils::setup_config::load_profile`], which refuses it
-/// unless it and its two parent directories are root-owned and not
+/// Loaded once per WordPress-installing or `--setup` run by
+/// [`crate::utils::setup_config::load_config`], which refuses it unless it
+/// and its two parent directories are root-owned and not
 /// group/world-writable (and the file not group/world-readable when it holds
-/// an `admin_password` or custom `options`). Missing → built-in `default`
-/// profile only.
+/// an `admin_password`, custom `options` or a `download_url`). Missing →
+/// built-in `default` profile and [`LATEST_WORDPRESS_URL`].
 pub const E2SP_CONFIG_PATH: &str = "/etc/e2sp/config.toml";
 
 /// Default site title template (`blogname`); `{site}` becomes the site name.

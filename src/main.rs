@@ -26,8 +26,9 @@ pub mod nginx;
 mod test_support;
 pub mod utils;
 use crate::constants::{DEFAULT_SETUP_PROFILE, E2SP_CONFIG_PATH, WP_CLI_PATH};
+use crate::utils::download_url::DownloadUrl;
 use crate::utils::php::PhpVersion;
-use crate::utils::setup_config::{ConfigError, load_profile};
+use crate::utils::setup_config::{ConfigError, LoadedConfig, load_config};
 use crate::utils::setup_profile::NamedProfile;
 use crate::utils::wp_cli::{WpCliError, check_phar};
 use cli::commands::{
@@ -48,7 +49,8 @@ use std::process;
 /// 1. Parse command-line arguments using clap
 /// 2. Check for required privileges (root/sudo)
 /// 3. Validate prerequisites (acme.sh for `--ssl`, WP-CLI for `--setup`)
-///    and load the `--setup` profile from [`E2SP_CONFIG_PATH`]
+///    and, when WordPress is installed or set up, load [`E2SP_CONFIG_PATH`]
+///    once (download URL and `--setup` profile)
 /// 4. Execute the requested command
 /// 5. Exit with appropriate status code
 ///
@@ -79,14 +81,11 @@ fn main() {
         if ssl {
             require_acme_sh();
         }
-        let no_wp = matches.get_flag("no-wp");
+        let install_wp = !matches.get_flag("no-wp");
         // Invariant: clap validated `--php` and supplies DEFAULT_PHP_VERSION when absent.
         let php = *matches.get_one::<PhpVersion>("php").unwrap();
-        let setup = matches.get_flag("setup").then(|| {
-            require_wp_cli();
-            require_setup_profile(selected_profile_name(matches))
-        });
-        spawn_site(site_name, ssl, no_wp, php, setup);
+        let (wordpress, setup) = require_config_inputs(install_wp, requested_setup(matches));
+        spawn_site(site_name, ssl, wordpress, php, setup);
     } else if let Some(matches) = matches.subcommand_matches("delete") {
         // Check for root/sudo privileges before executing
         require_elevated_privileges();
@@ -108,17 +107,14 @@ fn main() {
         require_elevated_privileges();
 
         let site_name = matches.get_one::<String>("site_name").unwrap();
-        let wp = matches.get_flag("wp");
         let ssl = matches.get_flag("ssl");
         if ssl {
             require_acme_sh();
         }
         let php = matches.get_one::<PhpVersion>("php").copied();
-        let setup = matches.get_flag("setup").then(|| {
-            require_wp_cli();
-            require_setup_profile(selected_profile_name(matches))
-        });
-        update_site(site_name, wp, ssl, php, setup);
+        let (wordpress, setup) =
+            require_config_inputs(matches.get_flag("wp"), requested_setup(matches));
+        update_site(site_name, wordpress, ssl, php, setup);
     } else if matches.subcommand_matches("list").is_some() {
         require_elevated_privileges();
 
@@ -302,15 +298,87 @@ fn selected_profile_name(matches: &clap::ArgMatches) -> &str {
         .map_or(DEFAULT_SETUP_PROFILE, String::as_str)
 }
 
-/// Loads setup profile `name` from [`E2SP_CONFIG_PATH`] (built-ins for
+/// The `--setup` profile name when `--setup` was given, after checking
+/// WP-CLI (exits 1 if it is missing or unsafe, see [`require_wp_cli`]).
+fn requested_setup(matches: &clap::ArgMatches) -> Option<&str> {
+    matches.get_flag("setup").then(|| {
+        require_wp_cli();
+        selected_profile_name(matches)
+    })
+}
+
+/// Loads [`E2SP_CONFIG_PATH`] once, only when the run installs WordPress
+/// (`install_wp`) or sets it up (`setup`), before anything is mutated.
+///
+/// # Returns
+///
+/// The archive URL (`Some` iff `install_wp`: the configured mirror or
+/// wordpress.org) and the named setup profile (`Some` iff `setup`). Exits 1
+/// (see [`require_config`], [`require_setup_profile`]) when either fails.
+fn require_config_inputs(
+    install_wp: bool,
+    setup: Option<&str>,
+) -> (Option<DownloadUrl>, Option<NamedProfile>) {
+    if !install_wp && setup.is_none() {
+        return (None, None);
+    }
+    let config = require_config();
+    let wordpress = install_wp.then(|| config.download_url());
+    let profile = setup.map(|name| require_setup_profile(config, name));
+    (wordpress, profile)
+}
+
+/// Loads and trusts [`E2SP_CONFIG_PATH`] (missing → defaults).
+///
+/// # Behavior
+///
+/// On any [`ConfigError`] prints [`config_error_lines`] (never a value from
+/// the file), then exits with code 1.
+fn require_config() -> LoadedConfig {
+    load_config(Path::new(E2SP_CONFIG_PATH)).unwrap_or_else(|e| {
+        config_error_lines(&e)
+            .iter()
+            .for_each(|line| eprintln!("{line}"));
+        process::exit(1);
+    })
+}
+
+/// Error report for a config file that cannot be used (pure).
+///
+/// # Arguments
+///
+/// * `error` - Why loading failed.
+///
+/// # Returns
+///
+/// The cause, why this run needed the file, plus the expected
+/// ownership/mode for [`ConfigError::Insecure`].
+fn config_error_lines(error: &ConfigError) -> Vec<String> {
+    let mut lines = vec![
+        format!("✗ Cannot use {E2SP_CONFIG_PATH}: {error}"),
+        "  Every WordPress install (spawn without --no-wp, update --wp) and --setup reads it \
+         ([wordpress] download_url, setup profiles). Nothing was changed: fix the file and re-run."
+            .to_string(),
+    ];
+    if matches!(error, ConfigError::Insecure(_)) {
+        lines.push(format!(
+            "  Expected: {E2SP_CONFIG_PATH} a regular file owned by root:root with mode 0600 \
+             (0644 is allowed only without admin_password, non-empty options or download_url); \
+             /etc/e2sp and /etc owned by root, not group/world-writable."
+        ));
+    }
+    lines
+}
+
+/// Selects setup profile `name` from the loaded `config` (built-ins for
 /// `default` when the file is missing), before anything is mutated.
 ///
 /// # Behavior
 ///
-/// Returns the named profile; on any [`ConfigError`] prints the reason
-/// (never a value from the file) plus a fix hint, then exits with code 1.
-fn require_setup_profile(name: &str) -> NamedProfile {
-    match load_profile(Path::new(E2SP_CONFIG_PATH), name) {
+/// Returns the named profile; on a [`ConfigError`] prints the reason
+/// (never a value from the file), then exits with code 1.
+fn require_setup_profile(config: LoadedConfig, name: &str) -> NamedProfile {
+    match config.into_profile(name) {
         Ok(profile) => NamedProfile {
             name: name.to_string(),
             profile,
@@ -333,19 +401,12 @@ fn require_setup_profile(name: &str) -> NamedProfile {
 ///
 /// # Returns
 ///
-/// The cause, plus the expected ownership/mode for [`ConfigError::Insecure`].
+/// The cause (an unknown or invalid profile name; file-level errors are
+/// reported by [`config_error_lines`]).
 fn setup_profile_error_lines(name: &str, error: &ConfigError) -> Vec<String> {
-    let mut lines = vec![format!(
+    vec![format!(
         "✗ Cannot load setup profile '{name}' from {E2SP_CONFIG_PATH}: {error}"
-    )];
-    if matches!(error, ConfigError::Insecure(_)) {
-        lines.push(format!(
-            "  Expected: {E2SP_CONFIG_PATH} a regular file owned by root:root with mode 0600 \
-             (0644 is allowed only without admin_password or non-empty options); /etc/e2sp and /etc owned by root, \
-             not group/world-writable."
-        ));
-    }
-    lines
+    )]
 }
 
 /// Checks if the current process is running as root (UID 0).
@@ -598,16 +659,24 @@ mod tests {
     }
 
     #[test]
-    fn setup_profile_error_lines_add_a_fix_hint_only_when_insecure() {
+    fn config_error_lines_say_why_the_file_was_read_and_hint_only_when_insecure() {
         let insecure = ConfigError::Insecure("x is a symbolic link".into());
-        let lines = setup_profile_error_lines("default", &insecure);
-        assert_eq!(lines.len(), 2);
-        assert!(
-            lines[1].contains("root:root with mode 0600"),
-            "{}",
-            lines[1]
+        let lines = config_error_lines(&insecure);
+        assert_eq!(
+            lines[0],
+            format!("✗ Cannot use {E2SP_CONFIG_PATH}: {insecure}")
         );
+        assert!(lines[1].contains("update --wp"), "{}", lines[1]);
+        assert!(lines[1].contains("download_url"), "{}", lines[1]);
+        assert!(lines[1].contains("Nothing was changed"), "{}", lines[1]);
+        assert_eq!(lines.len(), 3);
+        assert!(
+            lines[2].contains("root:root with mode 0600"),
+            "{}",
+            lines[2]
+        );
+        assert!(lines[2].contains("download_url"), "{}", lines[2]);
         let parse = ConfigError::Parse("line 1, column 1: x".into());
-        assert_eq!(setup_profile_error_lines("default", &parse).len(), 1);
+        assert_eq!(config_error_lines(&parse).len(), 2);
     }
 }
