@@ -55,7 +55,6 @@ use std::time::{Duration, Instant};
 use nix::errno::Errno;
 use nix::sys::prctl::set_pdeathsig;
 use nix::sys::signal::{Signal, killpg};
-use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
 use nix::unistd::{Group, Pid, User, getpid, getppid};
 
 use crate::constants::{
@@ -739,7 +738,11 @@ fn execute_within(
         Ok(true) => finish(&mut child, pipes, label),
         Ok(false) => Err(stop_timed_out(&mut child, pipes, label, limit)),
         Err(e) => {
-            stop_group(&mut child, pipes);
+            // Already reaped: skip the kill and leave the pipe threads
+            // detached (they end with the pipes).
+            if may_kill_group(&e) {
+                stop_group(&mut child, pipes);
+            }
             Err(WpCliError::Spawn(format!("waiting for {label}: {e}")))
         }
     }
@@ -839,15 +842,39 @@ fn child_pid(child: &Child) -> io::Result<Pid> {
 /// `WNOWAIT`), so its pid stays reserved for [`kill_group`] until
 /// [`finish`] or [`stop_group`] reaps it.
 ///
+/// Only `si_pid` is read, never the status: nix's `waitid` rejects exits by
+/// signals it does not know (e.g. realtime signals) with `EINVAL`. The
+/// status is decoded later by `Child::wait`.
+///
 /// # Errors
 ///
-/// The `waitid` error.
+/// The `waitid` error; `ECHILD` means the child was already reaped (see
+/// [`may_kill_group`]).
 fn has_exited(child: &Child) -> io::Result<bool> {
-    let flags = WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT;
-    match waitid(Id::Pid(child_pid(child)?), flags)? {
-        WaitStatus::StillAlive => Ok(false),
-        _ => Ok(true),
-    }
+    let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+    // SAFETY: `siginfo_t` is plain data for which all-zero bytes are valid;
+    // `waitid` only writes into the exclusive reference for this call.
+    // `si_pid` reads the field the kernel sets for an exited child and that
+    // stays 0 (from the zeroing) when `WNOHANG` finds none, as POSIX
+    // requires callers to check.
+    let exited_pid = unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        if libc::waitid(libc::P_PID, child.id(), &mut info, flags) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        info.si_pid()
+    };
+    Ok(exited_pid != 0)
+}
+
+/// Whether the group may still be killed after waiting failed with `err`
+/// (pure).
+///
+/// `ECHILD` means the child is already reaped (e.g. e2sp inherited `SIGCHLD`
+/// ignored, so the kernel reaps automatically): its pid, and so the group
+/// id, may already be reused, so it must not be signalled.
+fn may_kill_group(err: &io::Error) -> bool {
+    err.raw_os_error() != Some(libc::ECHILD)
 }
 
 /// Handle of the stdin writer thread.
@@ -1931,6 +1958,39 @@ mod tests {
         assert!(wait_until(Instant::now() + AMPLE, || Ok(pid_file.exists())).expect("ok"));
         abort_child(&mut child, "l", &io::Error::other("boom"));
         assert!(dies_soon(read_pid(&pid_file)), "background sleep survived");
+    }
+
+    #[test]
+    fn realtime_signal_exit_maps_like_any_signal() {
+        // Signal 40 (SIGRTMIN+6 on glibc) is unknown to nix's `Signal`.
+        let rt = execute("rt", &sh("kill -s 40 $$; sleep 1"), None).unwrap_err();
+        let term = execute("rt", &sh("kill -s TERM $$; sleep 1"), None).unwrap_err();
+        assert_eq!(rt, term);
+        assert!(
+            matches!(rt, WpCliError::Failed { status: -1, .. }),
+            "{rt:?}"
+        );
+    }
+
+    #[test]
+    fn group_kill_skipped_only_when_child_is_already_reaped() {
+        assert!(!may_kill_group(&io::Error::from_raw_os_error(libc::ECHILD)));
+        assert!(may_kill_group(&io::Error::from_raw_os_error(libc::EINTR)));
+        assert!(may_kill_group(&io::Error::from_raw_os_error(libc::EINVAL)));
+        assert!(may_kill_group(&io::Error::other("x")));
+    }
+
+    #[test]
+    fn has_exited_reports_running_then_exited_without_reaping() {
+        let mut child = spawn(&sh("sleep 0.3"), false).expect("spawn");
+        assert!(!has_exited(&child).expect("running"));
+        let deadline = Instant::now() + AMPLE;
+        assert!(wait_until(deadline, || has_exited(&child)).expect("ok"));
+        // Not reaped: asking again still works and the status is intact.
+        assert!(has_exited(&child).expect("still a zombie"));
+        assert!(child.wait().expect("reap").success());
+        let gone = has_exited(&child).unwrap_err();
+        assert!(!may_kill_group(&gone), "{gone:?}");
     }
 
     #[test]
