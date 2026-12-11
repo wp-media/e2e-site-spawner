@@ -51,6 +51,8 @@ use nix::unistd::{Pid, getpid, getppid};
 
 mod signals;
 
+pub use signals::reset_sigchld;
+
 /// How often a running command is checked for completion or expiry.
 pub const WAIT_POLL: Duration = Duration::from_millis(10);
 
@@ -222,8 +224,10 @@ pub fn run(label: &str, cmd: Command, input: Input, limit: Duration) -> Result<O
         .ok_or_else(|| ProcError::Spawn(format!("time limit of {label} out of range")))?;
     let (stdin, data) = split_input(input);
     let mut forwarding = signals::Forwarding::install();
-    let mut child = spawn(cmd, stdin)?;
+    let window = signals::SpawnWindow::open();
+    let mut child = spawn_with_mask(cmd, stdin, window.child_mask())?;
     forwarding.track(&child);
+    drop(window);
     let writer = start_stdin_writer(&mut child, label, data)?;
     let pipes = start_output_readers(&mut child, label, writer)?;
     match wait_until(deadline, || run_complete(&child, &pipes)) {
@@ -255,16 +259,30 @@ fn split_input(input: Input) -> (Stdio, Option<String>) {
 /// Prepares `cmd` for a bounded run: `stdin`, piped stdout/stderr, a new
 /// process group (so a timeout can kill everything it started, see
 /// [`kill_group`]) and `SIGTERM` if e2sp dies first (see [`die_with_parent`]).
-fn configure(cmd: &mut Command, stdin: Stdio) {
+///
+/// `child_mask` (from the spawn window, see the `signals` submodule) is set
+/// in the child before exec: std inherits the spawning thread's signal mask
+/// (it never resets it, on neither the fork/exec nor the `posix_spawn`
+/// path), and a child with `SIGINT`/`SIGTERM`/`SIGHUP` blocked would ignore
+/// them.
+fn configure(cmd: &mut Command, stdin: Stdio, child_mask: Option<libc::sigset_t>) {
     cmd.stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
     let parent = getpid();
     // SAFETY: the closure runs between fork and exec and only makes the
-    // async-signal-safe `prctl` and `getppid` syscalls; it allocates nothing.
+    // async-signal-safe `pthread_sigmask`, `prctl` and `getppid` calls; it
+    // allocates nothing (`sigset_t` is copied in).
     unsafe {
-        cmd.pre_exec(move || die_with_parent(parent));
+        cmd.pre_exec(move || {
+            if let Some(mask) = child_mask
+                && libc::pthread_sigmask(libc::SIG_SETMASK, &mask, std::ptr::null_mut()) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            die_with_parent(parent)
+        });
     }
 }
 
@@ -288,15 +306,28 @@ fn die_with_parent(parent: Pid) -> io::Result<()> {
     Ok(())
 }
 
-/// Configures (see [`configure`]) and starts `cmd`.
+/// Configures (see [`configure`]) and starts `cmd`, keeping the signal mask.
 ///
 /// # Errors
 ///
 /// [`ProcError::NotFound`] if the program does not exist, else
 /// [`ProcError::Spawn`].
-pub fn spawn(mut cmd: Command, stdin: Stdio) -> Result<Child, ProcError> {
+pub fn spawn(cmd: Command, stdin: Stdio) -> Result<Child, ProcError> {
+    spawn_with_mask(cmd, stdin, None)
+}
+
+/// [`spawn`], setting the child's signal mask to `child_mask` if given.
+///
+/// # Errors
+///
+/// See [`spawn`].
+fn spawn_with_mask(
+    mut cmd: Command,
+    stdin: Stdio,
+    child_mask: Option<libc::sigset_t>,
+) -> Result<Child, ProcError> {
     let program = cmd.get_program().to_string_lossy().into_owned();
-    configure(&mut cmd, stdin);
+    configure(&mut cmd, stdin, child_mask);
     cmd.spawn().map_err(|e| match e.kind() {
         io::ErrorKind::NotFound => ProcError::NotFound(program),
         _ => ProcError::Spawn(format!("cannot start {program}: {e}")),
@@ -954,6 +985,9 @@ mod tests {
     /// Env var switching the helper to "check the dispositions are restored".
     const HELPER_RESTORE_ENV: &str = "E2SP_TEST_SIGNAL_HELPER_RESTORE";
 
+    /// Env var switching the helper to "reset an ignored `SIGCHLD`, then run".
+    const HELPER_SIGCHLD_ENV: &str = "E2SP_TEST_SIGNAL_HELPER_SIGCHLD";
+
     /// Full name of [`signal_helper`] for `--exact`.
     const HELPER_TEST: &str = "utils::bounded_process::tests::signal_helper";
 
@@ -971,16 +1005,25 @@ mod tests {
     /// Body of the helper process the signal tests start (this test binary
     /// re-run with `--exact` on this test); a no-op in normal test runs.
     ///
-    /// Helper mode: runs a shell whose FOREGROUND child (pid written to the
+    /// Default mode: runs a shell whose FOREGROUND child (pid written to the
     /// pid file) is a long `sleep`, like acme.sh running `curl`; the test
-    /// then signals this process. Restore mode: checks a run leaves every
-    /// forwarded signal's disposition as it found it.
+    /// then signals this process. Restore mode: a run leaves every forwarded
+    /// signal's disposition as it found it. SIGCHLD mode: [`reset_sigchld`]
+    /// undoes an inherited `SIG_IGN`, so a run can wait for its child.
     #[test]
     fn signal_helper() {
         if std::env::var_os(HELPER_RESTORE_ENV).is_some() {
             let before = signals::FORWARDED.map(disposition);
             run("helper", sh("true"), Input::Null, AMPLE).expect("ran");
             assert_eq!(signals::FORWARDED.map(disposition), before);
+            return;
+        }
+        if std::env::var_os(HELPER_SIGCHLD_ENV).is_some() {
+            assert_eq!(disposition(libc::SIGCHLD), libc::SIG_IGN, "precondition");
+            reset_sigchld();
+            assert_eq!(disposition(libc::SIGCHLD), libc::SIG_DFL);
+            let out = run("helper", sh("exit 3"), Input::Null, AMPLE).expect("ran");
+            assert_eq!(exit_code(out.status), 3);
             return;
         }
         let Some(pidfile) = std::env::var_os(HELPER_PIDFILE_ENV) else {
@@ -993,41 +1036,94 @@ mod tests {
         let _ = run("helper", sh(&script), Input::Null, Duration::from_secs(60));
     }
 
-    /// Starts the helper ([`signal_helper`]) with `env` set and `ignored`
-    /// signals set to `SIG_IGN` (as `nohup` does for `SIGHUP`).
-    fn start_helper(env: (&str, &Path), ignored: &'static [libc::c_int]) -> Child {
-        let mut cmd = Command::new(std::env::current_exe().expect("test binary"));
-        cmd.args([HELPER_TEST, "--exact", "--nocapture", "--test-threads=1"])
-            .env(env.0, env.1)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        // SAFETY: only the async-signal-safe `signal` between fork and exec.
-        unsafe {
-            cmd.pre_exec(move || {
-                for &sig in ignored {
-                    libc::signal(sig, libc::SIG_IGN);
+    /// A running helper ([`signal_helper`]). Dropping it kills the helper
+    /// and, if its `sleep` is still alive, that sleep's whole process group,
+    /// so a failing test never leaks them.
+    struct Helper {
+        /// The helper process.
+        child: Child,
+        /// Pid of its grandchild `sleep`, once known.
+        sleep: Option<i32>,
+    }
+
+    impl Helper {
+        /// Starts the helper with `env` set. In the child, every forwarded
+        /// signal is first reset to `SIG_DFL` (the test may itself run under
+        /// `nohup` or as a background job), then `ignored` are set to
+        /// `SIG_IGN` (as `nohup` does for `SIGHUP`).
+        fn start(env: (&str, &Path), ignored: &'static [libc::c_int]) -> Self {
+            let mut cmd = Command::new(std::env::current_exe().expect("test binary"));
+            cmd.args([HELPER_TEST, "--exact", "--nocapture", "--test-threads=1"])
+                .env(env.0, env.1)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            // SAFETY: only the async-signal-safe `signal` between fork and exec.
+            unsafe {
+                cmd.pre_exec(move || {
+                    for sig in signals::FORWARDED {
+                        libc::signal(sig, libc::SIG_DFL);
+                    }
+                    for &sig in ignored {
+                        libc::signal(sig, libc::SIG_IGN);
+                    }
+                    Ok(())
+                });
+            }
+            Self {
+                child: cmd.spawn().expect("helper"),
+                sleep: None,
+            }
+        }
+
+        /// Waits (up to [`AMPLE`]) for the helper's `sleep` to be running.
+        fn wait_for_sleep(&mut self, pid_file: &Path) -> i32 {
+            let ready = wait_until(Instant::now() + AMPLE, || Ok(pid_file.exists()));
+            assert!(ready.expect("ok"), "the helper's sleep never started");
+            let pid = read_pid(pid_file);
+            self.sleep = Some(pid);
+            pid
+        }
+
+        /// Sends `sig` to the helper process only (not to any group).
+        fn signal(&self, sig: libc::c_int) {
+            // SAFETY: plain `kill` of our own child process.
+            assert_eq!(
+                unsafe { libc::kill(self.child.id() as libc::pid_t, sig) },
+                0
+            );
+        }
+
+        /// Waits up to [`AMPLE`] for the helper to exit (killing it on expiry).
+        fn exit_status(&mut self) -> ExitStatus {
+            let deadline = Instant::now() + AMPLE;
+            let exited = wait_until(deadline, || self.child.try_wait().map(|s| s.is_some()));
+            if !exited.expect("try_wait") {
+                let _ = self.child.kill();
+            }
+            self.child.wait().expect("wait")
+        }
+    }
+
+    impl Drop for Helper {
+        /// Kills the helper and the group of a surviving `sleep`.
+        fn drop(&mut self) {
+            if self.child.try_wait().ok().flatten().is_none() {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+            let Some(sleep) = self.sleep.filter(|&pid| !process_dead(pid)) else {
+                return;
+            };
+            // SAFETY: plain queries/signals; the group is the run's own one
+            // (it leads a new group), never this test process's.
+            unsafe {
+                let pgid = libc::getpgid(sleep);
+                if pgid > 0 && pgid != libc::getpgrp() {
+                    libc::killpg(pgid, libc::SIGKILL);
                 }
-                Ok(())
-            });
+            }
         }
-        cmd.spawn().expect("helper")
-    }
-
-    /// Waits up to [`AMPLE`] for `child` to exit (killing it on expiry).
-    fn exit_status(child: &mut Child) -> ExitStatus {
-        let deadline = Instant::now() + AMPLE;
-        let exited = wait_until(deadline, || child.try_wait().map(|s| s.is_some()));
-        if !exited.expect("try_wait") {
-            let _ = child.kill();
-        }
-        child.wait().expect("wait")
-    }
-
-    /// Sends `sig` to the helper process (only to it, not its group).
-    fn signal(child: &Child, sig: libc::c_int) {
-        // SAFETY: plain `kill` of our own child process.
-        assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, sig) }, 0);
     }
 
     #[test]
@@ -1035,11 +1131,10 @@ mod tests {
         for sig in signals::FORWARDED {
             let dir = TempDir::new().expect("tempdir");
             let pid_file = dir.path().join("sleep.pid");
-            let mut helper = start_helper((HELPER_PIDFILE_ENV, &pid_file), &[]);
-            assert!(wait_until(Instant::now() + AMPLE, || Ok(pid_file.exists())).expect("ok"));
-            let sleep = read_pid(&pid_file);
-            signal(&helper, sig);
-            assert_eq!(exit_status(&mut helper).signal(), Some(sig), "signal {sig}");
+            let mut helper = Helper::start((HELPER_PIDFILE_ENV, &pid_file), &[]);
+            let sleep = helper.wait_for_sleep(&pid_file);
+            helper.signal(sig);
+            assert_eq!(helper.exit_status().signal(), Some(sig), "signal {sig}");
             assert!(dies_soon(sleep), "foreground sleep survived signal {sig}");
         }
     }
@@ -1048,18 +1143,17 @@ mod tests {
     fn ignored_signal_stays_ignored() {
         let dir = TempDir::new().expect("tempdir");
         let pid_file = dir.path().join("sleep.pid");
-        let mut helper = start_helper((HELPER_PIDFILE_ENV, &pid_file), &[libc::SIGHUP]);
-        assert!(wait_until(Instant::now() + AMPLE, || Ok(pid_file.exists())).expect("ok"));
-        let sleep = read_pid(&pid_file);
-        signal(&helper, libc::SIGHUP);
+        let mut helper = Helper::start((HELPER_PIDFILE_ENV, &pid_file), &[libc::SIGHUP]);
+        let sleep = helper.wait_for_sleep(&pid_file);
+        helper.signal(libc::SIGHUP);
         thread::sleep(Duration::from_millis(300));
         assert!(
-            helper.try_wait().expect("try_wait").is_none(),
+            helper.child.try_wait().expect("try_wait").is_none(),
             "SIGHUP acted on"
         );
         assert!(!process_dead(sleep), "group killed on an ignored SIGHUP");
-        signal(&helper, libc::SIGTERM);
-        assert_eq!(exit_status(&mut helper).signal(), Some(libc::SIGTERM));
+        helper.signal(libc::SIGTERM);
+        assert_eq!(helper.exit_status().signal(), Some(libc::SIGTERM));
         assert!(dies_soon(sleep), "foreground sleep survived SIGTERM");
     }
 
@@ -1068,9 +1162,81 @@ mod tests {
         const NONE: &[libc::c_int] = &[];
         const HUP: &[libc::c_int] = &[libc::SIGHUP];
         for ignored in [NONE, HUP] {
-            let mut helper = start_helper((HELPER_RESTORE_ENV, Path::new("1")), ignored);
-            assert!(exit_status(&mut helper).success(), "ignored {ignored:?}");
+            let mut helper = Helper::start((HELPER_RESTORE_ENV, Path::new("1")), ignored);
+            assert!(helper.exit_status().success(), "ignored {ignored:?}");
         }
+    }
+
+    #[test]
+    fn reset_sigchld_undoes_an_inherited_ignore() {
+        const CHLD: &[libc::c_int] = &[libc::SIGCHLD];
+        let mut helper = Helper::start((HELPER_SIGCHLD_ENV, Path::new("1")), CHLD);
+        assert!(helper.exit_status().success());
+    }
+
+    /// The calling thread's blocked-signal mask.
+    fn thread_mask() -> libc::sigset_t {
+        // SAFETY: all-zero `sigset_t` is valid; a null `set` only queries.
+        let mut mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut mask) },
+            0
+        );
+        mask
+    }
+
+    /// Whether `sig` is in `mask`.
+    fn in_mask(mask: &libc::sigset_t, sig: libc::c_int) -> bool {
+        // SAFETY: reads a valid `sigset_t`.
+        unsafe { libc::sigismember(mask, sig) == 1 }
+    }
+
+    /// Blocked signals of the child of a run (`SigBlk` of
+    /// `/proc/self/status`, as a bit mask: bit `N - 1` is signal `N`).
+    fn child_blocked() -> u64 {
+        // `grep` itself, no shell: a shell may reset its mask at start.
+        let mut grep = Command::new("grep");
+        grep.args(["^SigBlk:", "/proc/self/status"]);
+        let out = run("l", grep, Input::Null, AMPLE).expect("ran");
+        let text = String::from_utf8_lossy(&out.stdout);
+        let hex = text.trim().trim_start_matches("SigBlk:").trim();
+        u64::from_str_radix(hex, 16).expect("hex mask")
+    }
+
+    #[test]
+    fn spawn_window_keeps_the_childs_mask_and_restores_the_threads() {
+        // In fresh threads, so this test's own mask is never touched.
+        thread::spawn(|| {
+            let before = thread_mask();
+            let blocked = child_blocked();
+            for sig in signals::FORWARDED {
+                assert_eq!(blocked & (1 << (sig - 1)), 0, "child has {sig} blocked");
+            }
+            let after = thread_mask();
+            for sig in signals::FORWARDED {
+                assert_eq!(in_mask(&after, sig), in_mask(&before, sig), "{sig}");
+            }
+        })
+        .join()
+        .expect("unblocked thread");
+        thread::spawn(|| {
+            // A signal the caller blocked stays blocked, in both.
+            // SAFETY: valid sets, exclusively borrowed.
+            unsafe {
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut set);
+                libc::sigaddset(&mut set, libc::SIGHUP);
+                libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+            }
+            let blocked = child_blocked();
+            assert_ne!(blocked & (1 << (libc::SIGHUP - 1)), 0);
+            assert_eq!(blocked & (1 << (libc::SIGINT - 1)), 0);
+            let after = thread_mask();
+            assert!(in_mask(&after, libc::SIGHUP));
+            assert!(!in_mask(&after, libc::SIGINT));
+        })
+        .join()
+        .expect("thread with SIGHUP blocked");
     }
 
     // --- internals -------------------------------------------------------------

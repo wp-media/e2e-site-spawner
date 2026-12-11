@@ -1219,38 +1219,43 @@ mod tests {
             site: SslTestSite(site.0),
             delete_site: true,
         };
-        let mut e2sp = std::process::Command::new(env!("CARGO_BIN_EXE_e2sp"))
-            .args(["spawn", site.0, "--no-wp", "--ssl"])
-            .env(FAKE_ACME_FAIL_ENV, "hang")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut e2sp = RunningE2sp {
+            child: std::process::Command::new(env!("CARGO_BIN_EXE_e2sp"))
+                .args(["spawn", site.0, "--no-wp", "--ssl"])
+                .env(FAKE_ACME_FAIL_ENV, "hang")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+            sleep: None,
+        };
         let pid_file = format!("{}/hang.pid", site.acme_dir());
-        let hanging = poll_for(60, || {
-            std::path::Path::new(&pid_file).exists() || e2sp.try_wait().unwrap().is_some()
+        poll_for(60, || {
+            std::path::Path::new(&pid_file).exists() || e2sp.child.try_wait().unwrap().is_some()
         });
-        if !hanging || !std::path::Path::new(&pid_file).exists() {
-            let _ = e2sp.kill();
-            panic!("acme.sh never hung: e2sp {:?}", e2sp.wait());
-        }
+        assert!(
+            std::path::Path::new(&pid_file).exists(),
+            "acme.sh never hung: e2sp {:?}",
+            e2sp.child.try_wait()
+        );
         let sleep = std::fs::read_to_string(&pid_file)
             .unwrap()
             .trim()
             .to_string();
+        e2sp.sleep = sleep.parse().ok();
         assert!(!pid_dead(&sleep));
 
         // SAFETY: plain `kill` of our own child process.
         assert_eq!(
-            unsafe { libc::kill(e2sp.id() as libc::pid_t, libc::SIGINT) },
+            unsafe { libc::kill(e2sp.child.id() as libc::pid_t, libc::SIGINT) },
             0
         );
         assert!(
-            poll_for(10, || e2sp.try_wait().unwrap().is_some()),
+            poll_for(10, || e2sp.child.try_wait().unwrap().is_some()),
             "e2sp kept running"
         );
-        let status = e2sp.wait().unwrap();
+        let status = e2sp.child.wait().unwrap();
         assert_eq!(
             std::os::unix::process::ExitStatusExt::signal(&status),
             Some(libc::SIGINT)
@@ -1259,6 +1264,37 @@ mod tests {
             poll_for(5, || pid_dead(&sleep)),
             "acme.sh's sleep {sleep} survived Ctrl-C"
         );
+    }
+
+    /// An e2sp started by a test. Dropped (before the site cleanup, so the
+    /// `delete` never races it) it kills e2sp if still running and the
+    /// process group of acme.sh's `sleep` if that survived, so a failing
+    /// test leaks neither.
+    struct RunningE2sp {
+        /// The e2sp process (not a group leader: killed alone).
+        child: std::process::Child,
+        /// Pid of the fake acme.sh's `sleep`, once known.
+        sleep: Option<i32>,
+    }
+
+    impl Drop for RunningE2sp {
+        /// Kills e2sp, then the surviving `sleep`'s group (never the test's).
+        fn drop(&mut self) {
+            if self.child.try_wait().ok().flatten().is_none() {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+            let Some(sleep) = self.sleep.filter(|pid| !pid_dead(&pid.to_string())) else {
+                return;
+            };
+            // SAFETY: plain queries/signals of the acme.sh group e2sp made.
+            unsafe {
+                let pgid = libc::getpgid(sleep);
+                if pgid > 0 && pgid != libc::getpgrp() {
+                    libc::killpg(pgid, libc::SIGKILL);
+                }
+            }
+        }
     }
 
     // ===== END proc-timeouts =====

@@ -68,6 +68,8 @@ use std::process;
 /// - `0` - Successful execution
 /// - `1` - Error during execution (missing privileges, failed operations, etc.)
 fn main() {
+    // Before any child runs: an inherited ignored SIGCHLD breaks every wait.
+    utils::bounded_process::reset_sigchld();
     let matches = cli::args::get_matches();
 
     // Placeholder for command execution logic

@@ -19,8 +19,18 @@
 //! - The group id is cleared before the child is reaped (see [`release`]):
 //!   until then the unreaped child keeps its pid, and so the group id,
 //!   reserved, so the handler can never signal a reused id.
-//! - A signal in the instant between spawning and [`Forwarding::track`]
-//!   only gets the parent-death behaviour.
+//! - Spawn window: between spawning the child and [`Forwarding::track`] the
+//!   group id is not known yet. The spawning thread blocks the forwarded
+//!   signals for that window ([`SpawnWindow`]; the child gets the prior mask
+//!   back before exec), so a signal aimed at it stays pending and is handled
+//!   once the group is tracked. A handler running meanwhile on another
+//!   thread (the pipe threads of an earlier run, test harness threads) waits
+//!   until the window closes, then reads the group id again
+//!   ([`tracked_pgid`]). The pipe threads of a run are started after the
+//!   window, unblocked: any thread may run the handler.
+//! - [`reset_sigchld`]: an inherited ignored `SIGCHLD` would make the kernel
+//!   reap children by itself (no zombie keeps the group id reserved, and
+//!   every `wait` fails); e2sp resets it at start.
 
 use std::process::Child;
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
@@ -35,6 +45,10 @@ static ACTIVE_PGID: AtomicI32 = AtomicI32::new(0);
 /// Handlers currently between reading [`ACTIVE_PGID`] and finishing their
 /// `killpg` (see [`release`]).
 static IN_HANDLER: AtomicUsize = AtomicUsize::new(0);
+
+/// Open [`SpawnWindow`]s: a handler that finds no tracked group waits while
+/// this is non-zero.
+static SPAWNING: AtomicUsize = AtomicUsize::new(0);
 
 /// Handler installation shared by overlapping runs.
 struct Installed {
@@ -145,7 +159,7 @@ fn take_over(sig: libc::c_int) -> Option<(libc::c_int, libc::sigaction)> {
 /// so the re-raised signal is delivered (and kills e2sp) on return.
 extern "C" fn kill_group_then_die(sig: libc::c_int) {
     IN_HANDLER.fetch_add(1, Ordering::SeqCst);
-    let pgid = ACTIVE_PGID.load(Ordering::SeqCst);
+    let pgid = tracked_pgid();
     if pgid > 0 {
         // SAFETY: async-signal-safe syscall; `pgid` is an unreaped child's
         // group (see `release`).
@@ -158,6 +172,98 @@ extern "C" fn kill_group_then_die(sig: libc::c_int) {
     unsafe {
         libc::signal(sig, libc::SIG_DFL);
         libc::raise(sig);
+    }
+}
+
+/// The forwarded signals blocked in the spawning thread from spawn to
+/// [`Forwarding::track`] (see the module docs). Create it after the
+/// [`Forwarding`] guard, so it is dropped (unblocking) first.
+pub(super) struct SpawnWindow {
+    /// The thread's mask before blocking; `None` if blocking failed (then
+    /// the window is not announced either: a handler on this thread must
+    /// never wait for it).
+    prior: Option<libc::sigset_t>,
+}
+
+impl SpawnWindow {
+    /// Blocks [`FORWARDED`] in the calling thread and announces the window.
+    pub(super) fn open() -> Self {
+        // SAFETY: all-zero `sigset_t` is valid; both sets are exclusively
+        // borrowed for the calls.
+        let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+        let mut prior: libc::sigset_t = unsafe { std::mem::zeroed() };
+        let blocked = unsafe {
+            libc::sigemptyset(&mut set);
+            for sig in FORWARDED {
+                libc::sigaddset(&mut set, sig);
+            }
+            libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut prior) == 0
+        };
+        if !blocked {
+            return Self { prior: None };
+        }
+        SPAWNING.fetch_add(1, Ordering::SeqCst);
+        Self { prior: Some(prior) }
+    }
+
+    /// The mask the child must get back before exec (`None`: leave it).
+    pub(super) fn child_mask(&self) -> Option<libc::sigset_t> {
+        self.prior
+    }
+}
+
+impl Drop for SpawnWindow {
+    /// Closes the window, then restores the thread's mask: a signal that
+    /// arrived meanwhile is handled now, with the group tracked.
+    fn drop(&mut self) {
+        if let Some(prior) = self.prior {
+            SPAWNING.fetch_sub(1, Ordering::SeqCst);
+            // SAFETY: restores the mask read by `pthread_sigmask` in `open`.
+            unsafe {
+                libc::pthread_sigmask(libc::SIG_SETMASK, &prior, std::ptr::null_mut());
+            }
+        }
+    }
+}
+
+/// Sets `SIGCHLD` back to its default if e2sp inherited it ignored.
+///
+/// Ignored, the kernel reaps children by itself: `wait` fails with `ECHILD`
+/// for every command e2sp runs and the group id of a bounded run is freed
+/// while still tracked. The default disposition (discard the signal, keep
+/// zombies until reaped) is what every child of e2sp expects too; a custom
+/// handler (none in e2sp) is left alone.
+pub fn reset_sigchld() {
+    // SAFETY: all-zero `sigaction` is valid; a null `act` only queries.
+    let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+    if unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut old) } != 0 {
+        return;
+    }
+    if old.sa_sigaction == libc::SIG_IGN {
+        // SAFETY: async-signal-safe and thread-safe disposition change.
+        unsafe {
+            libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+        }
+    }
+}
+
+/// The group the handler must kill: [`ACTIVE_PGID`], waiting while a
+/// [`SpawnWindow`] is open on another thread (the spawning thread blocks the
+/// signals, so it is never the caller). Async-signal-safe (atomics only).
+///
+/// The group id is read again **after** the window is seen closed: tracking
+/// happens before the window closes, so a value read before could be stale
+/// (`0`) although the group is tracked by now.
+fn tracked_pgid() -> i32 {
+    loop {
+        let pgid = ACTIVE_PGID.load(Ordering::SeqCst);
+        if pgid != 0 {
+            return pgid;
+        }
+        if SPAWNING.load(Ordering::SeqCst) == 0 {
+            return ACTIVE_PGID.load(Ordering::SeqCst);
+        }
+        std::hint::spin_loop();
     }
 }
 
@@ -181,6 +287,27 @@ fn release_pid(pid: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tracked_pgid_waits_for_an_open_window_then_rereads() {
+        // A pid no test child can have (pids are positive and < 2^22).
+        let fake = i32::MAX - 11;
+        SPAWNING.fetch_add(1, Ordering::SeqCst);
+        let waiter = std::thread::spawn(tracked_pgid);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        // Track, then close the window, in the order `run` uses.
+        let tracked = ACTIVE_PGID
+            .compare_exchange(0, fake, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok();
+        SPAWNING.fetch_sub(1, Ordering::SeqCst);
+        let seen = waiter.join().expect("waiter");
+        if tracked {
+            release_pid(fake);
+        }
+        // Another test's run may have been tracked meanwhile; either way the
+        // handler never ends the wait with "no group" while one is tracked.
+        assert_ne!(seen, 0);
+    }
 
     #[test]
     fn release_clears_only_its_own_pid() {
