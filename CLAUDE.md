@@ -259,8 +259,8 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 753 unit + 48 integration pass; 85
-are `#[ignore]`d (30 unit + 55 integration: root / Nginx / MySQL / WP-CLI /
+**zero warnings**. `cargo test --locked`: 754 unit + 48 integration pass; 86
+are `#[ignore]`d (31 unit + 55 integration: root / Nginx / MySQL / WP-CLI /
 network / acme.sh), all green in the Docker e2e stack. **Keep it green — do
 not introduce new fmt/clippy violations, test failures, or rustdoc warnings.**
 

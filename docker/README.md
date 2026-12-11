@@ -59,7 +59,7 @@ No public DNS or Let's Encrypt here, so `acme.sh` is emulated. It accepts exactl
 | --- | --- |
 | `spawn_list_delete` | WP spawn (302 to `/wp-admin/install.php`, DB) + `--no-wp` (200 landing page, no DB); `list` lines of both; `delete` leaves no conf, dir or DB |
 | `deactivate_activate_update_delete` | `deactivate` (renamed conf, files kept, not served, listed deactivated; second run no-op; `update --wp` refused as "is deactivated") → `activate` → `update --wp` on the static site → `delete` |
-| `delete_revokes_db_grant` | WP `spawn` grants `wordpress@localhost` on `wp_<site>`; `delete` drops the DB and revokes that grant (`mysql.db` row gone). `test_x67_setup_failure_revokes_db_grant_as_root` checks the same after a reverted spawn |
+| `delete_revokes_db_grant` | WP `spawn` grants `wordpress@localhost` on `wp_<site>`; `delete` drops the DB and revokes that grant (`mysql.db` row gone); deleting a `--no-wp` site (no grant) prints no revoke warning. `test_x67_setup_failure_revokes_db_grant_as_root` checks the same after a reverted spawn |
 | `delete_deactivated_site` | `delete` of a deactivated site drops dir + DB and its `.conf.deactivated` |
 | `unmanaged_config_untouched` | hand-written conf (no marker) + dir + SSL dir + DB with a table: listed as unmanaged; `update --wp/--php/--setup/--ssl`, `deactivate`, `activate` (on the test-renamed conf) and `delete` (± `--force`) all refused with conf bytes, recursive dir listings (size + mtime) and table list unchanged |
 | `named_profile` | root 0600 `/etc/e2sp/config.toml` with a named profile, applied by `spawn --setup --profile` and `update --wp --setup --profile`. Runs only with `E2SP_E2E=1` (else `SKIPPED`), refuses an existing config file, removes its own |

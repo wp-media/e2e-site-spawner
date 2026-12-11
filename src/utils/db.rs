@@ -63,11 +63,49 @@ pub enum DbError {
     /// No answer to a statement within `limit_secs` (client read/write
     /// timeout): server hung, overloaded, or a wait `lock_wait_timeout` does
     /// not bound. e2sp kills the session ([`run_bounded`]), but the statement
-    /// may already have taken effect (e.g. a database created).
+    /// may already have taken effect; `hint` says what to do about that.
     IoTimeout {
         /// The client read/write timeout, in seconds.
         limit_secs: u64,
+        /// Follow-up for the statement that timed out.
+        hint: TimeoutHint,
     },
+}
+
+/// What the user should do after a statement timed out
+/// ([`DbError::IoTimeout`]), which depends on the statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TimeoutHint {
+    /// Nothing: read-only, or e2sp cleans up itself (a failed `GRANT` is
+    /// undone, a failed `REVOKE` is reported with the statement to run).
+    None,
+    /// A `CREATE DATABASE`: the database may exist; `delete --force` drops it.
+    LeftoverDatabase,
+    /// A `DROP DATABASE` of `db_name`: it may be gone, its grant not revoked.
+    MaybeDropped {
+        /// The database.
+        db_name: String,
+    },
+}
+
+impl std::fmt::Display for TimeoutHint {
+    /// The hint as a sentence tail (empty for [`TimeoutHint::None`]).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TimeoutHint::None => Ok(()),
+            TimeoutHint::LeftoverDatabase => write!(
+                f,
+                "; the CREATE may still have taken effect: \
+                 `e2sp delete <site> --force` removes a leftover database"
+            ),
+            TimeoutHint::MaybeDropped { db_name } => write!(
+                f,
+                "; the DROP may still have taken effect: if '{db_name}' is gone, \
+                 run as MySQL root: {}",
+                revoke_statement(db_name)
+            ),
+        }
+    }
 }
 
 impl std::fmt::Display for DbError {
@@ -84,11 +122,10 @@ impl std::fmt::Display for DbError {
                  another session holds a lock (e.g. an open transaction); the statement was not \
                  applied, retry once the lock is released"
             ),
-            DbError::IoTimeout { limit_secs } => write!(
+            DbError::IoTimeout { limit_secs, hint } => write!(
                 f,
                 "No answer from the MySQL server within {limit_secs} s (hung, overloaded or \
-                 waiting for a lock); e2sp ended its session, but the statement may have taken \
-                 effect: a database left behind is removed by `e2sp delete <site> --force`"
+                 waiting for a lock); e2sp ended its session{hint}"
             ),
         }
     }
@@ -144,6 +181,7 @@ impl DbLimits {
         if is_io_timeout(&err) {
             return DbError::IoTimeout {
                 limit_secs: self.io.as_secs(),
+                hint: TimeoutHint::None,
             };
         }
         match err {
@@ -182,13 +220,14 @@ fn is_io_timeout(err: &mysql::Error) -> bool {
 /// Runs `statement` on `conn`, mapping its error with `limits`
 /// ([`DbLimits::classify`]). On a client timeout the server may still be
 /// running the abandoned statement (and would apply it later), so the
-/// session is killed first ([`kill_session`]).
+/// session is killed first ([`kill_session`]) and the error gets `hint`.
 ///
 /// # Arguments
 ///
 /// * `conn` - The connection.
 /// * `limits` - Its session's limits.
-/// * `statement` - The statement(s) to run on `conn`.
+/// * `hint` - Follow-up if the statement times out.
+/// * `statement` - The statement to run on `conn`.
 ///
 /// # Errors
 ///
@@ -196,6 +235,7 @@ fn is_io_timeout(err: &mysql::Error) -> bool {
 fn run_bounded<T>(
     conn: &mut Conn,
     limits: &DbLimits,
+    hint: TimeoutHint,
     statement: impl FnOnce(&mut Conn) -> mysql::Result<T>,
 ) -> Result<T, DbError> {
     let id = conn.connection_id();
@@ -204,8 +244,21 @@ fn run_bounded<T>(
         if matches!(err, DbError::IoTimeout { .. }) {
             kill_session(id, limits);
         }
-        err
+        with_hint(err, hint)
     })
+}
+
+/// Sets `hint` on a [`DbError::IoTimeout`]; other errors are returned as is.
+///
+/// # Arguments
+///
+/// * `err` - The mapped error.
+/// * `hint` - The follow-up for the statement that failed.
+fn with_hint(err: DbError, hint: TimeoutHint) -> DbError {
+    match err {
+        DbError::IoTimeout { limit_secs, .. } => DbError::IoTimeout { limit_secs, hint },
+        other => other,
+    }
 }
 
 /// Ends server session `id` (`KILL CONNECTION`, which also aborts a lock
@@ -599,7 +652,9 @@ fn create_database(conn: &mut Conn, db_name: &str) -> Result<(), DbError> {
 fn create_database_with(conn: &mut Conn, db_name: &str, limits: &DbLimits) -> Result<(), DbError> {
     let create_query =
         format!("CREATE DATABASE `{db_name}` CHARACTER SET {DB_CHARSET} COLLATE {DB_COLLATION}");
-    run_bounded(conn, limits, |c| c.exec_drop(&create_query, ()))?;
+    run_bounded(conn, limits, TimeoutHint::LeftoverDatabase, |c| {
+        c.exec_drop(&create_query, ())
+    })?;
     grant_privileges(conn, db_name, limits).map_err(|e| undo_create(db_name, limits, e))
 }
 
@@ -617,8 +672,13 @@ fn create_database_with(conn: &mut Conn, db_name: &str, limits: &DbLimits) -> Re
 /// The first failed statement.
 fn grant_privileges(conn: &mut Conn, db_name: &str, limits: &DbLimits) -> Result<(), DbError> {
     let grant_query = format!("GRANT ALL PRIVILEGES ON `{db_name}`.* TO '{DB_USER}'@'{DB_HOST}'");
-    run_bounded(conn, limits, |c| c.exec_drop(&grant_query, ()))?;
-    run_bounded(conn, limits, |c| c.exec_drop("FLUSH PRIVILEGES", ()))
+    // A failure is undone by the caller ([`undo_create`]): no hint.
+    run_bounded(conn, limits, TimeoutHint::None, |c| {
+        c.exec_drop(&grant_query, ())
+    })?;
+    run_bounded(conn, limits, TimeoutHint::None, |c| {
+        c.exec_drop("FLUSH PRIVILEGES", ())
+    })
 }
 
 /// Drops `db_name`, just created, after setting up its privileges
@@ -780,31 +840,17 @@ fn drop_database_with(db_name: &str, limits: &DbLimits) -> Result<(), DbError> {
     validate_db_name(db_name)?;
     let mut conn = create_connection_with(&DbConfig::default(), limits)?;
     let drop_query = format!("DROP DATABASE IF EXISTS `{db_name}`");
-    run_bounded(&mut conn, limits, |c| c.exec_drop(&drop_query, ()))?;
+    let hint = TimeoutHint::MaybeDropped {
+        db_name: db_name.to_string(),
+    };
+    run_bounded(&mut conn, limits, hint, |c| c.exec_drop(&drop_query, ()))?;
     if let Err(e) = revoke_wordpress_grant(&mut conn, db_name, limits) {
         eprintln!(
-            "⚠ Database '{db_name}' was dropped, but revoking its grant failed ({}). As MySQL root, run: {}",
-            revoke_failure_reason(&e),
+            "⚠ Database '{db_name}' was dropped, but revoking its grant failed ({e}). As MySQL root, run: {}",
             revoke_statement(db_name)
         );
     }
     Ok(())
-}
-
-/// Why a `REVOKE` failed, for [`drop_database_with`]'s warning: a timeout is
-/// named without [`DbError::IoTimeout`]'s leftover-database hint (the
-/// database is already gone).
-///
-/// # Arguments
-///
-/// * `err` - The `REVOKE` error.
-fn revoke_failure_reason(err: &DbError) -> String {
-    match err {
-        DbError::IoTimeout { limit_secs } => {
-            format!("no answer from the MySQL server within {limit_secs} s")
-        }
-        other => other.to_string(),
-    }
 }
 
 /// `REVOKE` of the WordPress user's ([`DB_USER`]@[`DB_HOST`]) grant on
@@ -839,7 +885,8 @@ fn revoke_wordpress_grant(
     limits: &DbLimits,
 ) -> Result<(), DbError> {
     let revoke = revoke_statement(db_name);
-    run_bounded(conn, limits, |c| {
+    // A failure is reported with the REVOKE to run: no hint.
+    run_bounded(conn, limits, TimeoutHint::None, |c| {
         ok_if_server_error(c.query_drop(&revoke), ER_NONEXISTING_GRANT)
     })
 }
@@ -927,7 +974,9 @@ pub fn database_exists(db_name: &str, conn: Option<&mut Conn>) -> Result<bool, D
 /// The failed query.
 fn schema_exists(conn: &mut Conn, db_name: &str, limits: &DbLimits) -> Result<bool, DbError> {
     let query = "SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = ?";
-    let rows: Vec<String> = run_bounded(conn, limits, |c| c.exec(query, (db_name,)))?;
+    let rows: Vec<String> = run_bounded(conn, limits, TimeoutHint::None, |c| {
+        c.exec(query, (db_name,))
+    })?;
     Ok(!rows.is_empty())
 }
 
@@ -1291,7 +1340,10 @@ mod tests {
         ));
         assert!(matches!(
             SHORT.classify(codec_error(std::io::ErrorKind::WouldBlock)),
-            DbError::IoTimeout { limit_secs: 5 }
+            DbError::IoTimeout {
+                limit_secs: 5,
+                hint: TimeoutHint::None
+            }
         ));
         // `From` uses the production limits.
         assert!(matches!(
@@ -1337,13 +1389,24 @@ mod tests {
     }
 
     #[test]
-    fn test_revoke_failure_reason() {
-        let timeout = revoke_failure_reason(&DbError::IoTimeout { limit_secs: 5 });
-        assert_eq!(timeout, "no answer from the MySQL server within 5 s");
-        let lock = revoke_failure_reason(&DbError::LockWaitTimeout { limit_secs: 2 });
-        assert_eq!(lock, DbError::LockWaitTimeout { limit_secs: 2 }.to_string());
-        let other = revoke_failure_reason(&DbError::MySqlError("x".into()));
-        assert_eq!(other, "MySQL error: x");
+    fn test_with_hint_sets_it_on_io_timeouts_only() {
+        let hint = TimeoutHint::LeftoverDatabase;
+        let io = DbError::IoTimeout {
+            limit_secs: 5,
+            hint: TimeoutHint::None,
+        };
+        assert!(matches!(
+            with_hint(io, hint.clone()),
+            DbError::IoTimeout { limit_secs: 5, hint: h } if h == hint
+        ));
+        assert!(matches!(
+            with_hint(DbError::LockWaitTimeout { limit_secs: 2 }, hint.clone()),
+            DbError::LockWaitTimeout { limit_secs: 2 }
+        ));
+        assert!(matches!(
+            with_hint(DbError::MySqlError("x".into()), hint),
+            DbError::MySqlError(m) if m == "x"
+        ));
     }
 
     #[test]
@@ -1361,10 +1424,41 @@ mod tests {
         assert!(lock.contains("lock_wait_timeout = 60 s"), "{lock}");
         assert!(!lock.contains("after"), "{lock}");
         assert!(lock.contains("not applied"), "{lock}");
-        let io = DbError::IoTimeout { limit_secs: 120 }.to_string();
-        assert!(io.contains("within 120 s"), "{io}");
-        assert!(io.contains("may have taken effect"), "{io}");
-        assert!(io.contains("e2sp delete <site> --force"), "{io}");
+    }
+
+    /// [`DbError::IoTimeout`]'s text with `hint`.
+    fn io_timeout_text(hint: TimeoutHint) -> String {
+        DbError::IoTimeout {
+            limit_secs: 120,
+            hint,
+        }
+        .to_string()
+    }
+
+    #[test]
+    fn test_io_timeout_hint_fits_the_statement() {
+        let base = "No answer from the MySQL server within 120 s (hung, overloaded or \
+                    waiting for a lock); e2sp ended its session";
+        // Read-only / self-cleaned: no follow-up.
+        assert_eq!(io_timeout_text(TimeoutHint::None), base);
+        // CREATE: a leftover database, which `delete --force` drops.
+        let create = io_timeout_text(TimeoutHint::LeftoverDatabase);
+        assert!(create.starts_with(base), "{create}");
+        assert!(
+            create.contains("CREATE may still have taken effect"),
+            "{create}"
+        );
+        assert!(create.contains("e2sp delete <site> --force"), "{create}");
+        assert!(!create.contains("REVOKE"), "{create}");
+        // DROP: the database may be gone with its grant left.
+        let drop = io_timeout_text(TimeoutHint::MaybeDropped {
+            db_name: "wp_a".into(),
+        });
+        assert!(drop.starts_with(base), "{drop}");
+        assert!(drop.contains("DROP may still have taken effect"), "{drop}");
+        assert!(drop.contains("if 'wp_a' is gone"), "{drop}");
+        assert!(drop.ends_with(&revoke_statement("wp_a")), "{drop}");
+        assert!(!drop.contains("--force"), "{drop}");
     }
 
     #[test]
@@ -1660,7 +1754,11 @@ mod tests {
         // (also blocked by the locked mysql.db; it only warns). A server
         // bounding these waits answers 1205 first.
         let limit = match result {
-            Err(DbError::IoTimeout { limit_secs: 5 }) => SHORT.io * 2,
+            // The GRANT's undo handles the database: no follow-up hint.
+            Err(DbError::IoTimeout {
+                limit_secs: 5,
+                hint: TimeoutHint::None,
+            }) => SHORT.io * 2,
             Err(DbError::LockWaitTimeout { limit_secs: 2 }) => Duration::from_secs(2) * 2,
             other => panic!("expected a timeout, got {other:?}"),
         };
@@ -1723,6 +1821,20 @@ mod tests {
 
         drop_database(&db_name).unwrap();
         assert!(!database_exists(&db_name, None).unwrap());
+    }
+
+    #[test]
+    #[ignore] // Requires root + MySQL server
+    fn test_revoke_wordpress_grant_without_a_grant_is_ok() {
+        let _root = root_test_lock();
+        // 1141 (no such grant) must be success, else every grant-less drop
+        // would print a false "revoking its grant failed" warning.
+        let db_name = unique_test_db_name("wp_test_norevoke");
+        assert!(!wordpress_grant_exists(&db_name));
+        let mut conn = create_connection(&DbConfig::default()).unwrap();
+        revoke_wordpress_grant(&mut conn, &db_name, &SHORT).unwrap();
+        // The connection stays usable: the error was not left half-read.
+        revoke_wordpress_grant(&mut conn, &db_name, &SHORT).unwrap();
     }
 
     #[test]

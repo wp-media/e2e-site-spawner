@@ -872,6 +872,9 @@ mod tests {
         !out.stdout.is_empty()
     }
 
+    /// Part of e2sp's warning when the REVOKE after a `DROP DATABASE` failed.
+    const REVOKE_FAILED: &str = "revoking its grant failed";
+
     /// Returns whether `mysql.db` holds the `wordpress@localhost` grant on
     /// database `name`. Panics if MariaDB cannot be queried.
     fn wordpress_grant_exists(name: &str) -> bool {
@@ -1480,18 +1483,30 @@ mod tests {
 
     /// `delete` of a WordPress site also revokes the `wordpress` user's grant
     /// on its database (`DROP DATABASE` keeps it, so a later database of the
-    /// same name would inherit it). Downloads wordpress.org.
+    /// same name would inherit it); `delete` of a static site (no database,
+    /// no grant: REVOKE answers 1141) warns about nothing. Downloads
+    /// wordpress.org.
     #[test]
     #[ignore]
     fn test_lifecycle_delete_revokes_db_grant_as_root() {
         let _root = root_test_lock();
         let mut wp = LifecycleCleanup::fresh("life-grant.e2sp.test");
+        let mut stat = LifecycleCleanup::fresh("life-grant-static.e2sp.test");
         let db = wp.site.db_name();
-        assert!(!wordpress_grant_exists(&db), "stale grant on {db}");
+        for name in [&db, &stat.site.db_name()] {
+            assert!(!wordpress_grant_exists(name), "stale grant on {name}");
+        }
 
         wp.spawn(&[]);
+        stat.spawn(&["--no-wp"]);
         assert!(wordpress_grant_exists(&db));
-        wp.delete();
+        for site in [&mut wp, &mut stat] {
+            let out = cmd!().args(["delete", site.site.0]).output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{stderr}");
+            site.delete_site = false;
+            assert!(!stderr.contains(REVOKE_FAILED), "{}: {stderr}", site.site.0);
+        }
         assert!(!database_exists(&db));
         assert!(!wordpress_grant_exists(&db));
     }
@@ -3295,7 +3310,8 @@ x67_license = "X67-LICENSE-VALUE-123"
         assert!(!wordpress_grant_exists(&db), "stale grant on {db}");
         let _config = ConfigFileGuard::install(X67_PROFILE_TOML);
 
-        x67_spawn_setup_failure(&mut guard, &[]);
+        let stderr = x67_spawn_setup_failure(&mut guard, &[]);
+        assert!(!stderr.contains(REVOKE_FAILED), "{stderr}");
         assert!(!database_exists(&db));
         assert!(!wordpress_grant_exists(&db));
     }
