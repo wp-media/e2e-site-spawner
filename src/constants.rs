@@ -527,6 +527,23 @@ pub const ENV_BIN: &str = "/usr/bin/env";
 /// [`crate::utils::wp_cli::ensure_wp_cli_state_dir`]).
 pub const WP_CLI_STATE_DIR: &str = "/var/cache/e2sp/wp-cli";
 
+/// Wall-clock limit of one nginx command (`-t`, `-T`, `-s reload`; see
+/// `nginx::command`) and of the `openssl` certificate check before an
+/// `acme.sh --install-cert`.
+///
+/// All are local and take well under a second, even with hundreds of sites.
+/// But nginx resolves upstream names while loading its configuration (the
+/// system resolver waits 5 s per attempt by default), so broken DNS slows it
+/// down; 60 s tolerates that and still ends a hang.
+pub const NGINX_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Most bytes kept of each output stream of an nginx command.
+///
+/// `nginx -T` prints every loaded config file and `delete` must see all of
+/// it: thousands of sites fit. A larger dump is refused, never parsed
+/// ([`crate::nginx::config::dump_nginx_configuration`]).
+pub const NGINX_OUTPUT_LIMIT: usize = 64 << 20;
+
 /// Wall-clock limit of a WP-CLI step (or PHP check) that works only on the
 /// local site and database (`core install`, `option update`, …).
 ///
