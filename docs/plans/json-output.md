@@ -84,7 +84,7 @@ Every field listed in this contract is always present; "no value" is `null` or `
 
 ### Text and passwords
 
-- All free text (`message`, `details`, `messages`) goes through one type, `SafeText`: split on newlines, clean each line with the existing `utils::untrusted::clean_line` (removes whole ANSI escape sequences and control characters except tab, escapes bidi/invisible characters as `\u{…}`), trim each line and skip empty ones, cut each line at 4 KiB and the whole list at 64 KiB, ending with `[truncated]`. acme.sh, nginx and WP-CLI output is untrusted. Child output is captured up to 1 MiB per stream (`bounded_process::OUTPUT_LIMIT`), and error `Display` texts already quote it as `| ` lines.
+- All free text (`message`, `details`, `messages`) goes through one type, `SafeText`: split on newlines, clean each line with the existing `utils::untrusted::clean_line` (removes whole ANSI escape sequences and control characters except tab, escapes bidi/invisible characters as `\u{…}`), trim each line and skip empty ones, cut each line at 4 KiB and the whole list at 64 KiB, ending with `[truncated]`. acme.sh, nginx and WP-CLI output is untrusted. Child output is captured up to 1 MiB per stream (`bounded_process::OUTPUT_LIMIT`), and error `Display` texts already quote it as `| ` lines, wrapped to 80 columns for the terminal (`clean_line` itself never wraps or cuts).
 - Passwords and other exact values are **never** cleaned or cut: a profile password may contain a tab.
 - A password appears only in a `password` field. stdout of any step with `SetupStep.stdin_secret` (admin and user passwords, but also custom options, which can be licence keys) is never shown anywhere: `--prompt` echoes the whole command with the password. e2sp drops it today; J2.2 adds a test.
 
