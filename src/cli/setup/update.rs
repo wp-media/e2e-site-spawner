@@ -247,7 +247,8 @@ pub fn setup_allowed(any_step_failed: bool, finish_ok: bool) -> Result<(), &'sta
 ///
 /// # Errors
 ///
-/// `Err(())` (already reported) if the target is refused or a step failed.
+/// `Err(())` (already reported) if the target is refused, a step failed, or
+/// the login with a generated password could not be shown.
 pub fn run_update_setup(nginx_config: &NginxConfig, ctx: &UpdateSetupContext) -> Result<(), ()> {
     let setup = &ctx.setup;
     check_setup_target(&setup.cli, has_wp_config(Path::new(&nginx_config.root)))
@@ -261,8 +262,7 @@ pub fn run_update_setup(nginx_config: &NginxConfig, ctx: &UpdateSetupContext) ->
             .for_each(|line| err!("{line}"));
         return Err(());
     }
-    print_setup_summary(setup, &url);
-    Ok(())
+    print_setup_summary(setup, &url)
 }
 
 /// Runs `plan` fail-fast like [`run_setup`], also reporting where it stopped.

@@ -24,6 +24,9 @@ pub mod json_output;
 /// What a command reports back, and the `--json` document (pure).
 pub mod outcome;
 
+/// What a panic (a bug) prints, and how it ends the run.
+pub mod panic_guard;
+
 /// `spawn` preflight for an SSL directory or database that already exists.
 mod spawn_checks;
 
