@@ -245,6 +245,17 @@ fn recovery_commands(left: &BTreeSet<Left>, config: &NginxConfig, acme: &str) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::commands::{SpawnSteps, build_spawn_config};
+    use crate::cli::spawn::spawn_site;
+    use crate::test_support::{
+        db_client, e2e_image_or_skip, fake_or_pebble_acme_or_skip, root_test_lock,
+    };
+    use crate::utils::acme_bin::{AcmeBinary, acme_binary};
+    use crate::utils::db::create_site_database;
+    use crate::utils::php::PhpVersion;
+    use crate::utils::sites::revert_site_spawn;
+    use std::path::Path;
+    use std::process::Command;
 
     /// The site of every test here.
     const SITE: &str = "shop.example.com";
@@ -473,5 +484,236 @@ mod tests {
         let after = judge(Some(rollback(&[StepCode::SiteDirectory], &[])), left);
         assert_eq!(after.state, SiteState::Partial);
         assert_eq!(after.recovery, ["rm -r /tmp/e2sp-wp-download-1-2"]);
+    }
+
+    // ===== As root, with the real nginx, database server and acme.sh =====
+
+    /// The site the root tests create.
+    const ROOT_SITE: &str = "recovery.e2sp.test";
+
+    /// Its database.
+    const ROOT_DB: &str = "wp_recovery_e2sp_test";
+
+    /// Everything a `spawn` can leave.
+    fn everything() -> BTreeSet<Left> {
+        BTreeSet::from([
+            Left::Database(ROOT_DB.into()),
+            Left::AcmeRegistration,
+            Left::SiteDirectory,
+            Left::SslDirectory,
+            Left::NginxConfig,
+            Left::NginxReload,
+        ])
+    }
+
+    /// [`ROOT_SITE`] with a certificate and a database; removed on drop.
+    struct Made(NginxConfig);
+
+    impl Made {
+        /// Creates it with `spawn` itself.
+        fn new() -> Self {
+            let php = PhpVersion::default_version();
+            let made = Self(build_spawn_config(ROOT_SITE, true, php));
+            assert_eq!(made.leftovers(), [""; 0]);
+            assert!(spawn_site(ROOT_SITE, true, None, php, None).is_ok());
+            assert_eq!(create_site_database(ROOT_DB), Ok(ROOT_DB.to_string()));
+            assert_eq!(made.leftovers().len(), 5);
+            made
+        }
+
+        /// What exists of it.
+        fn leftovers(&self) -> Vec<String> {
+            let paths = [
+                self.0.nginx_config_file_path.clone(),
+                self.0.root.clone(),
+                self.0.ssl_dir(),
+                format!("/root/.acme.sh/{ROOT_SITE}_ecc/{ROOT_SITE}.conf"),
+            ];
+            let exists = |path: &String| std::fs::symlink_metadata(path).is_ok();
+            let mut found: Vec<String> = paths.into_iter().filter(exists).collect();
+            found.extend(database_or_grant().then(|| ROOT_DB.to_string()));
+            found
+        }
+    }
+
+    impl Drop for Made {
+        /// Removes what a failed test left, then what acme.sh always keeps.
+        fn drop(&mut self) {
+            if !self.leftovers().is_empty() {
+                let commands = recovery_commands(&everything(), &self.0, &acme());
+                commands.iter().for_each(|command| _ = run(command));
+            }
+            let _ = std::fs::remove_dir_all(format!("/root/.acme.sh/{ROOT_SITE}_ecc"));
+        }
+    }
+
+    /// Path of the acme.sh in use.
+    fn acme() -> String {
+        match acme_binary() {
+            AcmeBinary::Found(path) => path.display().to_string(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Runs `command` as pasted into a shell; whether it worked.
+    fn run(command: &str) -> bool {
+        let out = Command::new("sh").args(["-c", command]).output().unwrap();
+        if !out.status.success() {
+            eprintln!("{command}: {out:?}");
+        }
+        out.status.success()
+    }
+
+    /// Whether [`ROOT_DB`] exists or `mysql.db` has a grant on it.
+    fn database_or_grant() -> bool {
+        let query = format!(
+            "SELECT 1 FROM information_schema.schemata WHERE schema_name = '{ROOT_DB}' \
+             UNION ALL SELECT 1 FROM mysql.db WHERE Db = '{ROOT_DB}'"
+        );
+        let out = db_client().args(["-N", "-e", &query]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        !out.stdout.is_empty()
+    }
+
+    /// Each command works as it is, in order, and together they leave nothing.
+    /// The rollback does the same and proves it. (One test: they share a site.)
+    #[test]
+    #[ignore]
+    fn test_recovery_commands_and_rollback_leave_nothing_as_root() {
+        let _root = root_test_lock();
+        let test = "test_recovery_commands_and_rollback_leave_nothing_as_root";
+        if !fake_or_pebble_acme_or_skip(test) {
+            return;
+        }
+        let made = Made::new();
+        for command in recovery_commands(&everything(), &made.0, &acme()) {
+            assert!(run(&command), "{command}");
+        }
+        assert_eq!(made.leftovers(), [""; 0]);
+        drop(made);
+
+        let made = Made::new();
+        let steps = [
+            SpawnSteps::CreateNginxConfig,
+            SpawnSteps::CreateSiteDirectory,
+            SpawnSteps::NginxReloaded,
+            SpawnSteps::CreateSSLDirectory,
+            SpawnSteps::AcmeRegistration {
+                registered_before: false,
+            },
+            SpawnSteps::CreateDatabase(ROOT_DB.into()),
+        ];
+        let rollback = revert_site_spawn(ROOT_SITE, &steps, &made.0);
+        assert_eq!(made.leftovers(), [""; 0]);
+        let after = Aftermath::new(Some(rollback), None, false, &made.0, &acme());
+        let expected = Aftermath {
+            state: SiteState::RolledBack,
+            recovery: Vec::new(),
+            rollback: Some(Vec::from(
+                [
+                    StepCode::Database,
+                    StepCode::AcmeRegistration,
+                    StepCode::SslDirectory,
+                    StepCode::SiteDirectory,
+                    StepCode::NginxConfig,
+                    StepCode::NginxReload,
+                ]
+                .map(RollbackStep::done),
+            )),
+        };
+        assert_eq!(after, expected);
+    }
+
+    /// The commands about the database also work if nothing, or only the
+    /// grant, is there; a grant alone is found by its own command.
+    #[test]
+    #[ignore]
+    fn test_recovery_of_a_database_works_whatever_is_left_as_root() {
+        let _root = root_test_lock();
+        assert!(!database_or_grant());
+        let config = config();
+        let recover = |left| {
+            let commands = recovery_commands(&BTreeSet::from([left]), &config, ACME);
+            assert!(commands.iter().all(|command| run(command)));
+            assert!(!database_or_grant());
+        };
+        recover(Left::Database(ROOT_DB.into()));
+        recover(Left::Grant(ROOT_DB.into()));
+
+        assert!(create_site_database(ROOT_DB).is_ok());
+        recover(Left::Database(ROOT_DB.into()));
+
+        assert!(create_site_database(ROOT_DB).is_ok());
+        assert!(run(&format!("mysql -e 'DROP DATABASE {ROOT_DB}'")));
+        assert!(database_or_grant());
+        recover(Left::Grant(ROOT_DB.into()));
+    }
+
+    /// Steps that really fail: the server is gone, and a directory is in the
+    /// place of the config file. The report names both; once the causes are
+    /// gone, the commands remove the rest.
+    #[test]
+    #[ignore]
+    fn test_failed_rollback_is_partial_and_recoverable_as_root() {
+        /// Moves the MySQL socket away until dropped.
+        struct NoServer;
+        impl NoServer {
+            const SOCKET: &str = "/var/run/mysqld/mysqld.sock";
+            const AWAY: &str = "/var/run/mysqld/mysqld.sock.recovery-away";
+        }
+        impl Drop for NoServer {
+            /// Puts it back.
+            fn drop(&mut self) {
+                std::fs::rename(Self::AWAY, Self::SOCKET).unwrap();
+            }
+        }
+
+        let _root = root_test_lock();
+        let test = "test_failed_rollback_is_partial_and_recoverable_as_root";
+        if !e2e_image_or_skip(test, "hides the MySQL socket") {
+            return;
+        }
+        assert!(!database_or_grant());
+        assert!(create_site_database(ROOT_DB).is_ok());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap().to_string();
+        let config = NginxConfig::new(ROOT_SITE.into(), path.clone(), path, false);
+        std::fs::create_dir(&config.nginx_config_file_path).unwrap();
+        std::fs::create_dir(&config.root).unwrap();
+
+        std::fs::rename(NoServer::SOCKET, NoServer::AWAY).unwrap();
+        let no_server = NoServer;
+        let steps = [
+            SpawnSteps::CreateNginxConfig,
+            SpawnSteps::CreateSiteDirectory,
+            SpawnSteps::NginxReloaded,
+            SpawnSteps::CreateDatabase(ROOT_DB.into()),
+        ];
+        let rollback = revert_site_spawn(ROOT_SITE, &steps, &config);
+        drop(no_server);
+
+        let after = Aftermath::new(Some(rollback), None, false, &config, ACME);
+        assert_eq!(after.state, SiteState::Partial);
+        let steps: Vec<(StepCode, bool)> = after
+            .rollback
+            .unwrap()
+            .iter()
+            .map(|step| (step.step(), step.is_ok()))
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                (StepCode::Database, false),
+                (StepCode::SiteDirectory, true),
+                (StepCode::NginxConfig, false),
+                (StepCode::NginxReload, false),
+            ]
+        );
+        assert_eq!(after.recovery.len(), 4, "{:?}", after.recovery);
+        std::fs::remove_dir(&config.nginx_config_file_path).unwrap();
+        std::fs::write(&config.nginx_config_file_path, "").unwrap();
+        assert!(after.recovery.iter().all(|command| run(command)));
+        assert!(!Path::new(&config.nginx_config_file_path).exists());
+        assert!(!database_or_grant());
     }
 }

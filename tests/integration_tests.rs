@@ -1540,6 +1540,66 @@ mod tests {
         );
     }
 
+    /// Ctrl-C while the rollback of a failed spawn waits for a hanging
+    /// `acme.sh --remove`: e2sp dies of `SIGINT` at once, the rollback neither
+    /// goes on nor starts again, and the hung group is dead.
+    #[test]
+    #[ignore]
+    fn test_sigint_during_rollback_ends_it_as_root() {
+        let _root = root_test_lock();
+        if !fake_acme_or_skip("test_sigint_during_rollback_ends_it_as_root") {
+            return;
+        }
+        let site = SslTestSite("sigint-rollback.e2sp.test");
+        site.assert_fresh();
+        let _cleanup = SslCleanup {
+            site: SslTestSite(site.0),
+            delete_site: true,
+        };
+        let (dir, path) = urls_path_shim(
+            "acme.sh",
+            r#"[ "$1" = --remove ] || exec /usr/local/bin/acme.sh "$@"
+dir=$(dirname "$0"); echo run >> "$dir/removals"
+sh -c 'echo $$ > "$1/tmp" && mv "$1/tmp" "$1/hang.pid" && exec sleep 600' sh "$dir""#,
+        );
+        let mut e2sp = RunningE2sp {
+            child: std::process::Command::new(env!("CARGO_BIN_EXE_e2sp"))
+                .args(["spawn", site.0, "--no-wp", "--ssl"])
+                .env("PATH", path)
+                .env(FAKE_ACME_FAIL_ENV, "issue")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+            sleep: None,
+        };
+        let pid_file = dir.path().join("hang.pid");
+        assert!(poll_for(60, || pid_file.exists()), "never hung");
+        let sleep = std::fs::read_to_string(&pid_file).unwrap();
+        let sleep = sleep.trim();
+        e2sp.sleep = sleep.parse().ok();
+
+        // SAFETY: plain `kill` of our own child process.
+        let sent = unsafe { libc::kill(e2sp.child.id() as libc::pid_t, libc::SIGINT) };
+        assert_eq!(sent, 0);
+        assert!(
+            poll_for(10, || e2sp.child.try_wait().unwrap().is_some()),
+            "e2sp kept running"
+        );
+        let status = e2sp.child.wait().unwrap();
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            Some(libc::SIGINT)
+        );
+        assert!(poll_for(5, || pid_dead(sleep)), "{sleep} survived Ctrl-C");
+        let removals = std::fs::read_to_string(dir.path().join("removals")).unwrap();
+        assert_eq!(removals, "run\n");
+        // The steps after it never ran.
+        assert!(std::path::Path::new(&site.conf()).exists());
+        assert!(std::path::Path::new(&site.root()).exists());
+    }
+
     /// An e2sp started by a test. Dropped (before the site cleanup, so the
     /// `delete` never races it) it kills e2sp if still running and the
     /// process group of acme.sh's `sleep` if that survived, so a failing
