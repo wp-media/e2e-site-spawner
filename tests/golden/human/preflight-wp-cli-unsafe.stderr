@@ -1,0 +1,4 @@
+✗ WP-CLI is required for --setup: refusing unsafe path: WP-CLI phar /usr/local/bin/wp: directory /usr/local/bin must not be group/world-writable (mode 0775)
+
+Make /usr/local/bin root-owned and not group/world-writable:
+  sudo chown root:root /usr/local/bin && sudo chmod go-w /usr/local/bin
