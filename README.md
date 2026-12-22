@@ -352,8 +352,14 @@ sudo e2sp list
 Everything under the site root is owned by the web server user because the tool
 runs as root: without that handover PHP-FPM cannot write, and WordPress falls
 back to asking for FTP credentials on every upload or plugin install. Symlinked
-entries are skipped, so a plugin linked in from a developer checkout keeps its
-own ownership.
+and hard-linked entries are skipped, so a plugin linked in from a developer
+checkout keeps its own ownership.
+
+Because the site root is world-writable, e2sp never follows a symlink inside it:
+if `wp-content` or `wp-content/uploads` is one, `update --wp` stops before
+installing anything and names it (`… is a symbolic link; refusing to follow it`);
+replace it with a real directory. The site root itself may be a symlink as long as
+`/var/www/html` is owned by root and not group/world-writable.
 
 Each provisioning phase validates nginx syntax via `nginx -t`; failures trigger an automatic rollback using the tracked step list defined in `SpawnSteps` (with `--ssl`, this includes unregistering the domain from acme.sh if the spawn registered it).
 

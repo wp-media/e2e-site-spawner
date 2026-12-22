@@ -11,6 +11,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
+use crate::utils::safe_dir::open_dir_nofollow;
 use crate::utils::sites::FileCreationError;
 
 /// Fills a file this process just created, removing it again on failure.
@@ -119,9 +120,24 @@ fn finish_new_file(
 /// * [`FileCreationError::Leftover`] - and it could not be removed.
 pub(crate) fn create_new_dir(path: &str, mode: Option<u32>) -> Result<(), FileCreationError> {
     create_new_dir_with(path, || match mode {
-        Some(mode) => fs::set_permissions(path, Permissions::from_mode(mode)),
+        Some(mode) => set_new_dir_mode(path, mode),
         None => Ok(()),
     })
+}
+
+/// Sets the mode of the directory just created at `path`, through a handle:
+/// in a world-writable parent the path may be a planted symlink by now.
+///
+/// # Arguments
+///
+/// * `path` - The new directory.
+/// * `mode` - Unix mode.
+///
+/// # Errors
+///
+/// The open (a symlink is refused) or `fchmod` error.
+fn set_new_dir_mode(path: &str, mode: u32) -> io::Result<()> {
+    open_dir_nofollow(Path::new(path))?.set_permissions(Permissions::from_mode(mode))
 }
 
 /// [`create_new_dir`] with an injectable `set_mode`.
@@ -417,6 +433,26 @@ mod tests {
         create_new_dir(&path, Some(0o701)).unwrap();
         assert_eq!(mode_of(&path), 0o701);
         assert_ne!(mode_of(&path_in(&tmp, "a/b")), 0o701);
+    }
+
+    /// The new directory is swapped for a symlink before its mode is set: the
+    /// target keeps its mode, and the undo (`rmdir`) leaves the link alone.
+    #[test]
+    fn create_new_dir_never_sets_the_mode_through_a_swapped_in_symlink() {
+        let tmp = TempDir::new().unwrap();
+        let (path, target) = (path_in(&tmp, "leaf"), path_in(&tmp, "target"));
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, Permissions::from_mode(0o755)).unwrap();
+        let error = create_new_dir_with(&path, || {
+            fs::remove_dir(&path)?;
+            std::os::unix::fs::symlink(&target, &path)?;
+            set_new_dir_mode(&path, 0o777)
+        })
+        .unwrap_err();
+        let cause = leftover_cause(error, &path);
+        assert!(matches!(cause, FileCreationError::PermissionSetFailed(_)));
+        assert_eq!(mode_of(&target), 0o755);
+        assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
     }
 
     /// Asserts [`create_new_dir`] refuses `path` with today's message.

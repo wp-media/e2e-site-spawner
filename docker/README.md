@@ -47,7 +47,7 @@ docker run --rm -v "$PWD:$PWD" -v "$target:$target" -w "$PWD" e2sp-e2e:nginx \
 Build arg `DB` selects the `db-<DB>` Dockerfile stage; all else is shared, and the full suite passes on both.
 
 - `mariadb` (default): Debian's 11.8.
-- `mysql`: 8.4 (the 8.x LTS line; Oracle premier support until April 2029), copied from the official `mysql` image pinned by digest: Debian has no MySQL, Oracle's apt repo is amd64-only. `root` uses `auth_socket`, `wordpress` the server's default `caching_sha2_password`. CI covers 8.4 only; the `utils::db` root tests were also run once by hand against 8.0.46 (Ubuntu 24.04's version) and passed.
+- `mysql`: 8.4 (the 8.x LTS line; Oracle premier support until April 2029), copied from the official `mysql` image pinned by digest: Debian has no MySQL, Oracle's apt repo is amd64-only. The server is at `/usr/libexec/mysqld`, not `/usr/sbin/mysqld`: Ubuntu hosts with MySQL installed have an AppArmor profile for that path, which also applies during image builds. `root` uses `auth_socket`, `wordpress` the server's default `caching_sha2_password`. CI covers 8.4 only; the `utils::db` root tests were also run once by hand against 8.0.46 (Ubuntu 24.04's version) and passed.
 
 The runner's required `--db` names the server a run is meant for and is compared with what the server reports, so an image with the wrong one fails. The tests and the runner use the `mariadb` client, else `mysql`. Measured differences that matter to `src/utils/db.rs` (11.8.9 / 8.4.13; `lock_wait_timeout` = e2sp's session limit):
 
@@ -101,6 +101,10 @@ No public DNS or Let's Encrypt here, so `acme.sh` is emulated. It accepts exactl
 ## Download mirror tests
 
 `test_mirror_*_as_root` (domains `mirror-*.e2sp.test`; write `/etc/e2sp/config.toml`, so `E2SP_E2E=1` only, else `SKIPPED`): `download_url_is_used_by_spawn_and_update` (a pinned `wordpress.org/wordpress-<ver>.tar.gz` is what `spawn` and `update --wp` install; output names only the host); `refused_url_changes_nothing` (an `http://` URL stops `spawn` and `update --wp` before any change, naming the rule, never the URL; `spawn --no-wp` still works).
+
+## Site tree hardening tests
+
+`test_tree_*_as_root` (domains `tree-*.e2sp.test`): links into a throwaway root-owned directory. `update --wp` refuses a symlinked `wp-content`/`uploads` before installing; one planted during a `spawn`'s download fails and reverts it; symlinked and hard-linked files keep their owner; a site root symlinked by the admin still works, and `delete` removes only the link; with `/var/www/html` writable by others that link is refused, naming the directory and the fix (`E2SP_E2E=1` only).
 
 ## Setup + SSL tests
 
