@@ -1745,14 +1745,14 @@ mod tests {
         let db_name = unique_test_db_name("wp_test_lockgrant");
         let _cleanup = DropDbs(vec![db_name.clone()]);
         let mut holder = create_connection(&DbConfig::default()).unwrap();
-        // GRANT writes mysql.db; MariaDB waits for it beyond
-        // `lock_wait_timeout`, so the client I/O limit ends the wait.
+        // GRANT writes mysql.db. MariaDB waits for it beyond
+        // `lock_wait_timeout`, so the client I/O limit ends the wait; MySQL
+        // 8.4 answers 1205.
         holder.query_drop("LOCK TABLES mysql.db WRITE").unwrap();
 
         let (result, elapsed) = timed(|| create_wordpress_database_with(&db_name, false, &SHORT));
-        // MariaDB: the I/O limit, twice: the GRANT, then the undo's REVOKE
-        // (also blocked by the locked mysql.db; it only warns). A server
-        // bounding these waits answers 1205 first.
+        // The limit applies twice: to the GRANT, then to the undo's REVOKE
+        // (also blocked by the locked mysql.db; it only warns).
         let limit = match result {
             // The GRANT's undo handles the database: no follow-up hint.
             Err(DbError::IoTimeout {
@@ -1773,6 +1773,81 @@ mod tests {
             .exec("SELECT Db FROM mysql.db WHERE Db = ?", (&db_name,))
             .unwrap();
         assert!(grants.is_empty(), "{grants:?}");
+    }
+
+    /// Whether server session `id` still exists.
+    fn session_exists(conn: &mut Conn, id: u32) -> bool {
+        let ids: Vec<u64> = conn
+            .exec(
+                "SELECT ID FROM INFORMATION_SCHEMA.PROCESSLIST WHERE ID = ?",
+                (id,),
+            )
+            .unwrap();
+        !ids.is_empty()
+    }
+
+    #[test]
+    #[ignore] // Requires root + MySQL server; briefly write-locks mysql.db
+    fn test_io_limit_ends_a_wait_lock_wait_timeout_does_not_bound() {
+        let _root = root_test_lock();
+        let mut holder = create_connection(&DbConfig::default()).unwrap();
+        holder.query_drop("LOCK TABLES mysql.db WRITE").unwrap();
+        let mut conn = create_connection_with(&DbConfig::default(), &SHORT).unwrap();
+        let id = conn.connection_id();
+
+        // Both MariaDB and MySQL reload the grant tables without the 2 s
+        // `lock_wait_timeout`: only the 5 s client limit ends this.
+        let (result, elapsed) = timed(|| {
+            run_bounded(&mut conn, &SHORT, TimeoutHint::None, |c| {
+                c.query_drop("FLUSH PRIVILEGES")
+            })
+        });
+        assert!(
+            matches!(result, Err(DbError::IoTimeout { limit_secs: 5, .. })),
+            "{result:?}"
+        );
+        assert_waited(elapsed, SHORT.io);
+        // The abandoned session is gone although the lock is still held.
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(!session_exists(&mut holder, id));
+    }
+
+    #[test]
+    #[ignore] // Requires root + MySQL server
+    fn test_timed_out_drop_is_killed_and_never_applied() {
+        let _root = root_test_lock();
+        // The client gives up long before the server's lock wait would.
+        let limits = DbLimits {
+            lock_wait_secs: 60,
+            io: Duration::from_secs(2),
+            ..SHORT
+        };
+        let db_name = unique_test_db_name("wp_test_killdrop");
+        let _cleanup = DropDbs(vec![db_name.clone()]);
+        create_wordpress_database(&db_name, false).unwrap();
+        let mut holder = create_connection(&DbConfig::default()).unwrap();
+        holder
+            .query_drop(format!("CREATE TABLE `{db_name}`.t (i INT) ENGINE=InnoDB"))
+            .unwrap();
+        holder.query_drop("START TRANSACTION").unwrap();
+        holder
+            .query_drop(format!("SELECT * FROM `{db_name}`.t"))
+            .unwrap();
+
+        let result = drop_database_with(&db_name, &limits);
+        assert!(
+            matches!(
+                &result,
+                Err(DbError::IoTimeout { limit_secs: 2, hint: TimeoutHint::MaybeDropped { db_name: d } })
+                    if *d == db_name
+            ),
+            "{result:?}"
+        );
+        // Unlocked, a DROP still queued on the server would run within
+        // milliseconds; the killed one never does.
+        drop(holder);
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(database_exists(&db_name, None).unwrap());
     }
 
     // ===== Grant cleanup (require MySQL) =====
@@ -1835,6 +1910,28 @@ mod tests {
         revoke_wordpress_grant(&mut conn, &db_name, &SHORT).unwrap();
         // The connection stays usable: the error was not left half-read.
         revoke_wordpress_grant(&mut conn, &db_name, &SHORT).unwrap();
+    }
+
+    #[test]
+    #[ignore] // Requires root + MySQL server
+    fn test_revoke_wordpress_grant_matches_the_exact_name_only() {
+        let _root = root_test_lock();
+        // `_` in a grant's database name is a wildcard: the grant on `a_b`
+        // also covers `aXb`. REVOKE must still only remove `a_b`'s own row.
+        let db_name = unique_test_db_name("wp_test_exact");
+        let other = db_name.replacen("wp_", "wpX", 1);
+        let _cleanup = DropDbs(vec![db_name.clone(), other.clone()]);
+        let mut conn = create_connection(&DbConfig::default()).unwrap();
+        for name in [&db_name, &other] {
+            grant_privileges(&mut conn, name, &SHORT).unwrap();
+        }
+
+        revoke_wordpress_grant(&mut conn, &db_name, &SHORT).unwrap();
+        assert!(!wordpress_grant_exists(&db_name));
+        assert!(wordpress_grant_exists(&other));
+        // Without its own row, `a_b` is "no such grant", and `aXb` stays.
+        revoke_wordpress_grant(&mut conn, &db_name, &SHORT).unwrap();
+        assert!(wordpress_grant_exists(&other));
     }
 
     #[test]

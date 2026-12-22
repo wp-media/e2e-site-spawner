@@ -448,8 +448,9 @@ pub const DB_COLLATION: &str = "utf8mb4_general_ci";
 /// last a day (MariaDB default) or a year (MySQL). On expiry the server
 /// answers error 1205 ([`crate::utils::db::DbError::LockWaitTimeout`]) and
 /// the statement changes nothing. 60 s outlasts any brief lock of a QA site
-/// yet fails a stuck one while the operator still waits. MariaDB opens the
-/// grant tables without this limit (`GRANT` keeps waiting), so
+/// yet fails a stuck one while the operator still waits. Both servers open the
+/// locked grant tables without this limit in some statements (MariaDB:
+/// `GRANT`/`REVOKE`; MySQL 8.4: `FLUSH PRIVILEGES`), which then keep waiting:
 /// [`DB_IO_TIMEOUT`] is the backstop there.
 pub const DB_LOCK_WAIT_TIMEOUT_SECS: u32 = 60;
 

@@ -230,10 +230,12 @@ All new code MUST be tested and MUST NOT break existing passing tests.
 - Prefer `tempfile::TempDir` for filesystem tests; never write test artifacts
   into real system paths.
 - **Docker e2e stack** ([`docker/README.md`](docker/README.md)): throwaway
-  nginx + PHP-FPM 8.1/8.3/8.5 + MariaDB + WP-CLI container that runs every
-  `#[ignore]` test as root (`e2sp-e2e-run-tests`, `--test-threads=1`); required
-  CI job `e2e / E2E (nginx)` (`.github/workflows/e2e.yml`: in the `CI` gate, and run
-  before every release). Use it for root tests by default.
+  nginx + PHP-FPM 8.1/8.3/8.5 + MariaDB (or MySQL 8.4) + WP-CLI container that
+  runs every `#[ignore]` test as root (`e2sp-e2e-run-tests`, `--test-threads=1`); required
+  CI jobs `e2e / E2E (nginx)` (MariaDB) and `e2e / E2E (nginx-mysql)`
+  (`.github/workflows/e2e.yml`: in the `CI` gate, and run before every release).
+  Use it for root tests by default; they must pass on both databases (run both
+  when you touch `utils::db`).
 - **Root-test rules** (`tests/support/mod.rs`): every root test starts with
   `let _root = root_test_lock();` (a meta-test enforces it for
   `tests/integration_tests.rs`), uses dedicated names (`*.e2sp.test` sites
@@ -262,10 +264,11 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 814 unit + 48 integration pass; 88
-are `#[ignore]`d (32 unit + 56 integration: root / Nginx / MySQL / WP-CLI /
-network / acme.sh), all green in the Docker e2e stack. **Keep it green — do
-not introduce new fmt/clippy violations, test failures, or rustdoc warnings.**
+**zero warnings**. `cargo test --locked`: 815 unit + 49 integration pass; 91
+are `#[ignore]`d (35 unit + 56 integration: root / Nginx / MySQL / WP-CLI /
+network / acme.sh), all green in the Docker e2e stack on both databases.
+**Keep it green — do not introduce new fmt/clippy violations, test failures, or
+rustdoc warnings.**
 
 Notes for keeping docs warning-free:
 

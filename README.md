@@ -380,7 +380,7 @@ conflicting value inherited from the sample:
   cargo test
   ```
 
-- Root-only tests (nginx, MySQL, acme.sh, WP-CLI) are `#[ignore]`d. Run them in the Docker e2e stack (below), or only on a disposable QA VM: build as your user, then run the test binaries as root with the same runner the container uses (needs `jq` here and the `mariadb` client; the runner spawns, exports and deletes the WordPress fixture `qa-fixture.e2sp.test` the `qa_*` tests need):
+- Root-only tests (nginx, MySQL, acme.sh, WP-CLI) are `#[ignore]`d. Run them in the Docker e2e stack (below), or only on a disposable QA VM: build as your user, then run the test binaries as root with the same runner the container uses (needs `jq` here and the `mariadb` or `mysql` client; the runner spawns, exports and deletes the WordPress fixture `qa-fixture.e2sp.test` the `qa_*` tests need):
 
   ```bash
   target=$(cargo metadata --no-deps --format-version 1 | jq -r .target_directory)
@@ -402,7 +402,7 @@ conflicting value inherited from the sample:
 
 Test doubles for nginx/MySQL are not provided—tests interact with the real system. When running without root the tests assert that permission errors are surfaced correctly.
 
-To run the root-only `#[ignore]`d tests safely, use the throwaway Docker e2e stack (nginx + PHP-FPM + MariaDB + WP-CLI in one container): see [`docker/README.md`](docker/README.md).
+To run the root-only `#[ignore]`d tests safely, use the throwaway Docker e2e stack (nginx + PHP-FPM + MariaDB or MySQL + WP-CLI in one container): see [`docker/README.md`](docker/README.md).
 
 ### Continuous integration
 
@@ -415,7 +415,7 @@ To run the root-only `#[ignore]`d tests safely, use the throwaway Docker e2e sta
 | `Test (beta, advisory)` | Same suite on the beta toolchain. Advisory—never blocks a merge. |
 | `Build (x86_64-unknown-linux-gnu)`, `Build (aarch64-unknown-linux-gnu)` | `cargo build --release --locked` natively on each architecture, smoke-tests `--version` / `--help`, and uploads `e2sp-<version>-<commit>-<target>.tar.gz` (30-day retention) so QA can grab any `develop` build. |
 | `Security audit (advisory)` | `cargo audit` against `Cargo.lock`. Advisory, so an advisory freshly published against a transitive dependency cannot block unrelated PRs. |
-| `e2e / E2E (nginx)` | Reusable [`e2e.yml`](.github/workflows/e2e.yml), also run before every release. Builds the test binaries and the [Docker e2e image](docker/README.md) (GHA layer cache), then runs every `#[ignore]`d test as root inside the throwaway container. Retried once, in a fresh container, only when the wordpress.org download failed with a network error. Uploads the containers' service logs on failure or after a retry. Required (part of `CI`). |
+| `e2e / E2E (nginx)`, `e2e / E2E (nginx-mysql)` | Reusable [`e2e.yml`](.github/workflows/e2e.yml), also run before every release. Builds the test binaries and the [Docker e2e image](docker/README.md) with MariaDB or MySQL 8.4 (GHA layer cache), then runs every `#[ignore]`d test as root inside the throwaway container. Retried once, in a fresh container, only when the wordpress.org download failed with a network error. Uploads the containers' service logs on failure or after a retry. Required (part of `CI`). |
 | `CI` | Aggregate gate over `Check`, `Test`, `Build` and `E2E` with a stable name—configure **this** one as the required status check in branch protection, since the matrix job names change whenever the matrix does. |
 
 The arm64 legs use the `ubuntu-24.04-arm` runner, which is free for public repositories and unavailable in private ones.
