@@ -63,7 +63,7 @@ User decisions are marked **(user)** and are final.
 | `ok` | bool | `true` exactly when the exit code is 0 |
 | `result` | object or null | Per command. `null` when the run was refused before its first step, and for every failed `spawn` (its site is rolled back, or removed by `recovery`). Otherwise set, even when `ok` is false |
 | `error` | object or null | `null` exactly when `ok` is true |
-| `warnings` | array | `{code, message}`; the run went on |
+| `warnings` | array | `{code, path, message}`; the run went on. `path`: the file or directory concerned, else `null`. It is an exact value (not cleaned, any character); bytes that are not UTF-8 become `U+FFFD`, so such a path names no file |
 
 Every field listed in this contract is always present; "no value" is `null` or `[]`.
 
@@ -95,7 +95,7 @@ Every field listed in this contract is always present; "no value" is `null` or `
 | Success, or nothing to do | document, `ok: true` | 0 |
 | Refusal, failure, not root, time limit, internal panic (`internal_error`) | document, `ok: false` | 1 |
 | Usage error with `--json` or `--json=…` before any `--` | document, code `usage` | 2 |
-| `--help`, `--version`, even with `--json` | human text: the one exception to "stdout is JSON" | 0 |
+| `--help`, `--version` where clap accepts them (`e2sp --version`, `e2sp list --json --help`) | human text: the one exception to "stdout is JSON". `list --json --version` and `--json --help` are usage errors | 0 |
 | Signal, `kill -9`, consumer timeout | empty or cut, no rollback | killed by the signal |
 | `sudo` refuses, or an e2sp without `--json` | empty | 1 or 2 |
 | The document cannot be written (reader gone, disk full) | empty or cut; stderr says so and names the password reset command | 1 |
@@ -229,8 +229,9 @@ In the examples `e2sp_version` is illustrative and `details` is shortened.
 ```
 
 - Sorted by name. A name can appear twice (`.conf`, then `.conf.deactivated`).
-- `config_skipped`: one per `*.conf` / `*.conf.deactivated` file that cannot be read, has no `server {` block or has no valid site name; sorted by path.
-- `null` = not inspected (unmanaged) or PHP version undetectable. `has_wordpress` only means `wp-config.php` exists.
+- Every `*.conf` / `*.conf.deactivated` file that is no row has one warning, sorted by path: `config_unreadable`, `config_not_a_site` (no `server` block, whatever the name) or `config_name_invalid` (a `server` block, or a symlink and so unknown, under a name that is no site name). The last one has its own code because nginx may serve such a file: "not a site" would be wrong. Directories and special files get none.
+- `null` = not inspected (unmanaged) or it cannot be determined, never `false` for that. `has_wordpress` only means `wp-config.php` exists.
+- Only a `conf.d` that does not exist is `conf_dir_missing`. Not a directory, not accessible or not readable is `filesystem_failed`, or a tool would read it as "no sites".
 - A site that is being created right now can already be listed.
 
 **Other commands** (`result`):
@@ -283,7 +284,7 @@ Error codes and where they come from. "Rollback" = `rolled_back` or `partial`, b
 
 Not errors (`ok: true`): :874 nothing to delete, :1377 nothing to toggle, :1865 no update requested.
 
-Warning codes: `conf_dir_missing`, `config_skipped` (`list`), `php_cli_fallback` (`setup.rs:267`), `grant_not_revoked` (`db.rs:848`), `mysql_session_not_ended` (`db.rs:281`), `acme_unusable` (`ssl.rs:1070`), `ssl_ownership_failed` (:494, :3574), `index_not_created` (:557), `wordpress_url_kept`, `wordpress_multisite`, `wordpress_urls_unknown` (`update --ssl`), `https_block_inactive` (`update --setup` installs with `http` although the config has e2sp's HTTPS block, `setup/update.rs`). A failed acme.sh rollback is only in `rollback[]`.
+Warning codes: `conf_dir_missing`, `config_unreadable`, `config_not_a_site`, `config_name_invalid` (`list`), `php_cli_fallback` (`setup.rs:267`), `grant_not_revoked` (`db.rs:848`), `mysql_session_not_ended` (`db.rs:281`), `acme_unusable` (`ssl.rs:1070`), `ssl_ownership_failed` (:494, :3574), `index_not_created` (:557), `wordpress_url_kept`, `wordpress_multisite`, `wordpress_urls_unknown` (`update --ssl`), `https_block_inactive` (`update --setup` installs with `http` although the config has e2sp's HTTPS block, `setup/update.rs`). A failed acme.sh rollback is only in `rollback[]`.
 
 Step codes: `nginx_config`, `site_directory`, `ssl_directory`, `acme_registration`, `database`, `nginx_reload`; `update`: `php`, `wordpress`, `ssl`, `wordpress_urls`, `setup`.
 
@@ -291,7 +292,9 @@ A time limit has no code of its own: the code names the step, the message says i
 
 ### Compatibility
 
-- No version bump: new fields, new codes, new `status` values. Consumers must ignore what they do not know.
+- No version bump: new fields, codes, `status` and `state` values. Consumers must ignore unknown fields and treat unknown codes and values as generic: an error code as a failure, a `state` as `partial`, a warning as information.
+- `result` may be set when `ok` is false, and may then hold the only copy of a password.
+- The README names all three `state` values and the shape of `rollback` from the start.
 - `schema_version` + 1: removing or renaming a field or code, changing its type or meaning, or changing the exit code of a situation.
 - `message`, `details`, `messages` and stderr can change at any time.
 
@@ -301,7 +304,7 @@ Written in J1.1, applied to **every** `--json` test, extended by each phase:
 
 1. **One helper:** stdout is one JSON value plus one newline; `ok` ⇔ exit 0; `error` is null ⇔ `ok`.
 2. **Strict structs** per result type with `deny_unknown_fields`. Trap: serde accepts a *missing* `Option` field. Add `#[serde(deserialize_with = "Option::deserialize")]` to each one; then a missing field fails (checked).
-3. **Append-only lists** of all error, warning and step codes in `tests/golden/json/codes.txt`: removing or renaming one fails.
+3. **Append-only lists** of all error, warning and step codes in `tests/golden/json/codes.txt`: a test compares it with the source, so a code cannot change in one place only. A change in both passes: the review must refuse removed lines.
 4. **Outcomes per command:** success, no-op, refusal, not root, usage error, `/dev/full`, closed reader, signal.
 5. **Hostile child output** (J2.2): a fake acme.sh that prints ANSI codes, NUL, invalid UTF-8, JSON-looking text and several MB.
 6. **Passwords:** each one only in its `password` field, never in other fields or on stderr.
@@ -423,7 +426,8 @@ Every phase: validation suite and Docker e2e green; from J0.5 on the golden file
 - **Shipped:** `cli::outcome` (codes, `CommandOutput`, `CommandError`, `SafeText`, envelope), `cli::json_output` (`StdoutGuard`, `asks_for_json`), `main() -> ExitCode` (`run`, `finish_unparsed`, `with_document`), `require_elevated_privileges` returns `not_root`, `list_sites` split into `collect_sites`, `print_listing` and `list_output`. `#![deny(clippy::exit)]`; each unconverted function has an `#[expect]` that names its phase.
 - **Contract tests** 1-4: `tests/json_contract.rs`, strict reader `tests/support/json.rs` (use it for every `--json` test), codes in `tests/golden/json/codes.txt`; `cli::outcome` pins whole documents byte for byte.
 - **`StdoutGuard`:** descriptor 1 is never switched back, so text still buffered at exit goes to stderr. Checked: a child that inherits stdout writes to stderr and does not get the saved descriptor (close-on-exec); descriptors closed at start; SIGINT, SIGTERM, SIGHUP and SIGKILL leave stdout empty. If stdout cannot be reserved: reason on stderr, exit 1, nothing run.
-- **Added to the spec:** `config_skipped` also for a name that is not a valid site name (dropped silently as well); an active config is listed before a deactivated one of the same name (was directory order, in human mode too); `SafeText` exists already, without limits, because file names and the command line reach the document; a document that cannot be written already gives exit 1 and a line on stderr.
+- **Added to the spec:** three warning codes with a `path` instead of the planned `config_skipped`, see [Results](#results); an active config is listed before a deactivated one of the same name (was directory order, in human mode too); `SafeText` exists already, without limits, because file names and the command line reach the document; a document that cannot be written already gives exit 1 and a line on stderr.
+- **Human `list` changed too:** a site whose `server` block is written `server{` or with the brace on another line is listed (`nginx::https_block::has_server_block`; when in doubt it says yes); a `conf.d` that exists but is no readable directory ends with exit 1 instead of "No Nginx configuration directory found" and 0.
 - **For J2.1:** `CommandError::rollback` is `Option<()>` (always `null`): replace it with the rollback steps. `SiteState` has only `Unchanged`, `recovery` is always empty.
 - **For J4 and J5:** an error has no `result` and no `warnings` yet; `Outcome` needs both for a failed `delete` or `update`.
 

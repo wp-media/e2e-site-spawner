@@ -640,8 +640,8 @@ pub enum SiteConfigEntryKind {
 /// A `<name>.conf` / `<name>.conf.deactivated` entry of an Nginx config directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SiteConfigEntry {
-    /// Full path of the entry (lossy UTF-8).
-    pub path: String,
+    /// Full path of the entry.
+    pub path: std::path::PathBuf,
     /// What the entry itself is (symlinks are not resolved).
     pub kind: SiteConfigEntryKind,
 }
@@ -681,7 +681,7 @@ fn site_config_entry_kind(file_type: fs::FileType) -> Option<SiteConfigEntryKind
 /// Keeps entries named `*.conf` / `*.conf.deactivated` that are regular
 /// files or symlinks (see [`SiteConfigEntryKind`]); never reads or follows
 /// them, so a dangling symlink is listed, not an error. An entry whose type
-/// cannot be read is skipped. Order is unspecified (`read_dir` order).
+/// cannot be read counts as a regular file: reading it then tells why. Order is unspecified (`read_dir` order).
 /// Read-only listing for display: mutating commands classify a site's own
 /// paths with [`crate::nginx::managed::SiteConfigs::inspect`] instead.
 ///
@@ -701,11 +701,14 @@ pub fn list_site_config_entries(dir: &str) -> Result<Vec<SiteConfigEntry>, Strin
         if !has_site_config_extension(&entry.file_name().to_string_lossy()) {
             continue;
         }
-        let Some(kind) = entry.file_type().ok().and_then(site_config_entry_kind) else {
+        let kind = entry
+            .file_type()
+            .map_or(Some(SiteConfigEntryKind::Regular), site_config_entry_kind);
+        let Some(kind) = kind else {
             continue;
         };
         list.push(SiteConfigEntry {
-            path: entry.path().to_string_lossy().into_owned(),
+            path: entry.path(),
             kind,
         });
     }
@@ -933,7 +936,8 @@ pub fn has_managed_marker(content: &str) -> bool {
 ///
 /// Any open/`fstat`/read error, invalid UTF-8, or `InvalidInput` if the
 /// opened object is not a regular file (directory, FIFO, socket, device).
-pub fn read_regular_file_no_follow(path: &str) -> io::Result<String> {
+pub fn read_regular_file_no_follow(path: &(impl AsRef<Path> + ?Sized)) -> io::Result<String> {
+    let path = path.as_ref();
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     let mut file = fs::OpenOptions::new()
@@ -943,7 +947,7 @@ pub fn read_regular_file_no_follow(path: &str) -> io::Result<String> {
     if !file.metadata()?.file_type().is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("{path} is not a regular file"),
+            format!("{} is not a regular file", path.display()),
         ));
     }
     let mut content = String::new();
@@ -1978,7 +1982,7 @@ mod tests {
         assert_eq!(
             entries,
             [SiteConfigEntry {
-                path: path.to_string_lossy().into_owned(),
+                path,
                 kind: SiteConfigEntryKind::Regular,
             }]
         );

@@ -59,7 +59,7 @@ src/
 │   ├── command.rs           # run_nginx: every nginx command, bounded in time and output
 │   ├── config.rs            # NginxConfig, NginxProtocol, config generation & `nginx -t`
 │   ├── conf_scan.rs         # cross-site checks: shared DB names, letter-case variants, `nginx -T` dump / path references
-│   ├── https_block.rs       # is e2sp's HTTPS block active in a site config? (tokenizer, pure)
+│   ├── https_block.rs       # is e2sp's HTTPS block active in a site config? any `server` block at all? (tokenizer, pure)
 │   ├── managed.rs           # managed-marker state + rename/delete/update decisions (fail closed)
 │   ├── php_fpm.rs           # detect/rewrite a config's PHP-FPM version
 │   └── utils.rs             # create/append config files, reload, managed-marker checks
@@ -263,7 +263,8 @@ All new code MUST be tested and MUST NOT break existing passing tests.
   [`docs/plans/json-output.md`](docs/plans/json-output.md#output-contract)) is a
   public API: read every document in tests with `support/json.rs`, never remove
   or rename a field or code, and append new codes to
-  `tests/golden/json/codes.txt`. Free text goes in only as `SafeText`.
+  `tests/golden/json/codes.txt` (a removed line there passes the tests: refuse it
+  in review). Free text goes in only as `SafeText`.
 - Tests that require **root**, a live **Nginx**/**MySQL**, **network** (the
   WordPress download), **WP-CLI** or **acme.sh** are marked `#[ignore]`. Preserve
   this convention: pure logic must be unit-testable without root or system
@@ -313,7 +314,7 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 1032 unit + 63 integration + 31 golden + 23 JSON
+**zero warnings**. `cargo test --locked`: 1039 unit + 63 integration + 31 golden + 23 JSON
 pass; 158 are `#[ignore]`d (37 unit + 112 integration + 6 golden + 3 JSON: root / Nginx / MySQL / WP-CLI /
 network / acme.sh), all green in the Docker e2e stack on both databases (the 10
 `test_pebble_*` ones in its Pebble leg, skipped elsewhere).

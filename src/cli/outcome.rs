@@ -6,6 +6,8 @@
 //! always; "no value" is `null` or `[]`. New fields and codes may be added.
 //! Removing, renaming or retyping one needs a new `SCHEMA_VERSION`.
 
+use std::path::Path;
+
 use serde::Serialize;
 
 use crate::utils::term::err;
@@ -59,8 +61,13 @@ codes! {
     WarningCode {
         /// The nginx configuration directory does not exist.
         ConfDirMissing = "conf_dir_missing",
-        /// A config file that `list` cannot show as a site.
-        ConfigSkipped = "config_skipped",
+        /// A config file that cannot be read: maybe a site that `list` misses.
+        ConfigUnreadable = "config_unreadable",
+        /// A config file without a `server` block, e.g. global settings.
+        ConfigNotASite = "config_not_a_site",
+        /// A config file that may well be a site, but whose name e2sp cannot
+        /// use as a site name.
+        ConfigNameInvalid = "config_name_invalid",
     }
 }
 
@@ -102,15 +109,20 @@ impl SafeText {
 pub struct Warning {
     /// Stable code.
     code: WarningCode,
+    /// The file or directory it is about, exactly (not cleaned). Bytes that are
+    /// not UTF-8 become `U+FFFD`.
+    path: Option<String>,
     /// The same for people.
     message: SafeText,
 }
 
 impl Warning {
-    /// A warning; `message` may hold untrusted text.
-    pub fn new(code: WarningCode, message: &str) -> Self {
+    /// A warning about the file or directory `path`; `message` may hold
+    /// untrusted text.
+    pub fn about(path: &Path, code: WarningCode, message: &str) -> Self {
         Self {
             code,
+            path: Some(path.to_string_lossy().into_owned()),
             message: SafeText::one_line(message),
         }
     }
@@ -129,7 +141,8 @@ pub struct SiteReport {
     pub symlink: bool,
     /// Whether HTTPS is configured; `None` if unmanaged, i.e. not inspected.
     pub ssl: Option<bool>,
-    /// Whether `wp-config.php` exists; `None` if unmanaged.
+    /// Whether `wp-config.php` exists; `None` if unmanaged or it cannot
+    /// be determined.
     pub has_wordpress: Option<bool>,
     /// PHP version `X.Y`; `None` if unmanaged or not detectable.
     pub php_version: Option<String>,
@@ -305,7 +318,11 @@ mod tests {
         let sites = vec![site("a.test", None), site("b.test", Some("8.5"))];
         let outcome = Ok(CommandOutput {
             result: Some(Report::List { sites }),
-            warnings: vec![Warning::new(WarningCode::ConfigSkipped, "x \"y\" \\ z")],
+            warnings: vec![Warning::about(
+                Path::new("/a\u{1b}\"b"),
+                WarningCode::ConfigUnreadable,
+                "x \"y\" \\ z\u{7}",
+            )],
         });
         assert_eq!(
             rendered(Some("list"), &outcome),
@@ -316,7 +333,8 @@ mod tests {
                 r#"{"name":"b.test","active":true,"managed":true,"symlink":false,"#,
                 r#""ssl":true,"has_wordpress":false,"php_version":"8.5"}]},"#,
                 r#""error":null,"#,
-                r#""warnings":[{"code":"config_skipped","message":"x \"y\" \\ z"}]}"#,
+                r#""warnings":[{"code":"config_unreadable","path":"/a\u001b\"b","#,
+                r#""message":"x \"y\" \\ z"}]}"#,
                 "\n"
             )
         );
@@ -374,8 +392,9 @@ mod tests {
         assert_eq!(SafeText::one_line("").0, "");
     }
 
-    /// The codes ever published, as `<kind> <code>` lines. Append only: a code
-    /// that is missing in the source was removed or renamed.
+    /// The source and the published list name the same codes, so a code cannot
+    /// change in the source alone. That nobody removes a line from the list as
+    /// well is up to the review.
     #[test]
     fn codes_match_the_published_list() {
         fn named<T: Serialize>(kind: &str, codes: &[T]) -> Vec<String> {

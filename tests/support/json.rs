@@ -58,6 +58,8 @@ pub struct RollbackStep {
 #[serde(deny_unknown_fields)]
 pub struct Warning {
     pub code: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub path: Option<String>,
     pub message: String,
 }
 

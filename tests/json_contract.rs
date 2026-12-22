@@ -78,7 +78,7 @@ fn strict_reader_refuses_missing_and_unknown_fields() {
             "code": "x", "message": "x", "details": [], "state": "x", "recovery": [],
             "rollback": [{"step": "x", "ok": true, "message": null}],
         },
-        "warnings": [{"code": "x", "message": "x"}],
+        "warnings": [{"code": "x", "path": null, "message": "x"}],
     });
     let accepted = |value: &serde_json::Value| {
         serde_json::from_value::<Document<ListResult>>(value.clone()).is_ok()
@@ -253,13 +253,47 @@ fn full_pipe() -> (std::io::PipeReader, std::io::PipeWriter) {
     (reader, writer)
 }
 
+/// Starts `e2sp <args>` with every signal at its default: under `nohup` or in
+/// the background of a script, the tests inherit ignored ones.
+fn start_with_default_signals(args: &[&str], log: impl Into<Stdio>) -> Child {
+    use nix::sys::signal::{SigHandler, SigSet, Signal, signal};
+    use std::os::unix::process::CommandExt;
+    let mut command = Command::new(E2SP);
+    command.args(args).stdout(Stdio::piped()).stderr(log);
+    let reset = || {
+        for name in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP] {
+            // SAFETY: installs no handler.
+            unsafe { signal(name, SigHandler::SigDfl) }?;
+        }
+        Ok(SigSet::empty().thread_set_mask()?)
+    };
+    // SAFETY: `reset` only makes async-signal-safe calls (sigaction,
+    // pthread_sigmask) and does not allocate.
+    unsafe { command.pre_exec(reset) };
+    command.spawn().unwrap()
+}
+
+/// Waits for `child`, whose output fits its pipe. Kills it after 20 s, which
+/// shows as `SIGKILL` in the result.
+fn wait_or_kill(mut child: Child) -> Output {
+    let started = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if started.elapsed() > Duration::from_secs(20) {
+            child.kill().unwrap();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    child.wait_with_output().unwrap()
+}
+
 /// Killed in the middle of the run (blocked on its log): no document at all,
 /// and the caller sees the signal.
 #[test]
 fn a_signal_leaves_stdout_empty() {
     for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGKILL] {
         let (_reader, log) = full_pipe();
-        let child = start(&["list", "--json"], Stdio::piped(), log);
+        let child = start_with_default_signals(&["list", "--json"], log);
         let fd = |n| std::fs::read_link(format!("/proc/{}/fd/{n}", child.id())).ok();
         let started = Instant::now();
         // Its stdout is switched to the log: e2sp runs.
@@ -270,7 +304,7 @@ fn a_signal_leaves_stdout_empty() {
         let pid = i32::try_from(child.id()).unwrap();
         // SAFETY: `pid` is our own child, not waited for yet.
         assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
-        let out = child.wait_with_output().unwrap();
+        let out = wait_or_kill(child);
         assert_eq!(out.status.signal(), Some(signal), "{out:?}");
         assert!(out.stdout.is_empty(), "{out:?}");
     }
@@ -378,11 +412,12 @@ fn list_shows_every_site_and_names_skipped_files_as_root() {
         TestPath::wordpress("json-b.e2sp.test"),
         TestPath::config("json-a.e2sp.test.conf", hand_written),
         TestPath::symlink("json-c.e2sp.test.conf"),
-        // Not sites:
+        TestPath::config("json-brace.e2sp.test.conf", b"server\n{\n}\n"),
+        // Not listed:
         TestPath::config("json-d.e2sp.test.conf", b"server {\n# \xff\xfe\n}\n"),
         TestPath::config("json-e.e2sp.test.conf", b"gzip on;\n"),
-        TestPath::config("\u{1}\"\\\n\u{1b}]0;t\u{7}\u{202e}{.conf", b""),
-        TestPath::config(OsString::from_vec(b"\xff\xc3.conf".to_vec()), b""),
+        TestPath::config("\u{1}\"\\\n\u{1b}]0;t\u{7}\u{202e}{.conf", b"server{}"),
+        TestPath::config(OsString::from_vec(b"\xff\xc3.conf".to_vec()), b"server{}"),
         TestPath::config(format!("{long}.conf"), b"server {\n}\n"),
         TestPath::config("json-notes.txt", b"server {\n}\n"),
     ];
@@ -394,6 +429,7 @@ fn list_shows_every_site_and_names_skipped_files_as_root() {
         site("json-a.e2sp.test", true, None),
         site("json-b.e2sp.test", true, Some((true, true, Some("8.3")))),
         site("json-b.e2sp.test", false, Some((false, true, None))),
+        site("json-brace.e2sp.test", true, None),
         link,
         site(&fixture.site, true, Some((false, true, Some("8.5")))),
     ];
@@ -402,7 +438,6 @@ fn list_shows_every_site_and_names_skipped_files_as_root() {
     let messages: Vec<&str> = document
         .warnings
         .iter()
-        .inspect(|warning| assert_eq!(warning.code, "config_skipped"))
         .map(|warning| warning.message.as_str())
         .collect();
     let skipped = |name: &str, why: &str| format!("'{CONF_D}/{name}' is not listed: {why}");
@@ -414,8 +449,29 @@ fn list_shows_every_site_and_names_skipped_files_as_root() {
             skipped("\"\\ \\u{202e}{.conf", bad_name),
             skipped(&format!("{long}.conf"), bad_name),
             skipped("json-d.e2sp.test.conf", not_text),
-            skipped("json-e.e2sp.test.conf", "it has no `server {` block"),
+            skipped("json-e.e2sp.test.conf", "it has no `server` block"),
             skipped("\u{fffd}\u{fffd}.conf", bad_name),
+        ]
+    );
+
+    let codes_and_paths: Vec<_> = document
+        .warnings
+        .iter()
+        .map(|warning| (warning.code.as_str(), warning.path.as_deref().unwrap()))
+        .collect();
+    let path = |name: &str| format!("{CONF_D}/{name}");
+    assert_eq!(
+        codes_and_paths,
+        [
+            // Exact, unlike the message.
+            (
+                "config_name_invalid",
+                &*path("\u{1}\"\\\n\u{1b}]0;t\u{7}\u{202e}{.conf")
+            ),
+            ("config_name_invalid", &*path(&format!("{long}.conf"))),
+            ("config_unreadable", &*path("json-d.e2sp.test.conf")),
+            ("config_not_a_site", &*path("json-e.e2sp.test.conf")),
+            ("config_name_invalid", &*path("\u{fffd}\u{fffd}.conf")),
         ]
     );
 
@@ -449,12 +505,25 @@ impl HiddenConfD {
 }
 
 impl Drop for HiddenConfD {
-    /// Puts it back.
+    /// Puts it back, over whatever file a failed test left there.
     fn drop(&mut self) {
+        let _ = std::fs::remove_file(CONF_D);
         Self::move_directory(Self::ASIDE, CONF_D);
     }
 }
 
+/// `list` fails, with and without `--json`, and says `why`.
+fn assert_unreadable_conf_d(why: &str) {
+    let out = e2sp(&["list", "--json"]);
+    assert_eq!(refusal(document(&out)), "filesystem_failed");
+    let human = e2sp(&["list"]);
+    assert_eq!(human.status.code(), Some(1));
+    assert!(human.stdout.is_empty(), "{human:?}");
+    assert_eq!(human.stderr, out.stderr);
+    assert!(stderr(&human).contains(why), "{human:?}");
+}
+
+/// Only a directory that does not exist is an empty list with a warning.
 #[test]
 #[ignore]
 fn list_without_a_config_directory_as_root() {
@@ -464,10 +533,17 @@ fn list_without_a_config_directory_as_root() {
     }
     let hidden = HiddenConfD::hide();
     let (document, _) = list();
+    let _ = std::fs::write(CONF_D, "");
+    assert_unreadable_conf_d("Not a directory");
+    std::fs::remove_file(CONF_D).unwrap();
+    std::os::unix::fs::symlink(CONF_D, CONF_D).unwrap();
+    assert_unreadable_conf_d("symbolic link");
+    std::fs::remove_file(CONF_D).unwrap();
     drop(hidden);
     assert_eq!(document.result.unwrap().sites, []);
     let codes: Vec<&str> = document.warnings.iter().map(|w| w.code.as_str()).collect();
     assert_eq!(codes, ["conf_dir_missing"]);
+    assert_eq!(document.warnings[0].path.as_deref(), Some(CONF_D));
 }
 
 /// Takes all permissions from a path; puts them back on drop.
@@ -513,7 +589,7 @@ fn list_without_permission_to_read_as_root() {
         let [warning] = &document.warnings[..] else {
             panic!("{document:?}");
         };
-        assert_eq!(warning.code, "config_skipped");
+        assert_eq!(warning.code, "config_unreadable");
         assert!(warning.message.contains("Permission denied"));
     }
     let _locked = NoAccess::to(Path::new(CONF_D));

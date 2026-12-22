@@ -347,7 +347,9 @@ The command detects:
 - **WordPress** by verifying the presence of `wp-config.php` in the site directory
 - **PHP version** from the config's `fastcgi_pass unix:/var/run/php/phpX.Y-fpm.sock;` lines; shown as `php ?` when there are none, they point elsewhere (e.g. `127.0.0.1:9000`), or they disagree. Unmanaged sites show no PHP version
 - **Active/Deactivated** based on the config file extension (`.conf` vs `.conf.deactivated`)
-- **e2sp management** by looking for specific configuration markers added by the tool. A symlinked config is always unmanaged and marked `(symlink)` (and refused by every other command). Every symlinked `*.conf` / `*.conf.deactivated` entry is listed whatever its target is (a file, a directory, nothing), because e2sp never reads or follows it. Regular configs are read without following links or blocking, and skipped if they are no longer regular files. Regular files without a `server {` block, directories and other special files are not listed
+- **e2sp management** by looking for specific configuration markers added by the tool. A symlinked config is always unmanaged and marked `(symlink)` (and refused by every other command). Every symlinked `*.conf` / `*.conf.deactivated` entry is listed whatever its target is (a file, a directory, nothing), because e2sp never reads or follows it. Regular configs are read without following links or blocking, and skipped if they are no longer regular files. Regular files without a `server` block (`server {`, `server{` or the brace on the next line; files they `include` are not looked at), files whose name is not a valid site name (e.g. `default.conf`), directories and other special files are not listed
+
+Sites are sorted by name; if a name has both a `.conf` and a `.conf.deactivated`, the active one comes first. Without `/etc/nginx/conf.d` there is nothing to list (exit 0); if it is not a directory or cannot be checked or read, `list` exits 1.
 
 No arguments are required:
 
@@ -377,17 +379,32 @@ sudo e2sp list --json 2>/dev/null | jq -r '.result.sites[] | select(.managed) | 
   },
   "error": null,
   "warnings": [
-    {"code": "config_skipped", "message": "'/etc/nginx/conf.d/gzip.conf' is not listed: it has no `server {` block"}
+    {"code": "config_not_a_site", "path": "/etc/nginx/conf.d/gzip.conf", "message": "'/etc/nginx/conf.d/gzip.conf' is not listed: it has no `server` block"}
   ]
 }
 ```
 
-- Every field is always there. `null` in a site: not inspected (unmanaged), or PHP version not detectable. Sites are sorted by name; a name with both a `.conf` and a `.conf.deactivated` appears twice, active first.
-- `ok` is `true` exactly when the exit code is 0. Otherwise `error` holds `code`, `message`, `details`, `state` (`unchanged`: nothing was changed), `recovery` (commands to run) and `rollback`. Codes so far: `not_root` and `filesystem_failed` (exit 1), `usage` (exit 2, `command` is `null`).
-- Warning codes: `config_skipped` (a `*.conf` or `*.conf.deactivated` file that cannot be read, has no `server {` block or whose name is not a valid site name), `conf_dir_missing` (`sites` is empty).
-- Decide by `ok` and codes, never by `message` or `details`: texts can change. New fields and codes can appear without notice; a removal or a new meaning raises `schema_version`.
-- Empty or incomplete stdout means that the outcome is unknown (e2sp was killed, or stdout could not be written: exit 1, the reason is on stderr).
-- `--help` and `--version` print text even with `--json`.
+- **Every field is always there**; `null` means "none" or "not known". In a site: not inspected (unmanaged), or it cannot be determined. `false` is always a definite no.
+- **`ok`** is `true` exactly when the exit code is 0; then `error` is `null`.
+- **`result`** can be set when `ok` is `false` too, so always read it: with later commands it may hold the only copy of a password. A failed `list` has none.
+- **`error`**: `code`, `message`, `details` (more lines) and
+  - `state`: `unchanged` (this run changed nothing), `rolled_back` (it changed something and undid all of it) or `partial` (a change remains, or e2sp cannot prove otherwise). `list` only knows `unchanged`.
+  - `recovery`: shell commands, to run as root in order, that finish or undo what this run touched; `[]` if there are none.
+  - `rollback`: what a rollback did, as a list of `{"step", "ok", "message"}`, or `null` if none ran (always for `list`).
+- **Error codes** so far: `not_root`, `filesystem_failed` (exit 1); `usage` (exit 2, `command` is `null`).
+- **`warnings`**: `code`, `path` (the file it is about, else `null`) and `message`. `path` is exact and can hold any character, line breaks included; bytes that are not UTF-8 appear as `U+FFFD`, so do not open a path that contains one.
+
+  | Code | Meaning |
+  | --- | --- |
+  | `config_unreadable` | The file cannot be read (or is not UTF-8): `sites` may lack a site. |
+  | `config_name_invalid` | Its name is not a valid site name (e.g. `default.conf`), but it has a `server` block, or is a symlink: nginx may serve a site that `sites` lacks. |
+  | `config_not_a_site` | It has no `server` block, e.g. global settings. Harmless. |
+  | `conf_dir_missing` | `/etc/nginx/conf.d` does not exist; `sites` is empty. |
+
+  Directories and special files named `*.conf` are left out without a warning.
+- **Compatibility:** decide by `ok`, codes and `state`, never by `message` or `details`, whose text can change. New fields, codes and values can appear at any time: ignore unknown fields, treat an unknown error code as a general failure, an unknown `state` as `partial` and an unknown warning as information. A removal, a new meaning or another exit code for the same situation raises `schema_version`.
+- **Empty or incomplete stdout** means that the outcome is unknown: e2sp was killed, or stdout could not be written (exit 1, the reason is on stderr).
+- `e2sp --help`, `e2sp --version` and `e2sp list --json --help` print text and exit 0. Any other command line that e2sp does not accept is a `usage` error if it contains `--json`, e.g. `e2sp list --json --version` (`list` has no `--version`).
 
 ## What gets provisioned?
 
