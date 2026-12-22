@@ -296,7 +296,12 @@ Tests the **whole tool** in a throwaway all-in-one container laid out like a QA 
 - An old leftover RSA acme.sh dir (`<d>/`) next to a healthy `<d>_ecc/` is not handled specially (acme.sh's own dir preference applies).
 - P6.9: `delete`'s in-use check cannot see a site/SSL dir named through nginx variables (`ssl_certificate $dir/…;`) or reached through symlinks; `..` is resolved lexically only.
 - Real ACME/Pebble in the e2e stack; docker compose.
-- Tightening the site root's `0777` mode (`spawn_site`; any local user can plant or swap entries in it): kept by user decision. Mitigations: WordPress is extracted as `www-data` (a mid-extraction symlink swap cannot make root write outside the root); WP-CLI hardening (D14).
+- Tightening the site root's `0777` mode (`spawn_site`; any local user can plant or swap entries in it): kept by user decision. Mitigations:
+  - WordPress is extracted as `www-data` (a mid-extraction symlink swap cannot make root write outside the root); WP-CLI hardening (D14).
+  - Root's own work in the tree goes through directory handles (`utils::safe_dir`): `O_NOFOLLOW` per component, `fchmod`/`fchownat` on the open handle, regular single-link files only. Trust boundary: `/var/www/html` and above (a symlinked site root is followed only if that directory is root-owned and not group/world-writable). `delete`/rollback use `fs::remove_dir_all`, which is `openat`-based (std 1.100.1).
+  - Residual: the hard-link check can be raced. With `fs.protected_hardlinks=1` (systemd default) users can only link files they own or may already read and write, so nothing is gained; with `0`, any file on the same filesystem.
+  - Known limit: about 1000 nested directories exhaust the open-file limit (1024); the ownership hand-over, `delete` and rollback then fail (exit 1) and leave the directory. Capping the open handles would bring the path races back.
+  - **Open, high impact, waits for the user** (real `acme.sh`, not e2sp code): as root it writes the HTTP-01 token by path under `<site root>/.well-known/acme-challenge`, then runs a separate `chmod a+r` on that path, on every issuance and renewal. A local user (or site PHP) who swaps the token for a symlink in between would make a **root-only file world-readable**, permanently. Without any race, a symlinked `acme-challenge` makes root create and later delete a randomly named file in a directory of the attacker's choice. From the 3.1.9 source, not reproduced. The fix needs a root-owned challenge directory outside the sites (nginx template + webroot) and a migration of the webroot stored in existing registrations.
 
 ## Follow-ups
 - Run the QA-VM checklist below.
@@ -318,6 +323,7 @@ Each one gets its own worktree, implementation, fresh audit, and merge.
   - Exact-name grants: `_` in a grant's DB name is a wildcard, so the shared `wordpress` user's grant on `wp_a_b` also matches `wpXaXb`. This was already the case before this work.
 
 ### Shipped follow-ups
+- **Site tree hardening** (`utils::safe_dir`): a symlink planted at `wp-content/uploads` made `update --wp`/`spawn` set an outside directory to `0777`; the recursive `chown` and the `wp-config-sample.php` read could be redirected the same way. See [Out of scope](#out-of-scope-noted), `0777`. Behaviour change: `update --wp` refuses a symlinked `wp-content` or `uploads`.
 - **`list` symlinks** (`f36219b`): a symlinked config (also dangling or to a directory) is listed as `not managed by e2sp (symlink)`, never followed or hidden.
 - **acme.sh outside `PATH`** (`a7d18ba`): `utils::acme_bin` (see [Risks](#risks--mitigations)); `delete` refuses up front (exit 1, nothing removed, `--force` never bypasses it) when the site has an acme.sh registration (`/root/.acme.sh/<site>[_ecc]/<site>.conf`) but no usable acme.sh; without one, an untrusted fallback only warns.
 - **WP-CLI timeouts** (`1f8f502`, `ce27635`, `0e68ff1`): see Risks "Hung WP-CLI step".
@@ -346,4 +352,4 @@ On a disposable QA VM with real WP-CLI, PHP, MariaDB, acme.sh and public DNS:
 9. Ctrl-C in a real terminal during `spawn --setup` (e.g. the language-pack step) and during `spawn --ssl` (`acme.sh --issue`): e2sp exits as interrupted and no WP-CLI/PHP or acme.sh/`curl` process remains (e2sp `SIGKILL`s the step's process group before dying of the signal). No rollback on SIGINT (as before): site dir, DB, nginx conf (with `--ssl`: certificate and acme.sh registration) remain; `e2sp delete <site>` removes them.
 
 ## Critical files
-`src/utils/{bounded_process,wp_cli,setup_profile,wp_setup,setup_config,toml_safe,trust,acme_bin,download_url,leftovers,fs_atomic,ssl,sites,db,mod}.rs`, `src/utils/bounded_process/signals.rs`, `src/nginx/{managed,conf_scan,utils,mod}.rs`, `src/cli/{args,commands,setup,update_steps,mod}.rs`, `src/cli/setup/update.rs`, `src/constants.rs`, `src/main.rs`, `Cargo.toml`/`Cargo.lock`, `README.md`, `CLAUDE.md`, `tests/integration_tests.rs`, `tests/support/mod.rs`, `docker/**`, `.dockerignore`, `.github/workflows/{ci,e2e,release-cli}.yml`.
+`src/utils/{safe_dir,bounded_process,wp_cli,setup_profile,wp_setup,setup_config,toml_safe,trust,acme_bin,download_url,leftovers,fs_atomic,ssl,sites,db,mod}.rs`, `src/utils/bounded_process/signals.rs`, `src/nginx/{managed,conf_scan,utils,mod}.rs`, `src/cli/{args,commands,setup,update_steps,mod}.rs`, `src/cli/setup/update.rs`, `src/constants.rs`, `src/main.rs`, `Cargo.toml`/`Cargo.lock`, `README.md`, `CLAUDE.md`, `tests/integration_tests.rs`, `tests/support/mod.rs`, `docker/**`, `.dockerignore`, `.github/workflows/{ci,e2e,release-cli}.yml`.

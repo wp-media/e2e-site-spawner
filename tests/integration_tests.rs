@@ -5369,6 +5369,247 @@ x67_license = "X67-LICENSE-VALUE-123"
 
     // ===== END WordPress download mirror =====
 
+    // ===== BEGIN site tree hardening: links planted in a 0777 site root =====
+    // Domains `tree-*.e2sp.test`. Reuses the P6.4 helpers. The target of every
+    // link is a throwaway directory of the test, never a system path.
+
+    /// A root-owned directory (0755) with one private file (0600), outside any
+    /// site: what a planted link points to. Removed on drop.
+    struct Outside(tempfile::TempDir);
+
+    impl Outside {
+        /// Creates it under the system temp directory.
+        fn new() -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let outside = Self(tempfile::TempDir::new().unwrap());
+            std::fs::write(outside.file(), "private").unwrap();
+            for (path, mode) in [(outside.dir(), 0o755), (outside.file(), 0o600)] {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+            outside.assert_untouched();
+            outside
+        }
+
+        /// The directory.
+        fn dir(&self) -> String {
+            self.0.path().to_str().unwrap().to_string()
+        }
+
+        /// The file in it.
+        fn file(&self) -> String {
+            format!("{}/private", self.dir())
+        }
+
+        /// Asserts owner, mode and content are still those of [`Self::new`].
+        fn assert_untouched(&self) {
+            use std::os::unix::fs::MetadataExt;
+            for (path, mode) in [(self.dir(), 0o755), (self.file(), 0o600)] {
+                let meta = std::fs::metadata(&path).unwrap();
+                assert_eq!(
+                    (meta.uid(), meta.gid(), meta.mode() & 0o7777),
+                    (0, 0, mode),
+                    "{path}: owner/mode changed (mode {:o})",
+                    meta.mode()
+                );
+            }
+            assert_eq!(std::fs::read_to_string(self.file()).unwrap(), "private");
+            assert_eq!(std::fs::read_dir(self.dir()).unwrap().count(), 1);
+        }
+    }
+
+    /// As `www-data` (what a site's PHP can do), makes `link` a symlink to
+    /// `target`, creating the link's parent directories.
+    fn plant_link_as_web_user(link: &str, target: &str) {
+        let script = r#"mkdir -p "$(dirname "$1")" && ln -s "$2" "$1""#;
+        let out = std::process::Command::new("runuser")
+            .args(["-u", "www-data", "--", "sh", "-c", script, "sh"])
+            .args([link, target])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// `update --wp` on a static site where `www-data` made `wp-content` or
+    /// `wp-content/uploads` a symlink to a root-owned directory: refused
+    /// before anything is installed, the directory keeps owner and mode, and
+    /// the update works once the link is gone.
+    #[test]
+    #[ignore]
+    fn test_tree_update_wp_refuses_planted_links_as_root() {
+        let _root = root_test_lock();
+        let mut life = LifecycleCleanup::fresh("tree-update.e2sp.test");
+        life.spawn(&["--no-wp"]);
+        let root = life.site.root();
+        for relative in ["wp-content/uploads", "wp-content"] {
+            let outside = Outside::new();
+            let link = format!("{root}/{relative}");
+            plant_link_as_web_user(&link, &outside.dir());
+
+            let out = e2sp(&["update", life.site.0, "--wp"]);
+            outside.assert_untouched();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{stderr}");
+            assert!(
+                stderr.contains(&format!("'{link}' is a symbolic link")),
+                "{stderr}"
+            );
+            assert!(!std::path::Path::new(&format!("{root}/wp-includes")).exists());
+            assert!(!database_exists(&life.site.db_name()));
+            remove_test_path(&format!("{root}/wp-content"));
+        }
+        e2sp_ok(&["update", life.site.0, "--wp"]);
+        assert_serves_wp_installer(life.site.0);
+        life.delete();
+    }
+
+    /// The same link planted while `spawn` is still downloading WordPress, so
+    /// only the final step can notice it: the spawn fails and is rolled back,
+    /// the directory behind the link untouched.
+    #[test]
+    #[ignore]
+    fn test_tree_spawn_ignores_link_planted_meanwhile_as_root() {
+        let _root = root_test_lock();
+        let mut life = LifecycleCleanup::fresh("tree-spawn.e2sp.test");
+        let outside = Outside::new();
+        let root = life.site.root();
+        let (link, target) = (format!("{root}/wp-content/uploads"), outside.dir());
+        let planter = std::thread::spawn(move || {
+            // The PHP-writable root exists seconds before the archive arrives.
+            let writable = || {
+                use std::os::unix::fs::MetadataExt;
+                std::fs::metadata(&root).is_ok_and(|m| m.uid() != 0 && m.mode() & 0o002 != 0)
+            };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !writable() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            plant_link_as_web_user(&link, &target);
+        });
+        let out = e2sp(&["spawn", life.site.0]);
+        life.delete_site = out.status.success();
+        planter.join().unwrap();
+        outside.assert_untouched();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains("wp-content/uploads' is a symbolic link"),
+            "{stderr}"
+        );
+        assert_eq!(life.site.site_leftovers(), Vec::<String>::new());
+    }
+
+    /// The ownership hand-over leaves symlinks and hard links in the site
+    /// alone: the file behind them keeps its owner; everything else is
+    /// handed over.
+    #[test]
+    #[ignore]
+    fn test_tree_update_wp_never_hands_over_linked_files_as_root() {
+        let _root = root_test_lock();
+        use std::os::unix::fs::MetadataExt;
+        let mut life = LifecycleCleanup::fresh("tree-chown.e2sp.test");
+        life.spawn(&["--no-wp"]);
+        // Separate targets: a hard link already protects its file from being
+        // handed over, which would hide a followed symlink to it.
+        let (hard, outside) = (Outside::new(), Outside::new());
+        let root = life.site.root();
+        std::fs::hard_link(hard.file(), format!("{root}/hard")).unwrap();
+        plant_link_as_web_user(&format!("{root}/soft"), &outside.file());
+        plant_link_as_web_user(&format!("{root}/soft-dir"), &outside.dir());
+        std::fs::write(format!("{root}/plain"), "by root").unwrap();
+
+        e2sp_ok(&["update", life.site.0, "--wp"]);
+        hard.assert_untouched();
+        outside.assert_untouched();
+        for handed_over in ["plain", "wp-config.php", "wp-content/uploads"] {
+            let meta = std::fs::metadata(format!("{root}/{handed_over}")).unwrap();
+            assert_ne!(meta.uid(), 0, "{handed_over} still belongs to root");
+        }
+        life.delete();
+        hard.assert_untouched();
+        outside.assert_untouched();
+    }
+
+    /// Where others can write to `/var/www/html`, even the admin's site-root
+    /// link is refused; the message names that directory and the fix, and
+    /// applying it makes the update work.
+    #[test]
+    #[ignore]
+    fn test_tree_site_root_link_refusal_names_the_parent_as_root() {
+        let _root = root_test_lock();
+        use std::os::unix::fs::PermissionsExt;
+        let test = "test_tree_site_root_link_refusal_names_the_parent_as_root";
+        if !e2e_image_or_skip(test, "changes the mode of /var/www/html") {
+            return;
+        }
+        /// Restores the mode of the sites directory on drop.
+        struct SitesMode;
+        impl SitesMode {
+            /// Sets the mode.
+            fn set(mode: u32) {
+                let mode = std::fs::Permissions::from_mode(mode);
+                std::fs::set_permissions("/var/www/html", mode).unwrap();
+            }
+        }
+        impl Drop for SitesMode {
+            fn drop(&mut self) {
+                Self::set(0o755);
+            }
+        }
+        let mut life = LifecycleCleanup::fresh("tree-parent.e2sp.test");
+        life.spawn(&["--no-wp"]);
+        let elsewhere = tempfile::TempDir::new().unwrap();
+        std::fs::set_permissions(elsewhere.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let real = elsewhere.path().join("site");
+        std::fs::rename(life.site.root(), &real).unwrap();
+        std::os::unix::fs::symlink(&real, life.site.root()).unwrap();
+
+        let restore = SitesMode;
+        SitesMode::set(0o777);
+        let stderr = e2sp_refused(&["update", life.site.0, "--wp"]);
+        for part in [
+            "'/var/www/html' must not be group/world-writable (mode 0777)",
+            "sudo chmod go-w /var/www/html",
+        ] {
+            assert!(stderr.contains(part), "{stderr}");
+        }
+        assert!(!real.join("wp-includes").exists());
+        drop(restore);
+        e2sp_ok(&["update", life.site.0, "--wp"]);
+        life.delete();
+    }
+
+    /// An admin's own link at the site root (`/var/www/html` is root-owned, so
+    /// nobody else can make one) keeps working: `update --wp` installs and
+    /// hands over behind it; `delete` removes only the link.
+    #[test]
+    #[ignore]
+    fn test_tree_admin_site_root_link_still_works_as_root() {
+        let _root = root_test_lock();
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mut life = LifecycleCleanup::fresh("tree-admin.e2sp.test");
+        life.spawn(&["--no-wp"]);
+        let elsewhere = tempfile::TempDir::new().unwrap();
+        std::fs::set_permissions(elsewhere.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let real = elsewhere.path().join("site");
+        std::fs::rename(life.site.root(), &real).unwrap();
+        std::os::unix::fs::symlink(&real, life.site.root()).unwrap();
+
+        e2sp_ok(&["update", life.site.0, "--wp"]);
+        assert_serves_wp_installer(life.site.0);
+        for handed_over in ["wp-config.php", "wp-content/uploads"] {
+            assert_ne!(std::fs::metadata(real.join(handed_over)).unwrap().uid(), 0);
+        }
+        life.delete();
+        assert!(std::fs::symlink_metadata(life.site.root()).is_err());
+        assert!(real.join("wp-config.php").exists());
+    }
+
+    // ===== END site tree hardening =====
+
     // ===== Output Format Tests =====
 
     #[test]

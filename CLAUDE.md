@@ -69,6 +69,7 @@ src/
     ├── fs_new.rs            # create/fill files and dirs, append: a failed step is undone (else FileCreationError::Leftover)
     ├── leftovers.rs         # leftovers of a name without e2sp config (delete --force)
     ├── php.rs               # PhpVersion, PHP-FPM socket helpers
+    ├── safe_dir.rs          # root's work inside a site's 0777 tree through directory handles: never follows a planted symlink (create, read, chmod, chown tree)
     ├── setup_config.rs      # /etc/e2sp/config.toml (loaded once): trust checks, parsing, profiles, download_url
     ├── setup_profile.rs     # setup profile model, defaults, validation (pure)
     ├── sites.rs             # filesystem ops, WordPress install, wp-config, rollback
@@ -181,6 +182,9 @@ The codebase uses a deliberate two-layer strategy — follow it:
   root-trust rules → `utils::trust`, child processes with a time limit →
   `utils::bounded_process`, Nginx files → `nginx::utils`, Nginx config
   model → `nginx::config`, managed/cross-site decisions → `nginx::{managed,conf_scan}`,
+  anything root does inside a site directory → `utils::safe_dir` (never `chown`/
+  `chmod`/open by path there: any local user can swap an entry for a symlink;
+  `fs::remove_dir_all` is fine, it is handle-based),
   input validation → `utils::validators` (download URL → `utils::download_url`), WP-CLI → `utils::wp_cli`, setup
   profiles/plan → `utils::{setup_profile,setup_config,wp_setup}` (CLI glue in
   `cli::setup`), siteurl/home → https → `utils::wp_urls` (CLI glue in
@@ -272,8 +276,8 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 914 unit + 50 integration pass; 111
-are `#[ignore]`d (35 unit + 76 integration: root / Nginx / MySQL / WP-CLI /
+**zero warnings**. `cargo test --locked`: 935 unit + 50 integration pass; 116
+are `#[ignore]`d (35 unit + 81 integration: root / Nginx / MySQL / WP-CLI /
 network / acme.sh), all green in the Docker e2e stack on both databases.
 **Keep it green — do not introduce new fmt/clippy violations, test failures, or
 rustdoc warnings.**
