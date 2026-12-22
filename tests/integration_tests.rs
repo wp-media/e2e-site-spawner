@@ -6,7 +6,7 @@ mod support;
 #[cfg(test)]
 mod tests {
     use super::support::{
-        e2e_image_or_skip, fake_acme_or_skip, in_e2e_image, print_skip, root_test_lock,
+        db_client, e2e_image_or_skip, fake_acme_or_skip, in_e2e_image, print_skip, root_test_lock,
     };
     use predicates::prelude::*;
 
@@ -957,10 +957,10 @@ mod tests {
         }
     }
 
-    /// Returns whether database `name` exists (asks MariaDB over the socket).
-    /// Panics if MariaDB cannot be queried, so "absent" is never assumed.
+    /// Returns whether database `name` exists (asks the server over the socket).
+    /// Panics if the server cannot be queried, so "absent" is never assumed.
     fn database_exists(name: &str) -> bool {
-        let out = std::process::Command::new("mariadb")
+        let out = db_client()
             .args(["-N", "-e"])
             .arg(format!(
                 "SELECT 1 FROM information_schema.schemata WHERE schema_name = '{name}'"
@@ -979,9 +979,9 @@ mod tests {
     const REVOKE_FAILED: &str = "revoking its grant failed";
 
     /// Returns whether `mysql.db` holds the `wordpress@localhost` grant on
-    /// database `name`. Panics if MariaDB cannot be queried.
+    /// database `name`. Panics if the server cannot be queried.
     fn wordpress_grant_exists(name: &str) -> bool {
-        let out = std::process::Command::new("mariadb")
+        let out = db_client()
             .args(["-N", "-e"])
             .arg(format!(
                 "SELECT 1 FROM mysql.db WHERE Db = '{name}' AND User = 'wordpress' AND Host = 'localhost'"
@@ -1699,9 +1699,9 @@ mod tests {
         }
     }
 
-    /// Runs one SQL statement through the `mariadb` client (root, socket).
-    fn mariadb_exec(sql: &str) -> bool {
-        std::process::Command::new("mariadb")
+    /// Runs one SQL statement through the server's client ([`db_client`]).
+    fn sql_exec(sql: &str) -> bool {
+        db_client()
             .args(["-e", sql])
             .status()
             .is_ok_and(|s| s.success())
@@ -1842,7 +1842,7 @@ mod tests {
         let site = life.site.0;
         life.spawn(&["--no-wp"]);
         // A DB proves `delete` drops it even when the site is deactivated.
-        assert!(mariadb_exec(&format!(
+        assert!(sql_exec(&format!(
             "CREATE DATABASE `{}`",
             life.site.db_name()
         )));
@@ -1937,12 +1937,12 @@ mod tests {
     }
 
     /// Sorted table names of database `name`, or `None` if it does not
-    /// exist. Panics if MariaDB cannot be queried.
+    /// exist. Panics if the server cannot be queried.
     fn database_tables(name: &str) -> Option<Vec<String>> {
         if !database_exists(name) {
             return None;
         }
-        let out = std::process::Command::new("mariadb")
+        let out = db_client()
             .args(["-N", "-e"])
             .arg(format!("SHOW TABLES FROM `{name}`"))
             .output()
@@ -1983,7 +1983,7 @@ mod tests {
             std::fs::write(format!("{}/placeholder.pem", fixture.0.ssl_root()), "x\n").unwrap();
             std::fs::write(fixture.0.conf(), conf).unwrap();
             let db = fixture.0.db_name();
-            assert!(mariadb_exec(&format!(
+            assert!(sql_exec(&format!(
                 "CREATE DATABASE `{db}`; CREATE TABLE `{db}`.`hand_written` (id INT)"
             )));
             fixture
@@ -2024,7 +2024,7 @@ mod tests {
             ] {
                 remove_test_path(&path);
             }
-            if !mariadb_exec(&format!("DROP DATABASE IF EXISTS `{}`", self.0.db_name())) {
+            if !sql_exec(&format!("DROP DATABASE IF EXISTS `{}`", self.0.db_name())) {
                 eprintln!(
                     "cleanup failed: drop database {} manually",
                     self.0.db_name()
@@ -3062,7 +3062,7 @@ posts_per_page = 7
         owner.spawn(&["--no-wp"]);
         // Test-made WordPress marker: e2sp writes wp-config.php for every WP site.
         std::fs::write(format!("{}/wp-config.php", owner.site.root()), "<?php\n").unwrap();
-        assert!(mariadb_exec(&format!(
+        assert!(sql_exec(&format!(
             "CREATE DATABASE `{db}`; CREATE TABLE `{db}`.`owned` (id INT)"
         )));
         let tables = database_tables(&db);
@@ -3873,7 +3873,7 @@ x67_license = "X67-LICENSE-VALUE-123"
     impl Drop for DropDbOnDrop {
         /// `DROP DATABASE IF EXISTS`, reported on failure.
         fn drop(&mut self) {
-            if !mariadb_exec(&format!("DROP DATABASE IF EXISTS `{}`", self.0)) {
+            if !sql_exec(&format!("DROP DATABASE IF EXISTS `{}`", self.0)) {
                 eprintln!("cleanup failed: drop database {} manually", self.0);
             }
         }
@@ -4012,7 +4012,7 @@ x67_license = "X67-LICENSE-VALUE-123"
         fixed.spawn(&["--no-wp"]);
         wp.spawn(&["--no-wp"]);
         let _db_guard = DropDbOnDrop(db.clone());
-        assert!(mariadb_exec(&format!(
+        assert!(sql_exec(&format!(
             "CREATE DATABASE `{db}`; CREATE TABLE `{db}`.`wp_options` (id INT)"
         )));
         std::fs::write(format!("{}/wp-config.php", wp.site.root()), "<?php\n").unwrap();
