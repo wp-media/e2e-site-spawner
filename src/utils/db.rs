@@ -76,7 +76,8 @@ pub enum DbError {
 }
 
 /// What the user should do after a statement timed out
-/// ([`DbError::IoTimeout`]), which depends on the statement.
+/// ([`DbError::IoTimeout`]) or, for a `CREATE DATABASE`, lost its connection
+/// ([`unanswered_create`]). Depends on the statement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TimeoutHint {
     /// Nothing: read-only, or e2sp cleans up itself (a failed `GRANT` is
@@ -763,8 +764,8 @@ fn create_database(conn: &mut Conn, db_name: &str) -> Result<(), DbError> {
 ///
 /// When `GRANT`/`FLUSH PRIVILEGES` fails after the database was created, it is
 /// dropped again ([`drop_created`]), since callers record only successes
-/// (spawn's rollback). A `CREATE` that times out ([`DbError::IoTimeout`]) is
-/// not undone: e2sp cannot prove it created the database (it may be
+/// (spawn's rollback). A `CREATE` without an answer (timeout, lost connection)
+/// is not undone: e2sp cannot prove it created the database (it may be
 /// another's), so it may remain; the error names `delete --force`.
 ///
 /// # Arguments
@@ -790,14 +791,36 @@ fn create_database_with(
         let created = c.exec_drop(&create_query, ());
         created.inspect_err(|e| refused = is_answer(e))
     })
-    .map_err(|cause| CreateFailure {
-        cause,
-        left: (!refused).then_some(LeftByCreate::Unknown),
+    .map_err(|cause| {
+        if refused {
+            cause.into()
+        } else {
+            unanswered_create(cause)
+        }
     })?;
     grant_privileges(conn, db_name, limits).map_err(|cause| CreateFailure {
         cause,
         left: drop_created(db_name, limits),
     })
+}
+
+/// The failure of a `CREATE DATABASE` that got no answer: whatever `cause` is,
+/// the error says that a database may be left and how to remove it.
+///
+/// # Arguments
+///
+/// * `cause` - The mapped error; a timeout already has the hint
+///   ([`run_bounded`]), a lost connection gets it here.
+fn unanswered_create(cause: DbError) -> CreateFailure {
+    let hint = TimeoutHint::LeftoverDatabase;
+    let cause = match cause {
+        DbError::MySqlError(message) => DbError::MySqlError(format!("{message}{hint}")),
+        other => other,
+    };
+    CreateFailure {
+        cause,
+        left: Some(LeftByCreate::Unknown),
+    }
 }
 
 /// Whether `err` is the server's answer to a statement, i.e. the statement was
@@ -1653,6 +1676,23 @@ mod tests {
         assert!(!is_answer(&codec_error(std::io::ErrorKind::WouldBlock)));
         assert!(!is_answer(&codec_error(std::io::ErrorKind::UnexpectedEof)));
         assert!(!is_answer(&std::io::Error::other("gone").into()));
+    }
+
+    /// Both kinds name the way out, once.
+    #[test]
+    fn test_unanswered_create_has_the_hint() {
+        let hint = TimeoutHint::LeftoverDatabase;
+        let timeout = DbError::IoTimeout {
+            limit_secs: 5,
+            hint: hint.clone(),
+        };
+        let lost = DbError::MySqlError("server disconnected".into());
+        let lost_text = format!("MySQL error: server disconnected{hint}");
+        for (cause, text) in [(timeout.clone(), timeout.to_string()), (lost, lost_text)] {
+            let failure = unanswered_create(cause);
+            assert_eq!(failure.cause.to_string(), text);
+            assert_eq!(failure.left, Some(LeftByCreate::Unknown));
+        }
     }
 
     #[test]
@@ -2576,6 +2616,50 @@ mod tests {
         assert_eq!(left(&impatient), Err(Some(LeftByCreate::Unknown)));
         drop(holder);
         assert!(!database_exists(&db_name, None).unwrap());
+    }
+
+    /// The server ends the session while the `CREATE` waits: no answer, so a
+    /// database may be left, and the error says so.
+    #[test]
+    #[ignore] // Requires root + MySQL server; briefly takes the global read lock
+    fn test_connection_lost_during_create_names_the_way_out() {
+        let _root = root_test_lock();
+        let db_name = unique_test_db_name("wp_test_createlost");
+        let _cleanup = DropDbs(vec![db_name.clone()]);
+        let mut holder = create_connection(&DbConfig::default()).unwrap();
+        holder.query_drop("FLUSH TABLES WITH READ LOCK").unwrap();
+        let limits = DbLimits {
+            lock_wait_secs: 60,
+            io: Duration::from_secs(30),
+            ..SHORT
+        };
+        let failure = thread::scope(|scope| {
+            let create = scope.spawn(|| try_create_database(&db_name, false, &limits));
+            let waiting = format!(
+                "SELECT ID FROM INFORMATION_SCHEMA.PROCESSLIST \
+                 WHERE INFO LIKE 'CREATE DATABASE%{db_name}%'"
+            );
+            let mut session: Option<u32> = None;
+            poll_within(Duration::from_secs(10), || {
+                session = holder.query_first(&waiting).unwrap();
+                session.is_some()
+            });
+            if let Some(id) = session {
+                holder.query_drop(format!("KILL CONNECTION {id}")).unwrap();
+                // Unlocked any sooner, the CREATE may still run (seen on
+                // MariaDB) although the client has lost its connection.
+                assert!(session_ends_within(
+                    &mut holder,
+                    id,
+                    Duration::from_secs(10)
+                ));
+            }
+            create.join().unwrap().unwrap_err()
+        });
+        assert_eq!(failure.left, Some(LeftByCreate::Unknown), "{failure:?}");
+        let text = failure.cause.to_string();
+        assert!(text.starts_with("MySQL error: "), "{text}");
+        assert!(text.contains("e2sp delete <site> --force"), "{text}");
     }
 
     // ===== Unit Tests for Private Functions (via public interface) =====
