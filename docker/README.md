@@ -100,6 +100,8 @@ No public DNS or Let's Encrypt here, so `acme.sh` is emulated. It accepts exactl
 
 `test_unload_*_as_root` (domains `unload-*.e2sp.test`; the first two need the fake acme.sh): after a reverted `spawn`, nginx answers the name like an unknown host. If another config broke meanwhile, or nginx fails or hangs (real 60 s limit) in the rollback, everything is still removed and one line names the cause and the command to run.
 
+`test_restored_php_switch_*_as_root` (`restored-php.e2sp.test`, fake acme.sh required): another config breaks right after acme.sh's reload during `update --php --ssl`; the config file is restored, nginx still runs the new PHP version, the output says so, and the printed reload fixes it.
+
 ## Download mirror tests
 
 `test_mirror_*_as_root` (domains `mirror-*.e2sp.test`; write `/etc/e2sp/config.toml`, so `E2SP_E2E=1` only, else `SKIPPED`): `download_url_is_used_by_spawn_and_update` (a pinned `wordpress.org/wordpress-<ver>.tar.gz` is what `spawn` and `update --wp` install; output names only the host); `refused_url_changes_nothing` (an `http://` URL stops `spawn` and `update --wp` before any change, naming the rule, never the URL; `spawn --no-wp` still works).

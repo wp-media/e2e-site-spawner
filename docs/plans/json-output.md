@@ -563,6 +563,7 @@ No visible change. First add golden human files for `--php`, `--wp`, `--ssl` (ne
 - A failed step returns `StepError { failure: StepFailure, code: ErrorCode, state: SiteState }`. `StepFailure` keeps its meaning (what happened to the config) and still drives the restore and the re-run hints; `code` and `state` come from the J5.2 table.
 - Step error lines go through a new `diag::error_line` (same text). Drain the recorder after each step, after the URL switch and after setup, to get each one's `messages`.
 - `UrlSwitch::finish` and `setup_after_update` return an outcome instead of an exit code; the exit code is computed from it.
+- `finish_update` returns `RunningNginx` (what nginx may run after a restore) with its `NginxApply`: J5.2 needs it for `state` and `recovery`.
 - Keep the step order, the rule that a failed PHP switch skips SSL, and the exit code calculation.
 
 **Done when:** no `process::exit` and no `#[expect(clippy::exit)]` is left in `src`.
@@ -607,6 +608,7 @@ No visible change. First add golden human files for `--php`, `--wp`, `--ssl` (ne
 | `ReloadFailed` | steps stay `changed` (it is on disk, not live); add `nginx_reload`, `failed`, `nginx_reload_failed` |
 | `Restored`, `RestoreFailed` after the combined `nginx -t` failed | add `nginx_reload`, `failed`, `nginx_config_failed` |
 | `Restored`, `RestoreFailed` because a step left the config modified | no extra entry: that step is already `failed` |
+| `Restored`, `RestoreFailed` with `RunningNginx::MaybeNewPhp` (`--php` changed the config, then acme.sh ran) | nginx may run the new PHP version although the file does not say so: see "Combining" |
 | any `Restored` | also turn `changed` of `php` and `ssl` into `undone`; `ssl` files stay on disk |
 | any `RestoreFailed` | `php` and `ssl` stay `changed`: the modified config is still there |
 
@@ -628,8 +630,8 @@ In a **resumed** switch and in the no-op the SSL step does not run (`UrlSwitch::
 **Combining:**
 - `error.code`: the code of the only `failed` entry, or `update_failed` with several. `skipped` and `undone` do not count.
 - `message`: the first line of the first `failed` entry; `details`: the other error lines in order.
-- `state`: `partial` if any entry is `changed`, if a failed one is `partial`, if `ssl` was undone (its files stay) or if the restore failed; else `rolled_back` if anything was undone or rolled back; else `unchanged`.
-- `recovery`: after `ReloadFailed`, `nginx -t && nginx -s reload`. After `Restored` with an undone `ssl` step, `rm -r /etc/nginx/ssl/<site>`, but only if the config no longer refers to it (`ssl_dir_referenced`). Else `[]`.
+- `state`: `partial` if any entry is `changed`, if a failed one is `partial`, if `ssl` was undone (its files stay), if the restore failed or with `MaybeNewPhp` after a restore; else `rolled_back` if anything was undone or rolled back; else `unchanged`.
+- `recovery`: after `ReloadFailed`, or `Restored` with `MaybeNewPhp`, `nginx -t && nginx -s reload`. After `Restored` with an undone `ssl` step, `rm -r /etc/nginx/ssl/<site>`, but only if the config no longer refers to it (`ssl_dir_referenced`). Else `[]`.
 
 **Tests:** the combining rules as pure functions, one case per table row; golden JSON for one failed, two failed and an undone run; root e2e for a resumed switch.
 

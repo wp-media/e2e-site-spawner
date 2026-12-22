@@ -6108,6 +6108,84 @@ exec /usr/local/bin/acme.sh "$@""#
 
     // ===== END rollback reload =====
 
+    // ===== BEGIN restored PHP switch: `update --php --ssl` that ends in a restore =====
+
+    /// `update --php --ssl` while another config breaks right after acme.sh
+    /// installed the certificate and reloaded nginx: the final `nginx -t`
+    /// fails and the config file is restored, but nginx runs the new PHP
+    /// version. The output must say so, and its command must bring the
+    /// pre-update version back.
+    #[test]
+    #[ignore]
+    fn test_restored_php_switch_may_still_be_live_as_root() {
+        let _root = root_test_lock();
+        if !fake_acme_or_skip("test_restored_php_switch_may_still_be_live_as_root") {
+            return;
+        }
+        let mut cleanup = x67_guard("restored-php.e2sp.test");
+        let site = cleanup.site.0;
+        x67_ok(&mut cleanup, &["spawn", site, "--no-wp", "--php", "8.3"]);
+        let page = format!("{}/version.php", cleanup.site.root());
+        std::fs::write(page, "<?php echo 'php=', PHP_VERSION;").unwrap();
+        let assert_runs = |version: &str| {
+            let failure = format!("{site} never ran PHP {version}");
+            retry_until(&failure, || match http_get(site, "/version.php") {
+                (200, body) if body.contains(&format!("php={version}.")) => Ok(()),
+                (_, body) => Err(body),
+            });
+        };
+        assert_runs("8.3");
+        let before = file_bytes(&cleanup.site.conf());
+
+        let broken = "/etc/nginx/conf.d/restored-foreign.e2sp.test.conf";
+        assert!(std::fs::symlink_metadata(broken).is_err(), "{broken}");
+        let broken_guard = RemoveOnDrop(broken.to_string());
+        // Breaks nginx's config only once acme.sh's (asynchronous) reload is live.
+        let script = format!(
+            r#"/usr/local/bin/acme.sh "$@"
+code=$?
+case " $* " in *" --install-cert "*)
+    for _ in $(seq 50); do
+        curl -s -H 'Host: {site}' http://127.0.0.1/version.php | grep -q 'php=8.5' && break
+        sleep 0.1
+    done
+    echo broken > {broken} ;;
+esac
+exit $code"#
+        );
+        let (_dir, path) = urls_path_shim("acme.sh", &script);
+        let out = cmd!()
+            .args(["update", site, "--php", "8.5", "--ssl"])
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert_eq!(file_bytes(&cleanup.site.conf()), before);
+        assert_runs("8.5");
+        assert!(
+            stderr.contains("acme.sh may already have reloaded Nginx with the new PHP version"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("run: sudo nginx -t && sudo systemctl reload nginx"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("Nginx was not reloaded"), "{stderr}");
+        // The failed SSL step removed its certificates, so none are claimed kept.
+        assert!(!std::path::Path::new(&cleanup.site.ssl_root()).exists());
+        assert!(
+            stderr.contains("Files the successful steps created"),
+            "{stderr}"
+        );
+
+        drop(broken_guard);
+        reload_nginx_checked();
+        assert_runs("8.3");
+    }
+
+    // ===== END restored PHP switch =====
+
     // ===== BEGIN WordPress download mirror (follow-up): [wordpress] download_url =====
     // Container only (they write /etc/e2sp/config.toml, see
     // `support::e2e_image_or_skip`). Domains `mirror-*.e2sp.test`. Reuses the
