@@ -234,7 +234,7 @@ pub fn run_update_setup(nginx_config: &NginxConfig, ctx: &UpdateSetupContext) ->
 /// # Errors
 ///
 /// The index of the failed step in `plan` and its error.
-pub(in crate::cli) fn run_plan_tracking(
+fn run_plan_tracking(
     runner: &impl RunStep,
     plan: &[SetupStep],
 ) -> Result<(), (usize, WpSetupError)> {

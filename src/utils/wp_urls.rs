@@ -4,7 +4,7 @@
 //! value ([`plan_urls`](crate::utils::wp_urls::plan_urls), pure), builds the
 //! WP-CLI writes ([`switch_steps`](crate::utils::wp_urls::switch_steps),
 //! pure) and compares what WordPress reports afterwards
-//! ([`unswitched`](crate::utils::wp_urls::unswitched), pure).
+//! ([`verdict`](crate::utils::wp_urls::verdict), pure).
 //!
 //! The values read are the *effective* ones (`get_option`, i.e. after the
 //! `WP_HOME`/`WP_SITEURL` constants and plugin filters), because WP-CLI's exit
@@ -31,13 +31,16 @@ const READ_URLS_LABEL: &str = "read the WordPress site URLs";
 const REPORT_MARKER: &str = "E2SP-URLS";
 
 /// PHP run by `wp eval` (constant: never contains user data). Prints
-/// `E2SP-URLS:<multisite>:<WP_SITEURL defined>:<hex siteurl>:<WP_HOME
-/// defined>:<hex home>` on its own line, so notices printed by the site's own
-/// code cannot corrupt it.
-const READ_URLS_CODE: &str = "$hex = function ($v) { return bin2hex(is_string($v) ? $v : ''); }; \
+/// `E2SP-URLS:<multisite>` plus, for `siteurl` then `home`, `:<constant
+/// defined>:<hex effective value>:<hex database row>`, on its own line, so
+/// notices printed by the site's own code cannot corrupt it.
+const READ_URLS_CODE: &str = "global $wpdb; \
+     $hex = function ($v) { return bin2hex(is_string($v) ? $v : ''); }; \
+     $row = function ($n) use ($wpdb, $hex) { return $hex($wpdb->get_var($wpdb->prepare( \
+     \"SELECT option_value FROM $wpdb->options WHERE option_name = %s\", $n))); }; \
      echo PHP_EOL, implode(':', ['E2SP-URLS', (int) is_multisite(), \
-     (int) defined('WP_SITEURL'), $hex(get_option('siteurl')), \
-     (int) defined('WP_HOME'), $hex(get_option('home'))]), PHP_EOL;";
+     (int) defined('WP_SITEURL'), $hex(get_option('siteurl')), $row('siteurl'), \
+     (int) defined('WP_HOME'), $hex(get_option('home')), $row('home')]), PHP_EOL;";
 
 /// Port implied by `http://`, dropped from a switched URL.
 const HTTP_PORT: &str = "80";
@@ -83,7 +86,10 @@ pub struct ReportedUrl {
     pub option: UrlOption,
     /// Effective value (untrusted; empty if unset or not a string).
     pub value: String,
-    /// [`UrlOption::constant`] is defined, so the option row is ignored.
+    /// The stored option (untrusted): differs from `value` when a constant or
+    /// plugin overrides it.
+    pub row: String,
+    /// [`UrlOption::constant`] is defined, so the row is ignored.
     pub fixed_by_constant: bool,
 }
 
@@ -100,7 +106,7 @@ pub struct SiteUrls {
 
 impl SiteUrls {
     /// The reported value of `option`.
-    fn get(&self, option: UrlOption) -> &ReportedUrl {
+    pub fn get(&self, option: UrlOption) -> &ReportedUrl {
         match option {
             UrlOption::SiteUrl => &self.siteurl,
             UrlOption::Home => &self.home,
@@ -131,7 +137,7 @@ impl fmt::Display for KeepReason {
             Self::OtherHost => "it points to another host",
             Self::CustomPort => "it uses a custom port, where Nginx serves no HTTPS",
             Self::Unrecognised => "it is not a plain http:// URL",
-            Self::Constant { .. } => "a wp-config.php constant sets it",
+            Self::Constant { .. } => "a constant sets it",
         })
     }
 }
@@ -167,6 +173,8 @@ pub struct KeptUrl {
     pub value: String,
     /// Why it is kept.
     pub reason: KeepReason,
+    /// [`UrlOption::constant`] sets it, whatever the reason.
+    pub fixed_by_constant: bool,
 }
 
 /// What switching a site to `https://` involves; both lists empty means every
@@ -219,20 +227,31 @@ fn parse_report(stdout: &str) -> Option<SiteUrls> {
         .lines()
         .map(|line| line.trim_end().split(':').collect::<Vec<_>>())
         .rfind(|fields| fields[0] == REPORT_MARKER)?;
-    let [_, multisite, siteurl_const, siteurl, home_const, home] = fields[..] else {
+    let [
+        _,
+        multisite,
+        s_const,
+        s_value,
+        s_row,
+        h_const,
+        h_value,
+        h_row,
+    ] = fields[..]
+    else {
         return None;
     };
-    let reported = |option, constant, value| {
+    let reported = |option, constant, value, row| {
         Some(ReportedUrl {
             option,
             value: decode_hex(value)?,
+            row: decode_hex(row)?,
             fixed_by_constant: parse_flag(constant)?,
         })
     };
     Some(SiteUrls {
         multisite: parse_flag(multisite)?,
-        siteurl: reported(UrlOption::SiteUrl, siteurl_const, siteurl)?,
-        home: reported(UrlOption::Home, home_const, home)?,
+        siteurl: reported(UrlOption::SiteUrl, s_const, s_value, s_row)?,
+        home: reported(UrlOption::Home, h_const, h_value, h_row)?,
     })
 }
 
@@ -336,6 +355,7 @@ pub fn plan_urls(urls: &SiteUrls, site: &str) -> UrlPlan {
             option: url.option,
             value: url.value.clone(),
             reason,
+            fixed_by_constant: url.fixed_by_constant,
         });
     }
     plan
@@ -350,25 +370,38 @@ pub fn switch_steps(changes: &[UrlChange]) -> Vec<SetupStep> {
         .collect()
 }
 
-/// The written options WordPress still does not report as written (pure),
-/// e.g. because a plugin filters them.
+/// What became of one change, judged by what WordPress reports afterwards:
+/// WP-CLI's own verdict proves neither success (a constant or plugin may
+/// override the row) nor failure (it also fails when the row already holds
+/// the value).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// WordPress uses the new URL.
+    Switched,
+    /// The row holds the new URL but WordPress uses another value: writing it
+    /// again cannot help.
+    Overridden,
+    /// The row does not hold the new URL.
+    NotStored,
+}
+
+/// Judges `change` (pure). A trailing slash is ignored (`get_option` strips
+/// it).
 ///
 /// # Arguments
 ///
-/// * `changes` - What was written.
-/// * `after` - [`read_site_urls`] after the writes.
-///
-/// # Returns
-///
-/// The current value of each such option. A trailing slash is ignored
-/// (`get_option` strips it).
-pub fn unswitched<'a>(changes: &[UrlChange], after: &'a SiteUrls) -> Vec<&'a ReportedUrl> {
-    changes
-        .iter()
-        .map(|change| (after.get(change.option), &change.to))
-        .filter(|(now, to)| now.value.trim_end_matches('/') != to.trim_end_matches('/'))
-        .map(|(now, _)| now)
-        .collect()
+/// * `change` - What was to be written.
+/// * `after` - [`read_site_urls`] after the attempt.
+pub fn verdict(change: &UrlChange, after: &SiteUrls) -> Verdict {
+    let now = after.get(change.option);
+    let is_target = |value: &str| value.trim_end_matches('/') == change.to.trim_end_matches('/');
+    if is_target(&now.value) {
+        Verdict::Switched
+    } else if is_target(&now.row) {
+        Verdict::Overridden
+    } else {
+        Verdict::NotStored
+    }
 }
 
 /// An untrusted URL value made safe for the terminal (pure): control and
@@ -404,6 +437,7 @@ mod tests {
         let reported = |option, value: &str| ReportedUrl {
             option,
             value: value.to_string(),
+            row: value.to_string(),
             fixed_by_constant: false,
         };
         SiteUrls {
@@ -435,14 +469,16 @@ mod tests {
     fn read_site_urls_runs_constant_eval_and_parses() {
         let runner = Fixed {
             stdout: format!(
-                "Notice: x\nE2SP-URLS:0:0:{}:1:{}\n",
+                "Notice: x\nE2SP-URLS:0:0:{0}:{0}:1:{1}:{2}\n",
                 hex("http://example.com/wp"),
-                hex("https://example.com")
+                hex("https://example.com"),
+                hex("http://example.com")
             ),
             calls: RefCell::default(),
         };
         let mut want = urls("http://example.com/wp", "https://example.com");
         want.home.fixed_by_constant = true;
+        want.home.row = "http://example.com".to_string();
         assert_eq!(read_site_urls(&runner), Ok(want));
         let calls = runner.calls.borrow();
         assert_eq!(calls.len(), 1);
@@ -468,7 +504,8 @@ mod tests {
 
     #[test]
     fn parse_report_takes_the_last_line_and_reads_multisite() {
-        let line = |multi: u8, url: &str| format!("E2SP-URLS:{multi}:0:{0}:0:{0}\r\n", hex(url));
+        let line =
+            |multi: u8, url: &str| format!("E2SP-URLS:{multi}:0:{0}:{0}:0:{0}:{0}\r\n", hex(url));
         let text = format!("{}{}bye\n", line(0, "http://a"), line(1, "http://b"));
         let parsed = parse_report(&text).expect("report");
         assert!(parsed.multisite);
@@ -477,19 +514,20 @@ mod tests {
 
     #[test]
     fn parse_report_rejects_malformed_lines() {
+        assert!(parse_report("E2SP-URLS:0:0:61:61:0:61:61").is_some());
         for bad in [
             "",
             "E2SP-URLS",
-            "E2SP-URLS:0:0:61:0",      // field missing
-            "E2SP-URLS:0:0:61:0:61:0", // extra field
-            "E2SP-URLS:2:0:61:0:61",   // bad flag
-            "E2SP-URLS:0::61:0:61",    // empty flag
-            "E2SP-URLS:0:0:6:0:61",    // odd length
-            "E2SP-URLS:0:0:zz:0:61",   // not hex
-            "E2SP-URLS:0:0:+1:0:61",   // sign accepted by from_str_radix
-            "E2SP-URLS:0:0:é:0:61",    // multi-byte, even length
-            "xE2SP-URLS:0:0:61:0:61",  // not at line start
-            "E2SP-URLS2:0:0:61:0:61",  // other marker
+            "E2SP-URLS:0:0:61:61:0:61",      // field missing
+            "E2SP-URLS:0:0:61:61:0:61:61:0", // extra field
+            "E2SP-URLS:2:0:61:61:0:61:61",   // bad flag
+            "E2SP-URLS:0::61:61:0:61:61",    // empty flag
+            "E2SP-URLS:0:0:6:61:0:61:61",    // odd length
+            "E2SP-URLS:0:0:61:zz:0:61:61",   // not hex
+            "E2SP-URLS:0:0:+1:61:0:61:61",   // sign accepted by from_str_radix
+            "E2SP-URLS:0:0:é:61:0:61:61",    // multi-byte, even length
+            "xE2SP-URLS:0:0:61:61:0:61:61",  // not at line start
+            "E2SP-URLS2:0:0:61:61:0:61:61",  // other marker
         ] {
             assert_eq!(parse_report(bad), None, "{bad}");
         }
@@ -497,7 +535,7 @@ mod tests {
 
     #[test]
     fn parse_report_rejects_truncated_output() {
-        let line = "E2SP-URLS:0:0:61:0:61\n";
+        let line = "E2SP-URLS:0:0:61:61:0:61:61\n";
         assert!(parse_report(line).is_some());
         assert_eq!(parse_report(&truncated(line)), None);
     }
@@ -629,16 +667,21 @@ mod tests {
                 reason: KeepReason::Constant {
                     target: "https://example.com/x".to_string()
                 },
+                fixed_by_constant: true,
             }]
         );
         // An https constant needs nothing; another host is reported as such.
         fixed.home.value = "https://example.com".to_string();
         assert!(plan_urls(&fixed, SITE).kept.is_empty());
         fixed.home.value = "http://other.test".to_string();
-        assert_eq!(
-            plan_urls(&fixed, SITE).kept[0].reason,
-            KeepReason::OtherHost
-        );
+        let kept = &plan_urls(&fixed, SITE).kept[0];
+        assert_eq!(kept.reason, KeepReason::OtherHost);
+        assert!(kept.fixed_by_constant);
+        // `'http://' . $_SERVER['HTTP_HOST']` under WP-CLI.
+        fixed.home.value = "http:".to_string();
+        let kept = &plan_urls(&fixed, SITE).kept[0];
+        assert_eq!(kept.reason, KeepReason::Unrecognised);
+        assert!(kept.fixed_by_constant);
     }
 
     #[test]
@@ -666,19 +709,19 @@ mod tests {
     }
 
     #[test]
-    fn unswitched_reports_only_written_options_that_differ() {
-        let before = urls("http://example.com", "http://example.com/x/");
-        let changes = plan_urls(&before, SITE).changes;
-        assert!(
-            unswitched(
-                &changes,
-                &urls("https://example.com", "https://example.com/x")
-            )
-            .is_empty()
-        );
-        let after = urls("https://example.com", "http://example.com/x");
-        assert_eq!(unswitched(&changes, &after), [&after.home]);
-        assert!(unswitched(&changes[..1], &after).is_empty());
+    fn verdict_trusts_the_effective_value_then_the_row() {
+        let changes = plan_urls(&urls("http://example.com", "http://example.com/x"), SITE).changes;
+        let home = &changes[1];
+        let mut after = urls("http://example.com", "https://example.com/x/");
+        assert_eq!(verdict(home, &after), Verdict::Switched);
+        after.home.value = "http://example.com/x".to_string();
+        assert_eq!(verdict(home, &after), Verdict::Overridden);
+        after.home.row = "http://example.com/x".to_string();
+        assert_eq!(verdict(home, &after), Verdict::NotStored);
+        // Effective by a filter although the row was not written.
+        after.home.value = "https://example.com/x".to_string();
+        assert_eq!(verdict(home, &after), Verdict::Switched);
+        assert_eq!(verdict(&changes[0], &after), Verdict::NotStored);
     }
 
     // --- text ---------------------------------------------------------------------

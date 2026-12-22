@@ -84,7 +84,7 @@ Every field listed in this contract is always present; "no value" is `null` or `
 
 ### Text and passwords
 
-- All free text (`message`, `details`, `messages`) goes through one type, `SafeText`: split on newlines, remove whole ANSI escape sequences (dropping only the ESC would leave `[1;31m`), drop the remaining control characters except tab (`char::is_control`), trim each line and skip empty ones, cut each line at 4 KiB and the whole list at 64 KiB, ending with `[truncated]`. acme.sh, nginx and WP-CLI output is untrusted and unlimited.
+- All free text (`message`, `details`, `messages`) goes through one type, `SafeText`: split on newlines, clean each line with the existing `utils::untrusted::clean_line` (removes whole ANSI escape sequences and control characters except tab, escapes bidi/invisible characters as `\u{…}`), trim each line and skip empty ones, cut each line at 4 KiB and the whole list at 64 KiB, ending with `[truncated]`. acme.sh, nginx and WP-CLI output is untrusted. Child output is captured up to 1 MiB per stream (`bounded_process::OUTPUT_LIMIT`), and error `Display` texts already quote it as `| ` lines.
 - Passwords and other exact values are **never** cleaned or cut: a profile password may contain a tab.
 - A password appears only in a `password` field. stdout of any step with `SetupStep.stdin_secret` (admin and user passwords, but also custom options, which can be licence keys) is never shown anywhere: `--prompt` echoes the whole command with the password. e2sp drops it today; J2.2 adds a test.
 
@@ -456,7 +456,7 @@ After a rolled-back spawn, nginx keeps the removed site loaded until its next re
 - **Panics:** `guarded(run)` wraps **everything after `StdoutGuard::take()`** except writing the document, i.e. root check, early checks, lock and command, in `catch_unwind(AssertUnwindSafe(…))`. Both modes; returns `internal_error`, exit 1.
 - **Slow readers:** if stdout is a non-blocking pipe, `write_all` stops with `WouldBlock` and cuts the document. Write in a loop: retry on `Interrupted`, `poll` for `POLLOUT` on `WouldBlock` (checked: 300,000 bytes arrive complete).
 - **Write failure:** exit 1; stderr says the result was lost. If it held a password, name the reset command (`wp user update <user> --prompt=user_pass`), never the password.
-- **Untrusted text:** `SafeText` as described in [Text and passwords](#text-and-passwords). Use the type for the fields, so nobody can forget it.
+- **Untrusted text:** `SafeText` as described in [Text and passwords](#text-and-passwords), on top of `utils::untrusted::clean_line` (character level, already tested; do not write a second one). Use the type for the fields, so nobody can forget it.
 
 **Tests:** `guarded(|| panic!())`; the non-blocking pipe case; `SafeText` with colour and title sequences, a lone ESC, NUL, DEL, C1, tab, indented and empty lines, long lines and long lists.
 
@@ -601,7 +601,7 @@ No visible change. First add golden human files for `--php`, `--wp`, `--ssl` (ne
 | `wordpress` | download or extraction | `wordpress_download_failed` | partial: files may be there |
 | `wordpress` | database not created | `database_failed` | partial: files stay |
 | `wordpress` | `wp-config.php`, uploads directory or ownership | `filesystem_failed` | partial |
-| `ssl` | HTTPS block exists | `already_enabled` | unchanged |
+| `ssl` | HTTPS block exists but is disabled, edited, not live, or the WordPress URLs cannot be read | `already_enabled` | unchanged |
 | `ssl` | SSL directory exists without an HTTPS block | `leftovers_found` | unchanged |
 | `ssl` | registration cannot be checked | `ssl_failed` | unchanged |
 | `ssl` | SSL directory not created | `filesystem_failed` | unchanged; partial with `Leftover` |
@@ -610,7 +610,7 @@ No visible change. First add golden human files for `--php`, `--wp`, `--ssl` (ne
 | `ssl` | `nginx -t` fails with the HTTPS block | `nginx_config_failed` | same |
 
 - PHP already at that version: `unchanged`, no error. SSL not tried because PHP failed: `skipped`, not a failure of its own.
-- **`already_enabled` for `ssl` exits 1 today.** Whether `update --ssl` on a fully-https site becomes a no-op (exit 0) is pending with the user. If yes, this row becomes status `unchanged` with `ok: true`; nothing else changes.
+- **`--ssl` on a site that already serves HTTPS is a no-op** (exit 0, `UrlSwitch::AlreadyEnabled`): `ssl` is `unchanged`, `ok: true`. Same with other flags, `--setup` included. Only the refusals in the table give `already_enabled` (exit 1).
 
 **Final nginx result** (`NginxApply`):
 
@@ -634,9 +634,9 @@ No visible change. First add golden human files for `--php`, `--wp`, `--ssl` (ne
 | WordPress not installed yet | `skipped` | |
 | Site or WP-CLI cannot be asked | `skipped` | warning `wordpress_urls_unknown`; exit 0 as today |
 | Postponed because the reload failed | `skipped` | |
-| Write failed, check failed, or a plugin overrides the value | `failed` | `wordpress_urls_failed`, state partial |
+| HTTPS not live, or any URL not switched (write failed, read-back failed, a plugin overrides it) | `failed` | `wordpress_urls_failed`, state partial if one was switched or a result is unknown, else unchanged |
 
-In a **resumed** switch the SSL step does not run: list `ssl` as `unchanged`, then `wordpress_urls`. If HTTPS exists and nothing is pending, `ssl` fails with `already_enabled` and `wordpress_urls` reports what was found.
+In a **resumed** switch and in the no-op the SSL step does not run (`UrlSwitch::replaces_ssl_step`, so it is not in `steps` of `update_site`): list `ssl` as `unchanged`, then `wordpress_urls` with what was found. If `--ssl` is refused, `ssl` fails with `already_enabled` and `wordpress_urls` still reports what was found. Each URL is written independently, so a `failed` `wordpress_urls` may have switched one of them.
 
 **Combining:**
 - `error.code`: the code of the only `failed` entry, or `update_failed` with several. `skipped` and `undone` do not count.

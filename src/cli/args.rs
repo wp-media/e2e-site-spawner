@@ -289,7 +289,7 @@ pub fn build_cli() -> Command {
                 .arg(
                     Arg::new("ssl")
                         .long("ssl")
-                        .help("Add SSL certificate to an HTTP-only site (the HTTPS block keeps the site's PHP version; refused if it cannot be detected, unless --php is given). On an installed WordPress, then switches siteurl/home from http:// to https:// with WP-CLI (without a usable WP-CLI: only a warning; re-run --ssl to finish)")
+                        .help("Add SSL certificate to an HTTP-only site (the HTTPS block keeps the site's PHP version; refused if it cannot be detected, unless --php is given). On an installed WordPress, then switches siteurl/home from http:// to https:// with WP-CLI (without a usable WP-CLI: only a warning; re-run --ssl to finish). Nothing to do on a site that already serves HTTPS (exit 0); refused if its HTTPS block is disabled or not live")
                         .action(clap::ArgAction::SetTrue),
                 )
                 .arg(

@@ -27,6 +27,9 @@ pub mod sites;
 /// SSL/TLS helpers for certificate generation and housekeeping.
 pub mod ssl;
 
+/// Checks the running Nginx serves a site over HTTPS (local TLS handshake).
+pub mod tls_probe;
+
 /// Input validation helpers (site names, paths, etc.).
 pub mod validators;
 

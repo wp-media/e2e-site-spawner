@@ -1,0 +1,351 @@
+//! Decides from a site's config whether e2sp's HTTPS block is really active
+//! (pure): an uncommented `server` that listens with TLS on port 443, names
+//! the site and uses the certificate e2sp installed. Plain text searches
+//! cannot tell: a disabled (commented-out) block still contains every word.
+//!
+//! Everything this parser does not understand (an `include`d `listen`, a
+//! variable, unbalanced braces) means "not active", so callers fall back to
+//! refusing.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+use crate::constants::NGINX_CONF_PREFIX;
+use crate::nginx::conf_scan::normalize_config_path;
+
+/// The only port an `https://<site>` URL without a port reaches.
+const HTTPS_PORT: u16 = 443;
+
+/// File name of the certificate chain e2sp installs in the SSL directory.
+const FULLCHAIN_FILE: &str = "fullchain.pem";
+
+/// A lexical element of an nginx config.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Token {
+    /// A word, quotes removed.
+    Word(String),
+    /// `;`
+    End,
+    /// `{`
+    Open,
+    /// `}`
+    Close,
+}
+
+/// A simple directive: its name, then its arguments.
+type Directive = Vec<String>;
+
+/// Splits a config into tokens the way nginx does: `#` starts a comment only
+/// at the start of a word, quotes group, `\` escapes and `${` belongs to a
+/// variable.
+fn tokenize(config: &str) -> Vec<Token> {
+    let mut tokens = Vec::new();
+    let mut chars = config.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            c if c.is_whitespace() => {}
+            ';' => tokens.push(Token::End),
+            '{' => tokens.push(Token::Open),
+            '}' => tokens.push(Token::Close),
+            '#' => while chars.next_if(|&c| c != '\n').is_some() {},
+            '"' | '\'' => {
+                let mut word = String::new();
+                while let Some(inner) = chars.next().filter(|&inner| inner != c) {
+                    word.extend(if inner == '\\' {
+                        chars.next()
+                    } else {
+                        Some(inner)
+                    });
+                }
+                tokens.push(Token::Word(word));
+            }
+            first => tokens.push(Token::Word(unquoted_word(first, &mut chars))),
+        }
+    }
+    tokens
+}
+
+/// Reads the rest of an unquoted word that starts with `first`.
+fn unquoted_word(first: char, chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+    let mut word = String::new();
+    let mut current = Some(first);
+    while let Some(c) = current {
+        match c {
+            '\\' => word.extend(chars.next()),
+            _ => word.push(c),
+        }
+        let in_variable = c == '$';
+        current = chars.next_if(|&next| {
+            (in_variable && next == '{') || !(next.is_whitespace() || matches!(next, ';' | '{'))
+        });
+    }
+    word
+}
+
+/// The simple directives directly inside each top-level `server` block (not
+/// those of nested blocks such as `location`).
+///
+/// # Returns
+///
+/// `None` if the braces do not balance (nothing can be concluded).
+fn server_blocks(config: &str) -> Option<Vec<Vec<Directive>>> {
+    let mut servers: Vec<Vec<Directive>> = Vec::new();
+    let mut words: Directive = Vec::new();
+    // Whether each open block is a top-level `server`.
+    let mut open: Vec<bool> = Vec::new();
+    for token in tokenize(config) {
+        match token {
+            Token::Word(word) => words.push(word),
+            Token::Open => {
+                let is_server = open.is_empty() && words == ["server"];
+                if is_server {
+                    servers.push(Vec::new());
+                }
+                open.push(is_server);
+                words.clear();
+            }
+            Token::Close => {
+                open.pop()?;
+                words.clear();
+            }
+            Token::End => {
+                let directive = std::mem::take(&mut words);
+                if open == [true]
+                    && let Some(server) = servers.last_mut()
+                {
+                    server.push(directive);
+                }
+            }
+        }
+    }
+    open.is_empty().then_some(servers)
+}
+
+/// The address of a `listen` directive serving TLS on port 443, if it is one
+/// that can be connected to.
+///
+/// # Arguments
+///
+/// * `args` - The arguments of `listen`.
+///
+/// # Returns
+///
+/// `None` without the `ssl` parameter, for another port, a host name or a
+/// Unix socket, and with `proxy_protocol` (it answers no plain TLS client).
+fn tls_listen_address(args: &[String]) -> Option<SocketAddr> {
+    let (address, params) = args.split_first()?;
+    let has = |name: &str| params.iter().any(|p| p == name);
+    if !has("ssl") || has("proxy_protocol") {
+        return None;
+    }
+    let any_v4 = |port: &str| {
+        let port = port.parse().ok()?;
+        Some(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))
+    };
+    address
+        .parse()
+        .ok()
+        .or_else(|| any_v4(address.strip_prefix("*:").unwrap_or(address)))
+        .filter(|addr: &SocketAddr| addr.port() == HTTPS_PORT)
+}
+
+/// Whether `server` names `site` and uses the certificate in `ssl_root`.
+fn serves_site(server: &[Directive], site: &str, ssl_root: &str) -> bool {
+    let args_of = |name: &'static str| {
+        server
+            .iter()
+            .filter(move |d| d.first().is_some_and(|first| first == name))
+            .flat_map(|d| &d[1..])
+    };
+    let certificate = format!("{ssl_root}/{FULLCHAIN_FILE}");
+    args_of("server_name").any(|name| name.eq_ignore_ascii_case(site))
+        && args_of("ssl_certificate").any(|path| {
+            normalize_config_path(path, NGINX_CONF_PREFIX).as_deref() == Some(certificate.as_str())
+        })
+}
+
+/// Addresses on which `config` actively serves `site` over HTTPS with e2sp's
+/// certificate.
+///
+/// # Arguments
+///
+/// * `config` - The site's nginx config.
+/// * `site` - Validated site name.
+/// * `ssl_root` - The site's SSL directory.
+///
+/// # Returns
+///
+/// The `listen` addresses (wildcards as `0.0.0.0` / `[::]`), in order; empty
+/// if the block is missing, commented out, altered beyond recognition or
+/// the config cannot be parsed.
+pub fn active_https_addresses(config: &str, site: &str, ssl_root: &str) -> Vec<SocketAddr> {
+    server_blocks(config)
+        .unwrap_or_default()
+        .iter()
+        .filter(|server| serves_site(server, site, ssl_root))
+        .flatten()
+        .filter(|directive| directive.first().is_some_and(|name| name == "listen"))
+        .filter_map(|directive| tls_listen_address(&directive[1..]))
+        .collect()
+}
+
+/// Loopback address that reaches a wildcard `listen` of the same family.
+///
+/// # Returns
+///
+/// `None` if `address` is not a wildcard (connect to it directly).
+pub fn loopback_for(address: IpAddr) -> Option<IpAddr> {
+    match address {
+        IpAddr::V4(ip) if ip.is_unspecified() => Some(Ipv4Addr::LOCALHOST.into()),
+        IpAddr::V6(ip) if ip.is_unspecified() => Some(Ipv6Addr::LOCALHOST.into()),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nginx::config::{NginxConfig, NginxProtocol};
+
+    const SITE: &str = "example.com";
+    const SSL_ROOT: &str = "/etc/nginx/ssl/example.com";
+
+    /// [`active_https_addresses`] as strings.
+    fn addresses(config: &str) -> Vec<String> {
+        active_https_addresses(config, SITE, SSL_ROOT)
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    /// e2sp's own HTTP + HTTPS config for [`SITE`].
+    fn generated() -> String {
+        let config = NginxConfig::new(
+            SITE.to_string(),
+            "/var/www/html/example.com".to_string(),
+            "/etc/nginx/conf.d".to_string(),
+            true,
+        );
+        format!(
+            "{}\n{}",
+            config.generate_config(NginxProtocol::Http),
+            config.generate_config(NginxProtocol::Https)
+        )
+    }
+
+    /// A minimal matching server with these `listen` lines.
+    fn server(listens: &str) -> String {
+        format!(
+            "server {{ {listens} server_name {SITE}; ssl_certificate {SSL_ROOT}/fullchain.pem; }}"
+        )
+    }
+
+    #[test]
+    fn the_generated_block_is_active() {
+        assert_eq!(addresses(&generated()), ["0.0.0.0:443"]);
+    }
+
+    #[test]
+    fn a_commented_out_block_is_not_active() {
+        let config = generated();
+        let start = config.rfind("server {").expect("https server");
+        let disabled: String = config[start..]
+            .lines()
+            .map(|line| format!("# {line}\n"))
+            .collect();
+        let text = format!("{}{disabled}", &config[..start]);
+        assert!(text.contains("listen 443") && text.contains("ssl_certificate"));
+        assert!(addresses(&text).is_empty());
+        // Only the `listen` disabled.
+        assert!(addresses(&config.replace("listen 443", "#listen 443")).is_empty());
+    }
+
+    #[test]
+    fn custom_and_ipv6_listens_are_recognised() {
+        assert_eq!(
+            addresses(&server(
+                "listen 10.0.0.5:443 ssl; listen [::]:443 ssl http2; listen *:443 ssl default_server; listen [::1]:443 ssl;"
+            )),
+            ["10.0.0.5:443", "[::]:443", "0.0.0.0:443", "[::1]:443"]
+        );
+    }
+
+    #[test]
+    fn unusable_listens_are_ignored() {
+        for listen in [
+            "listen 443;",
+            "listen 80;",
+            "listen 8443 ssl;",
+            "listen 10.0.0.5 ssl;",
+            "listen localhost:443 ssl;",
+            "listen unix:/run/x.sock ssl;",
+            "listen 443 ssl proxy_protocol;",
+            "listen;",
+            "",
+        ] {
+            assert!(addresses(&server(listen)).is_empty(), "{listen}");
+        }
+    }
+
+    #[test]
+    fn the_server_must_be_the_sites_own() {
+        let listen = "listen 443 ssl;";
+        let own = server(listen);
+        assert_eq!(addresses(&own), ["0.0.0.0:443"]);
+        for other in [
+            own.replace("server_name example.com", "server_name www.example.com"),
+            own.replace("ssl/example.com/", "ssl/other.test/"),
+            own.replace("ssl_certificate ", "ssl_certificate_key "),
+            // The pieces spread over two servers.
+            format!("server {{ {listen} }} {}", server("listen 80;")),
+            // Not a top-level server.
+            format!("location / {{ {own} }}"),
+            format!("{own} }}"),
+            format!("{own} server {{"),
+        ] {
+            assert!(addresses(&other).is_empty(), "{other}");
+        }
+    }
+
+    #[test]
+    fn names_and_paths_are_compared_like_nginx_does() {
+        let config = "server{listen 443 ssl;server_name a.test Example.COM;\
+             ssl_certificate \"ssl//example.com/fullchain.pem\";}";
+        assert_eq!(addresses(config), ["0.0.0.0:443"]);
+    }
+
+    #[test]
+    fn nested_blocks_do_not_leak_into_the_server() {
+        let config = format!(
+            "server {{ server_name {SITE}; ssl_certificate {SSL_ROOT}/fullchain.pem; \
+             location / {{ listen 443 ssl; }} }}"
+        );
+        assert!(addresses(&config).is_empty());
+    }
+
+    #[test]
+    fn tokenize_handles_comments_quotes_escapes_and_variables() {
+        let word = |w: &str| Token::Word(w.to_string());
+        assert_eq!(
+            tokenize("a#b \"c;{#\\\"d\" ${x}y \\;z; # end { ;\n~\\.php$ {}"),
+            [
+                word("a#b"),
+                word("c;{#\"d"),
+                word("${x}y"),
+                word(";z"),
+                Token::End,
+                word("~.php$"),
+                Token::Open,
+                Token::Close,
+            ]
+        );
+        assert_eq!(tokenize("'open"), [word("open")]);
+    }
+
+    #[test]
+    fn loopback_only_for_wildcards() {
+        let ip = |s: &str| s.parse::<IpAddr>().expect("ip");
+        assert_eq!(loopback_for(ip("0.0.0.0")), Some(ip("127.0.0.1")));
+        assert_eq!(loopback_for(ip("::")), Some(ip("::1")));
+        assert_eq!(loopback_for(ip("10.0.0.5")), None);
+    }
+}

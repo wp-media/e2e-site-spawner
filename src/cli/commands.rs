@@ -69,7 +69,6 @@ use crate::utils::sites::{
 };
 use crate::utils::ssl::{self, remove_site_from_acme};
 use crate::utils::validators::validate_site_name;
-use crate::utils::wp_setup::config_has_https;
 use colored::*;
 use std::path::Path;
 use std::{fs, process};
@@ -1819,9 +1818,10 @@ pub fn activate_site(site_name: &str) {
 ///
 /// With `ssl` (and no `setup`, which writes its own URL), an installed
 /// WordPress is then switched to `https://` URLs with WP-CLI
-/// (`cli::https_urls`), only once the HTTPS block is live. A re-run on a site
-/// that already serves HTTPS finishes a pending switch instead of refusing.
-/// Failing to switch never undoes SSL; a missing WP-CLI only warns.
+/// (`cli::https_urls`), only once Nginx really serves HTTPS. On a site whose
+/// e2sp HTTPS block is already active, `ssl` finishes a pending switch, or is
+/// a no-op when nothing is left and HTTPS is live; else it refuses. Failing
+/// to switch never undoes SSL; a missing WP-CLI only warns.
 ///
 /// `setup` runs last, only if every requested step succeeded and the final
 /// Nginx apply went through (D13); otherwise it is skipped and the update
@@ -1840,7 +1840,7 @@ pub fn activate_site(site_name: &str) {
 /// WP-CLI or the setup profile fails the setup preflight, `setup` targets a
 /// site without `wp-config.php` (and no `wp`) or an installed one,
 /// any requested sub-step failed, the final Nginx validation/reload failed,
-/// an attempted switch of the WordPress URLs to `https://` failed,
+/// a needed switch of the WordPress URLs to `https://` did not happen,
 /// setup was skipped (a step or the reload failed), or a setup step failed
 /// (nothing is reverted). Exits with `0` only when every requested step (setup included)
 /// succeeded and any needed reload went through.
@@ -1892,14 +1892,13 @@ pub fn update_site(
     let nginx_config = build_spawn_config(site_name, ssl, target);
     let prepared = setup.map(|profile| prepare_update_setup_for(&profile, &nginx_config, wp));
     println!("Preparing to update site: {}", site_name);
-    let has_https = has_managed_https(&nginx_config, &pre_update_config);
-    let url_switch = UrlSwitch::prepare(ssl, prepared.is_some(), has_https, &nginx_config);
+    let url_switch = UrlSwitch::prepare(ssl, prepared.is_some(), &pre_update_config, &nginx_config);
     // Phase 2: Apply every requested sub-step, then reload and report once
-    // A resumed URL switch replaces the SSL step, which would only refuse
-    let steps = UpdateStep::requested(wordpress, ssl && !url_switch.resumes(), php);
+    // On a site that already serves HTTPS the SSL step would only refuse
+    let steps = UpdateStep::requested(wordpress, ssl && !url_switch.replaces_ssl_step(), php);
     let next = WpNextSteps::for_setup(prepared.is_some());
     let outcomes = run_update_steps(&steps, &nginx_config, next);
-    let summary = UpdateSummary::from_outcomes(&outcomes).with_reload(url_switch.resumes());
+    let summary = UpdateSummary::from_outcomes(&outcomes).with_reload(url_switch.needs_reload());
     let apply = finish_update(&nginx_config, &pre_update_config, summary);
     let url_code = url_switch.finish(&nginx_config, UpdateRun::collect(&steps, &outcomes, apply));
     let setup_code = prepared.map_or(0, |prepared| {
@@ -1909,19 +1908,6 @@ pub fn update_site(
     });
     let exit_code = summary.final_exit_code(apply).max(setup_code).max(url_code);
     exit_with_update_status(site_name, exit_code);
-}
-
-/// Whether the site already serves HTTPS through e2sp's own block: the one
-/// `--ssl` refuses to add again ([`refuse_existing_ssl`]) and that carries
-/// e2sp's marker, so its certificate covers the site name.
-///
-/// # Arguments
-///
-/// * `nginx_config` - The site being updated.
-/// * `current_config` - Its current Nginx config text.
-fn has_managed_https(nginx_config: &nginx::config::NginxConfig, current_config: &str) -> bool {
-    config_has_https(current_config)
-        && check_if_https_in_nginx_config_file(&nginx_config.nginx_config_file_path)
 }
 
 /// Whether `update` was asked to do anything (pure); `--setup` alone counts.
@@ -3480,6 +3466,9 @@ fn refuse_existing_ssl(
         eprintln!(
             "✗ SSL seems to already exist for site '{site_name}' (its config has an HTTPS block). Cannot update."
         );
+        eprintln!(
+            "  If that block is commented out, edited or not live: enable it (or remove it and {ssl_root}), run `sudo nginx -t && sudo systemctl reload nginx`, then retry."
+        );
         return Err(StepFailure::AlreadyPresent);
     }
     if ssl::check_if_ssl_files_exist(ssl_root) {
@@ -4004,27 +3993,6 @@ mod tests {
             restore.with_reload(true).final_action(),
             FinalNginxAction::RestorePreUpdate
         );
-    }
-
-    #[test]
-    fn test_has_managed_https_needs_marker_and_live_block() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let config = config_in(dir.path());
-        let has_https = |content: &str| {
-            fs::write(&config.nginx_config_file_path, content).unwrap();
-            has_managed_https(&config, content)
-        };
-        let https = config.generate_config(nginx::config::NginxProtocol::Https);
-        assert!(has_https(&https));
-        assert!(!has_https(
-            &config.generate_config(nginx::config::NginxProtocol::Http)
-        ));
-        // Hand-added HTTPS block: its certificate is not e2sp's.
-        assert!(!has_https(&https.replace(NGINX_HTTPS_CONFIG_MARKER, "")));
-        // Marker without a TLS listener.
-        assert!(!has_https(&format!(
-            "server {{ {NGINX_HTTPS_CONFIG_MARKER}\n }}"
-        )));
     }
 
     #[test]
