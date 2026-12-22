@@ -11,8 +11,11 @@
 #![allow(dead_code, reason = "each including test crate uses a subset")]
 
 use std::ffi::OsStr;
+use std::fs::Permissions;
 use std::io::Write;
 use std::net::{IpAddr, ToSocketAddrs};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Env var the e2e image sets (`ENV E2SP_E2E=1`). Only the exact value `1`
@@ -37,6 +40,32 @@ pub fn root_test_lock() -> MutexGuard<'static, ()> {
 /// `()` it guards has no state to corrupt).
 pub fn lock_ignoring_poison(mutex: &Mutex<()>) -> MutexGuard<'_, ()> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Creates `path` with `content` and `mode`, safe to execute at once. Use it
+/// for every program a test writes and then runs, directly or through e2sp.
+///
+/// A short-lived child writes the file, so this process never has it open for
+/// writing. If it had, a child forked meanwhile by another thread would hold a
+/// copy of that descriptor until its own `exec`, and running the program in
+/// that window fails with `ETXTBSY` ("Text file busy"), scripts included.
+///
+/// # Panics
+/// When the file cannot be written.
+pub fn write_executable(path: &Path, content: &[u8], mode: u32) {
+    let mut writer = std::process::Command::new("/bin/sh")
+        .args(["-c", r#"cat > "$1""#, "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("start sh");
+    let mut stdin = writer.stdin.take().expect("piped stdin");
+    let sent = stdin.write_all(content);
+    drop(stdin); // End of input: `cat` ends.
+    let status = writer.wait().expect("wait for sh");
+    assert!(status.success(), "write {}: {status}", path.display());
+    sent.expect("send the content");
+    std::fs::set_permissions(path, Permissions::from_mode(mode)).expect("chmod");
 }
 
 /// The command-line clients of MariaDB and MySQL, in lookup order. MariaDB's
@@ -346,6 +375,71 @@ pub fn fixture_or_skip(test: &str) -> Option<Fixture> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Weak};
+
+    #[test]
+    fn write_executable_creates_the_exact_file_with_its_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a 'quoted' $name");
+        // More than a pipe holds, no final newline, not UTF-8.
+        let content = [&b"\xff\0'$(x)\n"[..], &[b'x'; 200_000]].concat();
+        for mode in [0o755, 0o777] {
+            write_executable(&path, &content, mode);
+            assert_eq!(std::fs::read(&path).unwrap(), content);
+            let got = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(got & 0o7777, mode);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "/missing/stub")]
+    fn write_executable_panics_when_it_cannot_write() {
+        let dir = tempfile::tempdir().unwrap();
+        write_executable(&dir.path().join("missing/stub"), b"x", 0o755);
+    }
+
+    /// Spawns `true` until the owner of `alive` drops it. Each child waits
+    /// before its `exec`, so it keeps every descriptor this process had open
+    /// at the fork for that long.
+    fn fork_slow_children(alive: &Weak<()>) {
+        use std::os::unix::process::CommandExt;
+        while alive.strong_count() > 0 {
+            let mut child = std::process::Command::new("true");
+            let wait = || {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                Ok(())
+            };
+            // SAFETY: the closure only sleeps (`nanosleep`), nothing else runs
+            // between fork and exec.
+            unsafe { child.pre_exec(wait) };
+            assert!(child.status().unwrap().success());
+        }
+    }
+
+    /// Other threads fork all the time; with a plain `fs::write` this fails
+    /// with "Text file busy". The large script makes a fork during the write
+    /// near certain.
+    #[test]
+    fn write_executable_file_runs_while_other_threads_fork() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = format!("#!/bin/sh\nexit 7\n{}", "#\n".repeat(4 << 20));
+        let owner = Arc::new(());
+        let alive = Arc::downgrade(&owner);
+        let runs = std::thread::scope(|scope| {
+            let _owner = owner; // Dropped on a panic too: the threads end.
+            for _ in 0..4 {
+                scope.spawn(|| fork_slow_children(&alive));
+            }
+            ["a", "b", "c", "d", "e"].map(|name| {
+                let path = dir.path().join(name);
+                write_executable(&path, script.as_bytes(), 0o755);
+                std::process::Command::new(path).status()
+            })
+        });
+        for run in runs {
+            assert_eq!(run.expect("the stub starts").code(), Some(7));
+        }
+    }
 
     #[test]
     fn first_in_path_prefers_the_earlier_name() {
