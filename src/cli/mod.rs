@@ -14,6 +14,12 @@ pub mod args;
 /// Contains the logic behind each CLI subcommand (spawn, delete, etc.).
 pub mod commands;
 
+/// `--json` I/O: reserves stdout for the document and writes it.
+pub mod json_output;
+
+/// What a command reports back, and the `--json` document (pure).
+pub mod outcome;
+
 /// `spawn` preflight for an SSL directory or database that already exists.
 mod spawn_checks;
 

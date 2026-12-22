@@ -161,6 +161,10 @@ Not covered: public DNS, Let's Encrypt's own limits and wording, IPv6 validation
 
 `test_unwritable_output_*_as_root` and `test_reader_leaving_midway_*_as_root` (domains `pipe-*.e2sp.test`; the failing spawns need the fake acme.sh, the last one also `E2SP_E2E=1`): with stdout and stderr closed or on `/dev/full`, `spawn`, `list` and `delete` complete and exit 0; a failing `spawn` whose reader is gone (stderr, both, or stdout after its first line as with `| head -1`) exits 1 and leaves nothing behind.
 
+## JSON contract tests
+
+`list_*_as_root` (`tests/json_contract.rs`, `E2SP_E2E=1` only, else `SKIPPED`): the whole `list --json` document for every kind of site next to configs with hostile names and contents, without `conf.d` (moved aside), and with an unreadable config or directory (`setpriv` drops root's permission override). They write to `conf.d` but never reload nginx. The cases without root run in plain `cargo test`.
+
 ## Golden output tests
 
 `golden_*_as_root` (`tests/human_golden.rs`; domains `golden-*.e2sp.test`, `E2SP_E2E=1` only, the SSL ones need the fake acme.sh) compare e2sp's whole stdout and stderr, and its exit code, with `tests/golden/human/<case>.{stdout,stderr}`; the cases without root run in plain `cargo test`. Masked: the e2sp path, generated passwords (exactly 24 letters or digits), date and pid of nginx's messages, the WP-CLI version. Not checked: how the two streams interleave. The files also hold nginx's and the fake acme.sh's own messages, so an update of those can change them. A failing setup step is injected by a script in place of the WP-CLI phar, so apart from the wordpress.org download nothing depends on a live service.

@@ -19,6 +19,10 @@
 
 // These macros panic when nobody reads: print with `utils::term`.
 #![deny(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)]
+// Only `main` ends the process: commands return a `CommandError`. Functions
+// not converted yet carry an `expect`, which turns into a warning (an error in
+// CI) once nothing in them exits.
+#![deny(clippy::exit)]
 
 mod cli;
 pub mod constants;
@@ -38,8 +42,10 @@ use crate::utils::wp_cli::{ParentFault, WpCliError, check_phar};
 use cli::commands::{
     activate_site, deactivate_site, delete_site, list_sites, spawn_site, update_site,
 };
+use cli::json_output::{StdoutGuard, asks_for_json};
+use cli::outcome::{CommandError, CommandOutput, ErrorCode, Outcome, SiteState, exit_code};
 use std::path::Path;
-use std::process;
+use std::process::{self, ExitCode};
 
 /// Main entry point for the e2e-site-spawner application.
 ///
@@ -49,13 +55,15 @@ use std::process;
 ///
 /// # Command Flow
 ///
-/// 1. Parse command-line arguments using clap
-/// 2. Check for required privileges (root/sudo)
-/// 3. Validate prerequisites (acme.sh for `--ssl`, WP-CLI for `--setup`)
+/// 1. Parse command-line arguments using clap ([`finish_unparsed`] on failure)
+/// 2. With `--json`: reserve stdout for the document ([`run`])
+/// 3. Check for required privileges (root/sudo)
+/// 4. Validate prerequisites (acme.sh for `--ssl`, WP-CLI for `--setup`)
 ///    and, when WordPress is installed or set up, load [`E2SP_CONFIG_PATH`]
 ///    once (download URL and `--setup` profile)
-/// 4. Execute the requested command
-/// 5. Exit with appropriate status code
+/// 5. Execute the requested command
+/// 6. With `--json`: write the document
+/// 7. Return the exit code
 ///
 /// # Commands
 ///
@@ -70,62 +78,142 @@ use std::process;
 /// # Exit Codes
 ///
 /// - `0` - Successful execution
-/// - `1` - Error during execution (missing privileges, failed operations, etc.)
-fn main() {
+/// - `1` - Error during execution (missing privileges, failed operations, etc.),
+///   or the `--json` document could not be written
+/// - `2` - The command line does not parse
+fn main() -> ExitCode {
     // Before any child runs: an inherited ignored SIGCHLD breaks every wait.
     utils::bounded_process::reset_sigchld();
-    let matches = cli::args::get_matches();
-
-    // Placeholder for command execution logic
-    if let Some(matches) = matches.subcommand_matches("spawn") {
-        // Check for root/sudo privileges before executing
-        require_elevated_privileges();
-
-        let site_name = matches.get_one::<String>("site_name").unwrap();
-        let ssl = matches.get_flag("ssl");
-        if ssl {
-            require_acme_sh();
-        }
-        let install_wp = !matches.get_flag("no-wp");
-        // Invariant: clap validated `--php` and supplies DEFAULT_PHP_VERSION when absent.
-        let php = *matches.get_one::<PhpVersion>("php").unwrap();
-        let (wordpress, setup) = require_config_inputs(install_wp, requested_setup(matches));
-        spawn_site(site_name, ssl, wordpress, php, setup);
-    } else if let Some(matches) = matches.subcommand_matches("delete") {
-        // Check for root/sudo privileges before executing
-        require_elevated_privileges();
-
-        let site_name = matches.get_one::<String>("site_name").unwrap();
-        delete_site(site_name, matches.get_flag("force"));
-    } else if let Some(matches) = matches.subcommand_matches("deactivate") {
-        require_elevated_privileges();
-
-        let site_name = matches.get_one::<String>("site_name").unwrap();
-        deactivate_site(site_name);
-    } else if let Some(matches) = matches.subcommand_matches("activate") {
-        require_elevated_privileges();
-
-        let site_name = matches.get_one::<String>("site_name").unwrap();
-        activate_site(site_name);
-    } else if let Some(matches) = matches.subcommand_matches("update") {
-        // Check for root/sudo privileges before executing
-        require_elevated_privileges();
-
-        let site_name = matches.get_one::<String>("site_name").unwrap();
-        let ssl = matches.get_flag("ssl");
-        if ssl {
-            require_acme_sh();
-        }
-        let php = matches.get_one::<PhpVersion>("php").copied();
-        let (wordpress, setup) =
-            require_config_inputs(matches.get_flag("wp"), requested_setup(matches));
-        update_site(site_name, wordpress, ssl, php, setup);
-    } else if matches.subcommand_matches("list").is_some() {
-        require_elevated_privileges();
-
-        // List sites
-        list_sites();
+    match cli::args::try_get_matches() {
+        Ok(matches) => run(&matches),
+        Err(e) => finish_unparsed(&e),
     }
+}
+
+/// Answers a command line that names nothing to run: prints clap's text
+/// (`--help`, `--version`, usage errors). A usage error of a run that asked for
+/// JSON also gets a document; help and version stay text.
+///
+/// # Arguments
+///
+/// * `error` - What clap returned instead of matches.
+///
+/// # Returns
+///
+/// clap's exit code (0 or 2), or 1 if a document cannot be written.
+fn finish_unparsed(error: &clap::Error) -> ExitCode {
+    if error.use_stderr() && asks_for_json(std::env::args_os()) {
+        return with_document(None, || {
+            let text = error.render().to_string();
+            Err(CommandError::report(
+                ErrorCode::Usage,
+                SiteState::Unchanged,
+                text.trim_end(),
+            ))
+        });
+    }
+    let _ = error.print(); // Nobody reads: same exit code, as everywhere.
+    u8::try_from(error.exit_code()).map_or(ExitCode::FAILURE, ExitCode::from)
+}
+
+/// Runs the parsed command and reports its end: with `--json` the document,
+/// else only the exit code (its text is already printed).
+///
+/// # Arguments
+///
+/// * `matches` - The parsed command line.
+fn run(matches: &clap::ArgMatches) -> ExitCode {
+    // Not reached: without a subcommand clap returns its help as an error.
+    let Some((command, args)) = matches.subcommand() else {
+        return ExitCode::SUCCESS;
+    };
+    if cli::args::json_requested(args) {
+        return with_document(Some(command), || run_command(command, args));
+    }
+    ExitCode::from(exit_code(&run_command(command, args)))
+}
+
+/// Calls `run` with stdout reserved, then writes the document of its outcome.
+///
+/// # Arguments
+///
+/// * `command` - Subcommand; `None` when the command line did not parse.
+/// * `run` - Does the work; whatever it prints goes to stderr.
+///
+/// # Returns
+///
+/// The exit code; 1 without calling `run` if stdout cannot be reserved.
+fn with_document(command: Option<&str>, run: impl FnOnce() -> Outcome) -> ExitCode {
+    match StdoutGuard::take() {
+        Ok(stdout) => stdout.finish(command, &run()),
+        Err(e) => {
+            err!("✗ Cannot reserve stdout for the JSON result: {e}. Nothing was changed.");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Checks for root, then runs `command`.
+///
+/// # Arguments
+///
+/// * `command` - Name of the subcommand.
+/// * `args` - Its matches.
+///
+/// # Errors
+///
+/// Why the command was refused or failed. Only `list` reports that way so far;
+/// the others end the process themselves.
+fn run_command(command: &str, args: &clap::ArgMatches) -> Outcome {
+    require_elevated_privileges()?;
+    match command {
+        "spawn" => run_spawn(args),
+        "delete" => delete_site(site_name(args), args.get_flag("force")),
+        "deactivate" => deactivate_site(site_name(args)),
+        "activate" => activate_site(site_name(args)),
+        "update" => run_update(args),
+        "list" => return list_sites(),
+        _ => {} // clap accepts no other name.
+    }
+    Ok(CommandOutput::default())
+}
+
+/// The `SITE_NAME` of a command that has one.
+fn site_name(args: &clap::ArgMatches) -> &str {
+    // Invariant: clap requires it.
+    args.get_one::<String>("site_name").unwrap()
+}
+
+/// Checks what `spawn` needs besides root, then runs it.
+///
+/// # Arguments
+///
+/// * `args` - The matches of `spawn`.
+fn run_spawn(args: &clap::ArgMatches) {
+    let ssl = args.get_flag("ssl");
+    if ssl {
+        require_acme_sh();
+    }
+    let install_wp = !args.get_flag("no-wp");
+    // Invariant: clap validated `--php` and supplies DEFAULT_PHP_VERSION when absent.
+    let php = *args.get_one::<PhpVersion>("php").unwrap();
+    let (wordpress, setup) = require_config_inputs(install_wp, requested_setup(args));
+    spawn_site(site_name(args), ssl, wordpress, php, setup);
+}
+
+/// Checks what `update` needs besides root, then runs it.
+///
+/// # Arguments
+///
+/// * `args` - The matches of `update`.
+fn run_update(args: &clap::ArgMatches) {
+    let ssl = args.get_flag("ssl");
+    if ssl {
+        require_acme_sh();
+    }
+    let php = args.get_one::<PhpVersion>("php").copied();
+    let (wordpress, setup) = require_config_inputs(args.get_flag("wp"), requested_setup(args));
+    update_site(site_name(args), wordpress, ssl, php, setup);
 }
 
 /// Checks if the program is running with elevated privileges (root or sudo).
@@ -133,12 +221,11 @@ fn main() {
 /// This function verifies that the current process has the necessary administrative
 /// privileges to perform system-level operations. If not running with proper privileges,
 /// it displays a detailed error message explaining what operations require elevation
-/// and how to run the command correctly, then exits the program.
+/// and how to run the command correctly.
 ///
-/// # Behavior
+/// # Errors
 ///
-/// - If running as root (UID 0): Continues execution normally
-/// - If not running as root: Prints error message and exits with code 1
+/// `not_root`, after printing the message.
 ///
 /// # Why Privileges Are Required
 ///
@@ -158,14 +245,21 @@ fn main() {
 ///
 /// ```no_run
 /// // At the start of any privileged operation
-/// require_elevated_privileges();
+/// require_elevated_privileges()?;
 /// // Code here only runs if user has proper privileges
 /// ```
-fn require_elevated_privileges() {
-    if !is_running_as_root() {
-        print_privilege_error();
-        process::exit(1);
+fn require_elevated_privileges() -> Result<(), CommandError> {
+    if is_running_as_root() {
+        return Ok(());
     }
+    print_privilege_error();
+    // Not from the printed text: that is a banner.
+    let message = "This command must run as root (use sudo)";
+    Err(CommandError::new(
+        ErrorCode::NotRoot,
+        SiteState::Unchanged,
+        message,
+    ))
 }
 
 /// Ensures `acme.sh` is available before any SSL operation is attempted.
@@ -187,6 +281,7 @@ fn require_elevated_privileges() {
 ///
 /// Both `spawn --ssl` and `update --ssl`, so the prerequisite is enforced
 /// consistently for every command that can request a certificate.
+#[expect(clippy::exit, reason = "until J1.3 of docs/plans/json-output.md")]
 fn require_acme_sh() {
     let Err(reason) = check_acme_sh() else {
         return;
@@ -248,6 +343,7 @@ fn acme_sh_missing_lines(reason: &str) -> Vec<String> {
 ///
 /// Returns if the phar passes; otherwise prints the reason and the official
 /// install commands, then exits with code 1.
+#[expect(clippy::exit, reason = "until J1.3 of docs/plans/json-output.md")]
 fn require_wp_cli() {
     let Err(e) = check_phar(Path::new(WP_CLI_PATH)) else {
         return;
@@ -378,6 +474,7 @@ fn require_config_inputs(
 ///
 /// On any [`ConfigError`] prints [`config_error_lines`] (never a value from
 /// the file), then exits with code 1.
+#[expect(clippy::exit, reason = "until J1.3 of docs/plans/json-output.md")]
 fn require_config() -> LoadedConfig {
     load_config(Path::new(E2SP_CONFIG_PATH)).unwrap_or_else(|e| {
         config_error_lines(&e)
@@ -421,6 +518,7 @@ fn config_error_lines(error: &ConfigError) -> Vec<String> {
 ///
 /// Returns the named profile; on a [`ConfigError`] prints the reason
 /// (never a value from the file), then exits with code 1.
+#[expect(clippy::exit, reason = "until J1.3 of docs/plans/json-output.md")]
 fn require_setup_profile(config: LoadedConfig, name: &str) -> NamedProfile {
     match config.into_profile(name) {
         Ok(profile) => NamedProfile {

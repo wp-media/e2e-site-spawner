@@ -45,6 +45,9 @@ use crate::utils::setup_profile::validate_profile_name;
 /// ```
 const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "\n", env!("CARGO_PKG_AUTHORS"));
 
+/// Id and long name of the `--json` flag.
+const JSON_ARG: &str = "json";
+
 // TODO: Add aliases to commands where appropriate
 
 /// Builds the complete CLI application structure with all commands and arguments.
@@ -123,6 +126,7 @@ const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "\n", env!("CARGO_PKG_A
 /// #### `list`
 /// Shows every configured site with its status, SSL, WordPress, PHP version
 /// and whether e2sp manages it (symlinked configs: never, marked `(symlink)`).
+/// - **Options**: `--json` (machine-readable; so far only here)
 ///
 /// # Examples
 ///
@@ -315,7 +319,8 @@ pub fn build_cli() -> Command {
                 .long_about("Displays a comprehensive list of all sites configured on this server, showing their status, \
                             SSL configuration, WordPress installation, and other relevant details")
                 .after_help("EXAMPLES:\n    \
-                    e2sp list                  # Show all configured sites\n\n\
+                    e2sp list                  # Show all configured sites\n    \
+                    e2sp list --json           # The same for scripts: one JSON document on stdout\n\n\
                     OUTPUT FORMAT:\n    \
                     Managed sites:   <site> - <features> - (active|deactivated)\n    \
                     Unmanaged sites: <site> - (active|deactivated) - not managed by e2sp\n    \
@@ -331,6 +336,7 @@ pub fn build_cli() -> Command {
                     NOTES:\n    \
                     Sites are detected by scanning Nginx configuration files in /etc/nginx/conf.d/\n    \
                     Symlinked configs are never followed and always count as unmanaged")
+                .arg(json_arg()),
         )
 }
 
@@ -391,50 +397,31 @@ fn parse_profile_name(name: &str) -> Result<String, String> {
         .map_err(|e| e.to_string())
 }
 
-/// Parses command-line arguments and returns the matches.
+/// `--json`, for every command that supports it.
+fn json_arg() -> Arg {
+    Arg::new(JSON_ARG)
+        .long(JSON_ARG)
+        .help("Print the result as one JSON document on stdout; all other output goes to stderr")
+        .action(clap::ArgAction::SetTrue)
+}
+
+/// Whether `--json` was given to a subcommand; `false` if it has no such flag.
 ///
-/// This is a convenience function that builds the CLI structure and immediately
-/// parses the arguments provided to the program.
+/// # Arguments
 ///
-/// # Returns
+/// * `matches` - The subcommand's matches.
+pub fn json_requested(matches: &ArgMatches) -> bool {
+    matches!(matches.try_get_one::<bool>(JSON_ARG), Ok(Some(true)))
+}
+
+/// Parses the process's command line ([`build_cli`]).
 ///
-/// An `ArgMatches` instance containing the parsed command-line arguments,
-/// which can be queried to determine which command was invoked and what
-/// arguments were provided.
+/// # Errors
 ///
-/// # Process Flow
-///
-/// 1. Builds the CLI structure using [`build_cli()`]
-/// 2. Parses arguments from `std::env::args_os()`
-/// 3. Returns the parsed matches for command dispatch
-///
-/// # Exit Behavior
-///
-/// This function may cause the program to exit in the following cases:
-/// - Invalid arguments: Exits with error code 2
-/// - `--help` flag: Prints help and exits with code 0
-/// - `--version` flag: Prints version and exits with code 0
-///
-/// # Usage Example
-///
-/// ```ignore
-/// use crate::cli::args::get_matches;
-///
-/// let matches = get_matches();
-///
-/// if let Some(spawn_matches) = matches.subcommand_matches("spawn") {
-///     let site_name = spawn_matches.get_one::<String>("site_name").unwrap();
-///     let use_ssl = spawn_matches.get_flag("ssl");
-///     // Process spawn command...
-/// }
-/// ```
-///
-/// # Panics
-///
-/// This function will not panic under normal circumstances. However, clap may
-/// terminate the process if argument parsing fails or help/version is requested.
-pub fn get_matches() -> ArgMatches {
-    build_cli().get_matches()
+/// What to print instead of running, also for `--help` and `--version`. It
+/// carries its stream and exit code; nothing is printed here.
+pub fn try_get_matches() -> Result<ArgMatches, clap::Error> {
+    build_cli().try_get_matches()
 }
 
 #[cfg(test)]
@@ -805,6 +792,25 @@ mod tests {
         ])
         .expect_err("repeated flag");
         assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn test_json_flag_only_on_list() {
+        let requested = |args: &[&str]| {
+            let matches = parse(args).expect("valid");
+            json_requested(matches.subcommand().expect("subcommand").1)
+        };
+        assert!(requested(&["list", "--json"]));
+        assert!(!requested(&["list"]));
+        assert!(!requested(&["delete", "x.com"]));
+        for (args, kind) in [
+            (&["list", "--json=true"][..], ErrorKind::TooManyValues),
+            (&["list", "--json", "--json"], ErrorKind::ArgumentConflict),
+            (&["--json", "list"], ErrorKind::UnknownArgument),
+            (&["delete", "x.com", "--json"], ErrorKind::UnknownArgument),
+        ] {
+            assert_eq!(parse(args).expect_err("rejected").kind(), kind, "{args:?}");
+        }
     }
 
     #[test]

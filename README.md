@@ -137,7 +137,7 @@ Database names fold `.` and `-` to `_` (`wp_<site>`), so `a-b.example.com` and `
 | `deactivate <site>` | Renames the nginx config to `.conf.deactivated` to take the site offline without deleting assets. Refuses sites not managed by e2sp. |
 | `activate <site>` | Reverts the `.deactivated` config back to `.conf` and reloads nginx. Refuses sites not managed by e2sp. |
 | `update <site> [--wp] [--ssl] [--php X.Y] [--setup [--profile NAME]]` | Switches an existing site's PHP-FPM version, adds WordPress to a static site and/or enables SSL on an HTTP-only deployment (an installed WordPress is switched to `https` URLs). `--php` has no default (omitted = keep the current version). `--setup` then finishes a not-yet-installed WordPress (no wizard), with values from a [setup profile](#setup-profiles). |
-| `list` | Displays all configured sites with their status, features, and management information. |
+| `list [--json]` | Displays all configured sites with their status, features, and management information. `--json` prints them as [one JSON document](#json-output); no other command supports it yet (usage error, exit 2). |
 
 Use `e2sp <command> --help` for command-specific usage text and examples.
 
@@ -354,6 +354,40 @@ No arguments are required:
 ```bash
 sudo e2sp list
 ```
+
+##### JSON output
+
+`list --json` prints exactly one line on stdout, a JSON document; the text above goes to stderr, without colours. So keep the two apart (no `2>&1`):
+
+```bash
+sudo e2sp list --json 2>/dev/null | jq -r '.result.sites[] | select(.managed) | .name'
+```
+
+```json
+{
+  "schema_version": 1,
+  "e2sp_version": "0.2.0",
+  "command": "list",
+  "ok": true,
+  "result": {
+    "sites": [
+      {"name": "example.com", "active": true, "managed": true, "symlink": false, "ssl": true, "has_wordpress": true, "php_version": "8.5"},
+      {"name": "old-site.com", "active": true, "managed": false, "symlink": false, "ssl": null, "has_wordpress": null, "php_version": null}
+    ]
+  },
+  "error": null,
+  "warnings": [
+    {"code": "config_skipped", "message": "'/etc/nginx/conf.d/gzip.conf' is not listed: it has no `server {` block"}
+  ]
+}
+```
+
+- Every field is always there. `null` in a site: not inspected (unmanaged), or PHP version not detectable. Sites are sorted by name; a name with both a `.conf` and a `.conf.deactivated` appears twice, active first.
+- `ok` is `true` exactly when the exit code is 0. Otherwise `error` holds `code`, `message`, `details`, `state` (`unchanged`: nothing was changed), `recovery` (commands to run) and `rollback`. Codes so far: `not_root` and `filesystem_failed` (exit 1), `usage` (exit 2, `command` is `null`).
+- Warning codes: `config_skipped` (a `*.conf` or `*.conf.deactivated` file that cannot be read, has no `server {` block or whose name is not a valid site name), `conf_dir_missing` (`sites` is empty).
+- Decide by `ok` and codes, never by `message` or `details`: texts can change. New fields and codes can appear without notice; a removal or a new meaning raises `schema_version`.
+- Empty or incomplete stdout means that the outcome is unknown (e2sp was killed, or stdout could not be written: exit 1, the reason is on stderr).
+- `--help` and `--version` print text even with `--json`.
 
 ## What gets provisioned?
 

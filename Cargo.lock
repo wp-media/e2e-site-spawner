@@ -353,6 +353,7 @@ dependencies = [
  "rand",
  "regex",
  "serde",
+ "serde_json",
  "tempfile",
  "toml",
  "walkdir",

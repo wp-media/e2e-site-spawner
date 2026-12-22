@@ -1,0 +1,138 @@
+//! The `--json` contract as a strict reader (`docs/plans/json-output.md`,
+//! "Output contract"): [`document`] checks what holds for every run and
+//! returns the parsed document. A field that is missing, unknown or of another
+//! type fails.
+//!
+//! serde treats a *missing* `Option` field as `None`; `deserialize_with` turns
+//! that off, so every `Option` field here needs it.
+
+use std::process::Output;
+
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+
+/// Every code ever published, as `<kind> <code>` lines.
+const PUBLISHED_CODES: &str = include_str!("../golden/json/codes.txt");
+
+/// The whole document, with `R` as the command's `result`.
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, bound = "R: DeserializeOwned")]
+pub struct Document<R> {
+    pub schema_version: u32,
+    pub e2sp_version: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub command: Option<String>,
+    pub ok: bool,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub result: Option<R>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub error: Option<ErrorObject>,
+    pub warnings: Vec<Warning>,
+}
+
+/// `error`.
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ErrorObject {
+    pub code: String,
+    pub message: String,
+    pub details: Vec<String>,
+    pub state: String,
+    pub recovery: Vec<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub rollback: Option<Vec<RollbackStep>>,
+}
+
+/// One entry of `error.rollback`.
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RollbackStep {
+    pub step: String,
+    pub ok: bool,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub message: Option<String>,
+}
+
+/// One entry of `warnings`.
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Warning {
+    pub code: String,
+    pub message: String,
+}
+
+/// `result` of `list`.
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListResult {
+    pub sites: Vec<Site>,
+}
+
+/// One entry of `result.sites`.
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Site {
+    pub name: String,
+    pub active: bool,
+    pub managed: bool,
+    pub symlink: bool,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub ssl: Option<bool>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub has_wordpress: Option<bool>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub php_version: Option<String>,
+}
+
+/// The document of a finished `--json` run.
+///
+/// # Panics
+///
+/// When stdout is not exactly one JSON line, or the document breaks a rule
+/// that holds for every command.
+pub fn document<R: DeserializeOwned>(out: &Output) -> Document<R> {
+    let stdout = std::str::from_utf8(&out.stdout).expect("UTF-8");
+    let line = stdout.strip_suffix('\n').expect("a final newline");
+    assert!(!line.contains('\n'), "more than one line: {stdout}");
+    // Refuses text after the value and repeated fields.
+    let document: Document<R> =
+        serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+
+    assert_eq!(document.schema_version, 1);
+    assert_eq!(document.e2sp_version, env!("CARGO_PKG_VERSION"));
+    let code = out.status.code();
+    assert_eq!(document.ok, code == Some(0), "exit code {code:?}: {stdout}");
+    assert_eq!(document.ok, document.error.is_none(), "{stdout}");
+    if let Some(error) = &document.error {
+        assert_error(error);
+        let expected = if error.code == "usage" { 2 } else { 1 };
+        assert_eq!(code, Some(expected), "{stdout}");
+        assert_eq!(document.command.is_none(), error.code == "usage");
+    }
+    for warning in &document.warnings {
+        assert_published("warning", &warning.code);
+        assert_text(&warning.message);
+    }
+    document
+}
+
+/// Checks the rules for every `error` object.
+fn assert_error(error: &ErrorObject) {
+    assert_published("error", &error.code);
+    assert_text(&error.message);
+    error.details.iter().for_each(|line| assert_text(line));
+    let states = ["unchanged", "rolled_back", "partial"];
+    assert!(states.contains(&error.state.as_str()), "{}", error.state);
+}
+
+/// Checks that `code` is in the published list.
+fn assert_published(kind: &str, code: &str) {
+    let line = format!("{kind} {code}");
+    assert!(PUBLISHED_CODES.lines().any(|l| l == line), "new: {line}");
+}
+
+/// Checks that `text` is one non-empty line without control characters.
+fn assert_text(text: &str) {
+    assert!(!text.trim().is_empty());
+    assert!(!text.contains(|c: char| c.is_control() && c != '\t'));
+}

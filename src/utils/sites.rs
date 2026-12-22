@@ -188,6 +188,7 @@ fn is_step_group_reverted(step: &SpawnSteps, reverted_steps: &[SpawnSteps]) -> b
 ///
 /// Individual rollback failures are logged but don't stop the overall
 /// rollback process, ensuring maximum cleanup even in error conditions.
+#[expect(clippy::exit, reason = "until J2.1 of docs/plans/json-output.md")]
 pub fn revert_site_spawn(
     site_name: &str,
     steps: &[SpawnSteps],

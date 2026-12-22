@@ -1,6 +1,6 @@
 # Plan: machine-readable output (`--json`)
 
-**Status (2026-12-22):** audited, approved for implementation. Shipped: J0.1-J0.6. Line numbers refer to commit `453328e`; other work shifts them, so search by function name.
+**Status (2026-12-22):** audited, approved for implementation. Shipped: J0.1-J0.6, J1.1. Line numbers refer to commit `453328e`; other work shifts them, so search by function name.
 
 ## TLDR
 
@@ -228,7 +228,8 @@ In the examples `e2sp_version` is illustrative and `details` is shortened.
 }
 ```
 
-- Sorted by name. A name can appear twice (`.conf` and `.conf.deactivated`).
+- Sorted by name. A name can appear twice (`.conf`, then `.conf.deactivated`).
+- `config_skipped`: one per `*.conf` / `*.conf.deactivated` file that cannot be read, has no `server {` block or has no valid site name; sorted by path.
 - `null` = not inspected (unmanaged) or PHP version undetectable. `has_wordpress` only means `wp-config.php` exists.
 - A site that is being created right now can already be listed.
 
@@ -325,7 +326,7 @@ main() -> ExitCode
 
 Rules:
 
-1. `CommandError::report(code, state, lines)` prints `lines` to stderr where today's code prints them and returns the error. Split the text on `\n` first, because nginx and acme.sh errors span several lines in one string. `message` = first line without `✗ `, `details` = the other non-empty lines. `not_root` sets its text explicitly (`message`: "This command must run as root (use sudo)", `details: []`): its banner starts with a line of dashes. Mark the type `#[must_use]`.
+1. `CommandError::report(code, state, text)` prints `text` to stderr where today's code prints it and returns the error (`CommandError::new` only returns it). `message` = first non-empty line without `✗ ` (or clap's `error: `), `details` = the other non-empty lines. `not_root` sets its text explicitly (`message`: "This command must run as root (use sudo)", `details: []`): its banner starts with a line of dashes. Mark the type `#[must_use]`.
 2. Commands return; only `main` ends the process. Unconverted callers of shared helpers use a shim, `or_exit(result)`, removed in J5.1.
 3. `Secret` must not implement `Serialize`. Only `UserJson` calls `expose()`; its `Debug` prints `***`.
 4. In JSON mode, code that prints a password prints `Login: see the JSON result` instead.
@@ -348,7 +349,7 @@ Rust 2024, MSRV 1.100. `serde` 1.0.230, `colored` 3 (present); `nix` 0.32 (prese
 | J0.4 ✅ | `spawn` refuses existing SSL directory or database up front | none | J0.1-J0.3, E | S | Easy |
 | J0.5 ✅ | Golden tests for human output | J0.1-J0.4 | none | M | Easy |
 | J0.6 ✅ | Print macros that survive a closed pipe | J0.5 | **nothing** | S | Easy |
-| J1.1 | JSON core + `list --json` | J0.6 | E | M | Medium |
+| J1.1 ✅ | JSON core + `list --json` | J0.6 | E | M | Medium |
 | J1.2 | Hardening: panics, slow readers, untrusted text | J1.1 | J1.3, E | S | Medium |
 | J1.3 | Preflight checks return errors | J1.1 | J1.2 | S | Easy |
 | J2.1 | `spawn` returns errors, one rollback call | J1.3 | J1.2 | M | Hard |
@@ -417,27 +418,23 @@ Every phase: validation suite and Docker e2e green; from J0.5 on the golden file
 - **Known:** a generated password that could not be printed is lost. Until J1.2 a human-mode run still exits 0 and says nothing about it. The site works: set a new password with WP-CLI (`wp user update <user> --prompt=user_pass`, checked; WP-CLI echoes the new password on stdout).
 - libtest does not capture direct writes, so `cargo test` output is noisier.
 
-### J1.1: JSON core + `list --json`
+### J1.1: JSON core + `list --json` ✅
 
-1. Add `serde_json`; create `outcome.rs` and `json_output.rs`. Add only the codes this phase uses.
-2. `main() -> ExitCode`. Parse with `try_get_matches()`. On `Err(e)`: if `e.use_stderr()` and the argv scan finds `--json`, print the human text to stderr and write the `usage` document; else `e.print()`. Return `e.exit_code()`.
-3. The argv scan uses `args_os()` and matches `--json` or `--json=…` before the first `--`. clap rejects `--json=true`, and such a run must still answer in JSON.
-4. In JSON mode call `StdoutGuard::take()` before anything prints, then `colored::control::set_override(false)`. If `take()` fails: reason to stderr, exit 1.
-5. `require_elevated_privileges` returns `Err(not_root)`.
-6. Split `list_sites` (:2917) into collecting and printing. Unmanaged sites get `null`, not `false`. A config that is unreadable or has no `server {` is dropped silently today: add a `config_skipped` warning naming the file (JSON only). A missing `conf.d` gives `sites: []` + `conf_dir_missing`, exit 0.
-7. `#![deny(clippy::exit)]` in `main.rs`, and `#[expect(clippy::exit, reason = "…")]` on each function not converted yet. When a function is converted, its unused `expect` becomes a warning and CI fails until it is removed.
-8. Contract tests 1-4 for `list`, plus `--json=x`, `--json --json`, `-- --json`, and `delete x --json` (a usage error for now).
-
-**Done when:** `sudo e2sp list --json | jq .` works in Docker, and `clippy::exit` guards all new code.
+- **Shipped:** `cli::outcome` (codes, `CommandOutput`, `CommandError`, `SafeText`, envelope), `cli::json_output` (`StdoutGuard`, `asks_for_json`), `main() -> ExitCode` (`run`, `finish_unparsed`, `with_document`), `require_elevated_privileges` returns `not_root`, `list_sites` split into `collect_sites`, `print_listing` and `list_output`. `#![deny(clippy::exit)]`; each unconverted function has an `#[expect]` that names its phase.
+- **Contract tests** 1-4: `tests/json_contract.rs`, strict reader `tests/support/json.rs` (use it for every `--json` test), codes in `tests/golden/json/codes.txt`; `cli::outcome` pins whole documents byte for byte.
+- **`StdoutGuard`:** descriptor 1 is never switched back, so text still buffered at exit goes to stderr. Checked: a child that inherits stdout writes to stderr and does not get the saved descriptor (close-on-exec); descriptors closed at start; SIGINT, SIGTERM, SIGHUP and SIGKILL leave stdout empty. If stdout cannot be reserved: reason on stderr, exit 1, nothing run.
+- **Added to the spec:** `config_skipped` also for a name that is not a valid site name (dropped silently as well); an active config is listed before a deactivated one of the same name (was directory order, in human mode too); `SafeText` exists already, without limits, because file names and the command line reach the document; a document that cannot be written already gives exit 1 and a line on stderr.
+- **For J2.1:** `CommandError::rollback` is `Option<()>` (always `null`): replace it with the rollback steps. `SiteState` has only `Unchanged`, `recovery` is always empty.
+- **For J4 and J5:** an error has no `result` and no `warnings` yet; `Outcome` needs both for a failed `delete` or `update`.
 
 ### J1.2: Hardening
 
 - **Panics:** `guarded(run)` wraps **everything after `StdoutGuard::take()`** except writing the document, i.e. root check, early checks, lock and command, in `catch_unwind(AssertUnwindSafe(…))`. Both modes; returns `internal_error`, exit 1.
 - **Slow readers:** if stdout is a non-blocking pipe, `write_all` stops with `WouldBlock` and cuts the document. Write in a loop: retry on `Interrupted`, `poll` for `POLLOUT` on `WouldBlock` (checked: 300,000 bytes arrive complete).
-- **Write failure:** exit 1; stderr says the result was lost. If it held a password, name the reset command (`wp user update <user> --prompt=user_pass`), never the password.
+- **Write failure** (exit 1 and the line on stderr exist since J1.1): if it held a password, name the reset command (`wp user update <user> --prompt=user_pass`), never the password.
 - **Lost login, human mode (decided):** if writing the login block of `--setup` fails (any line, or the final `flush`: stdout can keep a failed line in its buffer) **and** a password was generated, print to stderr that the login could not be shown, with the reset command for each user whose password was generated, never the password. Exit 1, no rollback: the site works. Only this block checks its writes (`setup::print_setup_summary`, used by `spawn` and `update`); everything else keeps ignoring them. The same on every `update --setup` path; when a later setup step failed, the login goes to stderr and the exit code is already 1, so the note may be lost with it.
 - **Reset command:** WP-CLI echoes the new password on stdout with `--prompt=user_pass` (checked). Say so next to the command, in both modes.
-- **Untrusted text:** `SafeText` as described in [Text and passwords](#text-and-passwords), on top of `utils::untrusted::clean_line` (character level, already tested; do not write a second one). Use the type for the fields, so nobody can forget it.
+- **Untrusted text:** `SafeText` (J1.1) already splits, cleans and trims; add the limits from [Text and passwords](#text-and-passwords).
 - **Raw nginx output:** `reload_nginx` (`finish_reload`) passes nginx's stderr on unquoted, as before J0.2; `reload_nginx_quietly` does so only for a failed reload. Only root-written configs influence it. If it is ever recorded as a warning, it must go through `SafeText`.
 
 **Tests:** `guarded(|| panic!())`; the non-blocking pipe case; lost login, root e2e: `spawn --setup` and `update --setup` with stdout on `/dev/full`, with a reader that closes after the first line, and with a nearly full non-blocking pipe whose reader is alive but reads only 20 s later (today all three `spawn` cases exit 0 without a word): exit 1, site kept, the note on stderr, no password there, the printed command works; with profile passwords only: exit 0, no note; `SafeText` with colour and title sequences, a lone ESC, NUL, DEL, C1, tab, indented and empty lines, long lines and long lists.

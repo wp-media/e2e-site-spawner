@@ -5165,6 +5165,13 @@ admin_user = "Non-Admin"
         assert!(missing.is_empty(), "{missing:?}");
     }
 
+    /// The same for the root tests in `json_contract.rs`.
+    #[test]
+    fn test_every_ignored_json_test_takes_the_root_lock() {
+        let missing = ignored_tests_without_root_lock(include_str!("json_contract.rs"));
+        assert!(missing.is_empty(), "{missing:?}");
+    }
+
     /// Runs the check on `lines` joined with newlines. Samples are arrays of
     /// string literals so this file's own scan never sees them as code.
     fn check(lines: &[&str]) -> Vec<String> {

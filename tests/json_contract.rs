@@ -1,0 +1,524 @@
+//! Contract tests of `--json`: what a program that starts e2sp can rely on
+//! (`docs/plans/json-output.md`, "Contract tests"). Every document goes through
+//! the strict reader in `support/json.rs`.
+
+/// Strict reader of the document.
+#[path = "support/json.rs"]
+mod json;
+/// Root-test gates shared with `tests/integration_tests.rs`.
+mod support;
+
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io::Write;
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use json::{Document, ListResult, Site, document};
+use support::{e2e_image_or_skip, fixture_or_skip, root_test_lock};
+
+/// The e2sp binary under test.
+const E2SP: &str = env!("CARGO_BIN_EXE_e2sp");
+
+/// Where nginx loads the site configs from.
+const CONF_D: &str = "/etc/nginx/conf.d";
+
+/// `result` of a run that must have none.
+type NoResult = serde_json::Value;
+
+/// Starts `e2sp <args>` with the given streams.
+fn start(args: &[&str], stdout: impl Into<Stdio>, stderr: impl Into<Stdio>) -> Child {
+    let mut command = Command::new(E2SP);
+    command.args(args).stdout(stdout).stderr(stderr);
+    command.spawn().unwrap()
+}
+
+/// Runs `e2sp <args>`.
+fn e2sp(args: &[&str]) -> Output {
+    let child = start(args, Stdio::piped(), Stdio::piped());
+    child.wait_with_output().unwrap()
+}
+
+/// What a run printed to stderr.
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// The code of a refused run that touched nothing.
+fn refusal(document: Document<NoResult>) -> String {
+    assert_eq!(document.result, None);
+    assert!(document.warnings.is_empty());
+    let error = document.error.expect("error");
+    assert_eq!(error.state, "unchanged");
+    assert!(error.recovery.is_empty() && error.rollback.is_none());
+    error.code
+}
+
+/// Whether the tests run as root (then `list` works).
+fn is_root() -> bool {
+    nix::unistd::geteuid().is_root()
+}
+
+// ===== The strict reader =====
+
+/// A valid document must fail as soon as any field is missing or unknown.
+#[test]
+fn strict_reader_refuses_missing_and_unknown_fields() {
+    let valid = serde_json::json!({
+        "schema_version": 1, "e2sp_version": "0", "command": null, "ok": false,
+        "result": {"sites": [{
+            "name": "a", "active": true, "managed": false, "symlink": false,
+            "ssl": null, "has_wordpress": null, "php_version": null,
+        }]},
+        "error": {
+            "code": "x", "message": "x", "details": [], "state": "x", "recovery": [],
+            "rollback": [{"step": "x", "ok": true, "message": null}],
+        },
+        "warnings": [{"code": "x", "message": "x"}],
+    });
+    let accepted = |value: &serde_json::Value| {
+        serde_json::from_value::<Document<ListResult>>(value.clone()).is_ok()
+    };
+    assert!(accepted(&valid));
+    for object in [
+        "",
+        "/result",
+        "/result/sites/0",
+        "/error",
+        "/error/rollback/0",
+        "/warnings/0",
+    ] {
+        let fields = valid.pointer(object).unwrap().as_object().unwrap();
+        for field in fields.keys() {
+            let mut missing = valid.clone();
+            let changed = missing.pointer_mut(object).unwrap();
+            changed.as_object_mut().unwrap().remove(field);
+            assert!(!accepted(&missing), "{object}/{field} missing");
+        }
+        let mut unknown = valid.clone();
+        unknown.pointer_mut(object).unwrap()["new"] = true.into();
+        assert!(!accepted(&unknown), "unknown field in {object}");
+    }
+}
+
+// ===== Without root =====
+
+/// The document is alone on stdout; the banner goes to stderr, never coloured.
+#[test]
+fn not_root_is_a_document() {
+    if is_root() {
+        return;
+    }
+    let mut command = Command::new(E2SP);
+    let out = command.args(["list", "--json"]).env("CLICOLOR_FORCE", "1");
+    let out = out.output().unwrap();
+    let document = document(&out);
+    assert_eq!(document.command.as_deref(), Some("list"));
+    assert_eq!(refusal(document), "not_root");
+    let log = stderr(&out);
+    assert!(log.contains("ELEVATED PRIVILEGES REQUIRED"), "{log}");
+    assert!(!log.contains('\u{1b}'), "{log}");
+}
+
+/// Whatever clap rejects before a `--`, `--json` itself included. Commands
+/// without `--json` are among them.
+#[test]
+fn usage_errors_are_documents() {
+    let hostile = "\u{1b}[31m\"\\\u{202e}\u{7}";
+    for args in [
+        &["list", "--json=x"][..],
+        &["list", "--json="],
+        &["list", "--json", "--json"],
+        &["list", "--json", "extra"],
+        &["list", "--json", "--", "extra"],
+        &["list", hostile, "--json"],
+        &["--json"],
+        &["--json", "list"],
+        &["frobnicate", "--json"],
+        &["spawn", "--json"],
+        &["spawn", "x.e2sp.test", "--php", "abc", "--json"],
+        &["delete", "x.e2sp.test", "--json"],
+    ] {
+        let out = e2sp(args);
+        assert_eq!(refusal(document(&out)), "usage", "{args:?}");
+        assert!(stderr(&out).contains("error: "), "{args:?}: {out:?}");
+    }
+}
+
+#[test]
+fn usage_error_with_an_argument_that_is_not_utf8() {
+    let mut command = Command::new(E2SP);
+    command.args(["list", "--json"]);
+    let out = command.arg(OsStr::from_bytes(b"\xff")).output().unwrap();
+    assert_eq!(refusal(document(&out)), "usage");
+}
+
+/// `--json` after `--` is a value, and help and version stay text.
+#[test]
+fn text_answers_stay_text() {
+    let out = e2sp(&["list", "--", "--json"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty(), "{out:?}");
+    for args in [
+        &["list", "--json", "--help"][..],
+        &["--help", "--json"],
+        &["--version", "--json"],
+    ] {
+        let out = e2sp(args);
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        assert!(!out.stdout.is_empty() && out.stderr.is_empty(), "{args:?}");
+        assert!(!out.stdout.starts_with(b"{"), "{args:?}: {out:?}");
+    }
+}
+
+/// A stdout that takes nothing: a full disk, and a pipe without a reader.
+fn unwritable() -> [(&'static str, Stdio); 2] {
+    let full = File::options().write(true).open("/dev/full").unwrap();
+    let (_reader, writer) = std::io::pipe().unwrap();
+    [("full disk", full.into()), ("no reader", writer.into())]
+}
+
+/// Exit 1, also for runs that would end with 2 or 0, and stderr says why.
+fn assert_loss_is_reported(args: &[&str]) {
+    for (name, stdout) in unwritable() {
+        let out = start(args, stdout, Stdio::piped());
+        let out = out.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}, {name}: {out:?}");
+        let log = stderr(&out);
+        assert!(log.contains("could not be written"), "{name}: {log}");
+    }
+}
+
+#[test]
+fn a_lost_document_is_reported() {
+    assert_loss_is_reported(&["list", "--json"]);
+    assert_loss_is_reported(&["list", "--json=x"]);
+}
+
+/// Nobody reads the log: the document is complete all the same.
+#[test]
+fn an_unwritable_log_does_not_harm_the_document() {
+    for (name, log) in unwritable() {
+        let out = start(&["list", "--json=x"], Stdio::piped(), log);
+        let out = out.wait_with_output().unwrap();
+        assert_eq!(refusal(document(&out)), "usage", "{name}");
+    }
+}
+
+/// Descriptors closed at start (`>&-`): std opens /dev/null in their place, so
+/// no descriptor the run opens later can be taken for a standard stream.
+#[test]
+fn closed_descriptors() {
+    let run = |redirect: &str| {
+        let script = format!("exec \"$@\" {redirect}");
+        let mut command = Command::new("sh");
+        command.args(["-c", &script, "sh", E2SP, "list", "--json=x"]);
+        command.output().unwrap()
+    };
+    for redirect in ["<&-", "2>&-", "<&- 2>&-"] {
+        assert_eq!(refusal(document(&run(redirect))), "usage", "{redirect}");
+    }
+    for redirect in [">&-", "<&- >&- 2>&-"] {
+        let out = run(redirect);
+        assert_eq!(out.status.code(), Some(2), "{redirect}");
+        assert!(out.stdout.is_empty());
+    }
+    let log = stderr(&run(">&-"));
+    assert!(log.contains("unexpected value"), "{log}");
+    assert!(!log.contains("schema_version"), "{log}");
+}
+
+/// A pipe that is full and never read: writing to it blocks.
+fn full_pipe() -> (std::io::PipeReader, std::io::PipeWriter) {
+    let (reader, writer) = std::io::pipe().unwrap();
+    let set_flags = |flags: libc::c_int| {
+        // SAFETY: changes the status flags of an open descriptor.
+        assert_eq!(
+            unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, flags) },
+            0
+        );
+    };
+    set_flags(libc::O_NONBLOCK);
+    let full = loop {
+        if let Err(e) = (&writer).write(&[b'x'; 4096]) {
+            break e;
+        }
+    };
+    assert_eq!(full.kind(), std::io::ErrorKind::WouldBlock);
+    set_flags(0);
+    (reader, writer)
+}
+
+/// Killed in the middle of the run (blocked on its log): no document at all,
+/// and the caller sees the signal.
+#[test]
+fn a_signal_leaves_stdout_empty() {
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGKILL] {
+        let (_reader, log) = full_pipe();
+        let child = start(&["list", "--json"], Stdio::piped(), log);
+        let fd = |n| std::fs::read_link(format!("/proc/{}/fd/{n}", child.id())).ok();
+        let started = Instant::now();
+        // Its stdout is switched to the log: e2sp runs.
+        while fd(1).is_none() || fd(1) != fd(2) {
+            assert!(started.elapsed() < Duration::from_secs(20), "not switched");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let pid = i32::try_from(child.id()).unwrap();
+        // SAFETY: `pid` is our own child, not waited for yet.
+        assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.signal(), Some(signal), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+    }
+}
+
+// ===== As root, in the Docker e2e image =====
+// Only there: the tests compare the whole list and hide the real config
+// directory. Nothing reloads nginx meanwhile, so it never sees the files.
+
+/// Marker comments e2sp writes into the configs it manages.
+const HTTP_MARKER: &str = "######E2SP-HTTP-CONFIGURATION######";
+
+/// See [`HTTP_MARKER`].
+const HTTPS_MARKER: &str = "######E2SP-HTTPS-CONFIGURATION######";
+
+/// [`e2e_image_or_skip`] with the reason above.
+fn image_or_skip(test: &str) -> bool {
+    e2e_image_or_skip(test, "it needs a host without other sites")
+}
+
+/// Path a test creates; removed on drop, also after a panic.
+struct TestPath(PathBuf);
+
+impl TestPath {
+    /// Creates `<conf.d>/<name>` with `content`. Panics if it exists.
+    fn config(name: impl AsRef<OsStr>, content: &[u8]) -> Self {
+        let path = Path::new(CONF_D).join(name.as_ref());
+        let mut file = File::create_new(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+        let guard = Self(path);
+        file.write_all(content).unwrap();
+        guard
+    }
+
+    /// Creates the dangling symlink `<conf.d>/<name>`.
+    fn symlink(name: &str) -> Self {
+        let path = Path::new(CONF_D).join(name);
+        std::os::unix::fs::symlink("/nonexistent/e2sp", &path).unwrap();
+        Self(path)
+    }
+
+    /// Creates `/var/www/html/<site>` with an empty `wp-config.php`.
+    fn wordpress(site: &str) -> Self {
+        let path = Path::new("/var/www/html").join(site);
+        std::fs::create_dir(&path).unwrap();
+        let guard = Self(path);
+        std::fs::write(guard.0.join("wp-config.php"), "").unwrap();
+        guard
+    }
+}
+
+impl Drop for TestPath {
+    /// Removes the path, best effort.
+    fn drop(&mut self) {
+        if self.0.is_dir() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        } else {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+}
+
+/// A row of an inspected (managed) or, with `None`, not inspected config:
+/// `(ssl, has_wordpress, php_version)`.
+fn site(name: &str, active: bool, inspected: Option<(bool, bool, Option<&str>)>) -> Site {
+    Site {
+        name: name.into(),
+        active,
+        managed: inspected.is_some(),
+        symlink: false,
+        ssl: inspected.map(|(ssl, _, _)| ssl),
+        has_wordpress: inspected.map(|(_, wordpress, _)| wordpress),
+        php_version: inspected.and_then(|(_, _, php)| php.map(str::to_string)),
+    }
+}
+
+/// Runs `list --json`, which must succeed.
+fn list() -> (Document<ListResult>, Output) {
+    let out = e2sp(&["list", "--json"]);
+    let document = document(&out);
+    assert!(document.ok, "{document:?}");
+    assert_eq!(document.command.as_deref(), Some("list"));
+    (document, out)
+}
+
+/// Every kind of site, sorted, next to files that are no sites or try to break
+/// the document. The log is what `list` prints for people.
+#[test]
+#[ignore]
+fn list_shows_every_site_and_names_skipped_files_as_root() {
+    let _root = root_test_lock();
+    let test = "list_shows_every_site_and_names_skipped_files_as_root";
+    if !image_or_skip(test) {
+        return;
+    }
+    let fixture = fixture_or_skip(test).expect("fixture in the e2e image");
+    let ssl = format!(
+        "{HTTP_MARKER}\n{HTTPS_MARKER}\nserver {{\nfastcgi_pass unix:/var/run/php/php8.3-fpm.sock;\n}}\n"
+    );
+    let no_php = format!("{HTTP_MARKER}\nserver {{\n}}\n");
+    let hand_written = b"server {\n# \"}],\"ok\":false,\\u0000 \x1b[31m\x00\n}\n";
+    let long = "a".repeat(250);
+    let _files = [
+        TestPath::config("json-b.e2sp.test.conf.deactivated", no_php.as_bytes()),
+        TestPath::config("json-b.e2sp.test.conf", ssl.as_bytes()),
+        TestPath::wordpress("json-b.e2sp.test"),
+        TestPath::config("json-a.e2sp.test.conf", hand_written),
+        TestPath::symlink("json-c.e2sp.test.conf"),
+        // Not sites:
+        TestPath::config("json-d.e2sp.test.conf", b"server {\n# \xff\xfe\n}\n"),
+        TestPath::config("json-e.e2sp.test.conf", b"gzip on;\n"),
+        TestPath::config("\u{1}\"\\\n\u{1b}]0;t\u{7}\u{202e}{.conf", b""),
+        TestPath::config(OsString::from_vec(b"\xff\xc3.conf".to_vec()), b""),
+        TestPath::config(format!("{long}.conf"), b"server {\n}\n"),
+        TestPath::config("json-notes.txt", b"server {\n}\n"),
+    ];
+
+    let (document, out) = list();
+    let mut link = site("json-c.e2sp.test", true, None);
+    link.symlink = true;
+    let sites = [
+        site("json-a.e2sp.test", true, None),
+        site("json-b.e2sp.test", true, Some((true, true, Some("8.3")))),
+        site("json-b.e2sp.test", false, Some((false, true, None))),
+        link,
+        site(&fixture.site, true, Some((false, true, Some("8.5")))),
+    ];
+    assert_eq!(document.result.unwrap().sites, sites);
+
+    let messages: Vec<&str> = document
+        .warnings
+        .iter()
+        .inspect(|warning| assert_eq!(warning.code, "config_skipped"))
+        .map(|warning| warning.message.as_str())
+        .collect();
+    let skipped = |name: &str, why: &str| format!("'{CONF_D}/{name}' is not listed: {why}");
+    let bad_name = "its name is not a valid site name";
+    let not_text = "it cannot be read: stream did not contain valid UTF-8";
+    assert_eq!(
+        messages,
+        [
+            skipped("\"\\ \\u{202e}{.conf", bad_name),
+            skipped(&format!("{long}.conf"), bad_name),
+            skipped("json-d.e2sp.test.conf", not_text),
+            skipped("json-e.e2sp.test.conf", "it has no `server {` block"),
+            skipped("\u{fffd}\u{fffd}.conf", bad_name),
+        ]
+    );
+
+    let human = e2sp(&["list"]);
+    assert_eq!(human.status.code(), Some(0));
+    assert_eq!(stderr(&out), String::from_utf8(human.stdout).unwrap());
+    assert_eq!(e2sp(&["list", "--json"]).stdout, out.stdout, "same again");
+    assert_loss_is_reported(&["list", "--json"]);
+}
+
+/// Hides the config directory while it exists.
+struct HiddenConfD;
+
+impl HiddenConfD {
+    /// Where it is meanwhile.
+    const ASIDE: &str = "/etc/nginx/conf.d.e2sp-test";
+
+    /// Moves it aside.
+    fn hide() -> Self {
+        assert!(!Path::new(Self::ASIDE).exists());
+        Self::move_directory(CONF_D, Self::ASIDE);
+        Self
+    }
+
+    /// `mv`, which copies if needed: overlayfs cannot rename a directory of
+    /// the image.
+    fn move_directory(from: &str, to: &str) {
+        let status = Command::new("mv").args(["-T", from, to]).status();
+        assert!(status.unwrap().success(), "mv {from} {to}");
+    }
+}
+
+impl Drop for HiddenConfD {
+    /// Puts it back.
+    fn drop(&mut self) {
+        Self::move_directory(Self::ASIDE, CONF_D);
+    }
+}
+
+#[test]
+#[ignore]
+fn list_without_a_config_directory_as_root() {
+    let _root = root_test_lock();
+    if !image_or_skip("list_without_a_config_directory_as_root") {
+        return;
+    }
+    let hidden = HiddenConfD::hide();
+    let (document, _) = list();
+    drop(hidden);
+    assert_eq!(document.result.unwrap().sites, []);
+    let codes: Vec<&str> = document.warnings.iter().map(|w| w.code.as_str()).collect();
+    assert_eq!(codes, ["conf_dir_missing"]);
+}
+
+/// Takes all permissions from a path; puts them back on drop.
+struct NoAccess<'a>(&'a Path, std::fs::Permissions);
+
+impl<'a> NoAccess<'a> {
+    /// `chmod 000`.
+    fn to(path: &'a Path) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let guard = Self(path, std::fs::metadata(path).unwrap().permissions());
+        std::fs::set_permissions(path, PermissionsExt::from_mode(0o000)).unwrap();
+        guard
+    }
+}
+
+impl Drop for NoAccess<'_> {
+    /// Restores the permissions.
+    fn drop(&mut self) {
+        std::fs::set_permissions(self.0, self.1.clone()).unwrap();
+    }
+}
+
+/// `list --json` as a root that file permissions apply to.
+fn list_without_override() -> Output {
+    let mut command = Command::new("setpriv");
+    command.args(["--bounding-set", "-dac_override,-dac_read_search"]);
+    command.args([E2SP, "list", "--json"]).output().unwrap()
+}
+
+/// One unreadable config is a warning, an unreadable directory an error.
+#[test]
+#[ignore]
+fn list_without_permission_to_read_as_root() {
+    let _root = root_test_lock();
+    if !image_or_skip("list_without_permission_to_read_as_root") {
+        return;
+    }
+    let config = TestPath::config("json-locked.e2sp.test.conf", b"server {\n}\n");
+    {
+        let _locked = NoAccess::to(&config.0);
+        let document: Document<ListResult> = document(&list_without_override());
+        assert!(document.ok);
+        let [warning] = &document.warnings[..] else {
+            panic!("{document:?}");
+        };
+        assert_eq!(warning.code, "config_skipped");
+        assert!(warning.message.contains("Permission denied"));
+    }
+    let _locked = NoAccess::to(Path::new(CONF_D));
+    let out = list_without_override();
+    assert_eq!(refusal(document(&out)), "filesystem_failed");
+    let log = stderr(&out);
+    assert!(log.starts_with("✗ Failed to read Nginx configuration"));
+}
