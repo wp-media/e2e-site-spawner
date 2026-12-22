@@ -459,11 +459,28 @@ fn send(signal: &str, pid: u32) {
 }
 
 /// A CI timeout or cancel: GitHub's runner signals only the step's shell,
-/// first SIGINT, then (7.5 s later) SIGTERM. All containers are stopped before
-/// anything is printed, a SIGTERM meanwhile changes nothing, every output is
-/// printed and nothing is retried. Runs the workflow's own step.
+/// first SIGINT, then (7.5 s later) SIGTERM. The SIGINT stops everything.
 #[test]
 fn test_workflow_step_stops_its_containers_on_a_timeout() {
+    assert_step_stops_on_a_timeout(&["--default-signal=INT,TERM"], &["-INT"]);
+}
+
+/// Bash cannot trap a signal that was ignored when it started. If the runner
+/// started its steps with SIGINT ignored, the SIGTERM would stop everything.
+#[test]
+fn test_workflow_step_stops_its_containers_with_sigint_ignored() {
+    let dispositions = ["--ignore-signal=INT", "--default-signal=TERM"];
+    assert_step_stops_on_a_timeout(&dispositions, &["-INT", "-TERM"]);
+}
+
+/// Runs the workflow's own step until its containers hang, sends it `signals`
+/// and asserts: all containers are stopped before anything is printed, a
+/// SIGTERM meanwhile changes nothing, every output is printed, nothing is
+/// retried, exit 1. `dispositions` are `env` options that set what the step
+/// inherits: `cargo test` itself may run with ignored signals, e.g. as a
+/// background job of a script.
+#[track_caller]
+fn assert_step_stops_on_a_timeout(dispositions: &[&str], signals: &[&str]) {
     let fixture = Fixture::new();
     let containers = ["e2sp-e2e-1", "e2sp-e2e-2", "e2sp-e2e-3"];
     for container in containers {
@@ -473,9 +490,18 @@ fn test_workflow_step_stops_its_containers_on_a_timeout() {
     fixture.write("e2e-bins", "bin-0\nbin-1\n");
     fixture.write("step.sh", &workflow_step());
     let log = || std::fs::read_to_string(fixture.path("log")).unwrap();
-    let mut command = Command::new("bash");
+    // `env` becomes bash by `exec`, so the signals reach bash.
+    let mut command = Command::new("env");
     command
-        .args(["--noprofile", "--norc", "-eo", "pipefail", "step.sh"])
+        .args(dispositions)
+        .args([
+            "bash",
+            "--noprofile",
+            "--norc",
+            "-eo",
+            "pipefail",
+            "step.sh",
+        ])
         .env("RUNNER_TEMP", fixture.dir.path())
         .env("WP_DOWNLOAD_NET_ERROR", "hanging")
         .envs([("SHARDS", "3"), ("VARIANT", "nginx")])
@@ -489,7 +515,9 @@ fn test_workflow_step_stops_its_containers_on_a_timeout() {
         })
     });
 
-    send("-INT", step.id());
+    for signal in signals {
+        send(signal, step.id());
+    }
     wait_until("the containers are stopped", || {
         fixture.lines("calls").iter().any(|c| c.starts_with("kill"))
     });
