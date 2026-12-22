@@ -763,6 +763,7 @@ pub fn exit_code(status: ExitStatus) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::db::full_backlog::{abandon_connect, connect_thread};
     use std::fs;
     use std::os::unix::process::ExitStatusExt;
     use std::path::Path;
@@ -1123,6 +1124,14 @@ mod tests {
     /// window" (value: the directory for its pid and tid files).
     const HELPER_HAND_OVER_ENV: &str = "E2SP_TEST_SIGNAL_HELPER_HAND_OVER";
 
+    /// Env var switching the helper to "abandon a MySQL connect, start
+    /// children, exit" (see [`abandoned_connect_exit_helper`]).
+    const HELPER_ABANDONED_EXIT_ENV: &str = "E2SP_TEST_SIGNAL_HELPER_ABANDONED_EXIT";
+
+    /// Env var switching the helper to "abandon a MySQL connect, then run"
+    /// (value: the directory for its pid and tid files).
+    const HELPER_ABANDONED_RUN_ENV: &str = "E2SP_TEST_SIGNAL_HELPER_ABANDONED_RUN";
+
     /// Full name of [`signal_helper`] for `--exact`.
     const HELPER_TEST: &str = "utils::bounded_process::tests::signal_helper";
 
@@ -1146,7 +1155,8 @@ mod tests {
     /// signal's disposition as it found it. SIGCHLD mode: [`reset_sigchld`]
     /// undoes an inherited `SIG_IGN`, so a run can wait for its child.
     /// Spawn-loop mode: see [`spawn_loop_helper`]. Hand-over mode: see
-    /// [`hand_over_helper`].
+    /// [`hand_over_helper`]. Abandoned-connect modes: see
+    /// [`abandoned_connect_exit_helper`] and [`abandoned_connect_run_helper`].
     #[test]
     fn signal_helper() {
         if let Some(ready) = std::env::var_os(HELPER_SPAWN_LOOP_ENV) {
@@ -1154,6 +1164,13 @@ mod tests {
         }
         if let Some(dir) = std::env::var_os(HELPER_HAND_OVER_ENV) {
             hand_over_helper(Path::new(&dir));
+            return;
+        }
+        if std::env::var_os(HELPER_ABANDONED_EXIT_ENV).is_some() {
+            abandoned_connect_exit_helper();
+        }
+        if let Some(dir) = std::env::var_os(HELPER_ABANDONED_RUN_ENV) {
+            abandoned_connect_run_helper(Path::new(&dir));
             return;
         }
         if std::env::var_os(HELPER_RESTORE_ENV).is_some() {
@@ -1173,11 +1190,59 @@ mod tests {
         let Some(pidfile) = std::env::var_os(HELPER_PIDFILE_ENV) else {
             return;
         };
-        let f = Path::new(&pidfile).display().to_string();
+        run_foreground_sleep(Path::new(&pidfile));
+    }
+
+    /// Runs a shell whose FOREGROUND child is a long `sleep` (pid written to
+    /// `pid_file`), like acme.sh running `curl`.
+    fn run_foreground_sleep(pid_file: &Path) {
+        let f = pid_file.display();
         let script = format!(
             "sh -c 'echo $$ > \"{f}.tmp\" && mv \"{f}.tmp\" \"{f}\" && exec sleep 600'; echo done"
         );
         let _ = run("helper", sh(&script), Input::Null, Duration::from_secs(60));
+    }
+
+    /// Exit code of [`abandoned_connect_exit_helper`] when all went well.
+    const ABANDONED_EXIT_CODE: i32 = 7;
+
+    /// Children started while a MySQL connect is abandoned.
+    const ABANDONED_CHILDREN: usize = 100;
+
+    /// How many sockets a child of [`run`] inherits.
+    fn inherited_sockets() -> usize {
+        let mut ls = Command::new("ls");
+        ls.args(["-l", "/proc/self/fd"]);
+        let out = run("helper", ls, Input::Null, AMPLE).expect("ran");
+        String::from_utf8_lossy(&out.stdout)
+            .matches("socket:")
+            .count()
+    }
+
+    /// Abandoned-connect helper body (never returns): with a thread blocked in
+    /// a MySQL `connect()`, children start and end normally (the thread holds
+    /// no lock `fork` takes) and do not inherit its socket; then
+    /// `process::exit`, as e2sp does on a failure, with the thread still
+    /// blocked.
+    fn abandoned_connect_exit_helper() -> ! {
+        let sockets = inherited_sockets();
+        let (_backlog, tid) = abandon_connect();
+        assert_eq!(inherited_sockets(), sockets);
+        for _ in 0..ABANDONED_CHILDREN {
+            let out = run("helper", sh("exit 3"), Input::Null, AMPLE).expect("ran");
+            assert_eq!(exit_code(out.status), 3);
+        }
+        assert_eq!(connect_thread(), Some(tid), "no longer blocked");
+        std::process::exit(ABANDONED_EXIT_CODE)
+    }
+
+    /// Abandoned-connect helper body: writes the id of a thread blocked in a
+    /// MySQL `connect()` to `dir/tid`, then runs a foreground `sleep` (pid in
+    /// `dir/sleep.pid`) for the test to signal.
+    fn abandoned_connect_run_helper(dir: &Path) {
+        let (_backlog, tid) = abandon_connect();
+        fs::write(dir.join("tid"), tid.to_string()).expect("tid file");
+        run_foreground_sleep(&dir.join("sleep.pid"));
     }
 
     /// Pid file of the hand-over helper's foreground `sleep` in `dir`.
@@ -1432,6 +1497,33 @@ mod tests {
         );
         assert_eq!(helper.exit_status().signal(), Some(libc::SIGTERM));
         assert!(dies_soon(sleep), "the tracked group survived the hand-over");
+    }
+
+    #[test]
+    fn children_and_exit_work_with_an_abandoned_mysql_connect() {
+        let mut helper = Helper::start((HELPER_ABANDONED_EXIT_ENV, Path::new("1")), &[]);
+        assert_eq!(helper.exit_status().code(), Some(ABANDONED_EXIT_CODE));
+    }
+
+    #[test]
+    fn fatal_signal_with_an_abandoned_mysql_connect_kills_the_group_and_e2sp() {
+        for sig in signals::FORWARDED {
+            // To the process (Ctrl-C), and forced onto the blocked thread.
+            for on_blocked_thread in [false, true] {
+                let dir = TempDir::new().expect("tempdir");
+                let mut helper = Helper::start((HELPER_ABANDONED_RUN_ENV, dir.path()), &[]);
+                let sleep = helper.wait_for_sleep(&dir.path().join("sleep.pid"));
+                if on_blocked_thread {
+                    let tid = read_pid(&dir.path().join("tid"));
+                    assert!(helper.signal_thread(tid, sig), "blocked thread is gone");
+                } else {
+                    helper.signal(sig);
+                }
+                let case = format!("signal {sig}, on the blocked thread: {on_blocked_thread}");
+                assert_eq!(helper.exit_status().signal(), Some(sig), "{case}");
+                assert!(dies_soon(sleep), "sleep survived: {case}");
+            }
+        }
     }
 
     #[test]
