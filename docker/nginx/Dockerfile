@@ -76,7 +76,12 @@ RUN set -eu; \
 FROM mysql:8.4.13.1@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea AS mysql-dist
 
 FROM base AS db-mysql
-COPY --from=mysql-dist /usr/sbin/mysqld /usr/sbin/
+# Not /usr/sbin/mysqld: Ubuntu hosts with MySQL installed (GitHub's runners too)
+# load an AppArmor profile for that path. It also confines `RUN` steps of a
+# docker-container builder, where mysqld could then not read /etc/my.cnf and
+# initialised the data directory as root. /usr/libexec has no such profile, and
+# mysqld finds its files (../lib64, ../share) from there too.
+COPY --from=mysql-dist /usr/sbin/mysqld /usr/libexec/
 COPY --from=mysql-dist /usr/bin/mysql /usr/bin/
 COPY --from=mysql-dist /usr/lib64/mysql/ /usr/lib64/mysql/
 COPY --from=mysql-dist /usr/share/mysql-8.4/ /usr/share/mysql-8.4/
@@ -88,6 +93,8 @@ COPY --chmod=0644 docker/common/mysql/db-init.sql /usr/local/lib/e2sp-e2e/db-ini
 # The data directory is created here, like a distro package does on install
 # (root without a password until the entrypoint runs db-init-mysql.sql).
 # /var/lib/mysql-files is the compiled-in secure_file_priv and must exist.
+# The checks fail the build if the server cannot read my.cnf, or left a file
+# that it cannot open once it runs as `mysql`.
 # hadolint ignore=DL3008
 RUN set -eu; \
     export DEBIAN_FRONTEND=noninteractive; \
@@ -97,7 +104,11 @@ RUN set -eu; \
     useradd --system --user-group --no-create-home --home-dir /var/lib/mysql \
         --shell /usr/sbin/nologin mysql; \
     install -d -o mysql -g mysql -m 0750 /var/lib/mysql /var/lib/mysql-files; \
-    mysqld --initialize-insecure
+    /usr/libexec/mysqld --print-defaults | grep -qF -e --plugin-load-add=auth_socket.so \
+        || { echo "ERROR: mysqld does not read /etc/my.cnf" >&2; exit 1; }; \
+    /usr/libexec/mysqld --initialize-insecure --user=mysql; \
+    foreign=$(find /var/lib/mysql /var/lib/mysql-files ! -user mysql); \
+    [ -z "$foreign" ] || { echo "ERROR: not owned by mysql:" $foreign >&2; exit 1; }
 
 # hadolint ignore=DL3006
 FROM db-${DB}

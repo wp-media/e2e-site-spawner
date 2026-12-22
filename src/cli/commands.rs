@@ -3197,6 +3197,12 @@ fn update_with_wordpress(
 ) -> Result<(), ()> {
     let site_name = &nginx_config.site_name;
 
+    if let Err(e) = sites::check_wp_uploads_path(&nginx_config.root) {
+        eprintln!("✗ Cannot install WordPress: {}", e);
+        eprintln!("  WordPress was not installed. Correct the path named above, then retry.");
+        return Err(());
+    }
+
     // Check if database already exists (would indicate partial or previous installation)
     let db_name = db::create_db_name(site_name);
     match db::database_exists(&db_name, None) {
