@@ -33,6 +33,9 @@ pub mod sites;
 /// SSL/TLS helpers for certificate generation and housekeeping.
 pub mod ssl;
 
+/// Print macros that survive a closed pipe (`out!`, `out_part!`, `err!`).
+pub mod term;
+
 /// Checks the running Nginx serves a site over HTTPS (local TLS handshake).
 pub mod tls_probe;
 

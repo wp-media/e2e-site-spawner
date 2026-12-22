@@ -40,6 +40,7 @@ use crate::constants::{NGINX_HTTP_CONFIG_MARKER, NGINX_HTTPS_CONFIG_MARKER};
 use crate::nginx::command::run_nginx;
 use crate::utils::fs_new;
 use crate::utils::sites::FileCreationError;
+use crate::utils::term::out;
 
 /// Gets a validated file path for nginx configuration files.
 ///
@@ -203,7 +204,7 @@ pub fn create_nginx_file(path: &str, content: &str) -> Result<(), FileCreationEr
 
     // Basic nginx config validation (warning only)
     if !content.contains("server") && !content.contains("location") {
-        println!("⚠️  Warning: Configuration might be invalid (missing server/location blocks)");
+        out!("⚠️  Warning: Configuration might be invalid (missing server/location blocks)");
     }
     // Get validated path
     let file_path = get_validated_nginx_path(path)?;
@@ -320,7 +321,7 @@ pub fn append_to_nginx_file(path: &str, content: &str) -> Result<(), FileCreatio
 
     // Basic nginx config validation (warning only)
     if !content.contains("server") && !content.contains("location") {
-        println!("⚠️  Warning: Configuration might be invalid (missing server/location blocks)");
+        out!("⚠️  Warning: Configuration might be invalid (missing server/location blocks)");
     }
 
     // Get validated path - ensures security and format compliance

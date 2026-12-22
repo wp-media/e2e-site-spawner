@@ -28,6 +28,7 @@ use crate::utils::php::PhpVersion;
 use crate::utils::setup_profile::{
     NonAdminUser, ResolvedSetup, Secret, SetupError, SetupProfile, resolve,
 };
+use crate::utils::term::{err, out};
 use crate::utils::wp_cli::{PhpCliChoice, RunStep, WpCli, WpCliError, ensure_wp_cli_state_dir};
 use crate::utils::wp_setup::{
     CORE_INSTALL_LABEL, SetupFailure, SiteUrl, SslOutcome, WpSetupError, plan_setup, run_setup,
@@ -269,11 +270,11 @@ pub fn prepare_setup(
 ) -> PreparedSetup {
     let cli = WpCli::for_site(site_root, php);
     if let Some(warning) = php_fallback_warning(cli.php_choice(), php) {
-        eprintln!("{} {warning}", "⚠".yellow());
+        err!("{} {warning}", "⚠".yellow());
     }
     match resolve_and_check(profile, profile_name, site_name, &cli, php, command) {
         Ok((resolved, version)) => {
-            println!("✓ WordPress setup preflight passed ({version})");
+            out!("✓ WordPress setup preflight passed ({version})");
             PreparedSetup {
                 resolved,
                 cli,
@@ -327,7 +328,7 @@ fn resolve_and_check(
 ///
 /// Never returns: the process exits with status 1.
 fn exit_with_lines(lines: &[String]) -> ! {
-    lines.iter().for_each(|line| eprintln!("{line}"));
+    lines.iter().for_each(|line| err!("{line}"));
     process::exit(1);
 }
 
@@ -495,7 +496,7 @@ fn run_planned_setup(
 ///
 /// * `profile_name` - Profile the values come from.
 fn announce_setup(profile_name: &str) {
-    println!("Setting up WordPress with WP-CLI (profile '{profile_name}')...");
+    out!("Setting up WordPress with WP-CLI (profile '{profile_name}')...");
 }
 
 /// Prints a failed setup step and, when PHP can explain it, the PHP package
@@ -508,7 +509,7 @@ fn announce_setup(profile_name: &str) {
 pub fn print_setup_failure(setup: &PreparedSetup, error: &WpSetupError) {
     setup_failure_lines(error, setup.php)
         .iter()
-        .for_each(|line| eprintln!("{line}"));
+        .for_each(|line| err!("{line}"));
 }
 
 /// Lines reporting a failed setup step (pure).
@@ -581,10 +582,10 @@ fn names_php_runtime(text: &str) -> bool {
 /// * `setup` - The setup that was applied.
 /// * `url` - Site URL it was installed with.
 pub fn print_setup_summary(setup: &PreparedSetup, url: &SiteUrl) {
-    println!();
+    out!();
     full_summary_lines(url, &setup.resolved, &setup.profile_name)
         .iter()
-        .for_each(|line| println!("{line}"));
+        .for_each(|line| out!("{line}"));
 }
 
 /// Summary of a finished setup (pure): the admin login

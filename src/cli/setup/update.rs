@@ -25,6 +25,7 @@ use crate::nginx::config::NginxConfig;
 use crate::nginx::https_block::HttpsBlock;
 use crate::utils::php::PhpVersion;
 use crate::utils::setup_profile::{NonAdminUser, SetupProfile};
+use crate::utils::term::err;
 use crate::utils::wp_cli::{RunStep, WpCli};
 use crate::utils::wp_setup::{
     Expectation, NonAdminState, Scheme, SetupFailure, SetupStep, SiteUrl, SslOutcome, StepKind,
@@ -211,14 +212,14 @@ pub fn setup_allowed(any_step_failed: bool, finish_ok: bool) -> Result<(), &'sta
 pub fn run_update_setup(nginx_config: &NginxConfig, ctx: &UpdateSetupContext) -> Result<(), ()> {
     let setup = &ctx.setup;
     check_setup_target(&setup.cli, has_wp_config(Path::new(&nginx_config.root)))
-        .map_err(|reason| eprintln!("✗ {reason}"))?;
+        .map_err(|reason| err!("✗ {reason}"))?;
     let url = SiteUrl::new(ctx.scheme, &nginx_config.site_name);
     let plan = plan_setup(&setup.resolved, &url);
     announce_setup(&setup.profile_name);
     if let Err((failed, error)) = run_plan_tracking(&setup.cli, &plan) {
         update_setup_failure_lines(&error, failed, &plan, setup, &url, &nginx_config.site_name)
             .iter()
-            .for_each(|line| eprintln!("{line}"));
+            .for_each(|line| err!("{line}"));
         return Err(());
     }
     print_setup_summary(setup, &url);
@@ -751,14 +752,14 @@ pub(in crate::cli) fn setup_after_update(
     after: AfterSteps,
 ) -> i32 {
     if let Err(reason) = setup_allowed(after.any_step_failed, after.nginx_applied) {
-        eprintln!("✗ setup skipped: {reason}");
+        err!("✗ setup skipped: {reason}");
         skipped_setup_lines(
             &nginx_config.site_name,
             &after.rerun,
             prepared.profile_name(),
         )
         .iter()
-        .for_each(|line| eprintln!("{line}"));
+        .for_each(|line| err!("{line}"));
         return 1;
     }
     let ctx = UpdateSetupContext {
@@ -766,7 +767,7 @@ pub(in crate::cli) fn setup_after_update(
         scheme: after.scheme(),
     };
     if after.https_before == HttpsBlock::Unrecognised && ctx.scheme == Scheme::Http {
-        eprintln!("{} {}", "⚠".yellow(), http_fallback_warning(nginx_config));
+        err!("{} {}", "⚠".yellow(), http_fallback_warning(nginx_config));
     }
     i32::from(run_update_setup(nginx_config, &ctx).is_err())
 }

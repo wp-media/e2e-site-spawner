@@ -40,6 +40,7 @@ use crate::cli::update_steps::{NginxApply, StepFailure, UpdateStep, UpdateStepOu
 use crate::constants::{HTTPS_LIVE_TIMEOUT, WP_CLI_PATH};
 use crate::nginx::config::NginxConfig;
 use crate::nginx::https_block::HttpsBlock;
+use crate::utils::term::{err, out};
 use crate::utils::tls_probe::{HttpsProblem, check_https};
 use crate::utils::wp_cli::{RunStep, WpCli, WpCliError, check_phar, ensure_wp_cli_state_dir};
 use crate::utils::wp_setup::{SslOutcome, is_installed};
@@ -175,7 +176,7 @@ impl UrlSwitch {
         let state = (!setup).then(|| inspect_site(nginx_config));
         let switch = Self::for_https_site(state, || check_site_https(&listens, nginx_config));
         if let Some(line) = switch.announcement(&nginx_config.site_name) {
-            println!("{line}");
+            out!("{line}");
         }
         switch
     }
@@ -352,7 +353,7 @@ fn inspect_site(nginx_config: &NginxConfig) -> WpUrlState {
     }
     let cli = runner_for(nginx_config);
     if let Some(warning) = php_fallback_warning(cli.php_choice(), nginx_config.php_version) {
-        eprintln!("{} {warning}", "⚠".yellow());
+        err!("{} {warning}", "⚠".yellow());
     }
     inspect_wordpress(&cli, &nginx_config.site_name)
 }
@@ -398,7 +399,7 @@ fn switch_urls(cli: &WpCli, plan: &UrlPlan, nginx_config: &NginxConfig) -> Resul
     plan.kept.iter().for_each(|kept| warn(&kept_line(kept)));
     if plan.changes.is_empty() {
         if plan.kept.is_empty() {
-            println!("✓ WordPress already uses https:// URLs");
+            out!("✓ WordPress already uses https:// URLs");
         }
         return Ok(());
     }
@@ -412,10 +413,10 @@ fn switch_urls(cli: &WpCli, plan: &UrlPlan, nginx_config: &NginxConfig) -> Resul
         eprint_lines(&not_live_lines(headline, &problem, nginx_config));
         return Err(());
     }
-    println!("Switching WordPress to https with WP-CLI...");
+    out!("Switching WordPress to https with WP-CLI...");
     let (written, after) = write_and_read_back(cli, &plan.changes);
     let report = switch_report(cli, &plan.changes, &written, &after, site_name);
-    report.switched.iter().for_each(|line| println!("{line}"));
+    report.switched.iter().for_each(|line| out!("{line}"));
     eprint_lines(&report.failed);
     if report.failed.is_empty() {
         Ok(())
@@ -722,7 +723,7 @@ fn report_state(state: &WpUrlState, nginx_config: &NginxConfig) {
     let site_name = &nginx_config.site_name;
     match state {
         WpUrlState::NotWordPress | WpUrlState::Installed(_) => {}
-        WpUrlState::NotInstalled => println!(
+        WpUrlState::NotInstalled => out!(
             "  WordPress is not installed yet; finish it at https://{site_name} so it uses https"
         ),
         WpUrlState::Multisite => warn(
@@ -736,12 +737,12 @@ fn report_state(state: &WpUrlState, nginx_config: &NginxConfig) {
 
 /// Prints `message` to stderr after a yellow `⚠`.
 fn warn(message: &str) {
-    eprintln!("{} {message}", "⚠".yellow());
+    err!("{} {message}", "⚠".yellow());
 }
 
 /// Prints `lines` to stderr.
 fn eprint_lines(lines: &[String]) {
-    lines.iter().for_each(|line| eprintln!("{line}"));
+    lines.iter().for_each(|line| err!("{line}"));
 }
 
 #[cfg(test)]

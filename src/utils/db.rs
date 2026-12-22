@@ -32,6 +32,7 @@ use crate::constants::{
     DB_CHARSET, DB_COLLATION, DB_CONNECT_TIMEOUT, DB_HOST, DB_IO_TIMEOUT,
     DB_LOCK_WAIT_TIMEOUT_SECS, DB_ROOT_USER, DB_USER,
 };
+use crate::utils::term::{err, out};
 use mysql::prelude::*;
 use mysql::*;
 use std::sync::mpsc;
@@ -281,7 +282,7 @@ fn kill_session(id: u32, limits: &DbLimits) {
         .map_err(|e| limits.classify(e))
     });
     if let Err(e) = killed {
-        eprintln!(
+        err!(
             "✗ Could not end the timed-out MySQL session {id}: {e}. Its statement may still take effect."
         );
     }
@@ -466,9 +467,10 @@ fn create_wordpress_database_with(
             db_name.to_string()
         } else {
             let new_name = format!("{}_{}", db_name, suffix);
-            println!(
+            out!(
                 "Database '{}' exists, trying with suffix: {}",
-                db_name, suffix
+                db_name,
+                suffix
             );
             new_name
         };
@@ -478,9 +480,10 @@ fn create_wordpress_database_with(
         if !schema_exists(&mut conn, &current_db_name, limits)? {
             create_database_with(&mut conn, &current_db_name, limits)?;
             if suffix > 0 {
-                println!(
+                out!(
                     "  Note: Original name '{}' was taken, used suffix _{}",
-                    db_name, suffix
+                    db_name,
+                    suffix
                 );
             }
 
@@ -763,7 +766,7 @@ fn grant_privileges(conn: &mut Conn, db_name: &str, limits: &DbLimits) -> Result
 /// `err`, unchanged: the operation failed either way.
 fn undo_create(db_name: &str, limits: &DbLimits, err: DbError) -> DbError {
     if let Err(drop_err) = drop_database_with(db_name, limits) {
-        eprintln!(
+        err!(
             "✗ Database '{db_name}' was created but setting up its privileges failed, and dropping it failed: {drop_err}. Drop it manually."
         );
     }
@@ -910,7 +913,7 @@ fn drop_database_with(db_name: &str, limits: &DbLimits) -> Result<(), DbError> {
     };
     run_bounded(&mut conn, limits, hint, |c| c.exec_drop(&drop_query, ()))?;
     if let Err(e) = revoke_wordpress_grant(&mut conn, db_name, limits) {
-        eprintln!(
+        err!(
             "⚠ Database '{db_name}' was dropped, but revoking its grant failed ({e}). As MySQL root, run: {}",
             revoke_statement(db_name)
         );

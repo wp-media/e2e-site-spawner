@@ -33,6 +33,7 @@ use crate::utils::acme_bin::{AcmeBinary, acme_binary, acme_command};
 use crate::utils::bounded_process::{self, Input};
 use crate::utils::fs_atomic::rename_noreplace;
 use crate::utils::sites::get_sudo_user;
+use crate::utils::term::{err, out};
 use crate::utils::untrusted::quoted_block;
 use colored::*;
 use std::fs;
@@ -219,12 +220,12 @@ pub fn generate_ssl(nginx_config: &nginx::config::NginxConfig) -> Result<(), Str
 
     let site_name = &nginx_config.site_name;
 
-    println!(
+    out!(
         "\n{} Generating SSL certificate for '{}'",
         "🔐".bright_blue(),
         site_name.bright_white()
     );
-    println!("{}", "─".repeat(60).bright_black());
+    out!("{}", "─".repeat(60).bright_black());
 
     ensure_certificate_issued(site_name, &nginx_config.root)?;
     install_certificate(site_name, ssl_root)?;
@@ -258,14 +259,14 @@ pub fn generate_ssl(nginx_config: &nginx::config::NginxConfig) -> Result<(), Str
 /// * `Err(String)` - acme.sh could not be executed, or finished without
 ///   producing a certificate (typically a failed domain validation)
 fn ensure_certificate_issued(site_name: &str, webroot: &str) -> Result<(), String> {
-    println!(
+    out!(
         "  {} Requesting certificate from Let's Encrypt...",
         "1.".bright_cyan()
     );
 
     let (state, cert_dir) = classify_acme_certificate(site_name, webroot)?;
     if state == AcmeCertificateState::Ready {
-        println!(
+        out!(
             "  {} Valid certificate already issued by acme.sh, skipping issuance",
             "ℹ️".bright_yellow()
         );
@@ -273,7 +274,7 @@ fn ensure_certificate_issued(site_name: &str, webroot: &str) -> Result<(), Strin
     }
     if let (AcmeCertificateState::Restorable, Some(dir)) = (state, cert_dir) {
         restore_acme_registration(&dir, site_name)?;
-        println!(
+        out!(
             "  {} Valid certificate found, restored its acme.sh registration, skipping issuance",
             "ℹ️".bright_yellow()
         );
@@ -282,7 +283,7 @@ fn ensure_certificate_issued(site_name: &str, webroot: &str) -> Result<(), Strin
 
     let force_reason = state.forced_issuance_reason();
     if let Some(reason) = force_reason {
-        println!("  {} {}", "ℹ️".bright_yellow(), reason);
+        out!("  {} {}", "ℹ️".bright_yellow(), reason);
     }
 
     let acme_output = run_acme_issue(site_name, webroot, force_reason.is_some())?;
@@ -293,7 +294,7 @@ fn ensure_certificate_issued(site_name: &str, webroot: &str) -> Result<(), Strin
         return Err(describe_issuance_failure(site_name, webroot, &acme_output));
     }
 
-    println!("  {} Certificate issued successfully", "✓".bright_green());
+    out!("  {} Certificate issued successfully", "✓".bright_green());
     Ok(())
 }
 
@@ -313,7 +314,7 @@ fn ensure_certificate_issued(site_name: &str, webroot: &str) -> Result<(), Strin
 /// * `Ok(())` - Certificate installed and nginx reloaded by acme.sh
 /// * `Err(String)` - acme.sh could not be executed, or the installation failed
 fn install_certificate(site_name: &str, ssl_root: &str) -> Result<(), String> {
-    println!(
+    out!(
         "  {} Installing certificate to nginx directories...",
         "2.".bright_cyan()
     );
@@ -368,17 +369,17 @@ fn install_certificate(site_name: &str, ssl_root: &str) -> Result<(), String> {
 fn print_generation_summary(site_name: &str, ssl_root: &str) {
     let (privkey_path, fullchain_path) = nginx_certificate_paths(ssl_root);
 
-    println!("{}", "─".repeat(60).bright_black());
-    println!(
+    out!("{}", "─".repeat(60).bright_black());
+    out!(
         "{} SSL certificate generated and installed successfully!",
         "🎉".bright_green()
     );
-    println!();
-    println!("{} Certificate details:", "📋".bright_blue());
-    println!("  • Domain: {}", site_name.bright_white());
-    println!("  • Private key: {}", privkey_path.bright_white());
-    println!("  • Certificate: {}", fullchain_path.bright_white());
-    println!(
+    out!();
+    out!("{} Certificate details:", "📋".bright_blue());
+    out!("  • Domain: {}", site_name.bright_white());
+    out!("  • Private key: {}", privkey_path.bright_white());
+    out!("  • Certificate: {}", fullchain_path.bright_white());
+    out!(
         "  • Auto-renewal: {}",
         "Enabled via acme.sh cron".bright_green()
     );
@@ -1139,7 +1140,7 @@ pub fn is_registered_with_acme_if_installed(site_name: &str) -> Result<bool, Str
     };
     let orphan = orphaned_domain_conf(Path::new(ACME_CONFIG_HOME), site_name);
     if let Some(warning) = registration_without_usable_acme(&cause, orphan.as_deref(), site_name)? {
-        eprintln!("{} {}", "⚠".bright_yellow(), warning);
+        err!("{} {}", "⚠".bright_yellow(), warning);
     }
     Ok(false)
 }
@@ -1331,13 +1332,13 @@ pub fn rollback_acme_registration_best_effort(
     match rollback_acme_registration(site_name, registered_before) {
         Ok(action) => {
             if action == AcmeRollbackAction::Unregister {
-                println!("✓ Removed '{}' from acme.sh (no renewals)", site_name);
+                out!("✓ Removed '{}' from acme.sh (no renewals)", site_name);
             }
             Some(action)
         }
         Err(e) => {
-            eprintln!("✗ Failed to remove '{}' from acme.sh: {}", site_name, e);
-            eprintln!(
+            err!("✗ Failed to remove '{}' from acme.sh: {}", site_name, e);
+            err!(
                 "  Run `acme.sh --remove -d {}` to stop its renewals.",
                 site_name
             );
@@ -1373,7 +1374,7 @@ fn acme_tracking_note(site_name: &str, command: &str) -> String {
 /// * `command` - The e2sp subcommand that reuses it with `--ssl` (`spawn` or
 ///   `update`)
 pub fn print_acme_tracking_note(site_name: &str, command: &str) {
-    eprintln!("{}", acme_tracking_note(site_name, command));
+    err!("{}", acme_tracking_note(site_name, command));
 }
 
 /// Checks if SSL certificate files exist in the specified directory.
@@ -1546,16 +1547,16 @@ pub fn check_if_ssl_files_exist(ssl_root: &str) -> bool {
 /// - ━ Heavy horizontal lines for separation
 /// - • Bullet points for requirement lists
 pub fn print_ssl_warning(site_name: &str) {
-    println!();
-    println!("⚠️  SSL CONFIGURATION WARNING ⚠️");
-    println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
-    println!("For SSL installation to succeed:");
-    println!(
+    out!();
+    out!("⚠️  SSL CONFIGURATION WARNING ⚠️");
+    out!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+    out!("For SSL installation to succeed:");
+    out!(
         "• The domain '{}' MUST already be pointing to this server",
         site_name
     );
-    println!("• DNS propagation must be complete");
-    println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+    out!("• DNS propagation must be complete");
+    out!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 # Plan: machine-readable output (`--json`)
 
-**Status (2026-12-22):** audited, approved for implementation. Shipped: J0.1-J0.5. Line numbers refer to commit `453328e`; other work shifts them, so search by function name.
+**Status (2026-12-22):** audited, approved for implementation. Shipped: J0.1-J0.6. Line numbers refer to commit `453328e`; other work shifts them, so search by function name.
 
 ## TLDR
 
@@ -347,7 +347,7 @@ Rust 2024, MSRV 1.100. `serde` 1.0.230, `colored` 3 (present); `nix` 0.32 (prese
 | J0.3 ✅ | nginx reload after a rollback | J0.1, J0.2 | J0.4, E | S | Easy |
 | J0.4 ✅ | `spawn` refuses existing SSL directory or database up front | none | J0.1-J0.3, E | S | Easy |
 | J0.5 ✅ | Golden tests for human output | J0.1-J0.4 | none | M | Easy |
-| J0.6 | Print macros that survive a closed pipe | J0.5 | **nothing** | S | Easy |
+| J0.6 ✅ | Print macros that survive a closed pipe | J0.5 | **nothing** | S | Easy |
 | J1.1 | JSON core + `list --json` | J0.6 | E | M | Medium |
 | J1.2 | Hardening: panics, slow readers, untrusted text | J1.1 | J1.3, E | S | Medium |
 | J1.3 | Preflight checks return errors | J1.1 | J1.2 | S | Easy |
@@ -409,18 +409,13 @@ Every phase: validation suite and Docker e2e green; from J0.5 on the golden file
 - **For J0.6:** the goldens cover the common paths, not every message: most failure branches have no case, so J0.6 also compares the source.
 - **For J2.1, J4, J5:** add cases for the failure paths of a command before restructuring it (`golden.check("<case>", <exit code>, …)`).
 
-### J0.6: Print macros that survive a closed pipe
+### J0.6: Print macros that survive a closed pipe ✅
 
-`println!` and `eprintln!` panic when the reader is gone. Reproduced: `spawn --no-wp` died with exit 101 and left a half-created site, and in a failing spawn the rollback never ran.
-
-- `src/utils/term.rs`: `out!` (line to stdout), `out_part!` (no newline; :1039 and :1484) and `err!` (line to stderr). Each is `let _ = writeln!(std::io::stdout(), …)` or the stderr/`write!` form.
-- Replace all 269 print lines mechanically. **No other change in this phase.**
-- Check it mechanically, because most failure texts have no golden file: in a scratch copy of the finished `src`, turn the macro names back with `sed` (`out!` → `println!`, `out_part!` → `print!`, `err!` → `eprintln!`), run `cargo fmt` on it and `diff -r` it against the old `src`. Only the new module, its imports and the `deny` attribute may differ; a swapped stream or changed text shows up.
-- `#![deny(clippy::print_stdout, clippy::print_stderr)]` in `main.rs`, and `clippy.toml` with `allow-print-in-tests = true` (checked). An attribute, not `[lints]`, so `tests/` is not affected.
-- Test output becomes noisier: libtest does not capture direct writes. That is fine.
-
-**Tests:** `list` with a closed reader and with `/dev/full` exits with its normal code; root e2e: a `spawn --no-wp` whose reader closes at once still completes.
-**Done when:** golden files are unchanged and nothing in `src` prints except through the macros.
+- **Shipped:** `utils::term`: `out!`, `out_part!` (no line end) and `err!` replace all 283 `println!`/`print!`/`eprintln!` lines outside tests and doc comments. A failed write (reader gone, full disk) is ignored: the run goes on, rolls back if it must, and keeps its exit code. Buffering, order and argument evaluation are as before. `main.rs` denies `clippy::print_stdout`/`print_stderr`; `clippy.toml` allows them in tests.
+- **Checked:** macro names turned back with `sed`, `cargo fmt`, `diff -r` against the old `src`: only `term.rs`, its imports and `mod` line, and the `deny` attribute differ. Golden files unchanged.
+- **Needed no change:** `finish_reload` already ignored write errors; clap ignores them for help, version and usage errors; every child's output is piped, none inherits e2sp's streams; std resets SIGPIPE for children; std opens `/dev/null` for closed descriptors at startup (`>&-` never crashed).
+- **Known:** a generated password that could not be printed is lost. In human mode the run still exits 0 and says nothing about it (J1.2 handles this for JSON). The site works: set a new password with WP-CLI (`wp user update <user> --prompt=user_pass`, checked; WP-CLI echoes the new password on stdout).
+- libtest does not capture direct writes, so `cargo test` output is noisier.
 
 ### J1.1: JSON core + `list --json`
 
