@@ -5873,17 +5873,19 @@ exec /usr/sbin/nginx "$@""#;
     }
 
     /// Waits until nginx answers `site` exactly like a name it never knew,
-    /// i.e. no server block of `site` is loaded.
+    /// i.e. no server block of `site` is loaded. Both are asked again on every
+    /// try: right after a reload, a worker that is shutting down may answer
+    /// with other headers (e.g. `Connection: close`).
     fn assert_answers_like_unknown_host(site: &str) {
-        let unknown = answer_for("unload-unknown.e2sp.test");
-        // A removed site answers 404: the comparison must be able to tell.
-        assert!(!unknown.contains(" 404 "), "{unknown}");
         retry_until(&format!("{site} is still loaded by nginx"), || {
+            let unknown = answer_for("unload-unknown.e2sp.test");
+            // A removed site answers 404: the comparison must be able to tell.
+            assert!(!unknown.contains(" 404 "), "{unknown}");
             let answer = answer_for(site);
             if answer == unknown {
                 Ok(())
             } else {
-                Err(answer)
+                Err(format!("{answer}\n--- unknown host:\n{unknown}"))
             }
         });
     }
