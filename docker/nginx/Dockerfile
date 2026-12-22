@@ -125,6 +125,8 @@ ENV E2SP_E2E_DB=${DB}
 # Web-server-agnostic parts live in docker/common; only start-web is nginx's.
 COPY --chmod=0755 docker/common/entrypoint.sh /usr/local/bin/e2sp-e2e-entrypoint
 COPY --chmod=0755 docker/common/run-tests.sh /usr/local/bin/e2sp-e2e-run-tests
+COPY --chmod=0755 docker/common/shards.sh /usr/local/lib/e2sp-e2e/shards.sh
+COPY --chmod=0644 docker/common/slow-tests.txt /usr/local/lib/e2sp-e2e/slow-tests.txt
 COPY --chmod=0644 docker/common/db-init.sql /usr/local/lib/e2sp-e2e/db-init.sql
 COPY --chmod=0755 docker/nginx/start-web.sh /usr/local/lib/e2sp-e2e/start-web
 
