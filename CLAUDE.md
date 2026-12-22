@@ -47,8 +47,9 @@ src/
 │   └── default-index.html   #   static-site landing page (--no-wp)
 ├── cli/                     # mod.rs also holds or_exit, the shim for commands that do not return errors yet
 │   ├── args.rs              # CLI definition (subcommands, flags, help, styling)
-│   ├── json_output.rs       # --json I/O: StdoutGuard (stdout only for the document, all else to stderr), argv scan
+│   ├── json_output.rs       # --json I/O: StdoutGuard (stdout only for the document, all else to stderr; also completes on a non-blocking pipe), argv scan
 │   ├── outcome.rs           # what commands return (CommandOutput / CommandError, stable codes) and the --json document (pure)
+│   ├── panic_guard.rs       # panic hook (hides run-time text) and guarded(): a panic becomes `internal_error`, exit 1
 │   ├── commands.rs          # spawn / delete / deactivate / activate / update / list
 │   ├── https_urls.rs        # update --ssl beyond the certificate: already-on-https no-op, WordPress URLs to https, resume, messages
 │   ├── spawn_checks.rs      # spawn preflight: existing SSL dir / database, DB name length (nothing changed)
@@ -78,7 +79,7 @@ src/
     ├── setup_profile.rs     # setup profile model, defaults, validation (pure)
     ├── sites.rs             # filesystem ops, WordPress install, wp-config, rollback
     ├── ssl.rs               # acme.sh issuance/install/removal (bounded), registration rollback/restore
-    ├── term.rs              # out! / out_part! / err!: print macros that ignore a failed write (closed pipe, full disk)
+    ├── term.rs              # out! / out_part! / err!: print macros that ignore a failed write (closed pipe, full disk); write_stdout: checked, for the generated login only
     ├── tls_probe.rs         # does the running Nginx serve the site's certificate? (openssl s_client)
     ├── toml_safe.rs         # type-only serde visitors: config values never echoed in errors
     ├── trust.rs             # root-trust rules (owner, no g/w-write, real dirs): config + acme.sh
@@ -318,8 +319,8 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 1050 unit + 63 integration + 32 golden + 23 JSON + 29 e2e-shard
-pass; 161 are `#[ignore]`d (37 unit + 112 integration + 9 golden + 3 JSON: root / Nginx / MySQL / WP-CLI /
+**zero warnings**. `cargo test --locked`: 1069 unit + 63 integration + 32 golden + 26 JSON + 29 e2e-shard
+pass; 163 are `#[ignore]`d (37 unit + 114 integration + 9 golden + 3 JSON: root / Nginx / MySQL / WP-CLI /
 network / acme.sh), all green in the Docker e2e stack on both databases (the 10
 `test_pebble_*` ones in its Pebble leg, skipped elsewhere).
 **Keep it green — do not introduce new fmt/clippy violations, test failures, or

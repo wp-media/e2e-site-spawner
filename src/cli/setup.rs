@@ -18,6 +18,7 @@
 pub mod update;
 
 use std::fmt;
+use std::io;
 use std::path::Path;
 
 use colored::Colorize;
@@ -28,11 +29,11 @@ use crate::utils::php::PhpVersion;
 use crate::utils::setup_profile::{
     NonAdminUser, ResolvedSetup, Secret, SetupError, SetupProfile, resolve,
 };
-use crate::utils::term::{err, out};
+use crate::utils::term::{self, err, out};
 use crate::utils::wp_cli::{PhpCliChoice, RunStep, WpCli, WpCliError, ensure_wp_cli_state_dir};
 use crate::utils::wp_setup::{
-    CORE_INSTALL_LABEL, SetupFailure, SiteUrl, SslOutcome, WpSetupError, plan_setup, run_setup,
-    setup_scheme,
+    CORE_INSTALL_LABEL, SetupFailure, SiteUrl, SslOutcome, WpSetupError, plan_setup,
+    reset_password_step, run_setup, setup_scheme,
 };
 
 /// Path appended to the site URL for the admin login.
@@ -593,17 +594,88 @@ fn names_php_runtime(text: &str) -> bool {
 }
 
 /// Prints the login summary of every user (the only place a generated
-/// password is shown).
+/// password is shown). The only text whose loss matters, so the only one
+/// whose write is checked.
 ///
 /// # Arguments
 ///
 /// * `setup` - The setup that was applied.
 /// * `url` - Site URL it was installed with.
-pub fn print_setup_summary(setup: &PreparedSetup, url: &SiteUrl) {
-    out!();
-    full_summary_lines(url, &setup.resolved, &setup.profile_name)
-        .iter()
-        .for_each(|line| out!("{line}"));
+///
+/// # Errors
+///
+/// `Err(())` if the text could not be written and a password was generated;
+/// stderr then says how to set a new one ([`lost_login_lines`]). The site
+/// works: exit 1, but revert nothing. A lost summary without a generated
+/// password is no error.
+pub fn print_setup_summary(setup: &PreparedSetup, url: &SiteUrl) -> Result<(), ()> {
+    let lines = full_summary_lines(url, &setup.resolved, &setup.profile_name);
+    let Err(cause) = term::write_stdout(&format!("\n{}\n", lines.join("\n"))) else {
+        return Ok(());
+    };
+    let lost = lost_login_lines(&setup.cli, &setup.resolved, &cause);
+    lost.iter().for_each(|line| err!("{line}"));
+    if lost.is_empty() { Ok(()) } else { Err(()) }
+}
+
+/// Report about a login summary that could not be written (pure).
+///
+/// # Arguments
+///
+/// * `cli` - The site's runner.
+/// * `setup` - Applied values.
+/// * `cause` - Why the write failed.
+///
+/// # Returns
+///
+/// What happened, then [`password_reset_lines`]; empty when no password was
+/// generated: nothing is lost then.
+fn lost_login_lines(cli: &WpCli, setup: &ResolvedSetup, cause: &io::Error) -> Vec<String> {
+    let reset = password_reset_lines(cli, setup);
+    if reset.is_empty() {
+        return reset;
+    }
+    let what = format!(
+        "✗ The login could not be written to stdout: {cause}. WordPress is installed, but its generated passwords are lost."
+    );
+    std::iter::once(what).chain(reset).collect()
+}
+
+/// How to replace every generated password by hand (pure): the exact
+/// sandboxed `wp user update` per user, never a password.
+///
+/// # Arguments
+///
+/// * `cli` - The site's runner.
+/// * `setup` - Applied values.
+///
+/// # Returns
+///
+/// A header, then a comment and a command per user; empty when no password
+/// was generated.
+fn password_reset_lines(cli: &WpCli, setup: &ResolvedSetup) -> Vec<String> {
+    let commands: Vec<String> = generated_password_logins(setup)
+        .into_iter()
+        .flat_map(|login| update::manual_step_lines(cli, &reset_password_step(login)))
+        .collect();
+    if commands.is_empty() {
+        return commands;
+    }
+    let header = "  Set new ones: each command asks for the new password (or reads it from stdin) and shows it.";
+    std::iter::once(header.to_string())
+        .chain(commands)
+        .collect()
+}
+
+/// Logins of the users whose password was generated, the administrator first
+/// (pure).
+fn generated_password_logins(setup: &ResolvedSetup) -> Vec<&str> {
+    let admin = setup.password_generated().then(|| setup.admin_user());
+    let non_admin = setup.non_admin().filter(|user| user.password_generated());
+    admin
+        .into_iter()
+        .chain(non_admin.map(NonAdminUser::login))
+        .collect()
 }
 
 /// Summary of a finished setup (pure): the admin login
@@ -811,6 +883,52 @@ mod tests {
         let lines = full_summary_lines(&spawn_setup_url(SITE, false), &setup, "qa");
         assert_eq!(lines.len(), 5);
         assert_eq!(lines[4], "  Role:     administrator");
+    }
+
+    /// [`lost_login_lines`] for a profile with these passwords (`None`:
+    /// generated); no password may be in them.
+    fn lost_login(admin: Option<&str>, non_admin: Option<&str>, second: bool) -> Vec<String> {
+        let profile = SetupProfile {
+            admin_password: admin.map(|pw| Secret::new(pw.to_string())),
+            non_admin_password: non_admin.map(|pw| Secret::new(pw.to_string())),
+            non_admin_user: Some("Jane Doe".to_string()),
+            non_admin: Some(second),
+            ..SetupProfile::default()
+        };
+        let setup = resolve(&profile, "example.com").expect("valid");
+        let cli = WpCli::new(
+            Path::new("/var/www/html/example.com"),
+            PhpCliChoice::Fallback,
+        );
+        let lines = lost_login_lines(&cli, &setup, &io::ErrorKind::BrokenPipe.into());
+        let text = lines.join("\n");
+        assert!(!text.contains(setup.admin_password().expose()), "{text}");
+        if let Some(user) = setup.non_admin() {
+            assert!(!text.contains(user.password().expose()), "{text}");
+        }
+        lines
+    }
+
+    #[test]
+    fn a_lost_login_names_a_reset_command_per_generated_password() {
+        let both = lost_login(None, None, true);
+        assert_eq!(both.len(), 6, "{both:#?}");
+        assert!(both[0].starts_with("✗ The login could not be written to stdout: broken pipe."));
+        assert!(both[1].contains("shows it"), "{}", both[1]);
+        assert_eq!(both[2], "    # set a new password for test");
+        let command = &both[3];
+        assert!(command.starts_with("    cd / && sudo /usr/sbin/runuser -u www-data -- "));
+        assert!(command.contains(" --path=/var/www/html/example.com "));
+        assert!(command.ends_with(" user update test --skip-email --prompt=user_pass"));
+        assert_eq!(both[4], "    # set a new password for Jane Doe");
+        assert!(both[5].contains(" user update 'Jane Doe' --skip-email "));
+
+        const PROFILE: Option<&str> = Some("from-the-profile");
+        assert_eq!(lost_login(None, PROFILE, true)[2..], both[2..4]);
+        assert_eq!(lost_login(None, None, false)[2..], both[2..4]);
+        assert_eq!(lost_login(PROFILE, None, true)[2..], both[4..]);
+        assert!(lost_login(PROFILE, PROFILE, true).is_empty());
+        assert!(lost_login(PROFILE, None, false).is_empty());
     }
 
     #[test]

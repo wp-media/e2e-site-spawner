@@ -459,6 +459,30 @@ pub fn set_non_admin_role_step(setup: &ResolvedSetup, user: &NonAdminUser) -> Se
     )
 }
 
+/// `user update` with a new password read from the terminal or stdin (WP-CLI
+/// shows it again on stdout; an empty one changes nothing). Not part of the
+/// plan; printed when a generated password could not be shown. Without
+/// `--skip-email` WordPress mails the user about the change.
+///
+/// # Arguments
+///
+/// * `login` - Login of the user, from a [`ResolvedSetup`].
+pub fn reset_password_step(login: &str) -> SetupStep {
+    step(
+        format!("set a new password for {login}"),
+        &[
+            "user",
+            "update",
+            login,
+            "--skip-email",
+            "--prompt=user_pass",
+        ],
+        None,
+        Expectation::Success,
+        WP_CLI_LOCAL_TIMEOUT,
+    )
+}
+
 /// `--user=<admin_user>`: runs a step as the new admin (D15).
 fn admin_user_flag(setup: &ResolvedSetup) -> String {
     format!("--user={}", setup.admin_user())
@@ -1367,6 +1391,23 @@ mod tests {
             PhpVersion::default_version(),
         );
         Some((cli, fixture.site))
+    }
+
+    #[test]
+    fn reset_password_step_reads_the_password_and_sends_no_mail() {
+        let step = reset_password_step("Jane Doe");
+        assert_eq!(step.cli.label, "set a new password for Jane Doe");
+        assert_eq!(
+            step.cli.args,
+            [
+                "user",
+                "update",
+                "Jane Doe",
+                "--skip-email",
+                "--prompt=user_pass"
+            ]
+        );
+        assert_eq!(step.cli.stdin, None);
     }
 
     /// PHP single-quoted string literal for `s` (escapes `\` and `'`).

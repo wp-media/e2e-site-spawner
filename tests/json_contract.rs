@@ -232,8 +232,8 @@ fn closed_descriptors() {
     assert!(!log.contains("schema_version"), "{log}");
 }
 
-/// A pipe that is full and never read: writing to it blocks.
-fn full_pipe() -> (std::io::PipeReader, std::io::PipeWriter) {
+/// A full pipe: writing to it blocks or, with `O_NONBLOCK` in `flags`, fails.
+fn full_pipe(flags: libc::c_int) -> (std::io::PipeReader, std::io::PipeWriter) {
     let (reader, writer) = std::io::pipe().unwrap();
     let set_flags = |flags: libc::c_int| {
         // SAFETY: changes the status flags of an open descriptor.
@@ -249,17 +249,21 @@ fn full_pipe() -> (std::io::PipeReader, std::io::PipeWriter) {
         }
     };
     assert_eq!(full.kind(), std::io::ErrorKind::WouldBlock);
-    set_flags(0);
+    set_flags(flags);
     (reader, writer)
 }
 
 /// Starts `e2sp <args>` with every signal at its default: under `nohup` or in
 /// the background of a script, the tests inherit ignored ones.
-fn start_with_default_signals(args: &[&str], log: impl Into<Stdio>) -> Child {
+fn start_with_default_signals(
+    args: &[&str],
+    stdout: impl Into<Stdio>,
+    log: impl Into<Stdio>,
+) -> Child {
     use nix::sys::signal::{SigHandler, SigSet, Signal, signal};
     use std::os::unix::process::CommandExt;
     let mut command = Command::new(E2SP);
-    command.args(args).stdout(Stdio::piped()).stderr(log);
+    command.args(args).stdout(stdout).stderr(log);
     let reset = || {
         for name in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP] {
             // SAFETY: installs no handler.
@@ -292,8 +296,8 @@ fn wait_or_kill(mut child: Child) -> Output {
 #[test]
 fn a_signal_leaves_stdout_empty() {
     for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGKILL] {
-        let (_reader, log) = full_pipe();
-        let child = start_with_default_signals(&["list", "--json"], log);
+        let (_reader, log) = full_pipe(0);
+        let child = start_with_default_signals(&["list", "--json"], Stdio::piped(), log);
         let fd = |n| std::fs::read_link(format!("/proc/{}/fd/{n}", child.id())).ok();
         let started = Instant::now();
         // Its stdout is switched to the log: e2sp runs.
@@ -308,6 +312,72 @@ fn a_signal_leaves_stdout_empty() {
         assert_eq!(out.status.signal(), Some(signal), "{out:?}");
         assert!(out.stdout.is_empty(), "{out:?}");
     }
+}
+
+/// CPU time `child` used, in clock ticks (10 ms).
+fn cpu_ticks(child: &Child) -> u64 {
+    let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.id())).unwrap();
+    let after_name = stat.rsplit_once(") ").unwrap().1;
+    let fields: Vec<&str> = after_name.split(' ').collect();
+    // utime and stime: fields 14 and 15, the name is the 2nd.
+    fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
+}
+
+/// Starts a run whose document finds no room on its non-blocking stdout, with
+/// every signal at its default. Returns it while it waits, with the reader.
+fn waiting_for_room() -> (std::io::PipeReader, Child) {
+    let (reader, stdout) = full_pipe(libc::O_NONBLOCK);
+    let mut child = start_with_default_signals(&["list", "--json=x"], stdout, Stdio::null());
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(child.try_wait().unwrap().is_none(), "did not wait");
+    (reader, child)
+}
+
+/// Whoever starts e2sp may make its pipe non-blocking (node.js does): a slow
+/// reader still gets the whole document, and waiting costs nothing.
+#[test]
+fn a_non_blocking_stdout_gets_the_whole_document() {
+    let (mut reader, mut child) = waiting_for_room();
+    assert!(cpu_ticks(&child) < 10, "busy while waiting");
+    let mut stdout = Vec::new();
+    std::io::Read::read_to_end(&mut reader, &mut stdout).unwrap();
+    let start = stdout.iter().position(|&byte| byte != b'x').unwrap();
+    let out = Output {
+        status: child.wait().unwrap(),
+        stdout: stdout.split_off(start),
+        stderr: Vec::new(),
+    };
+    assert_eq!(refusal(document(&out)), "usage");
+}
+
+/// While e2sp waits for room, a reader that leaves or a signal ends it.
+#[test]
+fn waiting_for_room_can_be_ended() {
+    let (reader, child) = waiting_for_room();
+    drop(reader);
+    assert_eq!(wait_or_kill(child).status.code(), Some(1));
+
+    let (_reader, child) = waiting_for_room();
+    let pid = i32::try_from(child.id()).unwrap();
+    // SAFETY: `pid` is our own child, not waited for yet.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    assert_eq!(wait_or_kill(child).status.signal(), Some(libc::SIGTERM));
+}
+
+/// Text for people has limits; an argument can be far longer.
+#[test]
+fn a_huge_argument_is_cut_in_the_document() {
+    let huge = "\u{1f600}\n".repeat(20_000);
+    let out = e2sp(&["list", "--json", &huge]);
+    assert!(out.stdout.len() < 200_000, "{} bytes", out.stdout.len());
+    let document: Document<NoResult> = document(&out);
+    let error = document.error.unwrap();
+    assert_eq!(error.details.last().unwrap(), "[truncated]");
+    let one_line = "\u{1f600}".repeat(20_000);
+    let out = e2sp(&["list", "--json", &one_line]);
+    let document: Document<NoResult> = json::document(&out);
+    let message = document.error.unwrap().message;
+    assert!(message.len() <= 4096 && message.ends_with("\u{1f600} [truncated]"));
 }
 
 // ===== As root, in the Docker e2e image =====

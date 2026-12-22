@@ -12,9 +12,13 @@ use std::io::{self, Write};
 use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use crate::cli::outcome::{EXIT_FAILURE, Outcome, document, exit_code};
 use crate::utils::term::err;
+
+/// Pause before writing again to a non-blocking stdout without room.
+const RETRY_PAUSE: Duration = Duration::from_millis(10);
 
 /// Whether the command line asks for JSON: `--json` or `--json=…` before the
 /// first `--`. For command lines clap rejects: they must be answered in JSON
@@ -64,13 +68,16 @@ impl StdoutGuard {
     /// # Returns
     ///
     /// The exit code of `outcome`, or 1 if the document could not be written
-    /// (reader gone, disk full): stderr then says so.
+    /// (reader gone, disk full): stderr then says so, followed by
+    /// [`crate::cli::outcome::CommandOutput::if_lost`].
     pub fn finish(self, command: Option<&str>, outcome: &Outcome) -> ExitCode {
         let written = document(command, outcome)
             .map_err(io::Error::from)
             .and_then(|document| self.write(&document));
         if let Err(e) = written {
             err!("✗ The JSON result could not be written to stdout: {e}");
+            let hints = outcome.iter().flat_map(|output| &output.if_lost);
+            hints.for_each(|line| err!("{line}"));
             return ExitCode::from(EXIT_FAILURE);
         }
         ExitCode::from(exit_code(outcome))
@@ -82,10 +89,36 @@ impl StdoutGuard {
     /// # Errors
     ///
     /// The write error; a part of the document may have been written.
-    fn write(mut self, document: &str) -> io::Result<()> {
+    fn write(self, document: &str) -> io::Result<()> {
         let _ = io::stdout().flush();
-        self.stdout.write_all(document.as_bytes())
+        write_fully(&self.stdout, document.as_bytes())
     }
+}
+
+/// `write_all` that also completes on a non-blocking descriptor: whoever
+/// started e2sp may have set the pipe up like that. Waits as long as the
+/// reader takes, as a blocking write does; a reader that leaves ends the wait
+/// with the error of the next write.
+///
+/// # Arguments
+///
+/// * `target` - Where to write.
+/// * `rest` - What to write.
+///
+/// # Errors
+///
+/// The write error, e.g. the reader is gone; a part may have been written.
+fn write_fully(mut target: impl Write, mut rest: &[u8]) -> io::Result<()> {
+    while !rest.is_empty() {
+        match target.write(rest) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => rest = &rest[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(RETRY_PAUSE),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -95,6 +128,102 @@ mod tests {
     use crate::utils::term::{out, out_part};
     use std::os::unix::ffi::OsStringExt;
     use std::process::{Command, Output, Stdio};
+
+    /// A pipe whose write end does not block.
+    fn non_blocking_pipe() -> (io::PipeReader, io::PipeWriter) {
+        use nix::fcntl::{FcntlArg, OFlag, fcntl};
+        let (reader, writer) = io::pipe().unwrap();
+        fcntl(&writer, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).unwrap();
+        (reader, writer)
+    }
+
+    /// More than a pipe holds, to a reader that starts late and is slow.
+    #[test]
+    fn a_non_blocking_pipe_gets_everything() {
+        use std::io::Read;
+        let (mut reader, writer) = non_blocking_pipe();
+        let data: Vec<u8> = (0..300_000_u32).map(|i| (i % 251) as u8).collect();
+        let expected = data.clone();
+        let writing = std::thread::spawn(move || write_fully(&writer, &data));
+        let (mut received, mut chunk) = (Vec::new(), [0; 7_000]);
+        loop {
+            std::thread::sleep(Duration::from_millis(5));
+            match reader.read(&mut chunk).unwrap() {
+                0 => break,
+                n => received.extend_from_slice(&chunk[..n]),
+            }
+        }
+        writing.join().unwrap().unwrap();
+        assert!(received == expected, "{} bytes", received.len());
+    }
+
+    /// The reader leaves while the writer waits for room: an error, no hang.
+    #[test]
+    fn a_reader_that_leaves_ends_the_wait() {
+        let (reader, writer) = non_blocking_pipe();
+        let writing = std::thread::spawn(move || write_fully(&writer, &[0; 300_000]));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!writing.is_finished());
+        drop(reader);
+        let error = writing.join().unwrap().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    /// What [`ScriptedTarget`] answers to one write.
+    enum Answer {
+        /// Takes that many bytes.
+        Take(usize),
+        /// Fails.
+        Fail(io::ErrorKind),
+    }
+
+    /// A target that answers as told, the last answer first, and what it took.
+    struct ScriptedTarget(Vec<Answer>, Vec<u8>);
+
+    impl Write for &mut ScriptedTarget {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            match self.0.pop().unwrap() {
+                Answer::Take(n) => {
+                    self.1.extend_from_slice(&data[..n]);
+                    Ok(n)
+                }
+                Answer::Fail(kind) => Err(kind.into()),
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            unreachable!("the document is not buffered")
+        }
+    }
+
+    #[test]
+    fn write_fully_repeats_interrupted_and_partial_writes_only() {
+        use io::ErrorKind::{Interrupted, StorageFull, WouldBlock, WriteZero};
+        let run = |mut answers: Vec<Answer>| {
+            answers.reverse();
+            let mut target = ScriptedTarget(answers, Vec::new());
+            let result = write_fully(&mut target, b"document").map_err(|e| e.kind());
+            (result, target.1, target.0.len())
+        };
+        let started = std::time::Instant::now();
+        let bumpy = vec![
+            Answer::Fail(Interrupted),
+            Answer::Take(3),
+            Answer::Fail(WouldBlock),
+            Answer::Fail(WouldBlock),
+            Answer::Take(1),
+            Answer::Take(4),
+        ];
+        assert_eq!(run(bumpy), (Ok(()), b"document".to_vec(), 0));
+        assert!(started.elapsed() >= 2 * RETRY_PAUSE);
+        for (answer, kind) in [
+            (Answer::Fail(StorageFull), StorageFull),
+            (Answer::Take(0), WriteZero),
+        ] {
+            let answers = vec![Answer::Take(2), answer];
+            assert_eq!(run(answers), (Err(kind), b"do".to_vec(), 0));
+        }
+    }
 
     #[test]
     fn json_is_asked_for_before_the_first_double_dash_only() {
@@ -128,7 +257,8 @@ mod tests {
         ]));
     }
 
-    /// Turns [`guard_helper`] on.
+    /// Turns [`guard_helper`] on; with the value `full`, its stdout is
+    /// `/dev/full` (libtest could not start on that).
     const HELPER_ENV: &str = "E2SP_TEST_STDOUT_GUARD_HELPER";
 
     /// Not a test by itself: the process [`run_guard_helper`] starts, because
@@ -136,8 +266,12 @@ mod tests {
     #[test]
     #[expect(clippy::exit, reason = "libtest must not print after the document")]
     fn guard_helper() {
-        if std::env::var_os(HELPER_ENV).is_none() {
+        let Some(mode) = std::env::var_os(HELPER_ENV) else {
             return;
+        };
+        if mode == "full" {
+            let full = File::options().write(true).open("/dev/full").unwrap();
+            nix::unistd::dup2_stdout(full).unwrap();
         }
         colored::control::set_override(true);
         let guard = StdoutGuard::take().unwrap();
@@ -146,17 +280,21 @@ mod tests {
         let child = Command::new("sh").args(["-c", script]).status();
         assert!(child.unwrap().success());
         out_part!("unfinished");
-        let code = guard.finish(Some("helper"), &Ok(CommandOutput::default()));
+        let output = CommandOutput {
+            if_lost: vec!["how to recover".into()],
+            ..CommandOutput::default()
+        };
+        let code = guard.finish(Some("helper"), &Ok(output));
         out_part!("late");
         std::process::exit(i32::from(code != ExitCode::SUCCESS));
     }
 
-    /// Runs [`guard_helper`] in its own process with `stdout`.
-    fn run_guard_helper(stdout: impl Into<Stdio>) -> Output {
+    /// Runs [`guard_helper`] in its own process with `mode` and `stdout`.
+    fn run_guard_helper(mode: &str, stdout: impl Into<Stdio>) -> Output {
         let test = "cli::json_output::tests::guard_helper";
         Command::new(std::env::current_exe().unwrap())
             .args([test, "--exact", "--nocapture", "--test-threads=1"])
-            .env(HELPER_ENV, "1")
+            .env(HELPER_ENV, mode)
             .stdout(stdout)
             .stderr(Stdio::piped())
             .spawn()
@@ -168,7 +306,7 @@ mod tests {
     /// inherits stdout go to stderr, uncoloured. stdout gets only the document.
     #[test]
     fn everything_but_the_document_goes_to_stderr() {
-        let out = run_guard_helper(Stdio::piped());
+        let out = run_guard_helper("1", Stdio::piped());
         assert_eq!(out.status.code(), Some(0), "{out:?}");
         let stdout = String::from_utf8(out.stdout).unwrap();
         let (before, document) = stdout.split_once('{').unwrap();
@@ -180,6 +318,17 @@ mod tests {
         let stderr = String::from_utf8(out.stderr).unwrap();
         assert!(stderr.starts_with("line\nchild\n"), "{stderr}");
         assert!(stderr.ends_with("unfinishedlate"), "{stderr}");
+        assert!(!stderr.contains("how to recover"), "{stderr}");
+    }
+
+    #[test]
+    fn a_lost_document_is_reported_with_its_hints() {
+        let out = run_guard_helper("full", Stdio::piped());
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        let report = "✗ The JSON result could not be written to stdout: ";
+        let (_, report) = stderr.split_once(report).unwrap();
+        assert!(report.ends_with("\nhow to recover\nlate"), "{stderr}");
     }
 
     /// With stdout on a file, that file is the only open copy of it: the child
@@ -188,7 +337,7 @@ mod tests {
     fn children_do_not_inherit_the_reserved_stdout() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("reserved-stdout");
-        let out = run_guard_helper(File::create(&path).unwrap());
+        let out = run_guard_helper("1", File::create(&path).unwrap());
         assert_eq!(out.status.code(), Some(0), "{out:?}");
         assert!(std::fs::read_to_string(&path).unwrap().ends_with("}\n"));
         let stderr = String::from_utf8(out.stderr).unwrap();
