@@ -20,6 +20,7 @@
 use std::fmt;
 
 use crate::constants::WP_CLI_LOCAL_TIMEOUT;
+use crate::utils::bounded_process::is_truncated;
 use crate::utils::wp_cli::{RunStep, WpCliError, WpCliStep};
 use crate::utils::wp_setup::{SetupStep, public_option_update};
 
@@ -208,8 +209,12 @@ pub fn read_site_urls(runner: &impl RunStep) -> Result<SiteUrls, WpCliError> {
 ///
 /// # Returns
 ///
-/// `None` if there is no such line or any field is malformed.
+/// `None` if there is no such line, any field is malformed, or `stdout` was
+/// truncated (the real report comes last).
 fn parse_report(stdout: &str) -> Option<SiteUrls> {
+    if is_truncated(stdout) {
+        return None;
+    }
     let fields: Vec<&str> = stdout
         .lines()
         .map(|line| line.trim_end().split(':').collect::<Vec<_>>())
@@ -387,6 +392,8 @@ mod tests {
 
     const SITE: &str = "example.com";
 
+    use crate::utils::bounded_process::truncated;
+
     /// Lowercase hex, like PHP's `bin2hex`.
     fn hex(value: &str) -> String {
         value.bytes().map(|b| format!("{b:02x}")).collect()
@@ -486,6 +493,13 @@ mod tests {
         ] {
             assert_eq!(parse_report(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn parse_report_rejects_truncated_output() {
+        let line = "E2SP-URLS:0:0:61:0:61\n";
+        assert!(parse_report(line).is_some());
+        assert_eq!(parse_report(&truncated(line)), None);
     }
 
     #[test]

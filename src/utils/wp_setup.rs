@@ -26,12 +26,17 @@ use colored::Colorize;
 use crate::constants::{
     DEFAULT_SETUP_LOCALE, NGINX_HTTPS_CONFIG_MARKER, WP_CLI_LOCAL_TIMEOUT, WP_CLI_NETWORK_TIMEOUT,
 };
+use crate::utils::bounded_process::is_truncated;
 use crate::utils::setup_profile::ResolvedSetup;
 use crate::utils::wp_cli::{RunStep, WpCliError, WpCliStep};
 
 /// stdout `wp core install` prints (with exit 0) when WordPress is already
 /// installed (WP-CLI `Core_Command::install`).
 pub const ALREADY_INSTALLED_MESSAGE: &str = "WordPress is already installed.";
+
+/// Why a result cannot be trusted when its output was cut.
+const OUTPUT_TRUNCATED: &str =
+    "it printed too much output to tell the result (does a plugin print on every request?)";
 
 /// Label of the `core install` step (the first step of every plan).
 pub const CORE_INSTALL_LABEL: &str = "install WordPress";
@@ -167,6 +172,9 @@ pub enum SetupFailure {
     Command(WpCliError),
     /// `core install` reported that WordPress is already installed (D11).
     AlreadyInstalled,
+    /// The command printed too much output to check it
+    /// ([`crate::utils::bounded_process::OUTPUT_LIMIT`]).
+    OutputTruncated,
     /// A read-back value differs from the one written.
     Mismatch {
         /// Value that was written.
@@ -182,6 +190,7 @@ impl fmt::Display for SetupFailure {
         match self {
             Self::Command(e) => write!(f, "{e}"),
             Self::AlreadyInstalled => f.write_str(ALREADY_INSTALLED_MESSAGE),
+            Self::OutputTruncated => f.write_str(OUTPUT_TRUNCATED),
             Self::Mismatch { expected, actual } => {
                 write!(f, "expected '{expected}', WordPress has '{actual}'")
             }
@@ -379,10 +388,13 @@ pub fn plan_setup(setup: &ResolvedSetup, url: &SiteUrl) -> Vec<SetupStep> {
 ///
 /// # Errors
 ///
-/// [`SetupFailure::AlreadyInstalled`] or [`SetupFailure::Mismatch`].
+/// [`SetupFailure::AlreadyInstalled`], [`SetupFailure::Mismatch`], or
+/// [`SetupFailure::OutputTruncated`] when stdout is needed but incomplete.
 fn check_output(expect: &Expectation, stdout: &str) -> Result<(), SetupFailure> {
     match expect {
         Expectation::Success => Ok(()),
+        // What the check looks for may be in the part that was dropped.
+        _ if is_truncated(stdout) => Err(SetupFailure::OutputTruncated),
         Expectation::FreshInstall if stdout.contains(ALREADY_INSTALLED_MESSAGE) => {
             Err(SetupFailure::AlreadyInstalled)
         }
@@ -445,7 +457,8 @@ const NOT_INSTALLED_STATUS: i32 = 1;
 ///
 /// `WP_DEBUG` is on, so plain stderr output (notices) is not a signal. Exit 1
 /// also covers WP-CLI errors (DB down, PHP fatal), recognised by an `Error:`
-/// line. Any other status (e.g. 137 killed, 255 early PHP fatal) means the
+/// line; truncated stderr may have lost that line, so it counts as an error.
+/// Any other status (e.g. 137 killed, 255 early PHP fatal) means the
 /// check itself did not complete.
 ///
 /// # Errors
@@ -456,7 +469,9 @@ fn interpret_is_installed(result: Result<String, WpCliError>) -> Result<bool, Wp
     match result {
         Ok(_) => Ok(true),
         Err(WpCliError::Failed { status, stderr, .. })
-            if status == NOT_INSTALLED_STATUS && !has_error_line(&stderr) =>
+            if status == NOT_INSTALLED_STATUS
+                && !has_error_line(&stderr)
+                && !is_truncated(&stderr) =>
         {
             Ok(false)
         }
@@ -586,6 +601,28 @@ mod tests {
     /// Owned args from string slices.
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    // --- truncated output -------------------------------------------------------
+
+    #[test]
+    fn truncated_output_is_never_trusted_where_it_matters() {
+        use crate::utils::bounded_process::truncated;
+        let cut = truncated("UTC");
+        assert_eq!(check_output(&Expectation::Success, &cut), Ok(()));
+        for expect in [
+            Expectation::FreshInstall,
+            Expectation::Equals("UTC".to_string()),
+        ] {
+            assert_eq!(
+                check_output(&expect, &cut),
+                Err(SetupFailure::OutputTruncated)
+            );
+        }
+        // Exit 1 without a visible `Error:` line is only "not installed" when
+        // stderr is complete.
+        assert_eq!(interpret_is_installed(Err(failed("notice"))), Ok(false));
+        assert!(interpret_is_installed(Err(failed(&truncated("notice")))).is_err());
     }
 
     // --- scheme / URL ---------------------------------------------------------

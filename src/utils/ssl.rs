@@ -810,7 +810,24 @@ fn acme_info(site_name: &str) -> Result<String, String> {
 /// * `site_name` - Domain (certificate name) to query
 fn run_acme_info(site_name: &str) -> io::Result<String> {
     let output = run_acme_quiet(&["--info", "-d", site_name], ACME_LOCAL_TIMEOUT)?;
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    complete_info(&output.stdout)
+}
+
+/// The `--info` stdout as text, only if complete (pure): a missing
+/// `DOMAIN_CONF=` line would read as "not registered".
+///
+/// # Errors
+///
+/// [`io::ErrorKind::InvalidData`] if it was truncated (never quoting it: it
+/// may hold hook credentials).
+fn complete_info(stdout: &[u8]) -> io::Result<String> {
+    if bounded_process::is_truncated(stdout) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "acme.sh --info printed too much output to be read safely",
+        ));
+    }
+    Ok(String::from_utf8_lossy(stdout).into_owned())
 }
 
 /// Maps an `acme.sh --info` run for checks that tolerate a host without a
@@ -826,13 +843,13 @@ fn run_acme_info(site_name: &str) -> io::Result<String> {
 /// * `Err(AcmeUnusable::Missing)` - `NotFound` when spawning it (resolved,
 ///   then gone)
 /// * `Err(AcmeUnusable::Hung)` - It outlived [`ACME_LOCAL_TIMEOUT`] and was
-///   killed
+///   killed, or its output was truncated ([`complete_info`])
 /// * `Err(AcmeUnusable::Unstartable)` - Any other spawn error (e.g.
 ///   `ENOEXEC`, `EACCES`); the caller falls back to the on-disk check
 fn info_or_unusable(result: io::Result<String>) -> Result<String, AcmeUnusable> {
     result.map_err(|e| match e.kind() {
         io::ErrorKind::NotFound => AcmeUnusable::Missing,
-        io::ErrorKind::TimedOut => AcmeUnusable::Hung(e.to_string()),
+        io::ErrorKind::TimedOut | io::ErrorKind::InvalidData => AcmeUnusable::Hung(e.to_string()),
         _ => AcmeUnusable::Unstartable(e.to_string()),
     })
 }
@@ -935,10 +952,14 @@ fn is_certificate_expiring(cert_path: &Path, within_secs: u64) -> bool {
 /// # Returns
 ///
 /// For a timeout, its message (`acme.sh <command> timed out after N s and
-/// was killed: <output>`); otherwise the start error plus where to get
+/// was killed: <output>`), and for unusable output ([`complete_info`]) its
+/// message; otherwise the start error plus where to get
 /// acme.sh.
 fn acme_execution_error(error: io::Error) -> String {
-    if error.kind() == io::ErrorKind::TimedOut {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::InvalidData
+    ) {
         return error.to_string();
     }
     format!(
@@ -1598,6 +1619,30 @@ mod tests {
         let msg = acme_execution_error(io::Error::new(io::ErrorKind::NotFound, "gone"));
         assert!(msg.starts_with("Failed to execute acme.sh: gone."), "{msg}");
         assert!(msg.contains(ACME_SH_FALLBACK_PATH), "{msg}");
+    }
+
+    #[test]
+    fn test_truncated_info_is_never_read_as_not_registered() {
+        let info = format!("DOMAIN_CONF=/x\n{}", "y".repeat(1 << 21));
+        let script = "printf 'DOMAIN_CONF=/x\\n'; head -c 2097152 /dev/zero";
+        let run = |script: &str| {
+            run_acme_command(
+                fake_acme(script),
+                &["--info"],
+                Duration::from_secs(10),
+                TimeoutOutput::Hide,
+            )
+            .expect("ran")
+        };
+        assert_eq!(complete_info(info.as_bytes()).expect("complete"), info);
+        let error = complete_info(&run(script).stdout).expect_err("truncated");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        let text = acme_execution_error(io::Error::new(error.kind(), error.to_string()));
+        assert!(!text.contains("DOMAIN_CONF") && !text.contains("Failed to execute"));
+        assert!(matches!(
+            info_or_unusable(Err(error)),
+            Err(AcmeUnusable::Hung(_))
+        ));
     }
 
     #[test]
