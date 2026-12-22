@@ -34,6 +34,8 @@ use crate::constants::{
 };
 use mysql::prelude::*;
 use mysql::*;
+use std::sync::mpsc;
+use std::thread;
 use std::time::Duration;
 
 /// Custom error type for database operations.
@@ -150,7 +152,8 @@ impl From<mysql::Error> for DbError {
 struct DbLimits {
     /// Server-side `lock_wait_timeout`, in seconds (≥ 1).
     lock_wait_secs: u32,
-    /// Client read/write timeout per I/O call (non-zero).
+    /// Client read/write timeout per I/O call (non-zero); also the limit of
+    /// connecting as a whole ([`connect_within`]).
     io: Duration,
     /// TCP connect timeout (non-zero; TCP fallback only).
     connect: Duration,
@@ -524,8 +527,9 @@ fn create_connection(config: &DbConfig) -> Result<Conn, DbError> {
     create_connection_with(config, &DbLimits::PRODUCTION)
 }
 
-/// Creates a connection to the MySQL/MariaDB server, bounded by `limits`
-/// ([`bounded_opts`]).
+/// Creates a connection to the MySQL/MariaDB server, bounded by `limits`:
+/// connecting as a whole by `limits.io` ([`connect_within`]), the session by
+/// [`bounded_opts`].
 ///
 /// Root uses Unix-socket authentication (no password; the process must run
 /// as system root, i.e. via sudo) on the first existing [`SOCKET_PATHS`]
@@ -539,14 +543,72 @@ fn create_connection(config: &DbConfig) -> Result<Conn, DbError> {
 ///
 /// # Errors
 ///
-/// [`DbError::IoTimeout`] if the server does not answer in time, else
-/// [`DbError::ConnectionError`] (also when the session limit cannot be set).
+/// [`DbError::ConnectionError`], also when the server does not answer in time
+/// ([`no_answer`]) or the session limit cannot be set.
 fn create_connection_with(config: &DbConfig, limits: &DbLimits) -> Result<Conn, DbError> {
     let socket = SOCKET_PATHS
         .into_iter()
         .find(|path| std::path::Path::new(path).exists());
-    Conn::new(connection_opts(config, socket, limits))
+    connect_within(connection_opts(config, socket, limits), limits.io)
+        .ok_or_else(|| no_answer(limits))?
         .map_err(|e| connection_error(config, socket, limits, e))
+}
+
+/// Name of the thread [`connect_within`] connects on (Linux keeps 15 bytes).
+const CONNECT_THREAD: &str = "mysql-connect";
+
+/// `Conn::new(opts)`, waiting at most `limit` for connect, handshake and
+/// `init` statements together.
+///
+/// Why a thread: `connect()` on a Unix socket blocks without limit while the
+/// server's accept backlog is full (frozen server), and mysql 26 neither
+/// limits it nor lets the caller supply the socket. A probe before it cannot
+/// help: it may itself take the last free backlog slot.
+///
+/// On expiry the thread is abandoned. That is safe only because it changes
+/// nothing on the server (log in, session variables): never run a statement
+/// with an effect in it. If the server recovers, the late connection is
+/// closed; else the thread ends with the process.
+///
+/// # Arguments
+///
+/// * `opts` - Connection options.
+/// * `limit` - Wall-clock limit.
+///
+/// # Returns
+///
+/// The result of `Conn::new` (also an error if the thread could not run), or
+/// `None` if there was none within `limit`.
+fn connect_within(opts: OptsBuilder, limit: Duration) -> Option<mysql::Result<Conn>> {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let connecting = thread::Builder::new()
+        .name(CONNECT_THREAD.into())
+        .spawn(move || {
+            // Fails when nobody waits any more: drops, so closes, the connection.
+            let _ = sender.send(Conn::new(opts));
+        });
+    if let Err(e) = connecting {
+        return Some(Err(e.into()));
+    }
+    match receiver.recv_timeout(limit) {
+        Ok(result) => Some(result),
+        Err(mpsc::RecvTimeoutError::Timeout) => None,
+        // Only a panic in the mysql crate drops the sender unused.
+        Err(mpsc::RecvTimeoutError::Disconnected) => Some(Err(std::io::Error::other(
+            "the connecting thread ended without a result",
+        )
+        .into())),
+    }
+}
+
+/// The error for a server that did not complete a connection within
+/// `limits.io`. Not [`DbError::IoTimeout`]: no statement was sent yet, so
+/// nothing can have taken effect.
+fn no_answer(limits: &DbLimits) -> DbError {
+    DbError::ConnectionError(format!(
+        "no answer from the MySQL server within {} s (hung or overloaded)",
+        limits.io.as_secs()
+    ))
 }
 
 /// Connection options for `config`: the Unix `socket` for root when one
@@ -589,12 +651,8 @@ fn connection_error(
     limits: &DbLimits,
     err: mysql::Error,
 ) -> DbError {
-    // No statement was sent yet: unlike `IoTimeout`, nothing can have taken effect.
     if is_io_timeout(&err) {
-        return DbError::ConnectionError(format!(
-            "no answer from the MySQL server within {} s (hung or overloaded)",
-            limits.io.as_secs()
-        ));
+        return no_answer(limits);
     }
     let message = match (config.user == DB_ROOT_USER, socket) {
         (true, Some(_)) if err.to_string().contains("Access denied") => format!(
@@ -1017,8 +1075,85 @@ pub fn create_db_name(site_name: &str) -> String {
     format!("wp_{}", site_name.replace(['.', '-'], "_"))
 }
 
+/// A frozen MySQL server as `connect()` sees it, without a server: tests here
+/// and in [`crate::utils::bounded_process`].
+#[cfg(test)]
+pub(super) mod full_backlog {
+    use super::*;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    /// A listening Unix socket whose accept backlog is full, so the next
+    /// `connect()` blocks.
+    pub(in crate::utils) struct FullBacklog {
+        /// Holds the socket file.
+        dir: tempfile::TempDir,
+        /// Accepts nothing until [`FullBacklog::accept_blocked`].
+        listener: UnixListener,
+        /// The connection filling the backlog.
+        _filler: UnixStream,
+    }
+
+    impl FullBacklog {
+        /// Listens with backlog 0 (Linux then queues one) and fills it.
+        pub(in crate::utils) fn new() -> Self {
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = dir.path().join("s");
+            let listener = UnixListener::bind(&path).unwrap();
+            // SAFETY: a second `listen` on our own socket only sets its backlog.
+            assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+            let filler = UnixStream::connect(&path).unwrap();
+            Self {
+                dir,
+                listener,
+                _filler: filler,
+            }
+        }
+
+        /// Options to connect to it, with a read timeout no test waits for.
+        pub(in crate::utils) fn opts(&self) -> OptsBuilder {
+            OptsBuilder::new()
+                .socket(self.dir.path().join("s").to_str())
+                .read_timeout(Some(Duration::from_secs(60)))
+        }
+
+        /// Accepts the filler, which lets a blocked `connect()` through, and
+        /// returns that connection.
+        pub(in crate::utils) fn accept_blocked(&self) -> UnixStream {
+            drop(self.listener.accept().unwrap());
+            self.listener.accept().unwrap().0
+        }
+    }
+
+    /// Abandons a [`connect_within`] whose thread stays blocked in
+    /// `connect()` for as long as the returned server lives.
+    ///
+    /// # Returns
+    ///
+    /// The server and the id of the blocked thread.
+    pub(in crate::utils) fn abandon_connect() -> (FullBacklog, libc::pid_t) {
+        let backlog = FullBacklog::new();
+        assert!(connect_within(backlog.opts(), Duration::from_millis(100)).is_none());
+        let tid = connect_thread().expect("the connecting thread is still there");
+        (backlog, tid)
+    }
+
+    /// Id of this process's [`CONNECT_THREAD`], if one is running.
+    pub(in crate::utils) fn connect_thread() -> Option<libc::pid_t> {
+        std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .flatten()
+            .find(|task| {
+                std::fs::read_to_string(task.path().join("comm"))
+                    .is_ok_and(|name| name.trim() == CONNECT_THREAD)
+            })
+            .and_then(|task| task.file_name().to_str()?.parse().ok())
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::full_backlog::FullBacklog;
     use super::*;
 
     // ===== Database Name Validation Tests =====
@@ -1495,6 +1630,58 @@ mod tests {
         let msg = connection_error(&app, None, &SHORT, refused()).to_string();
         assert!(msg.starts_with("Connection failed: "), "{msg}");
         assert!(!msg.contains("sudo"), "{msg}");
+    }
+
+    // ===== Connect limit =====
+
+    #[test]
+    fn test_no_answer_names_the_limit_and_no_effect() {
+        assert_eq!(
+            no_answer(&DbLimits::PRODUCTION).to_string(),
+            "Connection failed: no answer from the MySQL server within 120 s (hung or overloaded)"
+        );
+    }
+
+    #[test]
+    fn test_connect_within_gives_up_on_a_full_backlog_and_closes_a_late_connection() {
+        let backlog = FullBacklog::new();
+        let limit = Duration::from_millis(300);
+        let started = std::time::Instant::now();
+        assert!(connect_within(backlog.opts(), limit).is_none());
+        let elapsed = started.elapsed();
+        assert!(elapsed >= limit, "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+
+        // The server recovers: the abandoned connect gets through; it must
+        // not stay open. (The mysql crate says COM_QUIT, then closes.)
+        let mut late = backlog.accept_blocked();
+        late.shutdown(std::net::Shutdown::Write).unwrap();
+        late.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        std::io::Read::read_to_end(&mut late, &mut Vec::new()).expect("closed by e2sp");
+    }
+
+    #[test]
+    fn test_connect_within_covers_a_silent_handshake() {
+        // Accepted into the backlog, never greeted: `limit` ends it although
+        // the read timeout of the options is far longer.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("s");
+        let _silent = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let opts = OptsBuilder::new()
+            .socket(path.to_str())
+            .read_timeout(Some(Duration::from_secs(60)));
+        assert!(connect_within(opts, Duration::from_millis(300)).is_none());
+    }
+
+    #[test]
+    fn test_connect_within_reports_a_connect_error_at_once() {
+        let opts = OptsBuilder::new().socket(Some("/nonexistent/e2sp.sock"));
+        let started = std::time::Instant::now();
+        let result = connect_within(opts, Duration::from_secs(60));
+        let err = result.expect("a result").expect_err("no server");
+        assert!(err.to_string().contains("/nonexistent/e2sp.sock"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(30));
     }
 
     // ===== Configuration Tests =====

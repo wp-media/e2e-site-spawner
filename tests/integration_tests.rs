@@ -6528,6 +6528,138 @@ exec /usr/sbin/nginx "$@"
         life.delete();
     }
 
+    /// The database server stopped (`SIGSTOP`) with a full accept backlog, so
+    /// that `connect()` blocks. Dropping it always resumes the server.
+    struct FrozenDb {
+        /// The server's process id.
+        pid: libc::pid_t,
+    }
+
+    impl FrozenDb {
+        /// More than any backlog here (measured: 81 on MariaDB, 152 on MySQL).
+        const MAX_FILLERS: usize = 5000;
+
+        /// Stops the server and fills its backlog. Only in the image.
+        fn freeze() -> Self {
+            let pid = Self::server_pid();
+            // The guard exists before the signal: a failure below resumes it.
+            let frozen = Self { pid };
+            frozen.signal(libc::SIGSTOP);
+            let stat = format!("/proc/{pid}/stat");
+            let stopped = || std::fs::read_to_string(&stat).unwrap().contains(") T ");
+            assert!(poll_for(5, stopped), "server {pid} did not stop");
+            // A closed connection keeps its slot until the server accepts it.
+            let filled = (0..Self::MAX_FILLERS).any(|_| !Self::connects());
+            assert!(filled, "the backlog never filled up");
+            frozen
+        }
+
+        /// The server's pid: the peer of its socket is who called `listen()`.
+        fn server_pid() -> libc::pid_t {
+            use std::os::fd::AsRawFd;
+            let stream = std::os::unix::net::UnixStream::connect(HiddenDbSocket::SOCKET).unwrap();
+            let mut peer = libc::ucred {
+                pid: 0,
+                uid: 0,
+                gid: 0,
+            };
+            let mut len = size_of::<libc::ucred>() as libc::socklen_t;
+            // SAFETY: `peer` and `len` are valid and match `SO_PEERCRED`.
+            let result = unsafe {
+                libc::getsockopt(
+                    stream.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_PEERCRED,
+                    (&raw mut peer).cast(),
+                    &mut len,
+                )
+            };
+            assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+            assert!(peer.pid > 1, "pid {}", peer.pid);
+            peer.pid
+        }
+
+        /// Whether the backlog takes one more connection, without waiting;
+        /// if so that slot stays used. Any error but "full" panics.
+        fn connects() -> bool {
+            use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+            // SAFETY: a new socket, owned at once; all-zero `sockaddr_un` is
+            // valid, and the path (checked by `zip`) fits with its NUL.
+            let (socket, mut addr) = unsafe {
+                let kind = libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
+                let fd = libc::socket(libc::AF_UNIX, kind, 0);
+                assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+                let addr: libc::sockaddr_un = std::mem::zeroed();
+                (OwnedFd::from_raw_fd(fd), addr)
+            };
+            addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            for (to, from) in addr.sun_path.iter_mut().zip(HiddenDbSocket::SOCKET.bytes()) {
+                *to = from as libc::c_char;
+            }
+            let len = size_of::<libc::sockaddr_un>() as libc::socklen_t;
+            // SAFETY: `addr` is an initialised `sockaddr_un` of `len` bytes.
+            if unsafe { libc::connect(socket.as_raw_fd(), (&raw const addr).cast(), len) } == 0 {
+                return true;
+            }
+            let err = std::io::Error::last_os_error();
+            assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock, "{err}");
+            false
+        }
+
+        /// Sends `sig` to the server.
+        fn signal(&self, sig: libc::c_int) {
+            // SAFETY: plain `kill` of the image's own database server.
+            if unsafe { libc::kill(self.pid, sig) } != 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("signal {sig} to database server {}: {err}", self.pid);
+            }
+        }
+    }
+
+    impl Drop for FrozenDb {
+        /// Resumes the server.
+        fn drop(&mut self) {
+            self.signal(libc::SIGCONT);
+        }
+    }
+
+    /// A frozen server with a full backlog blocks `connect()` itself: `spawn`
+    /// still ends at the real 120 s limit, changing nothing, although its
+    /// connect is still blocked when it exits.
+    #[test]
+    #[ignore]
+    fn test_early_spawn_with_frozen_mysql_ends_at_the_limit_as_root() {
+        let _root = root_test_lock();
+        let test = "test_early_spawn_with_frozen_mysql_ends_at_the_limit_as_root";
+        if !e2e_image_or_skip(test, "stops the MySQL server") {
+            return;
+        }
+        let life = LifecycleCleanup::fresh("early-frozen.e2sp.test");
+        let before = EarlyState::read(&life.site);
+        let frozen = FrozenDb::freeze();
+        let started = std::time::Instant::now();
+        // Killed (no exit code) if it blocks: a regression must not hang the run.
+        let out = cmd!()
+            .args(["spawn", life.site.0])
+            .timeout(std::time::Duration::from_secs(150))
+            .output()
+            .unwrap();
+        let elapsed = started.elapsed().as_secs();
+        assert!(!FrozenDb::connects(), "the backlog did not stay full");
+        drop(frozen);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "after {elapsed} s: {stderr}");
+        assert!(elapsed >= 120, "gave up after {elapsed} s: {stderr}");
+        for expected in [
+            "Connection failed: no answer from the MySQL server within 120 s",
+            "Nothing was changed",
+        ] {
+            assert!(stderr.contains(expected), "{stderr}");
+        }
+        assert!(!stderr.contains("reverting"), "{stderr}");
+        assert_eq!(EarlyState::read(&life.site), before);
+    }
+
     /// An acme.sh registration that predates the spawn is no reason to
     /// refuse, and the rollback of a failed spawn never `--remove`s it.
     #[test]

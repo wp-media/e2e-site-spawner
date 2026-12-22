@@ -24,7 +24,8 @@
 //!   signals for that window ([`SpawnWindow`]; the child gets the prior mask
 //!   back before exec), so a signal aimed at it stays pending and is handled
 //!   once the group is tracked. A handler on another thread (pipe threads
-//!   of an earlier run, test harness threads; a run's own pipe threads start
+//!   of an earlier run, a thread abandoned in a MySQL `connect()`
+//!   (`utils::db`), test harness threads; a run's own pipe threads start
 //!   after the window, unblocked) must never wait for the window: its thread
 //!   may hold a lock the spawn needs (a malloc arena lock, which `fork`
 //!   takes), a deadlock only `SIGKILL` ended. It hands the signal over
