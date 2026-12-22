@@ -11,8 +11,12 @@ readonly FIXTURE_DB="wp_qa_fixture_e2sp_test" # e2sp's create_db_name(FIXTURE_SI
 readonly SITES_ROOT="/var/www/html"
 readonly CONF_D="/etc/nginx/conf.d"
 
+# Tests of the Pebble leg, one name per line (in ACME=pebble images only).
+readonly PEBBLE_TESTS="/usr/local/lib/e2sp-e2e/pebble/tests.txt"
+
 e2sp=""
 expected_db=""
+expected_acme="fake"
 bins=()
 extra=()
 
@@ -29,13 +33,19 @@ db_client() {
 # usage — print the usage text on stdout.
 usage() {
     cat <<EOF
-Usage: e2sp-e2e-run-tests --db SERVER --e2sp PATH TEST_BIN... [-- LIBTEST_ARG...]
+Usage: e2sp-e2e-run-tests --db SERVER [--acme KIND] --e2sp PATH TEST_BIN... [-- LIBTEST_ARG...]
   --db SERVER   the database server this run is meant for: mariadb or mysql
                 (incl. MySQL derivatives). If the running server is another
                 one, the run aborts (exit 1) before any test.
+  --acme KIND   the acme.sh this run is meant for: fake (default) or pebble
+                (the real one). If the image was built with the other one, the
+                run aborts (exit 1). pebble runs only the tests that depend on
+                acme.sh ($PEBBLE_TESTS),
+                without the fixture.
   --e2sp PATH   e2sp binary used to spawn/delete the WordPress fixture site
   TEST_BIN      libtest executables from 'cargo test --no-run'
-  LIBTEST_ARG   extra args for every binary (e.g. a test-name filter)
+  LIBTEST_ARG   extra args for every binary (e.g. a test-name filter; with
+                --acme pebble only name filters)
   -h, --help    show this help
 
 Spawns a fresh, NOT installed WordPress site ($FIXTURE_SITE), exported as
@@ -60,6 +70,7 @@ parse_args() {
         case "$1" in
             -h|--help) usage; exit 0 ;;
             --db) [ $# -ge 2 ] || usage_error "--db needs a server"; expected_db="$2"; shift 2 ;;
+            --acme) [ $# -ge 2 ] || usage_error "--acme needs a kind"; expected_acme="$2"; shift 2 ;;
             --e2sp) [ $# -ge 2 ] || usage_error "--e2sp needs a path"; e2sp="$2"; shift 2 ;;
             --) shift; extra=("$@"); break ;;
             -*) usage_error "unknown option $1" ;;
@@ -69,6 +80,14 @@ parse_args() {
     case "$expected_db" in
         mariadb|mysql) ;;
         *) usage_error "--db must be 'mariadb' or 'mysql', got '$expected_db'" ;;
+    esac
+    case "$expected_acme" in
+        fake) ;;
+        pebble)
+            for arg in "${extra[@]}"; do
+                case "$arg" in -*) usage_error "--acme pebble takes only name filters after --, got '$arg'" ;; esac
+            done ;;
+        *) usage_error "--acme must be 'fake' or 'pebble', got '$expected_acme'" ;;
     esac
     [ -n "$e2sp" ] || usage_error "--e2sp is required"
     [ -x "$e2sp" ] || usage_error "not executable: $e2sp"
@@ -91,6 +110,22 @@ check_db() {
         exit 1
     fi
     log "database server: $reported"
+}
+
+# check_acme — abort unless the image was built with $expected_acme. That its
+# acme.sh really is that one is checked by the entrypoint (pebble) and by every
+# test that requests a certificate (tests/support/mod.rs). Outside the image
+# (a QA VM) those tests skip a real acme.sh, so the default is accepted there.
+check_acme() {
+    if [ "${E2SP_E2E:-}" != 1 ] && [ "$expected_acme" = fake ]; then
+        log "acme.sh: not the e2e image, tests that request a certificate need the fake"
+        return
+    fi
+    if [ "${E2SP_E2E_ACME:-}" != "$expected_acme" ]; then
+        log "ERROR: expected an image built with ACME=$expected_acme (--acme), but this one has '${E2SP_E2E_ACME:-}'"
+        exit 1
+    fi
+    log "acme.sh: $expected_acme"
 }
 
 # delete_fixture — best-effort removal of the fixture site (EXIT trap).
@@ -144,8 +179,59 @@ run_bins() {
     return "$failed"
 }
 
+# selected NAME — whether NAME matches one of the user's name filters ($extra;
+# none = every name).
+selected() {
+    local filter
+    [ ${#extra[@]} -gt 0 ] || return 0
+    for filter in "${extra[@]}"; do
+        [[ "$1" != *"$filter"* ]] || return 0
+    done
+    return 1
+}
+
+# run_pebble_bins — run the tests named in $PEBBLE_TESTS, each found in exactly
+# one binary (else abort before any test: a renamed test must not vanish);
+# return 1 if any failed.
+run_pebble_bins() {
+    local bin name path failed=0 run=0
+    local -A bin_of=() path_of=()
+    for bin in "${bins[@]}"; do
+        while IFS= read -r path; do
+            name="${path##*::}"
+            [ -z "${bin_of[$name]:-}" ] || bin_of[$name]="several binaries"
+            bin_of[$name]="${bin_of[$name]:-$bin}"
+            path_of[$name]="$path"
+        done < <("$bin" --ignored --list --format terse | sed -n 's/: test$//p')
+    done
+    local names=()
+    mapfile -t names < <(grep -v -e '^#' -e '^$' "$PEBBLE_TESTS")
+    [ ${#names[@]} -gt 0 ] || { log "ERROR: no test in $PEBBLE_TESTS"; exit 1; }
+    for name in "${names[@]}"; do
+        [ -x "${bin_of[$name]:-}" ] \
+            || { log "ERROR: $name ($PEBBLE_TESTS) is in ${bin_of[$name]:-no given binary}"; exit 1; }
+    done
+    for bin in "${bins[@]}"; do
+        local paths=()
+        for name in "${names[@]}"; do
+            [ "${bin_of[$name]}" = "$bin" ] && selected "$name" && paths+=("${path_of[$name]}")
+        done
+        [ ${#paths[@]} -gt 0 ] || continue
+        run=$((run + ${#paths[@]}))
+        log "running ${#paths[@]} acme.sh tests: $bin"
+        "$bin" --ignored --test-threads=1 --exact "${paths[@]}" || { failed=1; log "FAILED: $bin"; }
+    done
+    [ "$run" -gt 0 ] || { log "ERROR: no test matches: ${extra[*]}"; exit 1; }
+    return "$failed"
+}
+
 parse_args "$@"
 [ "$(id -u)" -eq 0 ] || { log "ERROR: must run as root"; exit 1; }
 check_db
-spawn_fixture
-run_bins
+check_acme
+if [ "$expected_acme" = pebble ]; then
+    run_pebble_bins
+else
+    spawn_fixture
+    run_bins
+fi

@@ -1,0 +1,17 @@
+# Tests the runner executes with --acme pebble: those that depend on acme.sh
+# and pass with the real one. Must equal the tests gated by
+# `pebble_acme_or_skip` / `fake_or_pebble_acme_or_skip` (tests/support/mod.rs);
+# `test_pebble_test_list_matches_the_gates` checks it.
+test_ssl_spawn_static_then_delete_as_root
+test_ssl_update_enables_https_as_root
+test_urls_update_ssl_switches_and_rerun_finishes_as_root
+test_pebble_no_real_ca_is_reachable_as_root
+test_pebble_issue_and_renew_as_root
+test_pebble_respawn_reuses_or_reissues_as_root
+test_pebble_refused_validation_reverts_spawn_as_root
+test_pebble_refused_validation_reverts_update_as_root
+test_pebble_failed_reload_reverts_spawn_as_root
+test_pebble_rate_limit_reverts_spawn_as_root
+test_pebble_bad_nonce_as_root
+test_pebble_interrupted_issue_leaves_token_as_root
+test_pebble_issue_timeout_leaves_token_and_rolls_back_as_root

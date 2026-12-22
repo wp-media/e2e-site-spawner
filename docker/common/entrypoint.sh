@@ -2,8 +2,9 @@
 # e2sp e2e container entrypoint (web-server agnostic).
 #
 # Starts the image's database server (MariaDB or MySQL), every installed
-# PHP-FPM version and the web server (via the image's start-web hook), waits
-# until each is ready, then `exec "$@"`.
+# PHP-FPM version, the web server (via the image's start-web hook) and, in an
+# ACME=pebble image, the ACME test server (start-acme hook), waits until each
+# is ready, then `exec "$@"`.
 # No service manager: daemons are plain background processes. The image runs
 # this script under tini (PID 1), which reaps them and forwards signals.
 #
@@ -11,6 +12,8 @@
 #                        default 30).
 #      E2SP_E2E_DB       database server installed in the image: `mariadb` or
 #                        `mysql`. Set by the Dockerfile, not a runtime choice.
+#      E2SP_E2E_ACME     acme.sh installed in the image: `fake` or `pebble`
+#                        (the real one). Also set by the Dockerfile.
 set -eu
 
 LIB_DIR=/usr/local/lib/e2sp-e2e
@@ -114,10 +117,21 @@ start_web() {
     "$LIB_DIR/start-web" || die "web server failed to start"
 }
 
+# start_acme — run the ACME hook of an ACME=pebble image (contract: 0 only once
+# acme.sh can reach Pebble and no real CA); the fake needs no server.
+start_acme() {
+    case "${E2SP_E2E_ACME:-}" in
+        fake) ;;
+        pebble) "$LIB_DIR/pebble/start-acme" || die "ACME test server failed to start" ;;
+        *) die "E2SP_E2E_ACME must be 'fake' or 'pebble', got '${E2SP_E2E_ACME:-}'" ;;
+    esac
+}
+
 [ "$(id -u)" -eq 0 ] || die "must run as root (the stack and e2sp need it)"
 check_timeout
 install -d -m 0755 "$LOG_DIR"
 start_db
 start_php_fpm
 start_web
+start_acme
 exec "$@"

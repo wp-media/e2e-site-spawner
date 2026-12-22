@@ -6,7 +6,9 @@ mod support;
 #[cfg(test)]
 mod tests {
     use super::support::{
-        db_client, e2e_image_or_skip, fake_acme_or_skip, in_e2e_image, print_skip, root_test_lock,
+        AcmeFault, INSTALLED_ACME, LETS_ENCRYPT_HOST, StalledCa, addresses_of, challenge_tokens,
+        db_client, e2e_image_or_skip, fake_acme_or_skip, fake_or_pebble_acme_or_skip, in_e2e_image,
+        only_loopback, pebble_acme_or_skip, print_skip, root_test_lock,
     };
     use predicates::prelude::*;
 
@@ -878,8 +880,9 @@ mod tests {
     // self-signed certs offline. Anywhere else (e.g. a QA VM with the real
     // acme.sh) they print a SKIPPED line and return, so they never request a
     // real certificate. Inside the image (`E2SP_E2E=1`) a missing or broken
-    // fake fails them instead, so the suite cannot pass by skipping. The gate
-    // (`fake_acme_or_skip`) lives in tests/support/mod.rs since P6.8.
+    // fake fails them instead, so the suite cannot pass by skipping. The gates
+    // live in tests/support/mod.rs; tests with `fake_or_pebble_acme_or_skip`
+    // also run with the real acme.sh against Pebble.
 
     /// Where acme.sh (and the fake) keep per-domain state for root.
     const ACME_HOME: &str = "/root/.acme.sh";
@@ -1131,7 +1134,7 @@ mod tests {
     #[ignore]
     fn test_ssl_spawn_static_then_delete_as_root() {
         let _root = root_test_lock();
-        if !fake_acme_or_skip("test_ssl_spawn_static_then_delete_as_root") {
+        if !fake_or_pebble_acme_or_skip("test_ssl_spawn_static_then_delete_as_root") {
             return;
         }
         let site = SslTestSite("ssl-static.e2sp.test");
@@ -1254,7 +1257,7 @@ mod tests {
     #[ignore]
     fn test_ssl_update_enables_https_as_root() {
         let _root = root_test_lock();
-        if !fake_acme_or_skip("test_ssl_update_enables_https_as_root") {
+        if !fake_or_pebble_acme_or_skip("test_ssl_update_enables_https_as_root") {
             return;
         }
         let site = SslTestSite("ssl-update.e2sp.test");
@@ -3773,10 +3776,8 @@ x67_license = "X67-LICENSE-VALUE-123"
     #[ignore]
     fn test_urls_update_ssl_switches_and_rerun_finishes_as_root() {
         let _root = root_test_lock();
-        if !x67_may_run(
-            "test_urls_update_ssl_switches_and_rerun_finishes_as_root",
-            false,
-        ) {
+        if !fake_or_pebble_acme_or_skip("test_urls_update_ssl_switches_and_rerun_finishes_as_root")
+        {
             return;
         }
         let mut cleanup = urls_installed_http_site("urls-switch.e2sp.test");
@@ -4847,7 +4848,8 @@ admin_user = "Non-Admin"
     // `test_every_ignored_test_takes_the_root_lock`), so root tests are safe
     // with any `--test-threads`; it works only on its own dedicated
     // `*.e2sp.test` name(s) after a freshness check, behind a cleanup guard;
-    // tests that make e2sp `--issue` are gated by `fake_acme_or_skip`.
+    // tests that make e2sp `--issue` are gated by `fake_acme_or_skip` or one
+    // of the Pebble gates.
 
     /// Marker comment e2sp writes into a managed HTTP server block.
     const HTTP_CONFIG_MARKER: &str = "######E2SP-HTTP-CONFIGURATION######";
@@ -5651,6 +5653,553 @@ admin_user = "Non-Admin"
     }
 
     // ===== END acme.sh outside PATH =====
+
+    // ===== BEGIN Pebble: the real acme.sh against a local ACME server =====
+    // Root-only `#[ignore]` tests for what the fake acme.sh cannot prove; they
+    // run in the e2e image built with ACME=pebble (docker/README.md) and are
+    // skipped anywhere else. Domains `pebble-*.e2sp.test`. Every name resolves
+    // to 127.0.0.1 for the CA's validation, unless a test breaks its DNS.
+    // List every new test in docker/common/pebble/tests.txt.
+
+    /// The CA certificate behind the certificates of this container's Pebble.
+    const PEBBLE_ROOT: &str = "/run/e2sp-e2e/acme/root.pem";
+
+    /// Access log of the proxy in front of Pebble (`<port> <method> <uri>
+    /// <status>` per request of acme.sh).
+    const PEBBLE_REQUESTS: &str = "/var/log/e2sp-e2e/acme-proxy.log";
+
+    /// A domain whose DNS the CA cannot resolve; works again on drop.
+    struct BrokenDns(&'static str);
+
+    impl BrokenDns {
+        /// Makes every DNS answer for `domain` a SERVFAIL.
+        fn new(domain: &'static str) -> Self {
+            assert!(Self::control("set-servfail", domain), "set-servfail");
+            Self(domain)
+        }
+
+        /// Sends `command` for `domain` to the test DNS server.
+        fn control(command: &str, domain: &str) -> bool {
+            std::process::Command::new("curl")
+                .args(["-fsS", "--max-time", "5", "-d"])
+                .arg(format!("{{\"host\":\"{domain}\"}}"))
+                .arg(format!("http://127.0.0.1:8055/{command}"))
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+    }
+
+    impl Drop for BrokenDns {
+        /// Restores the default answer (127.0.0.1).
+        fn drop(&mut self) {
+            if !Self::control("clear-servfail", self.0) {
+                eprintln!("cleanup failed: DNS of {} stays broken", self.0);
+            }
+        }
+    }
+
+    /// Runs `e2sp <args>` with extra environment `env`; arms `cleanup` after a
+    /// successful spawn. Returns (exit code, stdout + stderr).
+    fn pebble_e2sp(
+        cleanup: &mut SslCleanup,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> (Option<i32>, String) {
+        let out = cmd!()
+            .args(args)
+            .envs(env.iter().copied())
+            .output()
+            .unwrap();
+        if args.first() == Some(&"spawn") {
+            cleanup.delete_site |= out.status.success();
+        }
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.code(), text)
+    }
+
+    /// [`pebble_e2sp`] with a healthy CA, asserting success; returns the output.
+    fn pebble_ok(cleanup: &mut SslCleanup, args: &[&str]) -> String {
+        let (code, out) = pebble_e2sp(cleanup, args, &[]);
+        assert_eq!(code, Some(0), "e2sp {args:?}:\n{out}");
+        out
+    }
+
+    /// `spawn --ssl --no-wp` of `cleanup`'s site with the CA fault `fault`.
+    fn pebble_faulty_spawn(cleanup: &mut SslCleanup, fault: AcmeFault) -> (Option<i32>, String) {
+        let home = fault.curl_home();
+        let args = ["spawn", cleanup.site.0, "--ssl", "--no-wp"];
+        let env = [("CURL_HOME", home.path().to_str().unwrap())];
+        pebble_e2sp(cleanup, &args, &env)
+    }
+
+    /// Runs the installed acme.sh; returns (exit code, stdout + stderr).
+    fn real_acme(args: &[&str]) -> (Option<i32>, String) {
+        let out = std::process::Command::new(INSTALLED_ACME)
+            .args(args)
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.code(), text)
+    }
+
+    /// `serial=…` of the first certificate in `pem`, if there is one.
+    fn serial_of(pem: &[u8]) -> Option<String> {
+        use std::io::Write;
+        let mut child = std::process::Command::new("openssl")
+            .args(["x509", "-noout", "-serial"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        // openssl may stop reading after the first certificate.
+        let _ = child.stdin.take().unwrap().write_all(pem);
+        let out = child.wait_with_output().unwrap();
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    /// Serial of the site's installed certificate.
+    fn installed_serial(site: &SslTestSite) -> String {
+        serial_of(&std::fs::read(format!("{}/fullchain.pem", site.ssl_root())).unwrap()).unwrap()
+    }
+
+    /// Waits until nginx serves the certificate with this `serial` for the
+    /// site (a reload is asynchronous).
+    fn assert_serves_serial(site: &SslTestSite, serial: &str) {
+        retry_until(&format!("{} never served {serial}", site.0), || {
+            let out = std::process::Command::new("openssl")
+                .args(["s_client", "-connect", "127.0.0.1:443"])
+                .args(["-servername", site.0])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            match serial_of(&out.stdout) {
+                Some(served) if served == serial => Ok(()),
+                other => Err(format!("{other:?}: {out:?}")),
+            }
+        });
+    }
+
+    /// Asserts the installed chain leads to Pebble's root and names the site.
+    fn assert_issued_by_pebble(site: &SslTestSite) {
+        let chain = format!("{}/fullchain.pem", site.ssl_root());
+        let out = std::process::Command::new("openssl")
+            .args(["verify", "-CAfile", PEBBLE_ROOT, "-untrusted", &chain])
+            .args(["-verify_hostname", site.0, &chain])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+
+    /// No test of this image can reach a real CA: every CA host acme.sh knows
+    /// is loopback, and without root's `.curlrc` nothing answers for Let's
+    /// Encrypt with a trusted certificate (a site on 443 does not have one).
+    #[test]
+    #[ignore]
+    fn test_pebble_no_real_ca_is_reachable_as_root() {
+        let _root = root_test_lock();
+        if !pebble_acme_or_skip("test_pebble_no_real_ca_is_reachable_as_root") {
+            return;
+        }
+        let script = std::fs::read_to_string(INSTALLED_ACME).unwrap();
+        let hosts: std::collections::BTreeSet<&str> = script
+            .lines()
+            .filter(|l| l.starts_with("CA_") || l.starts_with("_ZERO_EAB_ENDPOINT"))
+            .filter_map(|l| l.split_once("=\"https://"))
+            .filter_map(|(_, rest)| rest.split(['/', '"']).next())
+            .collect();
+        assert!(hosts.contains(LETS_ENCRYPT_HOST), "{hosts:?}");
+        assert!(hosts.contains("acme.zerossl.com"), "{hosts:?}");
+        for host in hosts {
+            let addrs = addresses_of(host);
+            assert!(only_loopback(&addrs), "{host}: {addrs:?}");
+        }
+
+        let mut cleanup = x67_guard("pebble-closed.e2sp.test");
+        let site = cleanup.site.0;
+        pebble_ok(&mut cleanup, &["spawn", site, "--ssl", "--no-wp"]);
+        let unrouted = std::process::Command::new("curl")
+            .args(["-q", "-sS", "--max-time", "5"])
+            .arg(format!("https://{LETS_ENCRYPT_HOST}/directory"))
+            .output()
+            .unwrap();
+        assert!(!unrouted.status.success(), "{unrouted:?}");
+        assert!(unrouted.stdout.is_empty(), "{unrouted:?}");
+    }
+
+    /// A certificate from the CA is installed, served and renewable: the
+    /// renewal command e2sp tells users replaces the served certificate
+    /// through the reload command e2sp registered, and `update --ssl` stays a
+    /// no-op. The HTTP-01 token is gone after each issuance.
+    #[test]
+    #[ignore]
+    fn test_pebble_issue_and_renew_as_root() {
+        let _root = root_test_lock();
+        if !pebble_acme_or_skip("test_pebble_issue_and_renew_as_root") {
+            return;
+        }
+        let mut cleanup = x67_guard("pebble-renew.e2sp.test");
+        let site = SslTestSite(cleanup.site.0);
+        pebble_ok(&mut cleanup, &["spawn", site.0, "--ssl", "--no-wp"]);
+        assert_renewable_registration(&site);
+        assert_issued_by_pebble(&site);
+        let first = installed_serial(&site);
+        assert_serves_serial(&site, &first);
+        assert!(!std::path::Path::new(&format!("{}/.well-known", site.root())).exists());
+
+        // Not due: skipped (exit 2) without --force, as e2sp's hint implies.
+        let (code, out) = real_acme(&["--renew", "-d", site.0]);
+        assert_eq!(code, Some(2), "{out}");
+        assert_eq!(installed_serial(&site), first);
+
+        let (code, out) = real_acme(&["--renew", "-d", site.0, "--force"]);
+        assert_eq!(code, Some(0), "{out}");
+        let second = installed_serial(&site);
+        assert_ne!(second, first);
+        assert_serves_serial(&site, &second);
+        assert_issued_by_pebble(&site);
+        assert_renewable_registration(&site);
+        assert!(!std::path::Path::new(&format!("{}/.well-known", site.root())).exists());
+        assert_ssl_no_op(&site);
+        assert_eq!(installed_serial(&site), second);
+    }
+
+    /// After `delete`, a re-spawn restores the removed registration and reuses
+    /// the certificate (no order at the CA). If that registration names another
+    /// webroot, it re-issues with `--force` over the existing key.
+    #[test]
+    #[ignore]
+    fn test_pebble_respawn_reuses_or_reissues_as_root() {
+        let _root = root_test_lock();
+        if !pebble_acme_or_skip("test_pebble_respawn_reuses_or_reissues_as_root") {
+            return;
+        }
+        let mut cleanup = x67_guard("pebble-respawn.e2sp.test");
+        let site = SslTestSite(cleanup.site.0);
+        let spawn = ["spawn", site.0, "--ssl", "--no-wp"];
+        let removed = format!("{}.removed", site.acme_conf());
+        pebble_ok(&mut cleanup, &spawn);
+        let first = installed_serial(&site);
+        pebble_ok(&mut cleanup, &["delete", site.0]);
+        cleanup.delete_site = false;
+        assert!(std::path::Path::new(&removed).is_file());
+
+        let requests = std::fs::read(PEBBLE_REQUESTS).unwrap();
+        let out = pebble_ok(&mut cleanup, &spawn);
+        assert!(out.contains("restored its acme.sh registration"), "{out}");
+        assert_eq!(std::fs::read(PEBBLE_REQUESTS).unwrap(), requests);
+        assert_eq!(installed_serial(&site), first);
+        assert_renewable_registration(&site);
+        assert!(!std::path::Path::new(&removed).exists());
+
+        pebble_ok(&mut cleanup, &["delete", site.0]);
+        cleanup.delete_site = false;
+        let conf = std::fs::read_to_string(&removed).unwrap();
+        let foreign = conf.replace(&site.root(), "/srv/elsewhere");
+        assert_ne!(conf, foreign);
+        std::fs::write(&removed, foreign).unwrap();
+        let out = pebble_ok(&mut cleanup, &spawn);
+        assert!(out.contains("re-issuing"), "{out}");
+        assert_ne!(installed_serial(&site), first);
+        assert_renewable_registration(&site);
+    }
+
+    /// The CA cannot validate the domain (its DNS fails): the spawn names the
+    /// cause with the DNS checklist, is reverted and unregistered; once the DNS
+    /// works, the same command succeeds despite the key acme.sh kept.
+    #[test]
+    #[ignore]
+    fn test_pebble_refused_validation_reverts_spawn_as_root() {
+        let _root = root_test_lock();
+        if !pebble_acme_or_skip("test_pebble_refused_validation_reverts_spawn_as_root") {
+            return;
+        }
+        let mut cleanup = x67_guard("pebble-refused.e2sp.test");
+        let site = SslTestSite(cleanup.site.0);
+        let spawn = ["spawn", site.0, "--ssl", "--no-wp"];
+        let dns = BrokenDns::new(site.0);
+        let (code, out) = pebble_e2sp(&mut cleanup, &spawn, &[]);
+        assert_eq!(code, Some(1), "{out}");
+        let expected = format!("Domain verification failed for '{}'", site.0);
+        assert!(out.contains(&expected), "{out}");
+        assert!(out.contains("DNS has propagated"), "{out}");
+        assert_rolled_back(&site);
+
+        drop(dns);
+        let out = pebble_ok(&mut cleanup, &spawn);
+        assert!(out.contains("re-issuing"), "{out}");
+        assert_renewable_registration(&site);
+        assert_serves_serial(&site, &installed_serial(&site));
+    }
+
+    /// A refused validation during `update --ssl` leaves the site as it was
+    /// (config, no token, no SSL dir) and unregisters the domain; a
+    /// registration that existed before is kept and named.
+    #[test]
+    #[ignore]
+    fn test_pebble_refused_validation_reverts_update_as_root() {
+        let _root = root_test_lock();
+        if !pebble_acme_or_skip("test_pebble_refused_validation_reverts_update_as_root") {
+            return;
+        }
+        let mut cleanup = x67_guard("pebble-update.e2sp.test");
+        let site = SslTestSite(cleanup.site.0);
+        spawn_static_http_site(&site, &mut cleanup);
+        let before = std::fs::read_to_string(site.conf()).unwrap();
+        let dns = BrokenDns::new(site.0);
+        let mut refused = || {
+            let (code, out) = pebble_e2sp(&mut cleanup, &["update", site.0, "--ssl"], &[]);
+            assert_eq!(code, Some(1), "{out}");
+            assert!(out.contains("Domain verification failed"), "{out}");
+            assert_eq!(std::fs::read_to_string(site.conf()).unwrap(), before);
+            assert!(!std::path::Path::new(&site.ssl_root()).exists());
+            assert!(!std::path::Path::new(&format!("{}/.well-known", site.root())).exists());
+            out
+        };
+
+        let out = refused();
+        assert!(!out.contains("acme.sh still tracks"), "{out}");
+        assert!(!std::path::Path::new(&site.acme_conf()).exists());
+        assert!(std::path::Path::new(&format!("{}.removed", site.acme_conf())).is_file());
+
+        // Registered outside e2sp, by an issuance that fails the same way.
+        let root = site.root();
+        let issue = ["--issue", "-d", site.0, "--webroot", &root, "--force"];
+        let (code, out) = real_acme(&[&issue[..], &["--server", "letsencrypt"]].concat());
+        assert_eq!(code, Some(1), "{out}");
+        assert!(std::path::Path::new(&site.acme_conf()).is_file(), "{out}");
+        let out = refused();
+        assert!(out.contains("acme.sh still tracks"), "{out}");
+        assert!(std::path::Path::new(&site.acme_conf()).is_file());
+
+        drop(dns);
+        pebble_ok(&mut cleanup, &["update", site.0, "--ssl"]);
+        assert_renewable_registration(&site);
+    }
+
+    /// The certificate is issued but its reload command fails: the spawn is
+    /// reverted and unregistered, and a re-run reuses that certificate.
+    #[test]
+    #[ignore]
+    fn test_pebble_failed_reload_reverts_spawn_as_root() {
+        let _root = root_test_lock();
+        use std::os::unix::fs::PermissionsExt;
+        if !pebble_acme_or_skip("test_pebble_failed_reload_reverts_spawn_as_root") {
+            return;
+        }
+        let mut cleanup = x67_guard("pebble-reload.e2sp.test");
+        let site = SslTestSite(cleanup.site.0);
+        let spawn = ["spawn", site.0, "--ssl", "--no-wp"];
+        // Only the reload command runs systemctl (e2sp reloads nginx itself).
+        let shims = tempfile::TempDir::new().unwrap();
+        let systemctl = shims.path().join("systemctl");
+        std::fs::write(&systemctl, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            shims.path().display(),
+            std::env::var("PATH").unwrap()
+        );
+        let (code, out) = pebble_e2sp(&mut cleanup, &spawn, &[("PATH", &path)]);
+        assert_eq!(code, Some(1), "{out}");
+        assert!(out.contains("Failed to install SSL certificate"), "{out}");
+        assert!(out.contains("Reload error"), "{out}");
+        assert_rolled_back(&site);
+
+        let out = pebble_ok(&mut cleanup, &spawn);
+        assert!(out.contains("restored its acme.sh registration"), "{out}");
+        assert_renewable_registration(&site);
+    }
+
+    /// Let's Encrypt's rate-limit answer reaches the user with its reason and
+    /// retry time, and the spawn is reverted and unregistered.
+    #[test]
+    #[ignore]
+    fn test_pebble_rate_limit_reverts_spawn_as_root() {
+        let _root = root_test_lock();
+        if !pebble_acme_or_skip("test_pebble_rate_limit_reverts_spawn_as_root") {
+            return;
+        }
+        let mut cleanup = x67_guard("pebble-limit.e2sp.test");
+        let (code, out) = pebble_faulty_spawn(&mut cleanup, AcmeFault::RateLimited);
+        assert_eq!(code, Some(1), "{out}");
+        assert!(out.contains("Failed to issue SSL certificate"), "{out}");
+        // e2sp wraps quoted output at 80 columns: compare without the breaks.
+        let flat = out.replace("\n    | ", " ");
+        assert!(flat.contains("too many certificates (5)"), "{out}");
+        assert!(flat.contains("retry after 2030-01-01"), "{out}");
+        assert!(!out.contains("Domain verification failed"), "{out}");
+        assert_rolled_back(&cleanup.site);
+    }
+
+    /// One `badNonce` is retried by acme.sh, so the spawn succeeds; a CA that
+    /// answers nothing else ends the issuance (after 20 tries, ~23 s), and the
+    /// spawn is reverted and unregistered.
+    #[test]
+    #[ignore]
+    fn test_pebble_bad_nonce_as_root() {
+        let _root = root_test_lock();
+        if !pebble_acme_or_skip("test_pebble_bad_nonce_as_root") {
+            return;
+        }
+        let refused = |port: AcmeFault| {
+            let log = std::fs::read_to_string(PEBBLE_REQUESTS).unwrap();
+            log.lines()
+                .filter(|l| l.starts_with(&format!("{} ", port as u16)) && l.ends_with(" 400"))
+                .count()
+        };
+        let mut cleanup = x67_guard("pebble-nonce.e2sp.test");
+        let (code, out) = pebble_faulty_spawn(&mut cleanup, AcmeFault::OneBadNonce);
+        assert_eq!(code, Some(0), "{out}");
+        assert_eq!(refused(AcmeFault::OneBadNonce), 1);
+        assert_renewable_registration(&cleanup.site);
+
+        let mut cleanup = x67_guard("pebble-nonces.e2sp.test");
+        let (code, out) = pebble_faulty_spawn(&mut cleanup, AcmeFault::OnlyBadNonces);
+        assert_eq!(code, Some(1), "{out}");
+        assert!(out.contains("Failed to issue SSL certificate"), "{out}");
+        assert!(out.contains("Giving up sending to CA server"), "{out}");
+        assert_eq!(refused(AcmeFault::OnlyBadNonces), 20);
+        assert_rolled_back(&cleanup.site);
+    }
+
+    /// Ctrl-C while the CA does not answer the challenge request: acme.sh and
+    /// its `curl` die with e2sp. Being killed, acme.sh leaves its HTTP-01 token
+    /// in the webroot (no secret: it was about to be public) and the
+    /// registration. Once the SSL directory e2sp names is removed (no rollback
+    /// on Ctrl-C), `update --ssl` succeeds, but nothing removes that token
+    /// except `delete`.
+    #[test]
+    #[ignore]
+    fn test_pebble_interrupted_issue_leaves_token_as_root() {
+        let _root = root_test_lock();
+        if !pebble_acme_or_skip("test_pebble_interrupted_issue_leaves_token_as_root") {
+            return;
+        }
+        let mut cleanup = x67_guard("pebble-sigint.e2sp.test");
+        let site = SslTestSite(cleanup.site.0);
+        spawn_static_http_site(&site, &mut cleanup);
+        let ca = StalledCa::start();
+        let mut e2sp = RunningE2sp {
+            child: std::process::Command::new(env!("CARGO_BIN_EXE_e2sp"))
+                .args(["update", site.0, "--ssl"])
+                .env("CURL_HOME", ca.curl_home.path())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+            sleep: None,
+        };
+        // The challenge request: acme.sh's only one that never ends.
+        let stalled_curl = || pid_of_command(&["curl", "/chalZ/"]);
+        assert!(
+            poll_for(60, || stalled_curl().is_some()),
+            "acme.sh never sent the challenge request: e2sp {:?}",
+            e2sp.child.try_wait()
+        );
+        let curl = stalled_curl().unwrap();
+        e2sp.sleep = curl.parse().ok();
+        let tokens = challenge_tokens(&site.root());
+        assert_eq!(tokens.len(), 1, "{tokens:?}");
+
+        // SAFETY: plain `kill` of our own child process.
+        assert_eq!(
+            unsafe { libc::kill(e2sp.child.id() as libc::pid_t, libc::SIGINT) },
+            0
+        );
+        assert!(
+            poll_for(10, || e2sp.child.try_wait().unwrap().is_some()),
+            "e2sp kept running"
+        );
+        assert!(poll_for(5, || pid_dead(&curl)), "curl {curl} survived");
+        assert_eq!(challenge_tokens(&site.root()), tokens);
+        assert!(std::path::Path::new(&site.acme_conf()).is_file());
+        drop((e2sp, ca));
+
+        let (code, out) = pebble_e2sp(&mut cleanup, &["update", site.0, "--ssl"], &[]);
+        assert_eq!(code, Some(1), "{out}");
+        assert!(out.contains("remove it manually"), "{out}");
+        std::fs::remove_dir(site.ssl_root()).unwrap();
+        pebble_ok(&mut cleanup, &["update", site.0, "--ssl"]);
+        assert_renewable_registration(&site);
+        assert_eq!(challenge_tokens(&site.root()), tokens);
+        pebble_ok(&mut cleanup, &["delete", site.0]);
+        cleanup.delete_site = false;
+        assert_eq!(site.site_leftovers(), Vec::<String>::new());
+    }
+
+    /// Pid of a live process whose command line contains every one of `parts`.
+    fn pid_of_command(parts: &[&str]) -> Option<String> {
+        std::fs::read_dir("/proc")
+            .unwrap()
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter(|name| name.bytes().all(|b| b.is_ascii_digit()))
+            .find(|pid| {
+                let raw = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+                let line = String::from_utf8_lossy(&raw);
+                parts.iter().all(|part| line.contains(part))
+            })
+    }
+
+    /// Names of the test functions in `source` that call one of the gates of
+    /// the Pebble leg.
+    fn pebble_gated_tests(source: &str) -> Vec<String> {
+        let mut current = "";
+        let mut names = Vec::new();
+        for line in source.lines().map(str::trim) {
+            if let Some(name) = fn_signature_name(line) {
+                current = name;
+            }
+            let gated = [
+                "if !pebble_acme_or_skip(",
+                "if !fake_or_pebble_acme_or_skip(",
+            ]
+            .iter()
+            .any(|gate| line.starts_with(gate));
+            if gated {
+                names.push(current.to_string());
+            }
+        }
+        names
+    }
+
+    /// The Pebble leg runs exactly the tests in docker/common/pebble/tests.txt:
+    /// a gated test missing there would never run with the real acme.sh.
+    #[test]
+    fn test_pebble_test_list_matches_the_gates() {
+        let mut gated = pebble_gated_tests(include_str!("integration_tests.rs"));
+        gated.extend(pebble_gated_tests(include_str!("../src/utils/ssl.rs")));
+        gated.sort();
+        let mut listed: Vec<&str> = include_str!("../docker/common/pebble/tests.txt")
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect();
+        listed.sort();
+        assert_eq!(gated, listed);
+    }
+
+    #[test]
+    fn test_pebble_gated_tests_finds_both_gates_only() {
+        let gate = "acme_or_skip(\"x\")";
+        let source = format!(
+            "fn a() {{\n  if !pebble_{gate} {{\n}}\nfn b() {{\n  if !fake_{gate} {{\n}}\n\
+             fn c() {{\n  if !fake_or_pebble_{gate} {{\n}}\n"
+        );
+        assert_eq!(pebble_gated_tests(&source), ["a", "c"]);
+    }
+
+    // ===== END Pebble =====
 
     // ===== BEGIN nginx-limits (J0.2): hanging nginx, large `nginx -T` =====
     // Root-only `#[ignore]` tests on dedicated `nginx-*.e2sp.test` names.

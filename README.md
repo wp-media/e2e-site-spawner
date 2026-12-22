@@ -415,7 +415,7 @@ conflicting value inherited from the sample:
 
   Without the runner (`sudo <bin> --ignored --test-threads=1` per binary), the `qa_*` tests print `SKIPPED` (no `E2SP_TEST_SITE`/`E2SP_TEST_SITE_ROOT`; `sudo` drops them anyway); add `--skip qa_` to leave them out explicitly.
 
-  Integration root tests each use their own `*.e2sp.test` site(s), refuse to start if any of their state exists, and remove what they created; the `db` tests use unique `wp_test_*` databases they drop; the `qa_*` tests only use the fixture. Tests that would request a certificate (`acme.sh --issue`) skip unless `acme.sh` is the e2e image's offline fake. Root tests also serialize on a per-binary lock, so any thread count is safe; one thread keeps the output readable.
+  Integration root tests each use their own `*.e2sp.test` site(s), refuse to start if any of their state exists, and remove what they created; the `db` tests use unique `wp_test_*` databases they drop; the `qa_*` tests only use the fixture. Tests that would request a certificate (`acme.sh --issue`) skip unless acme.sh is the e2e image's own (the offline fake, or the real one with a local test CA). Root tests also serialize on a per-binary lock, so any thread count is safe; one thread keeps the output readable.
 
 - Format and lint before sending patches:
 
@@ -439,7 +439,7 @@ To run the root-only `#[ignore]`d tests safely, use the throwaway Docker e2e sta
 | `Test (beta, advisory)` | Same suite on the beta toolchain. Advisory—never blocks a merge. |
 | `Build (x86_64-unknown-linux-gnu)`, `Build (aarch64-unknown-linux-gnu)` | `cargo build --release --locked` natively on each architecture, smoke-tests `--version` / `--help`, and uploads `e2sp-<version>-<commit>-<target>.tar.gz` (30-day retention) so QA can grab any `develop` build. |
 | `Security audit (advisory)` | `cargo audit` against `Cargo.lock`. Advisory, so an advisory freshly published against a transitive dependency cannot block unrelated PRs. |
-| `e2e / E2E (nginx)`, `e2e / E2E (nginx-mysql)` | Reusable [`e2e.yml`](.github/workflows/e2e.yml), also run before every release. Builds the test binaries and the [Docker e2e image](docker/README.md) with MariaDB or MySQL 8.4 (GHA layer cache), then runs every `#[ignore]`d test as root inside the throwaway container. Retried once, in a fresh container, only when the wordpress.org download failed with a network error. Uploads the containers' service logs on failure or after a retry. Required (part of `CI`). |
+| `e2e / E2E (nginx)`, `e2e / E2E (nginx-mysql)`, `e2e / E2E (nginx-pebble)` | Reusable [`e2e.yml`](.github/workflows/e2e.yml), also run before every release. Builds the test binaries and the [Docker e2e image](docker/README.md) with MariaDB or MySQL 8.4 (GHA layer cache), then runs every `#[ignore]`d test as root inside the throwaway container; `nginx-pebble` runs only the certificate tests, with the real acme.sh against [Pebble](https://github.com/letsencrypt/pebble), Let's Encrypt's test CA. Retried once, in a fresh container, only when the wordpress.org download failed with a network error. Uploads the containers' service logs on failure or after a retry. Required (part of `CI`). |
 | `CI` | Aggregate gate over `Check`, `Test`, `Build` and `E2E` with a stable name—configure **this** one as the required status check in branch protection, since the matrix job names change whenever the matrix does. |
 
 The arm64 legs use the `ubuntu-24.04-arm` runner, which is free for public repositories and unavailable in private ones.

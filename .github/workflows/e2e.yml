@@ -2,11 +2,14 @@ name: E2E
 
 # Reusable Docker e2e suite: the root-only `#[ignore]`d tests run as root inside
 # a throwaway LNMP container (docker/README.md), once per image variant
-# (MariaDB, MySQL). Called by ci.yml (part of the `CI` gate) and
+# (MariaDB, MySQL, and the certificate tests with the real acme.sh against
+# Pebble). Called by ci.yml (part of the `CI` gate) and
 # release-cli.yml (before publishing), so both run the exact same steps.
 # External dependencies: every run downloads WordPress from
 # wordpress.org (retried once below, only on a network error of that download),
-# and an uncached image rebuild pulls live Debian/sury packages.
+# and an uncached image rebuild pulls live Debian/sury packages (the Pebble
+# variant also Pebble's images from ghcr.io and acme.sh from GitHub, pinned).
+# No run contacts Let's Encrypt: the Pebble image blocks every real CA.
 # Callers must grant `contents: read` and `actions: read` (see the job).
 on:
   workflow_call:
@@ -42,17 +45,24 @@ jobs:
       fail-fast: false
       matrix:
         # One entry per image variant: docker/<server>/Dockerfile built with
-        # DB=<db> (a future `apache` joins here). `variant` names the job, the
+        # DB=<db> and ACME=<acme> (a future `apache` joins here). `variant` names the job, the
         # image tag, the cache scope and the log artifact, so keep it unique.
-        # Every variant runs the full suite: most tests use the database
-        # (spawn/update/delete, WP-CLI setup) and a full run takes ~2 min.
+        # The database variants run the full suite with the fake acme.sh: most
+        # tests use the database and a full run takes ~2 min. `nginx-pebble`
+        # runs only the tests that depend on acme.sh, with the real one (~2 min).
         include:
           - variant: nginx
             server: nginx
             db: mariadb
+            acme: fake
           - variant: nginx-mysql
             server: nginx
             db: mysql
+            acme: fake
+          - variant: nginx-pebble
+            server: nginx
+            db: mariadb
+            acme: pebble
     steps:
       - uses: actions/checkout@v7
         with:
@@ -84,7 +94,9 @@ jobs:
           # Path context: the root .dockerignore allowlist sends only docker/.
           context: .
           file: docker/${{ matrix.server }}/Dockerfile
-          build-args: DB=${{ matrix.db }}
+          build-args: |
+            DB=${{ matrix.db }}
+            ACME=${{ matrix.acme }}
           tags: e2sp-e2e:${{ matrix.variant }}
           # Into the runner's Docker for `docker run`; never pushed anywhere.
           load: true
@@ -104,6 +116,8 @@ jobs:
           # The runner fails unless the server in the image really is this one
           # (a lost build arg would silently give MariaDB).
           DB: ${{ matrix.db }}
+          # Same for acme.sh (a lost build arg would silently give the fake).
+          ACME: ${{ matrix.acme }}
           # e2sp's WordPress-download error, emitted only for a failed curl run
           # (`utils::sites::download_error`: "Command failed with status exit
           # status: N:"), which already retried up to 3 times. N here is a network or
@@ -127,7 +141,7 @@ jobs:
           run_attempt() {
             docker run --name "$1" -e E2SP_E2E_TIMEOUT=60 \
               -v "$PWD:$PWD" -w "$PWD" "e2sp-e2e:$VARIANT" \
-              e2sp-e2e-run-tests --db "$DB" --e2sp "$PWD/target/debug/e2sp" "${bins[@]}" 2>&1 \
+              e2sp-e2e-run-tests --db "$DB" --acme "$ACME" --e2sp "$PWD/target/debug/e2sp" "${bins[@]}" 2>&1 \
               | tee "$RUNNER_TEMP/$1.out"
           }
           run_attempt e2sp-e2e && exit 0
@@ -139,7 +153,7 @@ jobs:
           run_attempt e2sp-e2e-retry
       - name: Collect service logs
         if: failure() || steps.run.outputs.retried == 'true'
-        # The database, nginx and PHP-FPM all log under /var/log
+        # The database, nginx, PHP-FPM and Pebble all log under /var/log
         # (docker/README.md), one directory per attempt, next to each attempt's console output.
         # `|| true`: a container that never started (or no retry) has nothing
         # to copy.

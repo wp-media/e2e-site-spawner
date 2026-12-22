@@ -6,12 +6,18 @@
 # use only. Build from the repo root (see docker/README.md):
 #   docker build -f docker/nginx/Dockerfile -t e2sp-e2e:nginx .
 #   docker build -f docker/nginx/Dockerfile --build-arg DB=mysql -t e2sp-e2e:nginx-mysql .
+#   docker build -f docker/nginx/Dockerfile --build-arg ACME=pebble -t e2sp-e2e:nginx-pebble .
 #
-# Stages: `base` (everything but the database) → `db-<DB>` (one per database
-# server) → the final stage. Only the selected database is built or pulled.
+# Stages: `base` (everything else) → `db-<DB>` (one per database server) →
+# `stack` (the harness) → `acme-<ACME>` (one per acme.sh) → the final stage.
+# Only the selected database and acme.sh are built or pulled; the two
+# arguments combine freely.
 
 # Database server: `mariadb` or `mysql` (any other value fails the build).
 ARG DB=mariadb
+# acme.sh: `fake` (offline emulator) or `pebble` (the real acme.sh against
+# Pebble, Let's Encrypt's test server); any other value fails the build.
+ARG ACME=fake
 
 # Dated tag = reproducible base; bump it deliberately (hub.docker.com/_/debian).
 FROM debian:trixie-20261123-slim AS base
@@ -111,7 +117,7 @@ RUN set -eu; \
     [ -z "$foreign" ] || { echo "ERROR: not owned by mysql:" $foreign >&2; exit 1; }
 
 # hadolint ignore=DL3006
-FROM db-${DB}
+FROM db-${DB} AS stack
 ARG DB
 # Which server the entrypoint starts.
 ENV E2SP_E2E_DB=${DB}
@@ -122,14 +128,51 @@ COPY --chmod=0755 docker/common/run-tests.sh /usr/local/bin/e2sp-e2e-run-tests
 COPY --chmod=0644 docker/common/db-init.sql /usr/local/lib/e2sp-e2e/db-init.sql
 COPY --chmod=0755 docker/nginx/start-web.sh /usr/local/lib/e2sp-e2e/start-web
 
-# Offline SSL (no public DNS / Let's Encrypt here): a fake acme.sh that issues
-# self-signed certs, plus the sudo/systemctl its reloadcmd needs (neither
-# exists in the image, so nothing real is shadowed). Test image only.
-COPY --chmod=0755 docker/common/fake-acme.sh /usr/local/bin/acme.sh
+# The sudo/systemctl that acme.sh's reloadcmd needs (neither exists in the
+# image, so nothing real is shadowed). Test image only.
 COPY --chmod=0755 docker/common/shims/sudo docker/common/shims/systemctl /usr/local/bin/
-# Tells tests they run in this image: the SSL tests then fail (not skip) if
-# acme.sh is not the working fake, so a broken fake cannot pass silently.
-ENV E2SP_E2E=1
+
+# Offline SSL (no public DNS / Let's Encrypt here): a fake acme.sh that issues
+# self-signed certs.
+FROM stack AS acme-fake
+COPY --chmod=0755 docker/common/fake-acme.sh /usr/local/bin/acme.sh
+
+# Pebble and its test DNS server: the official multi-arch images, static
+# binaries. The digests pin the content (bump tag and digest together, both).
+FROM ghcr.io/letsencrypt/pebble:2.10.3@sha256:0c81f05db371f436c97fb894bd6d2ab8fc9c8e2ce40f8bef8a8e15941bcd75ef AS pebble-dist
+FROM ghcr.io/letsencrypt/pebble-challtestsrv:2.10.3@sha256:0152c8cb506e2ecba2900ed47d23932e27e3e6575a7d2c8ef93c7719ee3dea4c AS challtestsrv-dist
+
+FROM stack AS acme-pebble
+COPY --from=pebble-dist /app /usr/local/bin/pebble
+COPY --from=challtestsrv-dist /app /usr/local/bin/pebble-challtestsrv
+# Release 3.1.8 by commit; the script alone is what e2sp uses (the rest of the
+# repository is DNS, deploy and notify hooks).
+ADD --chmod=0755 \
+    --checksum=sha256:b605e8d65db2002d4c54d1f065d67c3317b7758cf1fe2ebb61bbefc5635d2c7b \
+    https://raw.githubusercontent.com/acmesh-official/acme.sh/b97f768379c96213161ff2f8d2ae8a67dbf0411b/acme.sh /tmp/acme.sh/acme.sh
+# acme.sh's own installer, as root, like the documented installation: script in
+# /root/.acme.sh, not on PATH (e2sp's fallback path). Without cron (the tests
+# renew) and account e-mail (optional). Without network: the installer only
+# asks GitHub for a hash used by upgrades, which stay off (AUTO_UPGRADE unset).
+# The checks fail the build if the result is not what e2sp accepts and expects.
+RUN --network=none set -eu; \
+    cd /tmp/acme.sh; \
+    HOME=/root ./acme.sh --install --nocron; \
+    cd /; rm -rf /tmp/acme.sh; \
+    [ "$(/root/.acme.sh/acme.sh --version | tail -n 1)" = v3.1.8 ]; \
+    [ "$(stat -c '%U %a' /root /root/.acme.sh /root/.acme.sh/acme.sh | tr '\n' ' ')" = 'root 700 root 700 root 755 ' ]; \
+    if command -v acme.sh || grep '^AUTO_UPGRADE' /root/.acme.sh/account.conf; then exit 1; fi
+COPY --chmod=0644 docker/common/pebble/curlrc /root/.curlrc
+COPY --chmod=0644 docker/common/pebble/pebble.json docker/common/pebble/proxy.conf docker/common/pebble/tests.txt /usr/local/lib/e2sp-e2e/pebble/
+COPY --chmod=0755 docker/common/pebble/start-acme.sh /usr/local/lib/e2sp-e2e/pebble/start-acme
+
+# hadolint ignore=DL3006
+FROM acme-${ACME}
+ARG ACME
+# E2SP_E2E tells tests they run in this image: the SSL tests then fail (not
+# skip) if acme.sh is not the one E2SP_E2E_ACME names, so a broken or wrong
+# one cannot pass silently.
+ENV E2SP_E2E=1 E2SP_E2E_ACME=${ACME}
 
 # tini is PID 1: reaps the background daemons and forwards signals to the
 # whole process group (-g), so `docker stop` is fast and no `--init` is needed.

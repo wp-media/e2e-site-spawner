@@ -292,7 +292,7 @@ Tests the **whole tool** in a throwaway all-in-one container laid out like a QA 
 | Image drifts from the QA servers | apt sources are live, so uncached rebuilds take the newest packages; base tag bumped deliberately; stock Debian layout (only P6.3's SSL fakes). The QA VM stays the source of truth. |
 | Host-built test binaries need a newer glibc than trixie (2.41) | Measured: at most `GLIBC_2.39` (CI runner ubuntu-24.04 = 2.39). Else build in `rust:<ver>-slim-trixie`. |
 | Root tests mutate system state | Throwaway container locally (`--rm`); CI keeps the stopped container for log collection on a discarded runner VM. On a QA VM (P6.8) every root test uses dedicated `*.e2sp.test` names, refuses existing state, cleans up via drop guards and holds the root lock; non-ignored tests never mutate as root; only the fake `acme.sh` can be asked to issue. |
-| Fake `acme.sh` diverges from the real one | Emulates only `ssl.rs`'s argv shapes, rejects anything else loudly; real issuance checked on the QA VM. |
+| Fake `acme.sh` diverges from the real one | Emulates only `ssl.rs`'s argv shapes, rejects anything else loudly; the acme.sh tests also run with the real one against Pebble (item D); public DNS and Let's Encrypt itself are checked on the QA VM. |
 | P6.5 rollback runs `acme.sh --remove` | Only registrations proven new in this run; best effort, never masks the original error; a pre-existing registration is kept (container-tested). |
 | P6.6/P6.9 behaviour change: unmanaged (incl. symlinked) configs refused by `delete`/`deactivate`/`activate`; leftovers need `--force`; names lowercased; `delete` exits 1 on partial failure and refuses while another config uses the site/SSL dir (or `nginx -T` fails); colliding WP spawns and spawns over a `.conf.deactivated` refused early | Matches documented intent and `update`; clear `✗` messages saying nothing changed and how to proceed; README/`--help` updated; container tests prove refusals leave everything untouched. Legacy mixed-case sites need a manual rename. Call out in the release notes. |
 
@@ -303,7 +303,7 @@ Tests the **whole tool** in a throwaway all-in-one container laid out like a QA 
 - Replacing the curl download with `wp core download`.
 - An old leftover RSA acme.sh dir (`<d>/`) next to a healthy `<d>_ecc/` is not handled specially (acme.sh's own dir preference applies).
 - P6.9: `delete`'s in-use check cannot see a site/SSL dir named through nginx variables (`ssl_certificate $dir/…;`) or reached through symlinks; `..` is resolved lexically only.
-- Real ACME/Pebble in the e2e stack; docker compose.
+- docker compose for the e2e stack.
 - Tightening the site root's `0777` mode (`spawn_site`; any local user can plant or swap entries in it): kept by user decision. Mitigations:
   - WordPress is extracted as `www-data` (a mid-extraction symlink swap cannot make root write outside the root); WP-CLI hardening (D14).
   - Root's own work in the tree goes through directory handles (`utils::safe_dir`): `O_NOFOLLOW` per component, `fchmod`/`fchownat` on the open handle, regular single-link files only. Trust boundary: `/var/www/html` and above (a symlinked site root is followed only if that directory is root-owned and not group/world-writable). `delete`/rollback use `fs::remove_dir_all`, which is `openat`-based (std 1.100.1).
@@ -318,18 +318,17 @@ Tests the **whole tool** in a throwaway all-in-one container laid out like a QA 
 ### Approved, in progress (go given 2026-12-22)
 Each one gets its own worktree, implementation, fresh audit, and merge.
 - **B. Bound the MySQL Unix-socket `connect()`:** it is the last unbounded step (mysql 26.0.1 has no option for it). Research first: is a non-blocking pre-connect probe with a time limit sound? Report before implementing.
-- **D. Real ACME (Pebble) leg in the Docker e2e:** real `acme.sh` against Pebble, with **no e2sp behaviour change**.
-  - e2sp keeps `--server letsencrypt`; the image routes that host to Pebble and trusts Pebble's CA.
-  - `*.e2sp.test` must resolve inside the image for HTTP-01.
-  - A real-acme test mode is needed next to `fake_acme_or_skip`. The fake stays for the fail/hang tests.
-  - Pebble and acme.sh are pinned with checksums.
-  - Also answers whether a killed `--issue` leaves an HTTP-01 token in the webroot.
 - **F. JSON output (`--json`) for automations and agents:** plan in [`json-output.md`](json-output.md), audited twice and approved for implementation (phases J0.1–J6). User requirement: with `--json`, the WordPress passwords **must** be in the document.
 - Not chosen:
   - SHA-1 check of the WordPress download.
   - Exact-name grants: `_` in a grant's DB name is a wildcard, so the shared `wordpress` user's grant on `wp_a_b` also matches `wpXaXb`. This was already the case before this work.
 
 ### Shipped follow-ups
+- **Real acme.sh in the Docker e2e** (item D): image variant `ACME=pebble` (acme.sh 3.1.8 + Pebble 2.10.3, pinned) and CI job `E2E (nginx-pebble)`, 13 tests; design in [docker/README.md](../../docker/README.md#real-acmesh-pebble). Findings:
+  - **Fixed:** since acme.sh 3.0.8 a refused validation is reported as `Verification error`, not `Verify error`, so e2sp no longer showed its DNS/port 80 checklist (`ssl::is_validation_failure` knows both; the fake had the old wording and hid it).
+  - A killed `--issue` (time limit or Ctrl-C) leaves its HTTP-01 token in `<webroot>/.well-known/acme-challenge/`: acme.sh removes it only itself, and later issuances remove only their own. `spawn`'s rollback and `delete` remove it with the site; after `update --ssl` it stays. Not a secret (public by design), harmless.
+  - Ctrl-C during `update --ssl` leaves the empty `/etc/nginx/ssl/<site>`: the next `--ssl` is refused, naming the directory to remove (unchanged: no rollback on Ctrl-C).
+  - Refused validation, 429 and repeated `badNonce` end with acme.sh's reason quoted, and the new registration is removed; a single `badNonce` is retried by acme.sh.
 - **Non-admin user** (was item E; D16, setup step 6). Verified on WP-CLI 3.0.1 / WordPress 7.2:
   - `--prompt` echoes the whole command, password included, on stdout; e2sp drops the stdout of every setup step.
   - `user create` sends no email without `--send-email`.
