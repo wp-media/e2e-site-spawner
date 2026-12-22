@@ -1,0 +1,3 @@
+<DATE> [notice] <PID>: signal process started
+✗ Failed to create SSL directory: Failed to create directory: Directory already exists: /etc/nginx/ssl/golden-ssl-dir.e2sp.test
+✗ Site creation failed, reverting changes...

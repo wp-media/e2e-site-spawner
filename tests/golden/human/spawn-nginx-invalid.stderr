@@ -1,0 +1,5 @@
+✗ Nginx configuration validation failed before spawning a new site.
+Make sure Nginx configuration is okay, since nginx reloads is required.
+Nginx error: 
+Nginx configuration validation failed:
+    | nginx: injected

@@ -22,7 +22,7 @@
 
 ## Context
 
-- WP flow of `spawn_site` (`src/cli/commands.rs`): `put_wordpress_in_site_directory` → `create_wordpress_database` → `create_wp_config_file` → `create_wp_uploads_directory` → `set_web_server_ownership` → (`--setup`: `run_spawn_setup_or_revert`) → reload → `print_setup_summary`. `update_with_wordpress` (same file) does the same for a static site; without `--setup` it still prints "Navigate to … to complete WordPress setup".
+- WP flow of `spawn` (`cli::spawn::provision`): `put_wordpress_in_site_directory` → `create_site_database` → `create_wp_config_file` → `create_wp_uploads_directory` → `set_web_server_ownership` → (`--setup`: `set_up_wordpress`) → reload → `print_setup_summary`. `update_with_wordpress` (`src/cli/commands.rs`) does the same for a static site; without `--setup` it still prints "Navigate to … to complete WordPress setup".
 - Setup needs a working DB + `wp-config.php` + files owned by `www-data`, so it runs **after** ownership hand-over. It does not depend on nginx: WP-CLI talks to MySQL directly.
 
 ## Decisions
@@ -194,7 +194,7 @@ Effort: xs < 1h · s ≈ half day · m ≈ 1 day. Difficulty: low / med / high. 
 - **Pending:** (a) manual browser login with such a password ([QA-VM checklist](#qa-vm-checklist) 1).
 
 ### P3 — `spawn --setup` ✅ `b83a774`
-- **Shipped:** `--setup` (conflicts with `--no-wp`); `main::require_wp_cli` (prints the phar install commands, never runs them); `cli::setup` (`prepare_setup` + `PreflightChecks` seam, `run_spawn_setup`, `print_setup_failure` with the `php<X.Y>-cli/-mysql` hint, `print_setup_summary`); README.
+- **Shipped:** `--setup` (conflicts with `--no-wp`); `main::require_wp_cli` (prints the phar install commands, never runs them); `cli::setup` (`prepare_setup` + `PreflightChecks` seam, `run_spawn_setup`, `setup_failure_text` with the `php<X.Y>-cli/-mysql` hint, `print_setup_summary`); README.
 - **Result:** container `test_spawn_setup_as_root` (installed, `blog_public` 0, permalink, password printed once).
 - **Pending:** QA-VM checklist 2.
 

@@ -1,0 +1,2 @@
+✗ Site 'golden-no.e2sp.test' already exists as a deactivated site ('/etc/nginx/conf.d/golden-no.e2sp.test.conf.deactivated'). Cannot create site.
+  It is not managed by e2sp: rename or remove it by hand first. Nothing was changed.

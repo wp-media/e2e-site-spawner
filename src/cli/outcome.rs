@@ -10,6 +10,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
+use crate::cli::recovery::Aftermath;
 use crate::utils::term::err;
 use crate::utils::untrusted::clean_line;
 
@@ -71,6 +72,64 @@ codes! {
         FilesystemFailed = "filesystem_failed",
         /// e2sp panicked: a bug.
         InternalError = "internal_error",
+        /// The nginx configuration is broken already.
+        NginxInvalid = "nginx_invalid",
+        /// Not a domain name, or too long for a database name.
+        InvalidSiteName = "invalid_site_name",
+        /// `spawn` of a site whose directory or config exists.
+        SiteExists = "site_exists",
+        /// The site is deactivated.
+        SiteDeactivated = "site_deactivated",
+        /// `update` of a site that does not exist.
+        SiteNotFound = "site_not_found",
+        /// The site's config is not e2sp's, or a symlink.
+        SiteNotManaged = "site_not_managed",
+        /// Another site has this name in other letter case, or the same
+        /// database name.
+        NameConflict = "name_conflict",
+        /// Something of a site without config is there already.
+        LeftoversFound = "leftovers_found",
+        /// The site's database exists.
+        DatabaseExists = "database_exists",
+        /// Another nginx config uses files `delete` would remove, or that
+        /// cannot be checked.
+        FilesInUse = "files_in_use",
+        /// `activate` or `deactivate` would overwrite a config.
+        TargetExists = "target_exists",
+        /// PHP-FPM of the requested version does not run.
+        PhpUnavailable = "php_unavailable",
+        /// nginx rejects the configuration after e2sp changed it.
+        NginxConfigFailed = "nginx_config_failed",
+        /// nginx cannot be reloaded.
+        NginxReloadFailed = "nginx_reload_failed",
+        /// No certificate was issued or installed.
+        SslFailed = "ssl_failed",
+        /// WordPress was not downloaded or not extracted.
+        WordpressDownloadFailed = "wordpress_download_failed",
+        /// A step of `--setup` failed.
+        WordpressSetupFailed = "wordpress_setup_failed",
+        /// The database server cannot be asked, or refuses.
+        DatabaseFailed = "database_failed",
+        /// `delete` could not remove everything.
+        DeleteIncomplete = "delete_incomplete",
+    }
+}
+
+codes! {
+    /// A part of a site, as `error.rollback` names it.
+    StepCode {
+        /// The site's nginx config file.
+        NginxConfig = "nginx_config",
+        /// The site directory.
+        SiteDirectory = "site_directory",
+        /// The SSL directory.
+        SslDirectory = "ssl_directory",
+        /// The acme.sh registration.
+        AcmeRegistration = "acme_registration",
+        /// The database and the grant on it.
+        Database = "database",
+        /// nginx loading the configuration again.
+        NginxReload = "nginx_reload",
     }
 }
 
@@ -97,6 +156,8 @@ pub enum SiteState {
     /// directory ([`crate::constants::WP_CLI_STATE_DIR`]) that `--setup` creates
     /// on first use and nothing ever removes.
     Unchanged,
+    /// This run changed something, and all of it is proven to be undone.
+    RolledBack,
     /// A change remains, or it is not known that none does.
     Partial,
 }
@@ -224,6 +285,47 @@ pub struct CommandOutput {
     pub if_lost: Vec<String>,
 }
 
+/// One step of a rollback (`error.rollback[]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RollbackStep {
+    /// What the step was to remove.
+    step: StepCode,
+    /// Whether that is gone.
+    ok: bool,
+    /// Why it is not; `None` if it is.
+    message: Option<SafeText>,
+}
+
+impl RollbackStep {
+    /// A step that worked.
+    pub fn done(step: StepCode) -> Self {
+        Self {
+            step,
+            ok: true,
+            message: None,
+        }
+    }
+
+    /// A step that failed because of `cause`, maybe untrusted text.
+    pub fn failed(step: StepCode, cause: &str) -> Self {
+        Self {
+            step,
+            ok: false,
+            message: Some(SafeText::one_line(cause)),
+        }
+    }
+
+    /// The step's code.
+    pub fn step(&self) -> StepCode {
+        self.step
+    }
+
+    /// Whether the step worked.
+    pub fn is_ok(&self) -> bool {
+        self.ok
+    }
+}
+
 /// Why a run was refused or failed (`error`). The text for people is already
 /// printed when one exists: whoever gets it only passes it on.
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -239,9 +341,8 @@ pub struct CommandError {
     state: SiteState,
     /// Shell commands that finish or undo what this run touched.
     recovery: Vec<String>,
-    /// The rollback's steps. No command that reports errors rolls back yet, so
-    /// always `null`.
-    rollback: Option<()>,
+    /// The rollback's steps, in the order they ran; `None` without a rollback.
+    rollback: Option<Vec<RollbackStep>>,
 }
 
 impl CommandError {
@@ -286,10 +387,30 @@ impl CommandError {
         Self::report(code, SiteState::Unchanged, &lines.join("\n"))
     }
 
+    /// The error of a failed `spawn`.
+    ///
+    /// # Arguments
+    ///
+    /// * `code`, `text` - See [`Self::new`].
+    /// * `after` - What the run left behind.
+    pub fn after_rollback(code: ErrorCode, text: &str, after: Aftermath) -> Self {
+        Self {
+            recovery: after.recovery,
+            rollback: after.rollback,
+            ..Self::new(code, after.state, text)
+        }
+    }
+
     /// The stable code, for tests of the commands that choose it.
     #[cfg(test)]
     pub fn code(&self) -> ErrorCode {
         self.code
+    }
+
+    /// `state`, for tests of the commands that choose it.
+    #[cfg(test)]
+    pub fn state(&self) -> SiteState {
+        self.state
     }
 }
 
@@ -428,6 +549,34 @@ mod tests {
     }
 
     #[test]
+    fn document_of_an_error_after_a_rollback() {
+        let after = Aftermath {
+            state: SiteState::Partial,
+            recovery: vec!["rm -r /a".into(), "nginx -t && nginx -s reload".into()],
+            rollback: Some(vec![
+                RollbackStep::failed(StepCode::SiteDirectory, "\u{1b}[31mbusy\n  x"),
+                RollbackStep::done(StepCode::NginxConfig),
+            ]),
+        };
+        let error = CommandError::after_rollback(ErrorCode::SslFailed, "✗ bad\n\nwhy", after);
+        assert_eq!(
+            rendered(Some("spawn"), &Err(error)),
+            concat!(
+                r#"{"schema_version":1,"e2sp_version":"V","command":"spawn","ok":false,"#,
+                r#""result":null,"error":{"code":"ssl_failed","message":"bad","#,
+                r#""details":["why"],"state":"partial","#,
+                r#""recovery":["rm -r /a","nginx -t && nginx -s reload"],"#,
+                r#""rollback":[{"step":"site_directory","ok":false,"message":"busy x"},"#,
+                r#"{"step":"nginx_config","ok":true,"message":null}]},"warnings":[]}"#,
+                "\n"
+            )
+        );
+        let state = |state| serde_json::to_value(state).unwrap();
+        assert_eq!(state(SiteState::RolledBack), "rolled_back");
+        assert_eq!(state(SiteState::Unchanged), "unchanged");
+    }
+
+    #[test]
     fn exit_codes_and_ok_agree() {
         let error = |code| Err(CommandError::new(code, SiteState::Unchanged, "x"));
         assert_eq!(exit_code(&Ok(CommandOutput::default())), 0);
@@ -538,6 +687,7 @@ mod tests {
         let published: Vec<&str> = published.filter(|line| !line.starts_with('#')).collect();
         let mut source = named("error", ErrorCode::ALL);
         source.extend(named("warning", WarningCode::ALL));
+        source.extend(named("step", StepCode::ALL));
 
         let unique: BTreeSet<&str> = published.iter().copied().collect();
         assert_eq!(unique.len(), published.len(), "duplicate line");

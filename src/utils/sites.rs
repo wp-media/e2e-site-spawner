@@ -25,6 +25,8 @@ use std::{fs, io};
 
 use crate::cli::commands::SpawnSteps;
 use crate::cli::commands::{REMOVE_NGINX_CONFIG, REMOVE_SITE_DIRECTORY, REMOVE_SSL_DIRECTORY};
+use crate::cli::outcome::StepCode;
+use crate::cli::recovery::{Left, Rollback};
 use crate::constants::{
     ENV_BIN, RUNUSER_BIN, WEB_SERVER_GROUP, WEB_SERVER_USER, WORDPRESS_EXTRACT_TIMEOUT,
     WP_CONFIG_E2SP_MARKER, WP_UPLOADS_PERMISSIONS, WP_UPLOADS_RELATIVE_PATH,
@@ -32,7 +34,7 @@ use crate::constants::{
 use crate::nginx;
 use crate::nginx::config::ConfigCheckError;
 use crate::utils::bounded_process::{self, Input, ProcError, timed_out_message};
-use crate::utils::db;
+use crate::utils::db::{self, DropOutcome};
 use crate::utils::download_url::DownloadUrl;
 use crate::utils::fs_new;
 use crate::utils::safe_dir::{SafeDir, chown_tree};
@@ -72,6 +74,14 @@ pub enum FileCreationError {
         /// Why it could not be removed
         reason: String,
     },
+    /// The private download directory could not be removed
+    DownloadLeft {
+        /// The error to report: why the installation failed, or if it worked,
+        /// why the directory could not be removed
+        cause: Box<FileCreationError>,
+        /// The directory
+        path: String,
+    },
 }
 
 impl std::fmt::Display for FileCreationError {
@@ -95,6 +105,7 @@ impl std::fmt::Display for FileCreationError {
                 path,
                 reason,
             } => write!(f, "{cause}. '{path}' could not be removed again: {reason}"),
+            FileCreationError::DownloadLeft { cause, .. } => write!(f, "{cause}"),
         }
     }
 }
@@ -176,25 +187,24 @@ fn is_step_group_reverted(step: &SpawnSteps, reverted_steps: &[SpawnSteps]) -> b
 /// 2. Skips steps if another step from the same group was already reverted
 /// 3. Continues reverting even if individual rollback operations fail
 /// 4. Once everything is removed, makes Nginx stop serving the site if it
-///    had loaded it ([`SpawnSteps::NginxReloaded`])
+///    may have loaded it ([`SpawnSteps::NginxReloaded`])
 /// 5. Logs all operations and errors
-/// 6. Exits the process with status code 1 after completion
 ///
-/// # Exit Status
+/// # Returns
 ///
-/// Always exits with status code 1 to indicate site creation failure.
+/// What each step did, in the order they ran, and what is left.
 ///
 /// # Error Handling
 ///
 /// Individual rollback failures are logged but don't stop the overall
 /// rollback process, ensuring maximum cleanup even in error conditions.
-#[expect(clippy::exit, reason = "until J2.1 of docs/plans/json-output.md")]
 pub fn revert_site_spawn(
     site_name: &str,
     steps: &[SpawnSteps],
     nginx_config: &nginx::config::NginxConfig,
-) {
+) -> Rollback {
     err!("✗ Site creation failed, reverting changes...");
+    let mut rollback = Rollback::default();
     let mut reverted_steps_completed: Vec<SpawnSteps> = Vec::new();
     for step in steps.iter().rev() {
         // Skip if a step from the same group has already been reverted
@@ -205,28 +215,37 @@ pub fn revert_site_spawn(
         match step {
             SpawnSteps::CreateNginxConfig | SpawnSteps::CreateNginxConfigWithSSL => {
                 out!("Reverting: Deleting Nginx config for site: {}", site_name);
-                remove_file(&nginx_config.nginx_config_file_path).unwrap_or_else(|e| {
-                    err!(
-                        "✗ Failed to delete Nginx config for site: {}: {}",
-                        site_name,
-                        e
-                    );
-                });
+                match remove_file(&nginx_config.nginx_config_file_path) {
+                    Ok(()) => rollback.done(StepCode::NginxConfig),
+                    Err(e) => {
+                        err!("✗ Failed to delete Nginx config for site: {site_name}: {e}");
+                        rollback.failed(StepCode::NginxConfig, Left::NginxConfig, &e.to_string());
+                    }
+                }
             }
             SpawnSteps::CreateSiteDirectory | SpawnSteps::CreateWPConfigFile => {
-                revert_directory(site_name, "site", Some(&nginx_config.root));
+                match revert_directory(site_name, "site", Some(&nginx_config.root)) {
+                    Ok(()) => rollback.done(StepCode::SiteDirectory),
+                    Err(e) => rollback.failed(StepCode::SiteDirectory, Left::SiteDirectory, &e),
+                }
             }
             SpawnSteps::CreateSSLDirectory | SpawnSteps::CreateSSL => {
-                revert_directory(site_name, "SSL", nginx_config.ssl_root.as_deref());
+                match revert_directory(site_name, "SSL", nginx_config.ssl_root.as_deref()) {
+                    Ok(()) => rollback.done(StepCode::SslDirectory),
+                    Err(e) => rollback.failed(StepCode::SslDirectory, Left::SslDirectory, &e),
+                }
             }
             SpawnSteps::AcmeRegistration { registered_before } => {
-                revert_acme_registration(site_name, *registered_before);
+                match revert_acme_registration(site_name, *registered_before) {
+                    Ok(()) => rollback.done(StepCode::AcmeRegistration),
+                    Err(e) => {
+                        rollback.failed(StepCode::AcmeRegistration, Left::AcmeRegistration, &e);
+                    }
+                }
             }
             SpawnSteps::CreateDatabase(db_name) => {
                 out!("Reverting: Dropping database: {}", db_name);
-                db::drop_database(db_name).unwrap_or_else(|e| {
-                    err!("✗ Failed to drop database: {}: {}", db_name, e);
-                });
+                record_drop(db_name, db::drop_database(db_name), &mut rollback);
             }
             // Only useful once the config file is gone: done after the loop.
             SpawnSteps::NginxReloaded => {}
@@ -237,7 +256,7 @@ pub fn revert_site_spawn(
     // removed. Until then Nginx only answers for a site without files, and
     // needs no certificate file: it reads those when it loads a config.
     if nginx_loaded_site(steps) {
-        unload_site(
+        let unloaded = unload_site(
             &nginx_config.nginx_config_file_path,
             || {
                 // Said first: a hanging nginx is silent for up to two minutes.
@@ -245,15 +264,45 @@ pub fn revert_site_spawn(
                 nginx::config::validate_nginx_configuration()
             },
             nginx::reload_nginx_quietly,
-        )
-        .unwrap_or_else(|cause| err!("{}", still_served_message(site_name, &cause)));
+        );
+        match unloaded {
+            Ok(()) => rollback.done(StepCode::NginxReload),
+            Err(cause) => {
+                err!("{}", still_served_message(site_name, &cause));
+                rollback.failed(StepCode::NginxReload, Left::NginxReload, &cause);
+            }
+        }
     }
     out!("Site creation process reverted for site: {}", site_name);
-    process::exit(1);
+    rollback
 }
 
-/// Whether the spawn itself made Nginx load the site (pure). If not, the
-/// rollback runs no nginx command.
+/// Records how dropping the spawn's database went, and prints a failure.
+///
+/// # Arguments
+///
+/// * `db_name` - The database.
+/// * `dropped` - From [`db::drop_database`].
+/// * `rollback` - Receives the step.
+fn record_drop(db_name: &str, dropped: Result<DropOutcome, db::DbError>, rollback: &mut Rollback) {
+    match dropped {
+        Ok(DropOutcome::Clean) => rollback.done(StepCode::Database),
+        // Already printed, with the cause.
+        Ok(DropOutcome::GrantLeft) => rollback.failed(
+            StepCode::Database,
+            Left::Grant(db_name.to_string()),
+            "the database was dropped, but its grant could not be revoked",
+        ),
+        Err(e) => {
+            err!("✗ Failed to drop database: {}: {}", db_name, e);
+            let left = Left::Database(db_name.to_string());
+            rollback.failed(StepCode::Database, left, &e.to_string());
+        }
+    }
+}
+
+/// Whether the spawn itself made Nginx load the site, or may have (pure). If
+/// not, the rollback runs no nginx command.
 ///
 /// Not covered: someone else's reload (e.g. acme.sh's cron) in the short time
 /// between creating the config and the spawn's own first reload. If the spawn
@@ -337,14 +386,15 @@ fn still_served_message(site_name: &str, cause: &str) -> String {
 /// * `kind` - `site` or `SSL`, for the messages
 /// * `dir` - The directory; `None` (an SSL step without an SSL directory, a
 ///   programming error) is reported instead of panicking
-fn revert_directory(site_name: &str, kind: &str, dir: Option<&str>) {
+///
+/// # Errors
+///
+/// Why the directory stays, already printed.
+fn revert_directory(site_name: &str, kind: &str, dir: Option<&str>) -> Result<(), String> {
     out!("Reverting: Deleting {kind} directory for site: {site_name}");
-    let result = dir
-        .ok_or_else(|| format!("no {kind} directory is configured"))
-        .and_then(|dir| remove_directory(dir).map_err(|e| e.to_string()));
-    if let Err(e) = result {
-        err!("✗ Failed to delete {kind} directory for site: {site_name}: {e}");
-    }
+    dir.ok_or_else(|| format!("no {kind} directory is configured"))
+        .and_then(|dir| remove_directory(dir).map_err(|e| e.to_string()))
+        .inspect_err(|e| err!("✗ Failed to delete {kind} directory for site: {site_name}: {e}"))
 }
 
 /// Reverts [`SpawnSteps::AcmeRegistration`]: unregisters the domain from
@@ -355,13 +405,17 @@ fn revert_directory(site_name: &str, kind: &str, dir: Option<&str>) {
 ///
 /// * `site_name` - Name of the site being reverted
 /// * `registered_before` - acme.sh already tracked the domain before the spawn
-fn revert_acme_registration(site_name: &str, registered_before: bool) {
+///
+/// # Errors
+///
+/// Why the domain may still be registered, already printed.
+fn revert_acme_registration(site_name: &str, registered_before: bool) -> Result<(), String> {
     out!("Reverting: acme.sh registration for site: {}", site_name);
-    if ssl::rollback_acme_registration_best_effort(site_name, registered_before)
-        == Some(ssl::AcmeRollbackAction::KeepPreExisting)
-    {
+    let action = ssl::rollback_acme_registration_best_effort(site_name, registered_before)?;
+    if action == ssl::AcmeRollbackAction::KeepPreExisting {
         ssl::print_acme_tracking_note(site_name, "spawn");
     }
+    Ok(())
 }
 
 /// `curl` transfer limits and protocol policy for a download (see
@@ -797,15 +851,23 @@ fn fetch_and_unpack(
 
 /// Combines the install result with the download directory's removal: the
 /// install error wins; otherwise a failed removal is reported (a root-owned
-/// leftover in the temp dir should not go unnoticed).
+/// leftover in the temp dir should not go unnoticed). Either way the error
+/// names a directory that is still there ([`FileCreationError::DownloadLeft`]).
 fn with_cleanup(
     installed: Result<(), FileCreationError>,
     cleanup: io::Result<()>,
     dir: &Path,
 ) -> Result<(), FileCreationError> {
-    installed?;
-    cleanup.map_err(|e| {
-        FileCreationError::FileWriteFailed(format!("Failed to remove {}: {e}", dir.display()))
+    let Err(e) = cleanup else {
+        return installed;
+    };
+    let not_removed = format!("Failed to remove {}: {e}", dir.display());
+    let cause = installed
+        .err()
+        .unwrap_or(FileCreationError::FileWriteFailed(not_removed));
+    Err(FileCreationError::DownloadLeft {
+        cause: Box::new(cause),
+        path: dir.display().to_string(),
     })
 }
 
@@ -1898,7 +1960,7 @@ pub fn remove_directory_if_present(dir_path: &str) -> Result<bool, FileCreationE
 /// # Related Functions
 ///
 /// Works in conjunction with:
-/// - [`crate::cli::commands::spawn_site`] - Uses this to prevent duplicate sites
+/// - [`crate::cli::spawn::spawn_site`] - Uses this to prevent duplicate sites
 /// - [`crate::cli::commands::delete_site`] - Should make this return false after cleanup
 /// - [`crate::cli::commands::update_site`] - Requires this to return true for updates
 /// - [`revert_site_spawn`] - Cleans up paths this function checks
@@ -1987,6 +2049,7 @@ pub fn remove_file(file_path: &str) -> Result<(), FileCreationError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::outcome::RollbackStep;
     use std::fs;
     #[allow(unused_imports)]
     use std::io::Write;
@@ -2540,6 +2603,73 @@ define('NONCE_SALT',       'put your unique phrase here');
             SpawnSteps::CreateDatabase("db".to_string()),
         ] {
             assert!(!is_step_group_reverted(&step, &reverted));
+        }
+    }
+
+    /// The database step tells a leftover grant from a leftover database.
+    #[test]
+    fn test_record_drop_names_what_is_left() {
+        let grant = "the database was dropped, but its grant could not be revoked";
+        let down = db::DbError::ConnectionError("down".into());
+        let cause = down.to_string();
+        for (dropped, step, left) in [
+            (
+                Ok(DropOutcome::Clean),
+                RollbackStep::done(StepCode::Database),
+                vec![],
+            ),
+            (
+                Ok(DropOutcome::GrantLeft),
+                RollbackStep::failed(StepCode::Database, grant),
+                vec![Left::Grant("wp_a".into())],
+            ),
+            (
+                Err(down),
+                RollbackStep::failed(StepCode::Database, &cause),
+                vec![Left::Database("wp_a".into())],
+            ),
+        ] {
+            let mut rollback = Rollback::default();
+            record_drop("wp_a", dropped, &mut rollback);
+            let expected = Rollback {
+                steps: vec![step],
+                left,
+            };
+            assert_eq!(rollback, expected);
+        }
+    }
+
+    /// Paths below a regular file cannot be looked up, so nothing proves that
+    /// they are gone.
+    #[test]
+    fn test_revert_reports_each_directory_that_stays() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("file");
+        fs::write(&file, "").unwrap();
+        let below = file.join("x").to_str().unwrap().to_string();
+        let mut config =
+            nginx::config::NginxConfig::new("a.test".into(), below.clone(), below.clone(), true);
+        config.ssl_root = Some(below);
+        for (step, code, left) in [
+            (
+                SpawnSteps::CreateSiteDirectory,
+                StepCode::SiteDirectory,
+                Left::SiteDirectory,
+            ),
+            (
+                SpawnSteps::CreateSSLDirectory,
+                StepCode::SslDirectory,
+                Left::SslDirectory,
+            ),
+        ] {
+            let rollback = revert_site_spawn("a.test", &[step], &config);
+            let steps: Vec<_> = rollback
+                .steps
+                .iter()
+                .map(|s| (s.step(), s.is_ok()))
+                .collect();
+            assert_eq!(steps, [(code, false)]);
+            assert_eq!(rollback.left, [left]);
         }
     }
 
@@ -3693,6 +3823,25 @@ require_once ABSPATH . 'wp-settings.php';
         );
 
         assert!(with_cleanup(Ok(()), Ok(()), dir).is_ok());
+    }
+
+    #[test]
+    fn with_cleanup_names_a_directory_that_stays() {
+        let dir = Path::new("/tmp/e2sp-wp-download-x");
+        let failed = || Err(FileCreationError::FileWriteFailed("install".into()));
+        for installed in [Ok(()), failed()] {
+            let left = with_cleanup(installed, Err(io::Error::other("busy")), dir);
+            assert!(
+                matches!(&left, Err(FileCreationError::DownloadLeft { path, .. })
+                    if path == "/tmp/e2sp-wp-download-x"),
+                "{left:?}"
+            );
+        }
+        let removed = with_cleanup(failed(), Ok(()), dir);
+        assert!(matches!(
+            removed,
+            Err(FileCreationError::FileWriteFailed(_))
+        ));
     }
 
     #[test]

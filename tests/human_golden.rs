@@ -62,6 +62,16 @@ fn e2sp_coloured(args: &[&str]) -> Output {
     e2sp_with(args, &[("CLICOLOR_FORCE", "1")])
 }
 
+/// Runs `e2sp <args>` without colours through the command `wrapper`, which
+/// limits what e2sp may do, with `env` set as in [`e2sp_with`].
+fn e2sp_limited(wrapper: &[&str], args: &[&str], env: &[(&str, &str)]) -> Output {
+    let kept = ["PATH", "HOME"].map(|name| (name, std::env::var_os(name).unwrap_or_default()));
+    let mut command = Command::new(wrapper[0]);
+    command.args(&wrapper[1..]).arg(E2SP).args(args);
+    command.env_clear().envs(kept).envs(env.iter().copied());
+    command.output().unwrap()
+}
+
 /// Every golden file belongs to exactly one case of this file, and none holds
 /// a password.
 #[test]
@@ -546,4 +556,410 @@ fn golden_update_setup_preflight_as_root() {
         golden.check("update-setup-state-unknown", 1, &e2sp(&update));
     });
     assert_eq!(nginx_config(), before);
+}
+
+// ===== Failure paths of `spawn` =====
+// Every case is offline: programs e2sp runs are replaced by scripts first on
+// `PATH`. Each SSL case has its own site name (see `golden_static_ssl_as_root`).
+
+/// Runs a command without root's right to ignore file permissions.
+const WITHOUT_DAC: [&str; 3] = [
+    "setpriv",
+    "--bounding-set=-dac_override,-dac_read_search",
+    "--inh-caps=-dac_override,-dac_read_search",
+];
+
+/// What nginx cannot open then, because it belongs to `www-data`.
+const NGINX_LOGS: [&str; 2] = ["/var/log/nginx/access.log", "/var/log/nginx/error.log"];
+
+/// Runs a command without the right to change owners.
+const WITHOUT_CHOWN: [&str; 3] = ["setpriv", "--bounding-set=-chown", "--inh-caps=-chown"];
+
+/// Runs a command that cannot write files of more than 512 bytes.
+const FILES_OF_512_BYTES: [&str; 4] = ["sh", "-c", r#"trap '' XFSZ; ulimit -f 1; exec "$@""#, "sh"];
+
+/// [`FILES_OF_512_BYTES`] with 1536 bytes: room for the HTTP block only.
+const FILES_OF_1536_BYTES: [&str; 4] =
+    ["sh", "-c", r#"trap '' XFSZ; ulimit -f 3; exec "$@""#, "sh"];
+
+/// The MySQL server's socket.
+const DB_SOCKET: &str = "/var/run/mysqld/mysqld.sock";
+
+/// Shell command that makes every new MySQL connection fail in the same way on
+/// MariaDB and MySQL; [`DbSocket`] undoes it.
+const BREAK_DB: &str = "mv /var/run/mysqld/mysqld.sock /var/run/mysqld/mysqld.sock.golden-away \
+    && : > /var/run/mysqld/mysqld.sock";
+
+/// Puts the MySQL socket back on drop, if [`BREAK_DB`] ran. Declare it after
+/// the [`Site`], whose cleanup needs the server.
+struct DbSocket;
+
+impl Drop for DbSocket {
+    /// Restores the socket; nothing to do if it was never moved.
+    fn drop(&mut self) {
+        let away = MovedAway::away(DB_SOCKET);
+        if Path::new(&away).exists() {
+            std::fs::rename(away, DB_SOCKET).unwrap();
+        }
+    }
+}
+
+/// The empty directory of all SSL directories, removed (part of the image, it
+/// cannot be renamed); made again on drop.
+struct NoSslParent;
+
+impl NoSslParent {
+    /// Where it is.
+    const PATH: &str = "/etc/nginx/ssl";
+
+    /// Removes it. Panics if a site has files there.
+    fn remove() -> Self {
+        std::fs::remove_dir(Self::PATH).unwrap();
+        Self
+    }
+}
+
+impl Drop for NoSslParent {
+    /// Makes it again.
+    fn drop(&mut self) {
+        std::fs::create_dir(Self::PATH).unwrap();
+    }
+}
+
+/// Scripts that replace programs for one run.
+struct Stubs(tempfile::TempDir);
+
+impl Stubs {
+    /// No script yet.
+    fn new() -> Self {
+        Self(tempfile::tempdir().unwrap())
+    }
+
+    /// [`Stubs::new`] at a fixed path, for output that names a script.
+    fn at_fixed_path() -> Self {
+        let mut directory = tempfile::Builder::new();
+        let directory = directory.prefix("golden-stubs").rand_bytes(0).tempdir();
+        Self(directory.unwrap())
+    }
+
+    /// Adds the shell `script` as the program `name`. `$dir` is a directory for
+    /// its files.
+    fn with(self, name: &str, script: &str) -> Self {
+        let dir = self.0.path().display();
+        let script = format!("#!/bin/sh\ndir='{dir}'\n{script}\n");
+        write_executable(&self.0.path().join(name), script.as_bytes(), 0o755);
+        self
+    }
+
+    /// nginx that runs the shell command `action` instead of its `run`-th run
+    /// with the arguments `args`. If that succeeds, the real nginx runs as well.
+    fn nginx(args: &str, run: u32, action: &str) -> Self {
+        Self::new().with(
+            "nginx",
+            &format!(
+                "if [ \"$*\" = '{args}' ]; then\n\
+                 echo run >> \"$dir/runs\"\n\
+                 if [ \"$(wc -l < \"$dir/runs\")\" -eq {run} ]; then {action} || exit 1; fi\n\
+                 fi\n\
+                 exec /usr/sbin/nginx \"$@\""
+            ),
+        )
+    }
+
+    /// curl that runs the shell command `before` and then delivers a tiny
+    /// "WordPress": `files` (paths; a trailing `/` makes a directory). The fake
+    /// acme.sh, which never uses `--output`, gets the real curl. Everybody may
+    /// write to the files, so that [`WITHOUT_DAC`] root can.
+    fn wordpress(self, files: &[&str], before: &str) -> Self {
+        let tree = self.0.path().join("tree/wordpress");
+        std::fs::create_dir_all(&tree).unwrap();
+        for file in files {
+            match file.strip_suffix('/') {
+                Some(directory) => std::fs::create_dir_all(tree.join(directory)).unwrap(),
+                None => std::fs::write(tree.join(file), "<?php\n").unwrap(),
+            }
+        }
+        self.with(
+            "curl",
+            &format!(
+                "case \" $* \" in *' --output '*) ;; *) exec /usr/bin/curl \"$@\" ;; esac\n\
+                 {before}\n\
+                 while [ \"$1\" != --output ]; do shift; done\n\
+                 exec tar -czf \"$2\" --mode=0777 -C \"$dir/tree\" wordpress"
+            ),
+        )
+    }
+
+    /// `PATH` that finds the scripts first.
+    fn path(&self) -> String {
+        let path = std::env::var("PATH").unwrap();
+        format!("{}:{path}", self.0.path().display())
+    }
+
+    /// Runs `e2sp <args>` with the scripts.
+    fn e2sp(&self, args: &[&str]) -> Output {
+        e2sp_with(args, &[("PATH", &self.path())])
+    }
+}
+
+/// Files of a "WordPress" that `spawn` accepts.
+const WORDPRESS_FILES: [&str; 3] = ["index.php", "wp-config-sample.php", "wp-content/"];
+
+/// nginx failing in a way its real version would not word.
+const NGINX_FAILS: &str = "{ echo 'nginx: injected' >&2; false; }";
+
+/// Every refusal of `spawn` before its first change, in the order of the
+/// checks. `spawn-existing-name`, `spawn-database-exists` and `spawn-setup-*`
+/// are above.
+#[test]
+#[ignore]
+fn golden_spawn_refusals_as_root() {
+    let _root = root_test_lock();
+    let test = "golden_spawn_refusals_as_root";
+    if !image_or_skip(test) || !fake_acme_or_skip(test) {
+        return;
+    }
+    let site = Site::fresh("golden-no.e2sp.test");
+    let _socket = DbSocket;
+    let conf = |name: &str| TestFile::create(format!("{CONF_D}/{name}"), "server {}\n");
+    golden_test(&golden_dir(), E2SP, |golden| {
+        let nginx = Stubs::nginx("-t", 1, NGINX_FAILS);
+        golden.check("spawn-nginx-invalid", 1, &nginx.e2sp(&["spawn", site.0]));
+        let bad_name = e2sp(&["spawn", "golden_no.e2sp.test"]);
+        golden.check("spawn-invalid-name", 1, &bad_name);
+        {
+            let _deactivated = conf("golden-no.e2sp.test.conf.deactivated");
+            golden.check("spawn-deactivated-name", 1, &e2sp(&["spawn", site.0]));
+        }
+        {
+            let _no_ssl = NoSslParent::remove();
+            let no_ssl = e2sp(&["spawn", site.0, "--ssl"]);
+            golden.check("spawn-ssl-parent-missing", 1, &no_ssl);
+        }
+        {
+            let _other_case = conf("Golden-No.e2sp.test.conf");
+            golden.check("spawn-letter-case", 1, &e2sp(&["spawn", site.0]));
+        }
+        {
+            let _same_database = conf("golden.no.e2sp.test.conf");
+            golden.check("spawn-shared-database", 1, &e2sp(&["spawn", site.0]));
+        }
+        let no_php = e2sp(&["spawn", site.0, "--php", "7.4"]);
+        golden.check("spawn-php-unavailable", 1, &no_php);
+        let long = format!("golden-{}name.e2sp.test", "long-".repeat(9));
+        golden.check("spawn-name-too-long", 1, &e2sp(&["spawn", &long]));
+        {
+            let ssl = format!("/etc/nginx/ssl/{}", site.0);
+            std::fs::write(&ssl, "").unwrap();
+            let ssl_exists = e2sp(&["spawn", site.0, "--ssl"]);
+            std::fs::remove_file(ssl).unwrap();
+            golden.check("spawn-ssl-directory-exists", 1, &ssl_exists);
+        }
+        assert!(
+            Command::new("sh")
+                .args(["-c", BREAK_DB])
+                .status()
+                .unwrap()
+                .success()
+        );
+        golden.check("spawn-database-unknown", 1, &e2sp(&["spawn", site.0]));
+    });
+    Site::assert_absent(site.0);
+}
+
+/// `spawn` cannot read `conf.d`, or cannot check the site's SSL path. nginx is
+/// replaced: without root's rights the real one would already refuse.
+#[test]
+#[ignore]
+fn golden_spawn_unreadable_directories_as_root() {
+    let _root = root_test_lock();
+    let test = "golden_spawn_unreadable_directories_as_root";
+    if !image_or_skip(test) || !fake_acme_or_skip(test) {
+        return;
+    }
+    let site = Site::fresh("golden-dark.e2sp.test");
+    let stubs = Stubs::new().with("nginx", "exit 0");
+    let spawn = |flag| {
+        let args = ["spawn", site.0, flag];
+        e2sp_limited(&WITHOUT_DAC, &args, &[("PATH", &stubs.path())])
+    };
+    golden_test(&golden_dir(), E2SP, |golden| {
+        {
+            let _unreadable = TestMode::set(CONF_D, 0o311);
+            golden.check("spawn-conf-dir-unreadable", 1, &spawn("--no-wp"));
+        }
+        let _closed = TestMode::set(NoSslParent::PATH, 0o600);
+        // Checked before the database, so that is never asked for.
+        golden.check("spawn-ssl-directory-unknown", 1, &spawn("--ssl"));
+    });
+    Site::assert_absent(site.0);
+}
+
+/// Each step every `spawn` has fails once: nothing is left.
+#[test]
+#[ignore]
+fn golden_spawn_steps_fail_as_root() {
+    let _root = root_test_lock();
+    if !image_or_skip("golden_spawn_steps_fail_as_root") {
+        return;
+    }
+    let site = Site::fresh("golden-steps.e2sp.test");
+    let args = ["spawn", site.0, "--no-wp"];
+    golden_test(&golden_dir(), E2SP, |golden| {
+        let config = e2sp_limited(&FILES_OF_512_BYTES, &args, &[]);
+        golden.check("spawn-config-fails", 1, &config);
+        Site::assert_absent(site.0);
+        {
+            let _logs = NGINX_LOGS.map(|path| TestMode::set(path, 0o666));
+            let _read_only = TestMode::set("/var/www/html", 0o555);
+            let directory = e2sp_limited(&WITHOUT_DAC, &args, &[]);
+            golden.check("spawn-site-directory-fails", 1, &directory);
+        }
+        Site::assert_absent(site.0);
+        let ownership = e2sp_limited(&WITHOUT_CHOWN, &args, &[]);
+        golden.check("spawn-ownership-fails", 1, &ownership);
+        Site::assert_absent(site.0);
+        let http = Stubs::nginx("-t", 2, NGINX_FAILS).e2sp(&args);
+        golden.check("spawn-http-config-invalid", 1, &http);
+        Site::assert_absent(site.0);
+        let first_reload = Stubs::nginx("-s reload", 1, NGINX_FAILS).e2sp(&args);
+        golden.check("spawn-first-reload-fails", 1, &first_reload);
+        Site::assert_absent(site.0);
+        {
+            // A local user may do this; root then refuses to follow the link.
+            let _writable = TestMode::set("/var/www/html", 0o777);
+            let elsewhere = tempfile::tempdir().unwrap();
+            let link = format!(
+                "{{ rmdir /var/www/html/{0} && ln -s '{1}' /var/www/html/{0}; }}",
+                site.0,
+                elsewhere.path().display()
+            );
+            let final_ownership = Stubs::nginx("-s reload", 1, &link).e2sp(&args);
+            golden.check("spawn-final-ownership-fails", 1, &final_ownership);
+        }
+        Site::assert_absent(site.0);
+        let final_reload = Stubs::nginx("-s reload", 2, NGINX_FAILS).e2sp(&args);
+        golden.check("spawn-final-reload-fails", 1, &final_reload);
+        Site::assert_absent(site.0);
+    });
+}
+
+/// Each step of `--ssl` fails once: nothing is left. The refused certificate
+/// is above (`spawn-ssl-fails`).
+#[test]
+#[ignore]
+fn golden_spawn_ssl_steps_fail_as_root() {
+    let _root = root_test_lock();
+    let test = "golden_spawn_ssl_steps_fail_as_root";
+    if !image_or_skip(test) || !fake_acme_or_skip(test) {
+        return;
+    }
+    let directory = Site::fresh("golden-ssl-dir.e2sp.test");
+    let unknown = Site::fresh("golden-ssl-unknown.e2sp.test");
+    let install = Site::fresh("golden-ssl-install.e2sp.test");
+    let append = Site::fresh("golden-ssl-append.e2sp.test");
+    let https = Site::fresh("golden-ssl-https.e2sp.test");
+    let args = |site: &Site| ["spawn", site.0, "--no-wp", "--ssl"];
+    golden_test(&golden_dir(), E2SP, |golden| {
+        let ssl = format!("/etc/nginx/ssl/{}", directory.0);
+        let appears = Stubs::nginx("-s reload", 1, &format!("mkdir '{ssl}'"));
+        let appears = appears.e2sp(&args(&directory));
+        std::fs::remove_dir(ssl).unwrap(); // not e2sp's, so still there
+        golden.check("spawn-ssl-directory-fails", 1, &appears);
+        // Works for the preflight, then is gone.
+        let vanishing = Stubs::at_fixed_path().with("acme.sh", "rm \"$0\"\necho v3");
+        let vanishing = vanishing.e2sp(&args(&unknown));
+        golden.check("spawn-registration-unknown", 1, &vanishing);
+        let install = e2sp_with(&args(&install), &[("E2SP_FAKE_ACME_FAIL", "install")]);
+        golden.check("spawn-ssl-install-fails", 1, &install);
+        let append = e2sp_limited(&FILES_OF_1536_BYTES, &args(&append), &[]);
+        golden.check("spawn-https-config-fails", 1, &append);
+        let https = Stubs::nginx("-t", 3, NGINX_FAILS).e2sp(&args(&https));
+        golden.check("spawn-https-config-invalid", 1, &https);
+    });
+    for site in [&directory, &unknown] {
+        Site::assert_absent(site.0);
+    }
+    for site in [&install, &append, &https] {
+        assert_unregistered(site);
+    }
+}
+
+/// Panics if anything of `site` is left but what `acme.sh --remove` keeps.
+fn assert_unregistered(site: &Site) {
+    let acme = Site::acme_dir(site.0);
+    let conf = format!("{acme}/{}.conf", site.0);
+    assert!(!Path::new(&conf).exists(), "{conf} is still registered");
+    std::fs::remove_dir_all(acme).unwrap();
+    Site::assert_absent(site.0);
+}
+
+/// Each step of the WordPress install fails once: nothing is left.
+#[test]
+#[ignore]
+fn golden_spawn_wordpress_steps_fail_as_root() {
+    let _root = root_test_lock();
+    if !image_or_skip("golden_spawn_wordpress_steps_fail_as_root") {
+        return;
+    }
+    let site = Site::fresh("golden-wp-steps.e2sp.test");
+    let args = ["spawn", site.0];
+    golden_test(&golden_dir(), E2SP, |golden| {
+        let download = Stubs::new().with("curl", "echo 'curl: injected' >&2; exit 7");
+        golden.check("spawn-download-fails", 1, &download.e2sp(&args));
+        Site::assert_absent(site.0);
+        {
+            let _socket = DbSocket;
+            let database = Stubs::new().wordpress(&WORDPRESS_FILES, BREAK_DB);
+            golden.check("spawn-database-fails", 1, &database.e2sp(&args));
+        }
+        Site::assert_absent(site.0);
+        let wp_config = Stubs::new().wordpress(&["index.php", "wp-content/"], "");
+        golden.check("spawn-wp-config-fails", 1, &wp_config.e2sp(&args));
+        Site::assert_absent(site.0);
+        let files = ["index.php", "wp-config-sample.php", "wp-content"];
+        let uploads = Stubs::new().wordpress(&files, "");
+        golden.check("spawn-uploads-fails", 1, &uploads.e2sp(&args));
+        Site::assert_absent(site.0);
+    });
+}
+
+/// The last step of `spawn --ssl` with WordPress fails, and then every step of
+/// the rollback: each is tried once, in reverse order, and reported.
+#[test]
+#[ignore]
+fn golden_spawn_rollback_fails_as_root() {
+    let _root = root_test_lock();
+    let test = "golden_spawn_rollback_fails_as_root";
+    if !image_or_skip(test) || !fake_acme_or_skip(test) {
+        return;
+    }
+    let site = Site::fresh("golden-stuck.e2sp.test");
+    let _socket = DbSocket;
+    // Restores the modes the script changes.
+    let parents = ["/var/www/html", "/etc/nginx/ssl", CONF_D];
+    let _modes = parents.map(|path| TestMode::set(path, 0o755));
+    let _logs = NGINX_LOGS.map(|path| TestMode::set(path, 0o666));
+    let _socket_dir = TestMode::set("/var/run/mysqld", 0o777);
+    let read_only = parents.join(" ");
+    // Reloads: first, by acme.sh, final.
+    let stubs = Stubs::nginx(
+        "-s reload",
+        3,
+        &format!("{{ {BREAK_DB} && chmod 0555 {read_only}; false; }}"),
+    )
+    .with(
+        "acme.sh",
+        "[ \"$1\" != --remove ] || { echo 'acme.sh: injected' >&2; exit 1; }\n\
+         exec /usr/local/bin/acme.sh \"$@\"",
+    )
+    .wordpress(&WORDPRESS_FILES, "");
+    golden_test(&golden_dir(), E2SP, |golden| {
+        let args = ["spawn", site.0, "--ssl"];
+        let out = e2sp_limited(&WITHOUT_DAC, &args, &[("PATH", &stubs.path())]);
+        golden.check("spawn-rollback-fails", 1, &out);
+        // It names a deleted certificate, so nginx and `delete` would refuse
+        // to work. Its presence proves that the removal really failed.
+        std::fs::remove_file(format!("{CONF_D}/{}.conf", site.0)).unwrap();
+    });
 }

@@ -26,5 +26,7 @@ pub mod php_fpm;
 
 mod utils;
 
+pub use command::ReloadError;
+
 #[allow(unused)]
 pub use utils::*;

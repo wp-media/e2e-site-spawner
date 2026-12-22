@@ -1,0 +1,3 @@
+nginx: injected
+✗ Failed to reload Nginx: Nginx reload failed with status: exit status: 1
+✗ Site creation failed, reverting changes...

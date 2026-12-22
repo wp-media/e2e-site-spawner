@@ -1,0 +1,43 @@
+Preparing to create site: golden-stuck.e2sp.test
+
+
+⚠️  SSL CONFIGURATION WARNING ⚠️
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+For SSL installation to succeed:
+• The domain 'golden-stuck.e2sp.test' MUST already be pointing to this server
+• DNS propagation must be complete
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+WordPress will be installed on this site (downloaded from wordpress.org).
+✓ Nginx configuration file for HTTP created successfully
+✓ Site directory created successfully
+SSL will be enabled for this site.
+✓ SSL directory created successfully
+
+🔐 Generating SSL certificate for 'golden-stuck.e2sp.test'
+────────────────────────────────────────────────────────────
+  1. Requesting certificate from Let's Encrypt...
+  ✓ Certificate issued successfully
+  2. Installing certificate to nginx directories...
+────────────────────────────────────────────────────────────
+🎉 SSL certificate generated and installed successfully!
+
+📋 Certificate details:
+  • Domain: golden-stuck.e2sp.test
+  • Private key: /etc/nginx/ssl/golden-stuck.e2sp.test/privkey.pem
+  • Certificate: /etc/nginx/ssl/golden-stuck.e2sp.test/fullchain.pem
+  • Auto-renewal: Enabled via acme.sh cron
+✓ SSL certificates generated and installed successfully
+✓ Nginx configuration file updated for HTTPS successfully
+Installing WordPress on the site.
+✓ WordPress installed successfully in site directory
+Creating database 'wp_golden_stuck_e2sp_test'...
+✓ Database created successfully: wp_golden_stuck_e2sp_test
+✓ WordPress configuration file created successfully
+✓ WordPress uploads directory created successfully
+✓ Site files ownership set to www-data
+Reverting: Deleting site directory for site: golden-stuck.e2sp.test
+Reverting: Dropping database: wp_golden_stuck_e2sp_test
+Reverting: Deleting Nginx config for site: golden-stuck.e2sp.test
+Reverting: Deleting SSL directory for site: golden-stuck.e2sp.test
+Reverting: acme.sh registration for site: golden-stuck.e2sp.test
+Site creation process reverted for site: golden-stuck.e2sp.test

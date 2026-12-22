@@ -3,7 +3,7 @@
 //! ([`prepare_setup`](crate::cli::setup::prepare_setup)), runs the planned
 //! setup steps ([`run_spawn_setup`](crate::cli::setup::run_spawn_setup)),
 //! reports a failed step
-//! ([`print_setup_failure`](crate::cli::setup::print_setup_failure)) and
+//! ([`setup_failure_text`](crate::cli::setup::setup_failure_text)) and
 //! prints the login summary
 //! ([`print_setup_summary`](crate::cli::setup::print_setup_summary)).
 //!
@@ -481,7 +481,7 @@ pub fn spawn_setup_url(site_name: &str, ssl: bool) -> SiteUrl {
 ///
 /// # Errors
 ///
-/// The first failed step; the caller reports it ([`print_setup_failure`])
+/// The first failed step; the caller reports it ([`setup_failure_text`])
 /// and rolls the spawn back.
 pub fn run_spawn_setup(setup: &PreparedSetup, url: &SiteUrl) -> Result<(), WpSetupError> {
     run_planned_setup(&setup.cli, &setup.resolved, &setup.profile_name, url)
@@ -518,17 +518,15 @@ fn announce_setup(profile_name: &str) {
     out!("Setting up WordPress with WP-CLI (profile '{profile_name}')...");
 }
 
-/// Prints a failed setup step and, when PHP can explain it, the PHP package
-/// hint (see [`php_hint_applies`]).
+/// The report of a failed setup step and, when PHP can explain it, the PHP
+/// package hint (see [`php_hint_applies`]; pure).
 ///
 /// # Arguments
 ///
 /// * `setup` - The setup that was running.
 /// * `error` - From [`run_spawn_setup`].
-pub fn print_setup_failure(setup: &PreparedSetup, error: &WpSetupError) {
-    setup_failure_lines(error, setup.php)
-        .iter()
-        .for_each(|line| err!("{line}"));
+pub fn setup_failure_text(setup: &PreparedSetup, error: &WpSetupError) -> String {
+    setup_failure_lines(error, setup.php).join("\n")
 }
 
 /// Lines reporting a failed setup step (pure).

@@ -1,0 +1,2 @@
+✗ Cannot create site 'golden-no.e2sp.test': cannot check whether its database 'wp_golden_no_e2sp_test' already exists: Connection failed: DriverError { Could not connect to address `/var/run/mysqld/mysqld.sock': Connection refused (os error 111) }
+  Nothing was changed. WordPress needs the MySQL/MariaDB server: make sure it runs and answers, then retry.

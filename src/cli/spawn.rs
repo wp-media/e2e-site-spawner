@@ -1,0 +1,1157 @@
+//! `spawn`: checks everything first (`check_spawn`), then creates the site
+//! (`provision`). `transact` is the only place that rolls back, and does so
+//! at most once.
+
+use std::panic::{self, AssertUnwindSafe};
+use std::path::Path;
+
+use crate::cli::commands::{
+    NewSiteAction, SpawnSteps, build_spawn_config, check_fpm_available, check_name_and_paths,
+    check_name_conflict, check_nginx_configuration, check_site_name, check_spawn_obstacle,
+    deactivated_spawn_refusal, leftover_hint, print_leftover_hint,
+};
+use crate::cli::outcome::{CommandError, CommandOutput, ErrorCode, Outcome, SiteState};
+use crate::cli::recovery::{Aftermath, Left, Rollback};
+use crate::cli::setup::{
+    PreparedSetup, SetupCommand, prepare_setup, print_setup_summary, run_spawn_setup,
+    setup_failure_text, spawn_setup_url,
+};
+use crate::constants::{
+    DB_CHARSET, DB_HOST, DB_PASSWORD, DB_USER, HTML_DEFAULT_INDEX_FILE, WEB_SERVER_USER,
+};
+use crate::nginx::config::{
+    ConfigCheckError, NginxConfig, NginxProtocol, validate_nginx_configuration,
+};
+use crate::nginx::managed::SiteConfigs;
+use crate::nginx::{ReloadError, append_to_nginx_file, create_nginx_file, reload_nginx};
+use crate::utils::acme_bin::{AcmeBinary, acme_binary};
+use crate::utils::db::{self, CreateFailure, DbError};
+use crate::utils::download_url::DownloadUrl;
+use crate::utils::php::PhpVersion;
+use crate::utils::setup_profile::NamedProfile;
+use crate::utils::sites::{self, FileCreationError, revert_site_spawn};
+use crate::utils::ssl;
+use crate::utils::term::{err, out};
+use crate::utils::wp_setup::SiteUrl;
+
+/// Spawns a new site with the given configuration.
+///
+/// This function orchestrates the entire process of creating a new site,
+/// including:
+/// - Creating Nginx configuration files
+/// - Setting up site directories with proper permissions
+/// - Generating SSL certificates (if requested)
+/// - Installing WordPress (unless disabled)
+/// - Creating a MySQL database
+/// - Configuring WordPress with database credentials
+///
+/// The function tracks each completed step and automatically reverts
+/// all changes if any step fails, ensuring the system remains in a
+/// clean state.
+///
+/// # Arguments
+///
+/// * `site_name` - The name of the site to create. Must be a valid domain name.
+/// * `ssl` - If `true`, generates SSL certificates and configures HTTPS.
+/// * `wordpress` - `Some(url)` installs WordPress downloaded from `url`
+///   (wordpress.org or the configured mirror, validated by `main` before
+///   anything is created); `None` (`--no-wp`) creates a static site.
+/// * `php` - PHP-FPM version written into `fastcgi_pass`; its socket must exist.
+/// * `setup` - `Some(profile)` (`--setup`, loaded by `main` from the config
+///   file or the built-ins) also installs and configures WordPress through
+///   WP-CLI; `None` leaves the install wizard to the user.
+///   Never `Some` together with a `None` `wordpress` (clap enforces it).
+///
+/// # Process Flow
+///
+/// 1. **Validation Phase**
+///    - Validates Nginx configuration health
+///    - Validates site name format
+///    - Refuses a name whose site directory, `.conf` or `.conf.deactivated`
+///      already exists, or that clashes with another configured site
+///      (letter case, shared database name)
+///    - Preflights the chosen PHP-FPM socket (`php`); if it is missing,
+///      refuses, listing the installed versions, before anything is written
+///    - Refuses an existing SSL directory (`ssl`) or database (`wordpress`),
+///      a site name too long for a database name, and a MySQL server that
+///      cannot be asked: whatever a rollback removes was made by this run
+///    - With `setup`: resolves the profile and runs the WP-CLI preflight
+///      (`wp cli version`, PHP `mysqli`, timezone) as `www-data`; before
+///      anything is created, refuses, listing every profile error or the
+///      first failed check (only the shared WP-CLI state dir may be created)
+///    - Displays SSL warnings if applicable
+///
+/// 2. **Nginx Setup**
+///    - Creates HTTP configuration
+///    - Validates configuration syntax
+///
+/// 3. **Directory Creation**
+///    - Creates site root directory
+///    - Sets ownership to www-data:www-data
+///    - Creates SSL directory if needed
+///
+/// 4. **SSL Configuration** (if enabled)
+///    - Generates Let's Encrypt certificates
+///    - Updates Nginx config with HTTPS
+///
+/// 5. **WordPress Installation** (unless disabled)
+///    - Downloads and extracts WordPress
+///    - Creates MySQL database
+///    - Generates wp-config.php (debug logging on, `FS_METHOD` direct)
+///    - Creates the `wp-content/uploads` directory WordPress does not ship
+///
+/// 6. **Finalization**
+///    - Re-applies web server ownership to every file just written
+///    - With `setup`: runs `wp core install` and the profile's options as
+///      `www-data` (URL `https://` iff `ssl`); a failure reverts the spawn
+///    - Reloads Nginx service
+///    - With `setup`: prints the login URL and each user's login, role and (if generated)
+///      password. If that fails, a generated password is lost: prints how to
+///      set a new one and returns an error, keeping the site
+///
+/// # Rollback Behavior
+///
+/// If any step fails or panics, the function:
+/// 1. Stops execution immediately
+/// 2. Reverts all completed steps in reverse order, once
+/// 3. Reloads Nginx if it may already have loaded the site
+/// 4. Returns the error with what is left ([`Aftermath`])
+///
+/// # Directory Structure Created
+///
+/// ```text
+/// /var/www/html/{site_name}/        # Site root
+/// ├── (WordPress files)              # If WordPress enabled
+/// │   └── wp-content/uploads/        # Created here, not shipped by WordPress
+/// └── index.html                     # If static site
+///
+/// /etc/nginx/conf.d/{site_name}.conf # Nginx config
+///
+/// /etc/nginx/ssl/{site_name}/        # If SSL enabled
+/// ├── privkey.pem                    # Private key
+/// └── fullchain.pem                  # Certificate chain
+/// ```
+///
+/// # Permissions
+///
+/// - Site directory: 777 (www-data:www-data ownership, applied recursively to
+///   every file once the last one is written)
+/// - `wp-content/uploads`: 777 (www-data:www-data ownership)
+/// - SSL directory: 750 (current_user:root ownership)
+/// - Configuration files: Created with default umask
+///
+/// # Errors
+///
+/// Already printed: a refusal by [`check_spawn`] (nothing changed), or the
+/// failed step after the rollback, or a login that could not be shown.
+///
+/// # Example
+///
+/// ```no_run
+/// // Create a WordPress site with SSL
+/// spawn_site("example.local", true, Some(DownloadUrl::default()), PhpVersion::default_version(), None)?;
+///
+/// // Create a static site without SSL or WordPress, served by PHP-FPM 8.3
+/// // (static sites still need a live PHP-FPM socket)
+/// let php = PhpVersion::parse("8.3").expect("8.3 is a valid PHP version");
+/// spawn_site("static.local", false, None, php, None)?;
+///
+/// // Create a fully installed WordPress site (no wizard)
+/// let setup = NamedProfile { name: "default".into(), profile: SetupProfile::default() };
+/// spawn_site("wp.local", false, Some(DownloadUrl::default()), php, Some(setup))?;
+/// ```
+///
+/// # See Also
+///
+/// * [`crate::cli::commands::delete_site`] - To remove a created site
+/// * [`crate::cli::commands::deactivate_site`] - To temporarily disable a site
+pub fn spawn_site(
+    site_name: &str,
+    ssl: bool,
+    wordpress: Option<DownloadUrl>,
+    php: PhpVersion,
+    setup: Option<NamedProfile>,
+) -> Outcome {
+    out!("Preparing to create site: {}", site_name);
+    out!();
+    let plan = check_spawn(site_name, ssl, wordpress, php, setup)?;
+    announce(&plan);
+    let url = transact(
+        &plan.config,
+        |steps| provision(&plan, steps),
+        |steps| revert_site_spawn(site_name, steps, &plan.config),
+    )?;
+    if let (Some(setup), Some(url)) = (&plan.setup, &url) {
+        print_setup_summary(setup, url).map_err(|()| lost_login())?;
+    }
+    Ok(CommandOutput::default())
+}
+
+/// The error after a login summary that could not be written (the text is
+/// already printed): the site works, so nothing is rolled back. Only without
+/// `--json`, which does not print the summary, so code and text reach nobody.
+fn lost_login() -> CommandError {
+    CommandError::new(
+        ErrorCode::WordpressSetupFailed,
+        SiteState::Partial,
+        "The site was created, but its login could not be shown.",
+    )
+}
+
+/// What `spawn` is going to create; every check has passed.
+struct SpawnPlan {
+    /// Site name, paths and PHP version; `ssl_root` is set with `--ssl` only.
+    config: NginxConfig,
+    /// Where WordPress comes from; `None` for a static site.
+    wordpress: Option<DownloadUrl>,
+    /// The WordPress setup; `None` without `--setup`.
+    setup: Option<PreparedSetup>,
+}
+
+/// Runs every check of `spawn`. Changes nothing, apart from the shared WP-CLI
+/// state directory.
+///
+/// # Arguments
+///
+/// See [`spawn_site`].
+///
+/// # Errors
+///
+/// The first check that failed, printed.
+fn check_spawn(
+    site_name: &str,
+    ssl: bool,
+    wordpress: Option<DownloadUrl>,
+    php: PhpVersion,
+    setup: Option<NamedProfile>,
+) -> Result<SpawnPlan, CommandError> {
+    check_nginx_configuration("spawning a new site")?;
+    check_site_name(site_name)?;
+    let config = build_spawn_config(site_name, ssl, php);
+    check_name_unused(&config)?;
+    check_name_and_paths(&config)?;
+    let wp = wordpress.is_some();
+    check_name_conflict(site_name, NewSiteAction::Spawn { wp })?;
+    check_fpm_available(config.php_version)?;
+    check_spawn_obstacle(&config, wp)?;
+    let setup = setup
+        .map(|profile| prepare_spawn_setup(&profile, site_name, &config))
+        .transpose()?;
+    Ok(SpawnPlan {
+        config,
+        wordpress,
+        setup,
+    })
+}
+
+/// Refuses a name whose site directory or config exists, also a deactivated
+/// one.
+///
+/// # Arguments
+///
+/// * `config` - The spawn's config.
+///
+/// # Errors
+///
+/// `site_exists` or `site_deactivated`, printed.
+fn check_name_unused(config: &NginxConfig) -> Result<(), CommandError> {
+    let site_name = &config.site_name;
+    if sites::check_if_site_exists(config) {
+        let line = format!("✗ Site '{site_name}' seems to already exist. Cannot continue.");
+        return Err(CommandError::refusal(ErrorCode::SiteExists, &[line]));
+    }
+    let configs = SiteConfigs::inspect(&config.nginx_config_file_path);
+    match deactivated_spawn_refusal(site_name, &configs) {
+        None => Ok(()),
+        Some(lines) => Err(CommandError::refusal(ErrorCode::SiteDeactivated, &lines)),
+    }
+}
+
+/// `spawn --setup` preflight, before any mutation: resolves `profile` for
+/// the site and checks WP-CLI with
+/// the site's PHP version.
+///
+/// # Arguments
+///
+/// * `profile` - Raw setup profile and its name.
+/// * `site_name` - Validated site name.
+/// * `nginx_config` - The spawn's config (site root and PHP version).
+///
+/// # Errors
+///
+/// See [`crate::cli::setup::prepare_setup`].
+fn prepare_spawn_setup(
+    profile: &NamedProfile,
+    site_name: &str,
+    nginx_config: &NginxConfig,
+) -> Result<PreparedSetup, CommandError> {
+    prepare_setup(
+        &profile.profile,
+        &profile.name,
+        site_name,
+        Path::new(&nginx_config.root),
+        nginx_config.php_version,
+        SetupCommand::Spawn,
+    )
+}
+
+/// Says what is about to be created.
+///
+/// # Arguments
+///
+/// * `plan` - The checked plan.
+fn announce(plan: &SpawnPlan) {
+    if plan.config.ssl_root.is_some() {
+        ssl::print_ssl_warning(&plan.config.site_name);
+    }
+    match &plan.wordpress {
+        Some(url) => out!(
+            "WordPress will be installed on this site (downloaded from {}).",
+            url.host()
+        ),
+        None => out!("WordPress will not be installed on this site."),
+    }
+}
+
+/// Why [`provision`] stopped. Its text is already printed.
+#[derive(Debug)]
+struct ProvisionError {
+    /// Stable code.
+    code: ErrorCode,
+    /// The printed text.
+    text: String,
+    /// What the failed step left although it is not in the recorded steps.
+    left: Option<Left>,
+    /// The step panicked: nobody knows what it left.
+    panicked: bool,
+}
+
+impl ProvisionError {
+    /// Prints `text`, which may be untrusted, and returns it as an error of a
+    /// step that left nothing.
+    fn report(code: ErrorCode, text: String) -> Self {
+        err!("{text}");
+        Self {
+            code,
+            text,
+            left: None,
+            panicked: false,
+        }
+    }
+
+    /// [`Self::report`] of a panic, which the panic hook has described.
+    fn of_panic() -> Self {
+        let text = "✗ e2sp stopped because of an internal error. This is a bug in e2sp.\n  \
+                    What it has recorded is reverted, but something may be left: check the site before you run e2sp for it again.";
+        Self {
+            panicked: true,
+            ..Self::report(ErrorCode::InternalError, text.to_string())
+        }
+    }
+
+    /// The same error of a step that left `left`.
+    fn leaving(self, left: Option<Left>) -> Self {
+        Self { left, ..self }
+    }
+
+    /// The command's error.
+    ///
+    /// # Arguments
+    ///
+    /// * `rollback` - What was reverted; `None` if there was nothing to revert.
+    /// * `config` - The spawn's config.
+    fn after(self, rollback: Option<Rollback>, config: &NginxConfig) -> CommandError {
+        let acme = acme_path(acme_binary());
+        let after = Aftermath::new(rollback, self.left, self.panicked, config, &acme);
+        CommandError::after_rollback(self.code, &self.text, after)
+    }
+}
+
+/// The path of acme.sh for a command to run by hand.
+///
+/// # Arguments
+///
+/// * `binary` - The acme.sh this run uses.
+fn acme_path(binary: &AcmeBinary) -> String {
+    match binary {
+        AcmeBinary::Found(path) => path.to_string_lossy().into_owned(),
+        // Then nothing was registered and no command names it.
+        AcmeBinary::Missing | AcmeBinary::Untrusted { .. } => "acme.sh".to_string(),
+    }
+}
+
+/// Creates something in steps, and reverts the completed ones if it fails or
+/// panics. A panic in `rollback` itself goes on to the caller
+/// ([`crate::cli::panic_guard`]): there is never a second rollback.
+///
+/// # Arguments
+///
+/// * `config` - The spawn's config.
+/// * `provision` - Does the work and records each completed step.
+/// * `rollback` - Reverts the recorded steps; not called without any.
+///
+/// # Returns
+///
+/// The result of `provision`.
+///
+/// # Errors
+///
+/// The error of `provision`, or `internal_error`, with what is left.
+fn transact<T>(
+    config: &NginxConfig,
+    provision: impl FnOnce(&mut Vec<SpawnSteps>) -> Result<T, ProvisionError>,
+    rollback: impl FnOnce(&[SpawnSteps]) -> Rollback,
+) -> Result<T, CommandError> {
+    let mut steps = Vec::new();
+    // Unwind safe: a panic between two steps leaves `steps` complete, one within
+    // a step only misses that step, and the state says so.
+    let result = panic::catch_unwind(AssertUnwindSafe(|| provision(&mut steps)))
+        .unwrap_or_else(|_| Err(ProvisionError::of_panic()));
+    result.map_err(|error| {
+        let rollback = (!steps.is_empty()).then(|| rollback(&steps));
+        error.after(rollback, config)
+    })
+}
+
+/// Creates the site. Never rolls back: that is up to [`transact`].
+///
+/// # Arguments
+///
+/// * `plan` - What to create.
+/// * `steps` - Receives each completed step.
+///
+/// # Returns
+///
+/// The URL WordPress was set up with; `None` without `--setup`.
+///
+/// # Errors
+///
+/// The first step that failed, printed.
+fn provision(
+    plan: &SpawnPlan,
+    steps: &mut Vec<SpawnSteps>,
+) -> Result<Option<SiteUrl>, ProvisionError> {
+    let config = &plan.config;
+    create_http_config(config, steps)?;
+    create_site_directory(config, steps)?;
+    load_site(steps)?;
+    if let Some(ssl_root) = &config.ssl_root {
+        enable_https(config, ssl_root, steps)?;
+    }
+    match &plan.wordpress {
+        Some(url) => install_wordpress(config, url, steps)?,
+        None => create_default_page(config),
+    }
+    hand_over_files(config)?;
+    let setup = plan.setup.as_ref();
+    let url = setup.map(|setup| set_up_wordpress(setup, config));
+    let url = url.transpose()?;
+    reload_nginx().map_err(|e| reload_failed(&e))?;
+    Ok(url)
+}
+
+/// Creates the config file with the HTTP block.
+///
+/// # Errors
+///
+/// `filesystem_failed`.
+fn create_http_config(
+    config: &NginxConfig,
+    steps: &mut Vec<SpawnSteps>,
+) -> Result<(), ProvisionError> {
+    let path = &config.nginx_config_file_path;
+    create_nginx_file(path, &config.generate_config(NginxProtocol::Http)).map_err(|e| {
+        not_created(
+            "Failed to create Nginx configuration file for HTTP",
+            &e,
+            config,
+        )
+    })?;
+    out!("✓ Nginx configuration file for HTTP created successfully");
+    steps.push(SpawnSteps::CreateNginxConfig);
+    Ok(())
+}
+
+/// The error for a file or directory that was not created: names what is left,
+/// as nothing else may remove it.
+///
+/// # Arguments
+///
+/// * `what` - What failed.
+/// * `error` - Why.
+/// * `config` - The spawn's config.
+fn not_created(what: &str, error: &FileCreationError, config: &NginxConfig) -> ProvisionError {
+    let mut text = format!("✗ {what}: {error}");
+    if let Some(hint) = leftover_hint(error) {
+        text = format!("{text}\n{hint}");
+    }
+    ProvisionError::report(ErrorCode::FilesystemFailed, text)
+        .leaving(Left::by_creation(error, config))
+}
+
+/// Creates the site directory, owned by the web server: a static site is
+/// writable from the start. The tree is handed over again once every file is
+/// written ([`hand_over_files`]).
+///
+/// # Errors
+///
+/// `filesystem_failed`.
+fn create_site_directory(
+    config: &NginxConfig,
+    steps: &mut Vec<SpawnSteps>,
+) -> Result<(), ProvisionError> {
+    sites::create_directory_if_not_exists(&config.root, Some(0o777))
+        .map_err(|e| not_created("Failed to create site directory", &e, config))?;
+    steps.push(SpawnSteps::CreateSiteDirectory);
+    sites::set_web_server_ownership(&config.root).map_err(|e| {
+        let text = format!("✗ Failed to set Sites directory ownership: {e}");
+        ProvisionError::report(ErrorCode::FilesystemFailed, text)
+    })?;
+    out!("✓ Site directory created successfully");
+    Ok(())
+}
+
+/// Makes nginx serve the site over HTTP, which the certificate needs.
+///
+/// # Errors
+///
+/// `nginx_config_failed` or `nginx_reload_failed`.
+fn load_site(steps: &mut Vec<SpawnSteps>) -> Result<(), ProvisionError> {
+    check_changed_configuration("HTTP")?;
+    record_first_reload(reload_nginx(), steps)
+}
+
+/// Records the first reload also when it was killed at its time limit: Nginx
+/// may have got the signal, so the rollback must reload it.
+///
+/// # Arguments
+///
+/// * `reloaded` - From [`reload_nginx`].
+/// * `steps` - Receives the step.
+///
+/// # Errors
+///
+/// `nginx_reload_failed`.
+fn record_first_reload(
+    reloaded: Result<(), ReloadError>,
+    steps: &mut Vec<SpawnSteps>,
+) -> Result<(), ProvisionError> {
+    if !matches!(reloaded, Err(ReloadError::Failed(_))) {
+        steps.push(SpawnSteps::NginxReloaded);
+    }
+    reloaded.map_err(|e| reload_failed(&e))
+}
+
+/// Runs `nginx -t` after a change of the site's config.
+///
+/// # Arguments
+///
+/// * `block` - `HTTP` or `HTTPS`: what was added.
+///
+/// # Errors
+///
+/// `nginx_config_failed`.
+fn check_changed_configuration(block: &str) -> Result<(), ProvisionError> {
+    validate_nginx_configuration().map_err(|e| config_failed(block, &e))
+}
+
+/// The error for a failed `nginx -t` after the `block` was added:
+/// `nginx_config_failed`.
+fn config_failed(block: &str, error: &ConfigCheckError) -> ProvisionError {
+    let text =
+        format!("✗ Nginx configuration validation failed after creating {block} config. \n{error}");
+    ProvisionError::report(ErrorCode::NginxConfigFailed, text)
+}
+
+/// The error for a failed reload: `nginx_reload_failed`.
+fn reload_failed(error: &ReloadError) -> ProvisionError {
+    let text = format!("✗ Failed to reload Nginx: {error}");
+    ProvisionError::report(ErrorCode::NginxReloadFailed, text)
+}
+
+/// Gets a certificate and adds the HTTPS block. acme.sh reloads nginx.
+///
+/// # Arguments
+///
+/// * `config` - The spawn's config.
+/// * `ssl_root` - Its SSL directory.
+/// * `steps` - Receives each completed step.
+///
+/// # Errors
+///
+/// `filesystem_failed`, `ssl_failed` or `nginx_config_failed`.
+fn enable_https(
+    config: &NginxConfig,
+    ssl_root: &str,
+    steps: &mut Vec<SpawnSteps>,
+) -> Result<(), ProvisionError> {
+    out!("SSL will be enabled for this site.");
+    sites::create_directory_if_not_exists(ssl_root, Some(0o750))
+        .map_err(|e| not_created("Failed to create SSL directory", &e, config))?;
+    out!("✓ SSL directory created successfully");
+    steps.push(SpawnSteps::CreateSSLDirectory);
+
+    issue_certificate(config, steps)?;
+    add_https_block(config, steps)?;
+    check_changed_configuration("HTTPS")?;
+    // Not worth a rollback: nginx reads the files as root.
+    let owner = sites::get_sudo_user();
+    let _ = sites::set_path_owner_recursive(Some(&owner), Some("root"), ssl_root);
+    Ok(())
+}
+
+/// Has acme.sh issue and install the certificate. The registration is recorded
+/// first: acme.sh keeps it when issuing fails.
+///
+/// # Errors
+///
+/// `ssl_failed`.
+fn issue_certificate(
+    config: &NginxConfig,
+    steps: &mut Vec<SpawnSteps>,
+) -> Result<(), ProvisionError> {
+    let registered_before =
+        ssl::is_registered_with_acme(&config.site_name).map_err(|e| ssl_failed(&e))?;
+    steps.push(SpawnSteps::AcmeRegistration { registered_before });
+    ssl::generate_ssl(config).map_err(|e| ssl_failed(&e))?;
+    out!("✓ SSL certificates generated and installed successfully");
+    steps.push(SpawnSteps::CreateSSL);
+    Ok(())
+}
+
+/// The error for a certificate that was not issued or installed: `ssl_failed`.
+fn ssl_failed(error: &str) -> ProvisionError {
+    let text = format!("✗ SSL generation failed: {error}");
+    ProvisionError::report(ErrorCode::SslFailed, text)
+}
+
+/// Appends the HTTPS block to the config file.
+///
+/// # Errors
+///
+/// `filesystem_failed`.
+fn add_https_block(
+    config: &NginxConfig,
+    steps: &mut Vec<SpawnSteps>,
+) -> Result<(), ProvisionError> {
+    let block = config.generate_config(NginxProtocol::Https);
+    append_to_nginx_file(&config.nginx_config_file_path, &block).map_err(|e| {
+        let text = format!("✗ Failed to update Nginx configuration file for HTTPS: {e}");
+        ProvisionError::report(ErrorCode::FilesystemFailed, text)
+    })?;
+    out!("✓ Nginx configuration file updated for HTTPS successfully");
+    steps.push(SpawnSteps::CreateNginxConfigWithSSL);
+    Ok(())
+}
+
+/// Installs WordPress: files, database, `wp-config.php`, uploads directory.
+///
+/// # Arguments
+///
+/// * `config` - The spawn's config.
+/// * `url` - Where the archive comes from.
+/// * `steps` - Receives each completed step.
+///
+/// # Errors
+///
+/// `wordpress_download_failed`, `database_exists`, `database_failed` or
+/// `filesystem_failed`.
+fn install_wordpress(
+    config: &NginxConfig,
+    url: &DownloadUrl,
+    steps: &mut Vec<SpawnSteps>,
+) -> Result<(), ProvisionError> {
+    out!("Installing WordPress on the site.");
+    download_wordpress(config, url)?;
+    let db_name = create_database(&config.site_name, steps)?;
+    write_wp_config(config, &db_name, steps)?;
+    create_uploads_directory(config)
+}
+
+/// Creates the uploads directory: WordPress ships none and cannot create one
+/// itself while the tree still belongs to root, so this comes before the site
+/// is handed over.
+///
+/// # Errors
+///
+/// `filesystem_failed`.
+fn create_uploads_directory(config: &NginxConfig) -> Result<(), ProvisionError> {
+    sites::create_wp_uploads_directory(&config.root).map_err(|e| {
+        let text = format!("✗ Failed to create WordPress uploads directory: {e}");
+        ProvisionError::report(ErrorCode::FilesystemFailed, text)
+    })?;
+    out!("✓ WordPress uploads directory created successfully");
+    Ok(())
+}
+
+/// Downloads and extracts WordPress into the site directory.
+///
+/// # Errors
+///
+/// `wordpress_download_failed`.
+fn download_wordpress(config: &NginxConfig, url: &DownloadUrl) -> Result<(), ProvisionError> {
+    sites::put_wordpress_in_site_directory(&config.root, url)
+        .map_err(|e| download_failed(&e, config))?;
+    out!("✓ WordPress installed successfully in site directory");
+    Ok(())
+}
+
+/// The error for WordPress files that were not installed:
+/// `wordpress_download_failed`, with the download directory if that is left.
+fn download_failed(error: &FileCreationError, config: &NginxConfig) -> ProvisionError {
+    let text = format!("✗ Failed to install WordPress: {error}");
+    ProvisionError::report(ErrorCode::WordpressDownloadFailed, text)
+        .leaving(Left::by_creation(error, config))
+}
+
+/// Creates the site's database.
+///
+/// # Returns
+///
+/// Its name.
+///
+/// # Errors
+///
+/// See [`database_error`].
+fn create_database(site_name: &str, steps: &mut Vec<SpawnSteps>) -> Result<String, ProvisionError> {
+    let db_name = db::create_db_name(site_name);
+    out!("Creating database '{}'...", db_name);
+    let db_name = db::create_site_database(&db_name).map_err(|e| database_error(&e, &db_name))?;
+    out!("✓ Database created successfully: {}", db_name);
+    steps.push(SpawnSteps::CreateDatabase(db_name.clone()));
+    Ok(db_name)
+}
+
+/// The error for a database that was not created: `database_exists` if someone
+/// else created it after the checks, else `database_failed`.
+///
+/// # Arguments
+///
+/// * `failure` - From [`db::create_site_database`].
+/// * `db_name` - The database.
+fn database_error(failure: &CreateFailure, db_name: &str) -> ProvisionError {
+    let code = match failure.cause {
+        DbError::DatabaseExists(_) => ErrorCode::DatabaseExists,
+        _ => ErrorCode::DatabaseFailed,
+    };
+    let text = format!("✗ Failed to create database: {}", failure.cause);
+    let left = failure
+        .left
+        .map(|left| Left::by_create_database(left, db_name));
+    ProvisionError::report(code, text).leaving(left)
+}
+
+/// Writes `wp-config.php`.
+///
+/// # Errors
+///
+/// `filesystem_failed`.
+fn write_wp_config(
+    config: &NginxConfig,
+    db_name: &str,
+    steps: &mut Vec<SpawnSteps>,
+) -> Result<(), ProvisionError> {
+    sites::create_wp_config_file(
+        &config.root,
+        db_name,
+        DB_USER,
+        DB_PASSWORD,
+        DB_HOST,
+        DB_CHARSET,
+    )
+    .map_err(|e| {
+        let text = format!("✗ Failed to create wp-config.php file: {e}");
+        ProvisionError::report(ErrorCode::FilesystemFailed, text)
+            .leaving(Left::by_creation(&e, config))
+    })?;
+    out!("✓ WordPress configuration file created successfully");
+    steps.push(SpawnSteps::CreateWPConfigFile);
+    Ok(())
+}
+
+/// Creates the page of a static site. A failure is only a warning: the site is
+/// served, it just has no page yet.
+fn create_default_page(config: &NginxConfig) {
+    let path = format!("{}/index.html", config.root);
+    let created =
+        sites::create_file_with_content_if_not_exists(&path, HTML_DEFAULT_INDEX_FILE, None);
+    if let Err(e) = created {
+        err!("⚠️  Warning: the default page was not created: {e}");
+        print_leftover_hint(&e);
+        err!(
+            "  The site works; add your own index file to '{}'.",
+            config.root
+        );
+    }
+}
+
+/// Hands the finished tree to the web server. Everything in it was written by
+/// root, and PHP-FPM must own it to write uploads, plugins, themes and
+/// debug.log.
+///
+/// # Errors
+///
+/// `filesystem_failed`.
+fn hand_over_files(config: &NginxConfig) -> Result<(), ProvisionError> {
+    sites::set_web_server_ownership(&config.root).map_err(|e| {
+        let text = format!("✗ Failed to set site directory ownership: {e}");
+        ProvisionError::report(ErrorCode::FilesystemFailed, text)
+    })?;
+    out!("✓ Site files ownership set to {}", WEB_SERVER_USER);
+    Ok(())
+}
+
+/// Runs the setup of `--setup`. Needs the database, `wp-config.php` and the
+/// web server's ownership.
+///
+/// # Arguments
+///
+/// * `setup` - From [`prepare_spawn_setup`].
+/// * `config` - The spawn's config.
+///
+/// # Returns
+///
+/// The URL WordPress was installed with: `https` iff `--ssl`.
+///
+/// # Errors
+///
+/// `wordpress_setup_failed`.
+fn set_up_wordpress(
+    setup: &PreparedSetup,
+    config: &NginxConfig,
+) -> Result<SiteUrl, ProvisionError> {
+    let url = spawn_setup_url(&config.site_name, config.ssl_root.is_some());
+    match run_spawn_setup(setup, &url) {
+        Ok(()) => Ok(url),
+        Err(e) => Err(setup_failed(setup_failure_text(setup, &e))),
+    }
+}
+
+/// The error for a failed setup, told by `text`: `wordpress_setup_failed`.
+fn setup_failed(text: String) -> ProvisionError {
+    ProvisionError::report(ErrorCode::WordpressSetupFailed, text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::outcome::StepCode;
+    use std::cell::{Cell, RefCell};
+    use std::path::PathBuf;
+
+    /// Any config; nothing here touches its paths.
+    fn config() -> NginxConfig {
+        let paths = ["/nonexistent/html", "/nonexistent/conf.d"].map(String::from);
+        let [sites, conf_d] = paths;
+        NginxConfig::new("shop.example.com".into(), sites, conf_d, true)
+    }
+
+    /// An error of a step.
+    fn failure() -> ProvisionError {
+        ProvisionError::report(ErrorCode::SslFailed, "✗ no".into())
+    }
+
+    /// Names of `steps`, in order.
+    fn names(steps: &[SpawnSteps]) -> Vec<&'static str> {
+        let name = |step: &SpawnSteps| match step {
+            SpawnSteps::CreateNginxConfig => "config",
+            SpawnSteps::CreateSiteDirectory => "site",
+            _ => "other",
+        };
+        steps.iter().map(name).collect()
+    }
+
+    /// Runs [`transact`] with `provision` and a rollback that works.
+    ///
+    /// # Returns
+    ///
+    /// The result, and the steps each rollback was called with.
+    fn run(
+        provision: impl FnOnce(&mut Vec<SpawnSteps>) -> Result<u8, ProvisionError>,
+    ) -> (Result<u8, CommandError>, Vec<Vec<&'static str>>) {
+        let rollbacks = RefCell::new(Vec::new());
+        let result = transact(&config(), provision, |steps| {
+            rollbacks.borrow_mut().push(names(steps));
+            let mut rollback = Rollback::default();
+            rollback.done(StepCode::NginxConfig);
+            rollback
+        });
+        (result, rollbacks.into_inner())
+    }
+
+    #[test]
+    fn success_is_never_rolled_back() {
+        let (result, rollbacks) = run(|steps| {
+            steps.push(SpawnSteps::CreateNginxConfig);
+            Ok(7)
+        });
+        assert_eq!(result, Ok(7));
+        assert!(rollbacks.is_empty());
+    }
+
+    #[test]
+    fn an_error_is_rolled_back_once_with_every_step() {
+        let (result, rollbacks) = run(|steps| {
+            steps.push(SpawnSteps::CreateNginxConfig);
+            steps.push(SpawnSteps::CreateSiteDirectory);
+            Err(failure())
+        });
+        let error = result.unwrap_err();
+        assert_eq!(error.code(), ErrorCode::SslFailed);
+        assert_eq!(error.state(), SiteState::RolledBack);
+        assert_eq!(rollbacks, [["config", "site"]]);
+    }
+
+    #[test]
+    fn a_panic_is_rolled_back_once_and_stays_partial() {
+        let (result, rollbacks) = run(|steps| {
+            steps.push(SpawnSteps::CreateNginxConfig);
+            panic!("test");
+        });
+        let error = result.unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InternalError);
+        assert_eq!(error.state(), SiteState::Partial);
+        assert_eq!(rollbacks, [["config"]]);
+    }
+
+    #[test]
+    fn without_a_step_nothing_is_rolled_back() {
+        let (result, rollbacks) = run(|_| Err(failure()));
+        assert_eq!(result.unwrap_err().state(), SiteState::Unchanged);
+        assert!(rollbacks.is_empty());
+
+        let (result, rollbacks) = run(|_| Err(failure().leaving(Some(Left::NginxConfig))));
+        assert_eq!(result.unwrap_err().state(), SiteState::Partial);
+        assert!(rollbacks.is_empty());
+
+        let (result, rollbacks) = run(|_| panic!("test"));
+        assert_eq!(result.unwrap_err().state(), SiteState::Partial);
+        assert!(rollbacks.is_empty());
+    }
+
+    /// The panic goes on (to `panic_guard`), without a second rollback.
+    #[test]
+    fn a_panic_in_the_rollback_does_not_start_another() {
+        let runs = Cell::new(0);
+        let provision = |steps: &mut Vec<SpawnSteps>| {
+            steps.push(SpawnSteps::CreateNginxConfig);
+            Err::<(), _>(failure())
+        };
+        let transaction = || {
+            transact(&config(), provision, |_| {
+                runs.set(runs.get() + 1);
+                panic!("test")
+            })
+        };
+        assert!(panic::catch_unwind(AssertUnwindSafe(transaction)).is_err());
+        assert_eq!(runs.get(), 1);
+    }
+
+    #[test]
+    fn a_failed_rollback_step_makes_it_partial() {
+        let provision = |steps: &mut Vec<SpawnSteps>| {
+            steps.push(SpawnSteps::CreateSiteDirectory);
+            Err::<(), _>(failure())
+        };
+        let result = transact(&config(), provision, |_| {
+            let mut rollback = Rollback::default();
+            rollback.failed(StepCode::SiteDirectory, Left::SiteDirectory, "busy");
+            rollback
+        });
+        assert_eq!(result.unwrap_err().state(), SiteState::Partial);
+    }
+
+    /// The code and state of `step` when it fails after the config file was
+    /// created and the rollback removes everything recorded.
+    fn ending(
+        step: impl FnOnce(&mut Vec<SpawnSteps>) -> Result<(), ProvisionError>,
+    ) -> (ErrorCode, SiteState) {
+        let (result, _) = run(|steps| {
+            steps.push(SpawnSteps::CreateNginxConfig);
+            step(steps).map(|()| 0)
+        });
+        let error = result.unwrap_err();
+        (error.code(), error.state())
+    }
+
+    /// Every step that writes files, on paths below a regular file.
+    #[test]
+    fn steps_that_cannot_write_are_filesystem_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let below = file.to_str().unwrap().to_string();
+        let ssl_root = format!("{below}/ssl");
+        let mut config = NginxConfig::new("a.test".into(), below.clone(), below, true);
+        config.ssl_root = Some(ssl_root.clone());
+
+        let (result, _) = run(|steps| create_http_config(&config, steps).map(|()| 0));
+        let error = result.unwrap_err();
+        let first = (error.code(), error.state());
+        assert_eq!(first, (ErrorCode::FilesystemFailed, SiteState::Unchanged));
+
+        let clean = (ErrorCode::FilesystemFailed, SiteState::RolledBack);
+        assert_eq!(ending(|s| create_site_directory(&config, s)), clean);
+        assert_eq!(ending(|s| enable_https(&config, &ssl_root, s)), clean);
+        assert_eq!(ending(|s| add_https_block(&config, s)), clean);
+        assert_eq!(ending(|s| write_wp_config(&config, "wp_a", s)), clean);
+        assert_eq!(ending(|_| create_uploads_directory(&config)), clean);
+        assert_eq!(ending(|_| hand_over_files(&config)), clean);
+    }
+
+    /// The directory exists by then, so it must be recorded.
+    #[test]
+    fn a_site_directory_that_cannot_be_handed_over_is_recorded() {
+        if nix::unistd::geteuid().is_root() {
+            return; // Root may change the owner.
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap().to_string();
+        let config = NginxConfig::new("a.test".into(), path.clone(), path, false);
+        let (result, rollbacks) = run(|steps| create_site_directory(&config, steps).map(|()| 0));
+        assert_eq!(result.unwrap_err().code(), ErrorCode::FilesystemFailed);
+        assert_eq!(rollbacks, [["site"]]);
+    }
+
+    /// The errors of the programs a step runs.
+    #[test]
+    fn steps_whose_program_fails_have_their_own_code() {
+        let why = || "x".to_string();
+        let plain = || FileCreationError::FileWriteFailed(why());
+        let left = FileCreationError::DownloadLeft {
+            cause: Box::new(plain()),
+            path: "/tmp/e2sp-wp-download-1-2".into(),
+        };
+        let config = config();
+        let invalid = ConfigCheckError::Invalid(why());
+        let (clean, partial) = (SiteState::RolledBack, SiteState::Partial);
+        for (error, code, state) in [
+            (
+                config_failed("HTTP", &invalid),
+                ErrorCode::NginxConfigFailed,
+                clean,
+            ),
+            (
+                reload_failed(&ReloadError::Failed(why())),
+                ErrorCode::NginxReloadFailed,
+                clean,
+            ),
+            (ssl_failed("x"), ErrorCode::SslFailed, clean),
+            (
+                download_failed(&plain(), &config),
+                ErrorCode::WordpressDownloadFailed,
+                clean,
+            ),
+            (
+                download_failed(&left, &config),
+                ErrorCode::WordpressDownloadFailed,
+                partial,
+            ),
+            (setup_failed(why()), ErrorCode::WordpressSetupFailed, clean),
+        ] {
+            assert_eq!(ending(|_| Err(error)), (code, state));
+        }
+    }
+
+    /// Nginx may have got the signal before the time limit; any other failure
+    /// counts as "not reloaded".
+    #[test]
+    fn a_first_reload_killed_at_its_limit_is_recorded() {
+        for (reloaded, recorded) in [
+            (Ok(()), true),
+            (Err(ReloadError::TimedOut("x".into())), true),
+            (Err(ReloadError::Failed("x".into())), false),
+        ] {
+            let mut steps = Vec::new();
+            let result = record_first_reload(reloaded.clone(), &mut steps);
+            let code = result.err().map(|error| error.code);
+            let failed = reloaded.is_err().then_some(ErrorCode::NginxReloadFailed);
+            assert_eq!(code, failed);
+            let found = matches!(steps[..], [SpawnSteps::NginxReloaded]);
+            assert_eq!(found, recorded, "{reloaded:?}");
+        }
+    }
+
+    /// The code and the leftover of each kind of database failure.
+    #[test]
+    fn database_errors() {
+        use crate::utils::db::LeftByCreate;
+        let name = "wp_a";
+        for (cause, left, code, expected) in [
+            (
+                DbError::DatabaseExists(name.into()),
+                None,
+                ErrorCode::DatabaseExists,
+                None,
+            ),
+            (
+                DbError::ConnectionError("down".into()),
+                None,
+                ErrorCode::DatabaseFailed,
+                None,
+            ),
+            (
+                DbError::MySqlError("no user".into()),
+                Some(LeftByCreate::Database),
+                ErrorCode::DatabaseFailed,
+                Some(Left::Database(name.into())),
+            ),
+        ] {
+            let error = database_error(&CreateFailure { cause, left }, name);
+            assert_eq!((error.code, error.left), (code, expected));
+        }
+    }
+
+    #[test]
+    fn a_leftover_is_named_with_the_error() {
+        let config = config();
+        let leftover = FileCreationError::Leftover {
+            cause: Box::new(FileCreationError::FileWriteFailed("full".into())),
+            path: config.nginx_config_file_path.clone(),
+            reason: "busy".into(),
+        };
+        let error = not_created("No", &leftover, &config);
+        assert_eq!(error.left, Some(Left::NginxConfig));
+        assert!(
+            error.text.ends_with("by hand before retrying."),
+            "{}",
+            error.text
+        );
+
+        let plain = FileCreationError::FileWriteFailed("full".into());
+        let error = not_created("No", &plain, &config);
+        assert_eq!(error.left, None);
+        assert_eq!(error.text, format!("✗ No: {plain}"));
+    }
+
+    #[test]
+    fn a_lost_login_is_partial_and_keeps_the_site() {
+        let error = lost_login();
+        assert_eq!(error.state(), SiteState::Partial);
+        assert_eq!(crate::cli::outcome::exit_code(&Err(error)), 1);
+    }
+
+    #[test]
+    fn acme_path_is_the_resolved_one() {
+        let found = AcmeBinary::Found(PathBuf::from("/opt/acme.sh"));
+        assert_eq!(acme_path(&found), "/opt/acme.sh");
+        assert_eq!(acme_path(&AcmeBinary::Missing), "acme.sh");
+    }
+
+    #[test]
+    fn a_name_is_unused_until_a_path_of_it_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap().to_string();
+        let config = NginxConfig::new("a.test".into(), root.clone(), root, false);
+        assert_eq!(check_name_unused(&config), Ok(()));
+
+        let deactivated = format!("{}.deactivated", config.nginx_config_file_path);
+        std::fs::write(&deactivated, "").unwrap();
+        let refused = check_name_unused(&config).unwrap_err();
+        assert_eq!(refused.code(), ErrorCode::SiteDeactivated);
+
+        std::fs::create_dir(&config.root).unwrap();
+        let refused = check_name_unused(&config).unwrap_err();
+        assert_eq!(refused.code(), ErrorCode::SiteExists);
+    }
+}

@@ -1,0 +1,3 @@
+<DATE> [notice] <PID>: signal process started
+✗ Failed to create database: Connection failed: DriverError { Could not connect to address `/var/run/mysqld/mysqld.sock': Connection refused (os error 111) }
+✗ Site creation failed, reverting changes...

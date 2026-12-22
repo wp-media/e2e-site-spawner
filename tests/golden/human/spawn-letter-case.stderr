@@ -1,0 +1,2 @@
+✗ Cannot create site 'golden-no.e2sp.test': site 'Golden-No.e2sp.test' in /etc/nginx/conf.d differs only in letter case (nginx would ignore the new site as a conflicting server name).
+  It was created before site names were lowercased; rename or remove it by hand first. Nothing was changed.

@@ -15,6 +15,7 @@
 //! the terminal's foreground group): the command fails at once. Such a key
 //! needs `ssl_password_file`; a running Nginx could not reload it either.
 
+use std::fmt;
 use std::process::{Command, Output};
 use std::time::Duration;
 
@@ -38,8 +39,66 @@ use crate::utils::bounded_process::{self, Input, ProcError, timed_out_message};
 /// nginx could not be started, or was killed at the limit
 /// (see [`run_error`]).
 pub fn run_nginx(args: &[&str]) -> Result<Output, String> {
-    let limits = (NGINX_TIMEOUT, NGINX_OUTPUT_LIMIT);
-    run_within(Command::new("nginx"), args, limits)
+    run_within(Command::new("nginx"), args, LIMITS)
+}
+
+/// The limits of every nginx command.
+const LIMITS: (Duration, usize) = (NGINX_TIMEOUT, NGINX_OUTPUT_LIMIT);
+
+/// Why [`crate::nginx::reload_nginx`] did not succeed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReloadError {
+    /// `nginx -s reload` was killed at its time limit: Nginx may have reloaded
+    /// all the same, as the signal is sent before the command ends.
+    TimedOut(String),
+    /// It failed, or could not be run (or, hardly possible, not be waited for):
+    /// Nginx counts as not reloaded.
+    Failed(String),
+}
+
+impl fmt::Display for ReloadError {
+    /// The message alone; it says which case it is.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TimedOut(message) | Self::Failed(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for ReloadError {}
+
+/// Runs `nginx -s reload` as [`run_nginx`] does, but tells a timeout from other
+/// failures.
+///
+/// # Returns
+///
+/// The finished run, whatever its exit status.
+///
+/// # Errors
+///
+/// See [`ReloadError`].
+pub fn run_reload() -> Result<Output, ReloadError> {
+    reload_within(Command::new("nginx"), LIMITS)
+}
+
+/// [`run_reload`] on any program (tests pass a stub) and limits.
+///
+/// # Arguments
+///
+/// * `program` - The program.
+/// * `limits` - See [`run_within`].
+///
+/// # Errors
+///
+/// See [`ReloadError`].
+fn reload_within(program: Command, limits: (Duration, usize)) -> Result<Output, ReloadError> {
+    run_typed(program, &["-s", "reload"], limits).map_err(|error| {
+        let kind = match error {
+            ProcError::TimedOut { .. } => ReloadError::TimedOut,
+            ProcError::NotFound(_) | ProcError::Spawn(_) => ReloadError::Failed,
+        };
+        kind(run_error(error))
+    })
 }
 
 /// [`run_nginx`] on any program (tests pass a stub) and limits.
@@ -54,14 +113,30 @@ pub fn run_nginx(args: &[&str]) -> Result<Output, String> {
 ///
 /// See [`run_nginx`].
 pub(super) fn run_within(
+    program: Command,
+    args: &[&str],
+    limits: (Duration, usize),
+) -> Result<Output, String> {
+    run_typed(program, args, limits).map_err(run_error)
+}
+
+/// [`run_within`] with the error as it is.
+///
+/// # Arguments
+///
+/// See [`run_within`].
+///
+/// # Errors
+///
+/// See [`bounded_process::run_with_output_limit`].
+fn run_typed(
     mut program: Command,
     args: &[&str],
     (time, output): (Duration, usize),
-) -> Result<Output, String> {
+) -> Result<Output, ProcError> {
     program.args(args);
     let label = format!("nginx {}", args.join(" "));
     bounded_process::run_with_output_limit(&label, program, Input::Null, time, output)
-        .map_err(run_error)
 }
 
 /// Message for a run that did not finish (pure). A timeout shows nginx's
@@ -123,5 +198,24 @@ pub(super) mod tests {
         let missing = Command::new("/nonexistent/e2sp-nginx");
         let error = run_within(missing, &["-t"], AMPLE).expect_err("missing");
         assert_eq!(error, "cannot start /nonexistent/e2sp-nginx: not found");
+    }
+
+    /// Only a timeout leaves open whether nginx reloaded.
+    #[test]
+    fn reload_within_tells_a_timeout_from_other_failures() {
+        let out = reload_within(stub(r#"echo "$*"; exit 1"#), AMPLE).expect("ran");
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(out.stdout, b"-s reload\n");
+
+        let limits = (Duration::from_secs(1), NGINX_OUTPUT_LIMIT);
+        let hung = reload_within(stub("sleep 30"), limits).expect_err("timeout");
+        assert!(matches!(hung, ReloadError::TimedOut(_)), "{hung:?}");
+        let expected = "nginx -s reload timed out after 1 s and was killed";
+        assert!(hung.to_string().starts_with(expected), "{hung}");
+
+        let missing = Command::new("/nonexistent/e2sp-nginx");
+        let missing = reload_within(missing, AMPLE).expect_err("missing");
+        let cause = "cannot start /nonexistent/e2sp-nginx: not found";
+        assert_eq!(missing, ReloadError::Failed(cause.into()));
     }
 }

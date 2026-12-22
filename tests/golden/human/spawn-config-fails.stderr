@@ -1,0 +1,1 @@
+✗ Failed to create Nginx configuration file for HTTP: Failed to write file: Cannot write to '/etc/nginx/conf.d/golden-steps.e2sp.test.conf': File too large (os error 27)

@@ -1540,6 +1540,66 @@ mod tests {
         );
     }
 
+    /// Ctrl-C while the rollback of a failed spawn waits for a hanging
+    /// `acme.sh --remove`: e2sp dies of `SIGINT` at once, the rollback neither
+    /// goes on nor starts again, and the hung group is dead.
+    #[test]
+    #[ignore]
+    fn test_sigint_during_rollback_ends_it_as_root() {
+        let _root = root_test_lock();
+        if !fake_acme_or_skip("test_sigint_during_rollback_ends_it_as_root") {
+            return;
+        }
+        let site = SslTestSite("sigint-rollback.e2sp.test");
+        site.assert_fresh();
+        let _cleanup = SslCleanup {
+            site: SslTestSite(site.0),
+            delete_site: true,
+        };
+        let (dir, path) = urls_path_shim(
+            "acme.sh",
+            r#"[ "$1" = --remove ] || exec /usr/local/bin/acme.sh "$@"
+dir=$(dirname "$0"); echo run >> "$dir/removals"
+sh -c 'echo $$ > "$1/tmp" && mv "$1/tmp" "$1/hang.pid" && exec sleep 600' sh "$dir""#,
+        );
+        let mut e2sp = RunningE2sp {
+            child: std::process::Command::new(env!("CARGO_BIN_EXE_e2sp"))
+                .args(["spawn", site.0, "--no-wp", "--ssl"])
+                .env("PATH", path)
+                .env(FAKE_ACME_FAIL_ENV, "issue")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+            sleep: None,
+        };
+        let pid_file = dir.path().join("hang.pid");
+        assert!(poll_for(60, || pid_file.exists()), "never hung");
+        let sleep = std::fs::read_to_string(&pid_file).unwrap();
+        let sleep = sleep.trim();
+        e2sp.sleep = sleep.parse().ok();
+
+        // SAFETY: plain `kill` of our own child process.
+        let sent = unsafe { libc::kill(e2sp.child.id() as libc::pid_t, libc::SIGINT) };
+        assert_eq!(sent, 0);
+        assert!(
+            poll_for(10, || e2sp.child.try_wait().unwrap().is_some()),
+            "e2sp kept running"
+        );
+        let status = e2sp.child.wait().unwrap();
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            Some(libc::SIGINT)
+        );
+        assert!(poll_for(5, || pid_dead(sleep)), "{sleep} survived Ctrl-C");
+        let removals = std::fs::read_to_string(dir.path().join("removals")).unwrap();
+        assert_eq!(removals, "run\n");
+        // The steps after it never ran.
+        assert!(std::path::Path::new(&site.conf()).exists());
+        assert!(std::path::Path::new(&site.root()).exists());
+    }
+
     /// An e2sp started by a test. Dropped (before the site cleanup, so the
     /// `delete` never races it) it kills e2sp if still running and the
     /// process group of acme.sh's `sleep` if that survived, so a failing
@@ -6765,8 +6825,25 @@ exec /usr/sbin/nginx "$@""#;
         });
     }
 
-    /// A running `e2sp spawn <site> --no-wp` with [`PLANNED_NGINX`]. Its final
-    /// reload fails once nginx serves the site; `rollback` plans the rest.
+    /// Stands in for nginx: its first reload really reloads, waits until nginx
+    /// serves `$NGINX_SITE` (403: its directory is still empty) and then hangs;
+    /// every other run is the real nginx.
+    const RELOADS_THEN_HANGS: &str = r#"
+dir=$(dirname "$0")
+if [ "$*" = '-s reload' ] && [ ! -e "$dir/hang.pid" ]; then
+    /usr/sbin/nginx -s reload || exit 1
+    for _ in $(seq 50); do
+        code=$(curl -s -o /dev/null -w '%{http_code}' -H "Host: $NGINX_SITE" http://127.0.0.1/)
+        [ "$code" = 403 ] && break
+        sleep 0.1
+    done
+    [ "$code" = 403 ] || { echo 'SITE NEVER SERVED' >&2; exit 1; }
+    sh -c 'echo $$ > "$1/hang.pid"; exec sleep 600' sh "$dir"
+fi
+exec /usr/sbin/nginx "$@""#;
+
+    /// A running `e2sp spawn <site> --no-wp` with a stub of nginx;
+    /// `rollback` names what its rollback meets.
     struct PlannedSpawn {
         site: SslTestSite,
         rollback: &'static str,
@@ -6776,9 +6853,15 @@ exec /usr/sbin/nginx "$@""#;
     }
 
     impl PlannedSpawn {
-        /// Starts the spawn of `site`.
+        /// Starts the spawn of `site` with [`PLANNED_NGINX`]. Its final reload
+        /// fails once nginx serves the site; `rollback` plans the rest.
         fn start(site: &'static str, rollback: &'static str) -> Self {
-            let (dir, path) = urls_path_shim("nginx", PLANNED_NGINX);
+            Self::start_with(PLANNED_NGINX, site, rollback)
+        }
+
+        /// [`Self::start`] with `stub` as nginx.
+        fn start_with(stub: &str, site: &'static str, rollback: &'static str) -> Self {
+            let (dir, path) = urls_path_shim("nginx", stub);
             let child = std::process::Command::new(env!("CARGO_BIN_EXE_e2sp"))
                 .args(["spawn", site, "--no-wp"])
                 .env("PATH", path)
@@ -6979,6 +7062,22 @@ exec /usr/local/bin/acme.sh "$@""#
         for site in [FAIL, HANG_CHECK, HANG_RELOAD] {
             assert_answers_like_unknown_host(site);
         }
+    }
+
+    /// The first reload reaches nginx but is killed at the (real) time limit:
+    /// the site may be live, so the rollback reloads nginx, which drops it.
+    #[test]
+    #[ignore]
+    fn test_unload_after_a_first_reload_killed_at_its_limit_as_root() {
+        let _root = root_test_lock();
+        assert!(std::path::Path::new(REAL_NGINX).exists());
+        const SITE: &str = "unload-late.e2sp.test";
+        let _guard = LifecycleCleanup::fresh(SITE);
+        let stderr = PlannedSpawn::start_with(RELOADS_THEN_HANGS, SITE, "first:hang").finish();
+        let cause = "Failed to reload Nginx: nginx -s reload timed out after 60 s and was killed";
+        assert!(stderr.contains(cause), "{stderr}");
+        assert!(!stderr.contains(STILL_SERVED), "{stderr}");
+        assert_answers_like_unknown_host(SITE);
     }
 
     // ===== END rollback reload =====

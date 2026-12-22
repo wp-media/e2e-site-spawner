@@ -1,0 +1,19 @@
+Preparing to create site: golden-ssl-unknown.e2sp.test
+
+
+⚠️  SSL CONFIGURATION WARNING ⚠️
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+For SSL installation to succeed:
+• The domain 'golden-ssl-unknown.e2sp.test' MUST already be pointing to this server
+• DNS propagation must be complete
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+WordPress will not be installed on this site.
+✓ Nginx configuration file for HTTP created successfully
+✓ Site directory created successfully
+SSL will be enabled for this site.
+✓ SSL directory created successfully
+Reverting: Deleting SSL directory for site: golden-ssl-unknown.e2sp.test
+Reverting: Deleting site directory for site: golden-ssl-unknown.e2sp.test
+Reverting: Deleting Nginx config for site: golden-ssl-unknown.e2sp.test
+Reverting: Reloading Nginx
+Site creation process reverted for site: golden-ssl-unknown.e2sp.test
