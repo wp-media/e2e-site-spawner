@@ -19,9 +19,11 @@ use crate::cli::setup::{
 use crate::constants::{
     DB_CHARSET, DB_HOST, DB_PASSWORD, DB_USER, HTML_DEFAULT_INDEX_FILE, WEB_SERVER_USER,
 };
-use crate::nginx::config::{NginxConfig, NginxProtocol, validate_nginx_configuration};
+use crate::nginx::config::{
+    ConfigCheckError, NginxConfig, NginxProtocol, validate_nginx_configuration,
+};
 use crate::nginx::managed::SiteConfigs;
-use crate::nginx::{append_to_nginx_file, create_nginx_file, reload_nginx};
+use crate::nginx::{ReloadError, append_to_nginx_file, create_nginx_file, reload_nginx};
 use crate::utils::acme_bin::{AcmeBinary, acme_binary};
 use crate::utils::db::{self, CreateFailure, DbError};
 use crate::utils::download_url::DownloadUrl;
@@ -112,7 +114,7 @@ use crate::utils::wp_setup::SiteUrl;
 /// If any step fails or panics, the function:
 /// 1. Stops execution immediately
 /// 2. Reverts all completed steps in reverse order, once
-/// 3. Reloads Nginx if it had already loaded the site
+/// 3. Reloads Nginx if it may already have loaded the site
 /// 4. Returns the error with what is left ([`Aftermath`])
 ///
 /// # Directory Structure Created
@@ -444,7 +446,7 @@ fn provision(
     let setup = plan.setup.as_ref();
     let url = setup.map(|setup| set_up_wordpress(setup, config));
     let url = url.transpose()?;
-    reload()?;
+    reload_nginx().map_err(|e| reload_failed(&e))?;
     Ok(url)
 }
 
@@ -516,9 +518,28 @@ fn create_site_directory(
 /// `nginx_config_failed` or `nginx_reload_failed`.
 fn load_site(steps: &mut Vec<SpawnSteps>) -> Result<(), ProvisionError> {
     check_changed_configuration("HTTP")?;
-    reload()?;
-    steps.push(SpawnSteps::NginxReloaded);
-    Ok(())
+    record_first_reload(reload_nginx(), steps)
+}
+
+/// Records the first reload also when it was killed at its time limit: Nginx
+/// may have got the signal, so the rollback must reload it.
+///
+/// # Arguments
+///
+/// * `reloaded` - From [`reload_nginx`].
+/// * `steps` - Receives the step.
+///
+/// # Errors
+///
+/// `nginx_reload_failed`.
+fn record_first_reload(
+    reloaded: Result<(), ReloadError>,
+    steps: &mut Vec<SpawnSteps>,
+) -> Result<(), ProvisionError> {
+    if !matches!(reloaded, Err(ReloadError::Failed(_))) {
+        steps.push(SpawnSteps::NginxReloaded);
+    }
+    reloaded.map_err(|e| reload_failed(&e))
 }
 
 /// Runs `nginx -t` after a change of the site's config.
@@ -531,23 +552,21 @@ fn load_site(steps: &mut Vec<SpawnSteps>) -> Result<(), ProvisionError> {
 ///
 /// `nginx_config_failed`.
 fn check_changed_configuration(block: &str) -> Result<(), ProvisionError> {
-    validate_nginx_configuration().map_err(|e| {
-        let text =
-            format!("✗ Nginx configuration validation failed after creating {block} config. \n{e}");
-        ProvisionError::report(ErrorCode::NginxConfigFailed, text)
-    })
+    validate_nginx_configuration().map_err(|e| config_failed(block, &e))
 }
 
-/// Reloads nginx.
-///
-/// # Errors
-///
-/// `nginx_reload_failed`.
-fn reload() -> Result<(), ProvisionError> {
-    reload_nginx().map_err(|e| {
-        let text = format!("✗ Failed to reload Nginx: {e}");
-        ProvisionError::report(ErrorCode::NginxReloadFailed, text)
-    })
+/// The error for a failed `nginx -t` after the `block` was added:
+/// `nginx_config_failed`.
+fn config_failed(block: &str, error: &ConfigCheckError) -> ProvisionError {
+    let text =
+        format!("✗ Nginx configuration validation failed after creating {block} config. \n{error}");
+    ProvisionError::report(ErrorCode::NginxConfigFailed, text)
+}
+
+/// The error for a failed reload: `nginx_reload_failed`.
+fn reload_failed(error: &ReloadError) -> ProvisionError {
+    let text = format!("✗ Failed to reload Nginx: {error}");
+    ProvisionError::report(ErrorCode::NginxReloadFailed, text)
 }
 
 /// Gets a certificate and adds the HTTPS block. acme.sh reloads nginx.
@@ -591,18 +610,19 @@ fn issue_certificate(
     config: &NginxConfig,
     steps: &mut Vec<SpawnSteps>,
 ) -> Result<(), ProvisionError> {
-    let failed = |e: String| {
-        ProvisionError::report(
-            ErrorCode::SslFailed,
-            format!("✗ SSL generation failed: {e}"),
-        )
-    };
-    let registered_before = ssl::is_registered_with_acme(&config.site_name).map_err(failed)?;
+    let registered_before =
+        ssl::is_registered_with_acme(&config.site_name).map_err(|e| ssl_failed(&e))?;
     steps.push(SpawnSteps::AcmeRegistration { registered_before });
-    ssl::generate_ssl(config).map_err(failed)?;
+    ssl::generate_ssl(config).map_err(|e| ssl_failed(&e))?;
     out!("✓ SSL certificates generated and installed successfully");
     steps.push(SpawnSteps::CreateSSL);
     Ok(())
+}
+
+/// The error for a certificate that was not issued or installed: `ssl_failed`.
+fn ssl_failed(error: &str) -> ProvisionError {
+    let text = format!("✗ SSL generation failed: {error}");
+    ProvisionError::report(ErrorCode::SslFailed, text)
 }
 
 /// Appends the HTTPS block to the config file.
@@ -645,8 +665,17 @@ fn install_wordpress(
     download_wordpress(config, url)?;
     let db_name = create_database(&config.site_name, steps)?;
     write_wp_config(config, &db_name, steps)?;
-    // WordPress ships no uploads directory and cannot create one itself while
-    // the tree still belongs to root, so create it before handing the site over.
+    create_uploads_directory(config)
+}
+
+/// Creates the uploads directory: WordPress ships none and cannot create one
+/// itself while the tree still belongs to root, so this comes before the site
+/// is handed over.
+///
+/// # Errors
+///
+/// `filesystem_failed`.
+fn create_uploads_directory(config: &NginxConfig) -> Result<(), ProvisionError> {
     sites::create_wp_uploads_directory(&config.root).map_err(|e| {
         let text = format!("✗ Failed to create WordPress uploads directory: {e}");
         ProvisionError::report(ErrorCode::FilesystemFailed, text)
@@ -661,13 +690,18 @@ fn install_wordpress(
 ///
 /// `wordpress_download_failed`.
 fn download_wordpress(config: &NginxConfig, url: &DownloadUrl) -> Result<(), ProvisionError> {
-    sites::put_wordpress_in_site_directory(&config.root, url).map_err(|e| {
-        let text = format!("✗ Failed to install WordPress: {e}");
-        ProvisionError::report(ErrorCode::WordpressDownloadFailed, text)
-            .leaving(Left::by_creation(&e, config))
-    })?;
+    sites::put_wordpress_in_site_directory(&config.root, url)
+        .map_err(|e| download_failed(&e, config))?;
     out!("✓ WordPress installed successfully in site directory");
     Ok(())
+}
+
+/// The error for WordPress files that were not installed:
+/// `wordpress_download_failed`, with the download directory if that is left.
+fn download_failed(error: &FileCreationError, config: &NginxConfig) -> ProvisionError {
+    let text = format!("✗ Failed to install WordPress: {error}");
+    ProvisionError::report(ErrorCode::WordpressDownloadFailed, text)
+        .leaving(Left::by_creation(error, config))
 }
 
 /// Creates the site's database.
@@ -789,11 +823,13 @@ fn set_up_wordpress(
     let url = spawn_setup_url(&config.site_name, config.ssl_root.is_some());
     match run_spawn_setup(setup, &url) {
         Ok(()) => Ok(url),
-        Err(e) => Err(ProvisionError::report(
-            ErrorCode::WordpressSetupFailed,
-            setup_failure_text(setup, &e),
-        )),
+        Err(e) => Err(setup_failed(setup_failure_text(setup, &e))),
     }
+}
+
+/// The error for a failed setup, told by `text`: `wordpress_setup_failed`.
+fn setup_failed(text: String) -> ProvisionError {
+    ProvisionError::report(ErrorCode::WordpressSetupFailed, text)
 }
 
 #[cfg(test)]
@@ -923,6 +959,117 @@ mod tests {
             rollback
         });
         assert_eq!(result.unwrap_err().state(), SiteState::Partial);
+    }
+
+    /// The code and state of `step` when it fails after the config file was
+    /// created and the rollback removes everything recorded.
+    fn ending(
+        step: impl FnOnce(&mut Vec<SpawnSteps>) -> Result<(), ProvisionError>,
+    ) -> (ErrorCode, SiteState) {
+        let (result, _) = run(|steps| {
+            steps.push(SpawnSteps::CreateNginxConfig);
+            step(steps).map(|()| 0)
+        });
+        let error = result.unwrap_err();
+        (error.code(), error.state())
+    }
+
+    /// Every step that writes files, on paths below a regular file.
+    #[test]
+    fn steps_that_cannot_write_are_filesystem_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let below = file.to_str().unwrap().to_string();
+        let ssl_root = format!("{below}/ssl");
+        let mut config = NginxConfig::new("a.test".into(), below.clone(), below, true);
+        config.ssl_root = Some(ssl_root.clone());
+
+        let (result, _) = run(|steps| create_http_config(&config, steps).map(|()| 0));
+        let error = result.unwrap_err();
+        let first = (error.code(), error.state());
+        assert_eq!(first, (ErrorCode::FilesystemFailed, SiteState::Unchanged));
+
+        let clean = (ErrorCode::FilesystemFailed, SiteState::RolledBack);
+        assert_eq!(ending(|s| create_site_directory(&config, s)), clean);
+        assert_eq!(ending(|s| enable_https(&config, &ssl_root, s)), clean);
+        assert_eq!(ending(|s| add_https_block(&config, s)), clean);
+        assert_eq!(ending(|s| write_wp_config(&config, "wp_a", s)), clean);
+        assert_eq!(ending(|_| create_uploads_directory(&config)), clean);
+        assert_eq!(ending(|_| hand_over_files(&config)), clean);
+    }
+
+    /// The directory exists by then, so it must be recorded.
+    #[test]
+    fn a_site_directory_that_cannot_be_handed_over_is_recorded() {
+        if nix::unistd::geteuid().is_root() {
+            return; // Root may change the owner.
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap().to_string();
+        let config = NginxConfig::new("a.test".into(), path.clone(), path, false);
+        let (result, rollbacks) = run(|steps| create_site_directory(&config, steps).map(|()| 0));
+        assert_eq!(result.unwrap_err().code(), ErrorCode::FilesystemFailed);
+        assert_eq!(rollbacks, [["site"]]);
+    }
+
+    /// The errors of the programs a step runs.
+    #[test]
+    fn steps_whose_program_fails_have_their_own_code() {
+        let why = || "x".to_string();
+        let plain = || FileCreationError::FileWriteFailed(why());
+        let left = FileCreationError::DownloadLeft {
+            cause: Box::new(plain()),
+            path: "/tmp/e2sp-wp-download-1-2".into(),
+        };
+        let config = config();
+        let invalid = ConfigCheckError::Invalid(why());
+        let (clean, partial) = (SiteState::RolledBack, SiteState::Partial);
+        for (error, code, state) in [
+            (
+                config_failed("HTTP", &invalid),
+                ErrorCode::NginxConfigFailed,
+                clean,
+            ),
+            (
+                reload_failed(&ReloadError::Failed(why())),
+                ErrorCode::NginxReloadFailed,
+                clean,
+            ),
+            (ssl_failed("x"), ErrorCode::SslFailed, clean),
+            (
+                download_failed(&plain(), &config),
+                ErrorCode::WordpressDownloadFailed,
+                clean,
+            ),
+            (
+                download_failed(&left, &config),
+                ErrorCode::WordpressDownloadFailed,
+                partial,
+            ),
+            (setup_failed(why()), ErrorCode::WordpressSetupFailed, clean),
+        ] {
+            assert_eq!(ending(|_| Err(error)), (code, state));
+        }
+    }
+
+    /// Nginx may have got the signal before the time limit; any other failure
+    /// counts as "not reloaded".
+    #[test]
+    fn a_first_reload_killed_at_its_limit_is_recorded() {
+        for (reloaded, recorded) in [
+            (Ok(()), true),
+            (Err(ReloadError::TimedOut("x".into())), true),
+            (Err(ReloadError::Failed("x".into())), false),
+        ] {
+            let mut steps = Vec::new();
+            let result = record_first_reload(reloaded.clone(), &mut steps);
+            let code = result.err().map(|error| error.code);
+            let failed = reloaded.is_err().then_some(ErrorCode::NginxReloadFailed);
+            assert_eq!(code, failed);
+            let found = matches!(steps[..], [SpawnSteps::NginxReloaded]);
+            assert_eq!(found, recorded, "{reloaded:?}");
+        }
     }
 
     /// The code and the leftover of each kind of database failure.

@@ -37,7 +37,7 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 
 use crate::constants::{NGINX_HTTP_CONFIG_MARKER, NGINX_HTTPS_CONFIG_MARKER};
-use crate::nginx::command::run_nginx;
+use crate::nginx::command::{ReloadError, run_nginx, run_reload};
 use crate::utils::fs_new;
 use crate::utils::sites::FileCreationError;
 use crate::utils::term::out;
@@ -516,7 +516,7 @@ fn write_temp_then_rename(
 /// # Returns
 ///
 /// * `Ok(())` if Nginx was successfully reloaded
-/// * `Err(String)` if the reload failed, containing the error details
+/// * `Err(ReloadError)` if the reload failed, containing the error details
 ///
 /// # Examples
 ///
@@ -537,7 +537,8 @@ fn write_temp_then_rename(
 /// - The user lacks permission to reload Nginx (usually requires sudo/root)
 /// - Nginx is not running
 /// - It did not finish within [`crate::constants::NGINX_TIMEOUT`] and was killed
-///   (it signals the running Nginx last, so normally nothing was reloaded)
+///   ([`ReloadError::TimedOut`]: it signals the running Nginx last, so normally
+///   nothing was reloaded, but that is not certain)
 /// - The current configuration has errors (nginx won't reload with invalid config)
 ///
 /// # Prerequisites
@@ -560,9 +561,9 @@ fn write_temp_then_rename(
 ///
 /// This function typically requires elevated privileges. In production environments,
 /// ensure proper sudo configuration or run the application with appropriate permissions.
-pub fn reload_nginx() -> Result<(), String> {
-    let output = run_nginx(&["-s", "reload"])?;
-    finish_reload(&output, &mut io::stdout(), &mut io::stderr())
+pub fn reload_nginx() -> Result<(), ReloadError> {
+    let output = run_reload()?;
+    finish_reload(&output, &mut io::stdout(), &mut io::stderr()).map_err(ReloadError::Failed)
 }
 
 /// [`reload_nginx`] that prints nginx's output only if the reload failed.

@@ -187,7 +187,7 @@ fn is_step_group_reverted(step: &SpawnSteps, reverted_steps: &[SpawnSteps]) -> b
 /// 2. Skips steps if another step from the same group was already reverted
 /// 3. Continues reverting even if individual rollback operations fail
 /// 4. Once everything is removed, makes Nginx stop serving the site if it
-///    had loaded it ([`SpawnSteps::NginxReloaded`])
+///    may have loaded it ([`SpawnSteps::NginxReloaded`])
 /// 5. Logs all operations and errors
 ///
 /// # Returns
@@ -245,20 +245,7 @@ pub fn revert_site_spawn(
             }
             SpawnSteps::CreateDatabase(db_name) => {
                 out!("Reverting: Dropping database: {}", db_name);
-                match db::drop_database(db_name) {
-                    Ok(DropOutcome::Clean) => rollback.done(StepCode::Database),
-                    // Already printed, with the cause.
-                    Ok(DropOutcome::GrantLeft) => rollback.failed(
-                        StepCode::Database,
-                        Left::Grant(db_name.clone()),
-                        "the database was dropped, but its grant could not be revoked",
-                    ),
-                    Err(e) => {
-                        err!("✗ Failed to drop database: {}: {}", db_name, e);
-                        let left = Left::Database(db_name.clone());
-                        rollback.failed(StepCode::Database, left, &e.to_string());
-                    }
-                }
+                record_drop(db_name, db::drop_database(db_name), &mut rollback);
             }
             // Only useful once the config file is gone: done after the loop.
             SpawnSteps::NginxReloaded => {}
@@ -290,8 +277,32 @@ pub fn revert_site_spawn(
     rollback
 }
 
-/// Whether the spawn itself made Nginx load the site (pure). If not, the
-/// rollback runs no nginx command.
+/// Records how dropping the spawn's database went, and prints a failure.
+///
+/// # Arguments
+///
+/// * `db_name` - The database.
+/// * `dropped` - From [`db::drop_database`].
+/// * `rollback` - Receives the step.
+fn record_drop(db_name: &str, dropped: Result<DropOutcome, db::DbError>, rollback: &mut Rollback) {
+    match dropped {
+        Ok(DropOutcome::Clean) => rollback.done(StepCode::Database),
+        // Already printed, with the cause.
+        Ok(DropOutcome::GrantLeft) => rollback.failed(
+            StepCode::Database,
+            Left::Grant(db_name.to_string()),
+            "the database was dropped, but its grant could not be revoked",
+        ),
+        Err(e) => {
+            err!("✗ Failed to drop database: {}: {}", db_name, e);
+            let left = Left::Database(db_name.to_string());
+            rollback.failed(StepCode::Database, left, &e.to_string());
+        }
+    }
+}
+
+/// Whether the spawn itself made Nginx load the site, or may have (pure). If
+/// not, the rollback runs no nginx command.
 ///
 /// Not covered: someone else's reload (e.g. acme.sh's cron) in the short time
 /// between creating the config and the spawn's own first reload. If the spawn
@@ -2038,6 +2049,7 @@ pub fn remove_file(file_path: &str) -> Result<(), FileCreationError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::outcome::RollbackStep;
     use std::fs;
     #[allow(unused_imports)]
     use std::io::Write;
@@ -2591,6 +2603,73 @@ define('NONCE_SALT',       'put your unique phrase here');
             SpawnSteps::CreateDatabase("db".to_string()),
         ] {
             assert!(!is_step_group_reverted(&step, &reverted));
+        }
+    }
+
+    /// The database step tells a leftover grant from a leftover database.
+    #[test]
+    fn test_record_drop_names_what_is_left() {
+        let grant = "the database was dropped, but its grant could not be revoked";
+        let down = db::DbError::ConnectionError("down".into());
+        let cause = down.to_string();
+        for (dropped, step, left) in [
+            (
+                Ok(DropOutcome::Clean),
+                RollbackStep::done(StepCode::Database),
+                vec![],
+            ),
+            (
+                Ok(DropOutcome::GrantLeft),
+                RollbackStep::failed(StepCode::Database, grant),
+                vec![Left::Grant("wp_a".into())],
+            ),
+            (
+                Err(down),
+                RollbackStep::failed(StepCode::Database, &cause),
+                vec![Left::Database("wp_a".into())],
+            ),
+        ] {
+            let mut rollback = Rollback::default();
+            record_drop("wp_a", dropped, &mut rollback);
+            let expected = Rollback {
+                steps: vec![step],
+                left,
+            };
+            assert_eq!(rollback, expected);
+        }
+    }
+
+    /// Paths below a regular file cannot be looked up, so nothing proves that
+    /// they are gone.
+    #[test]
+    fn test_revert_reports_each_directory_that_stays() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("file");
+        fs::write(&file, "").unwrap();
+        let below = file.join("x").to_str().unwrap().to_string();
+        let mut config =
+            nginx::config::NginxConfig::new("a.test".into(), below.clone(), below.clone(), true);
+        config.ssl_root = Some(below);
+        for (step, code, left) in [
+            (
+                SpawnSteps::CreateSiteDirectory,
+                StepCode::SiteDirectory,
+                Left::SiteDirectory,
+            ),
+            (
+                SpawnSteps::CreateSSLDirectory,
+                StepCode::SslDirectory,
+                Left::SslDirectory,
+            ),
+        ] {
+            let rollback = revert_site_spawn("a.test", &[step], &config);
+            let steps: Vec<_> = rollback
+                .steps
+                .iter()
+                .map(|s| (s.step(), s.is_ok()))
+                .collect();
+            assert_eq!(steps, [(code, false)]);
+            assert_eq!(rollback.left, [left]);
         }
     }
 

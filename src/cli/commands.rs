@@ -112,10 +112,12 @@ pub enum SpawnSteps {
     /// at `/var/www/html/{site_name}/`
     CreateSiteDirectory,
 
-    /// When this spawn first made Nginx load the site.
+    /// When this spawn first made Nginx load the site, or may have.
     ///
-    /// Recorded after the first successful reload: from then on, removing the
-    /// config file is not enough, the rollback must reload Nginx again.
+    /// Recorded after the first reload, if it succeeded or was killed at its
+    /// time limit ([`crate::nginx::ReloadError::TimedOut`]): from then on,
+    /// removing the config file is not enough, the rollback must reload Nginx
+    /// again.
     NginxReloaded,
 
     /// When the directory to store SSL certificates was created.
@@ -3917,7 +3919,6 @@ mod tests {
         PhpVersion::parse(s).ok()
     }
 
-    /// `--wp` alone never writes the config, so it skips the regular-file check.
     // ===== Codes of the checks before the first change =====
 
     #[test]
@@ -3995,6 +3996,7 @@ mod tests {
         }
     }
 
+    /// `--wp` alone never writes the config, so it skips the regular-file check.
     #[test]
     fn writes_nginx_config_is_false_for_wp_only() {
         assert!(!writes_nginx_config(false, None));

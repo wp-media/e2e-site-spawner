@@ -6825,8 +6825,25 @@ exec /usr/sbin/nginx "$@""#;
         });
     }
 
-    /// A running `e2sp spawn <site> --no-wp` with [`PLANNED_NGINX`]. Its final
-    /// reload fails once nginx serves the site; `rollback` plans the rest.
+    /// Stands in for nginx: its first reload really reloads, waits until nginx
+    /// serves `$NGINX_SITE` (403: its directory is still empty) and then hangs;
+    /// every other run is the real nginx.
+    const RELOADS_THEN_HANGS: &str = r#"
+dir=$(dirname "$0")
+if [ "$*" = '-s reload' ] && [ ! -e "$dir/hang.pid" ]; then
+    /usr/sbin/nginx -s reload || exit 1
+    for _ in $(seq 50); do
+        code=$(curl -s -o /dev/null -w '%{http_code}' -H "Host: $NGINX_SITE" http://127.0.0.1/)
+        [ "$code" = 403 ] && break
+        sleep 0.1
+    done
+    [ "$code" = 403 ] || { echo 'SITE NEVER SERVED' >&2; exit 1; }
+    sh -c 'echo $$ > "$1/hang.pid"; exec sleep 600' sh "$dir"
+fi
+exec /usr/sbin/nginx "$@""#;
+
+    /// A running `e2sp spawn <site> --no-wp` with a stub of nginx;
+    /// `rollback` names what its rollback meets.
     struct PlannedSpawn {
         site: SslTestSite,
         rollback: &'static str,
@@ -6836,9 +6853,15 @@ exec /usr/sbin/nginx "$@""#;
     }
 
     impl PlannedSpawn {
-        /// Starts the spawn of `site`.
+        /// Starts the spawn of `site` with [`PLANNED_NGINX`]. Its final reload
+        /// fails once nginx serves the site; `rollback` plans the rest.
         fn start(site: &'static str, rollback: &'static str) -> Self {
-            let (dir, path) = urls_path_shim("nginx", PLANNED_NGINX);
+            Self::start_with(PLANNED_NGINX, site, rollback)
+        }
+
+        /// [`Self::start`] with `stub` as nginx.
+        fn start_with(stub: &str, site: &'static str, rollback: &'static str) -> Self {
+            let (dir, path) = urls_path_shim("nginx", stub);
             let child = std::process::Command::new(env!("CARGO_BIN_EXE_e2sp"))
                 .args(["spawn", site, "--no-wp"])
                 .env("PATH", path)
@@ -7039,6 +7062,22 @@ exec /usr/local/bin/acme.sh "$@""#
         for site in [FAIL, HANG_CHECK, HANG_RELOAD] {
             assert_answers_like_unknown_host(site);
         }
+    }
+
+    /// The first reload reaches nginx but is killed at the (real) time limit:
+    /// the site may be live, so the rollback reloads nginx, which drops it.
+    #[test]
+    #[ignore]
+    fn test_unload_after_a_first_reload_killed_at_its_limit_as_root() {
+        let _root = root_test_lock();
+        assert!(std::path::Path::new(REAL_NGINX).exists());
+        const SITE: &str = "unload-late.e2sp.test";
+        let _guard = LifecycleCleanup::fresh(SITE);
+        let stderr = PlannedSpawn::start_with(RELOADS_THEN_HANGS, SITE, "first:hang").finish();
+        let cause = "Failed to reload Nginx: nginx -s reload timed out after 60 s and was killed";
+        assert!(stderr.contains(cause), "{stderr}");
+        assert!(!stderr.contains(STILL_SERVED), "{stderr}");
+        assert_answers_like_unknown_host(SITE);
     }
 
     // ===== END rollback reload =====

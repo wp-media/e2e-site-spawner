@@ -438,6 +438,18 @@ mod tests {
         assert_eq!(after.recovery, [format!("rm -r /var/www/html/{SITE}")]);
     }
 
+    /// Only its own step removes something: a grant stays although every other
+    /// step worked.
+    #[test]
+    fn a_leftover_counts_whatever_else_the_rollback_removed() {
+        let done = [StepCode::SiteDirectory, StepCode::NginxConfig];
+        let left = Left::by_create_database(LeftByCreate::Grant, DB);
+        let after = judge(Some(rollback(&done, &[])), Some(left));
+        assert_eq!(after.state, SiteState::Partial);
+        let revoke = format!("mysql -e {}", shell_quote(&manual_revoke_sql(DB)));
+        assert_eq!(after.recovery, [revoke]);
+    }
+
     /// It may be someone else's: never dropped by a command of ours.
     #[test]
     fn a_database_of_unknown_origin_is_partial_without_a_command() {
