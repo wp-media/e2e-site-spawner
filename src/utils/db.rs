@@ -43,7 +43,7 @@ use std::time::Duration;
 ///
 /// Provides specific error variants for different failure scenarios
 /// in database operations, enabling better error handling and recovery.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DbError {
     /// Connection to the database server failed
     ConnectionError(String),
@@ -442,6 +442,48 @@ pub fn create_wordpress_database(db_name: &str, should_retry: bool) -> Result<St
     create_wordpress_database_with(db_name, should_retry, &DbLimits::PRODUCTION)
 }
 
+/// [`create_wordpress_database`] without retries that also tells what a
+/// failure may have left behind.
+///
+/// # Arguments
+///
+/// * `db_name` - The name of the database.
+///
+/// # Errors
+///
+/// See [`create_wordpress_database`].
+pub fn create_site_database(db_name: &str) -> Result<String, CreateFailure> {
+    try_create_database(db_name, false, &DbLimits::PRODUCTION)
+}
+
+/// Why no usable database was created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateFailure {
+    /// The error to report.
+    pub cause: DbError,
+    /// What may be left; `None` if it is certain that nothing is.
+    pub left: Option<LeftByCreate>,
+}
+
+impl From<DbError> for CreateFailure {
+    /// A failure before `CREATE DATABASE`: nothing is left.
+    fn from(cause: DbError) -> Self {
+        Self { cause, left: None }
+    }
+}
+
+/// What a failed database creation may have left ([`CreateFailure::left`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeftByCreate {
+    /// e2sp created the database and could not drop it again.
+    Database,
+    /// The database is dropped again; the grant on it may remain.
+    Grant,
+    /// The server never answered the `CREATE DATABASE`: a database of that
+    /// name may exist, and nothing proves that it is e2sp's.
+    Unknown,
+}
+
 /// [`create_wordpress_database`] with explicit session `limits` (short ones
 /// in tests).
 ///
@@ -455,6 +497,23 @@ fn create_wordpress_database_with(
     should_retry: bool,
     limits: &DbLimits,
 ) -> Result<String, DbError> {
+    try_create_database(db_name, should_retry, limits).map_err(|failure| failure.cause)
+}
+
+/// Does the work of [`create_wordpress_database_with`].
+///
+/// # Arguments
+///
+/// See [`create_wordpress_database_with`].
+///
+/// # Errors
+///
+/// See [`create_wordpress_database`], with what may be left behind.
+fn try_create_database(
+    db_name: &str,
+    should_retry: bool,
+    limits: &DbLimits,
+) -> Result<String, CreateFailure> {
     validate_db_name(db_name)?;
     let mut conn = create_connection_with(&DbConfig::default(), limits)?;
 
@@ -490,7 +549,7 @@ fn create_wordpress_database_with(
             return Ok(current_db_name);
         } else {
             if !should_retry {
-                return Err(DbError::DatabaseExists(current_db_name));
+                return Err(DbError::DatabaseExists(current_db_name).into());
             }
         }
 
@@ -499,7 +558,8 @@ fn create_wordpress_database_with(
             return Err(DbError::DatabaseExists(format!(
                 "'{}' and 20 variations (up to _{}) all exist",
                 db_name, max_retries
-            )));
+            ))
+            .into());
         }
 
         // Try next suffix
@@ -690,7 +750,7 @@ fn connection_error(
 /// See [`create_database_with`].
 #[cfg(test)]
 fn create_database(conn: &mut Conn, db_name: &str) -> Result<(), DbError> {
-    create_database_with(conn, db_name, &DbLimits::PRODUCTION)
+    create_database_with(conn, db_name, &DbLimits::PRODUCTION).map_err(|failure| failure.cause)
 }
 
 /// Creates a database and grants the WordPress user all privileges on it:
@@ -702,7 +762,7 @@ fn create_database(conn: &mut Conn, db_name: &str) -> Result<(), DbError> {
 /// ```
 ///
 /// When `GRANT`/`FLUSH PRIVILEGES` fails after the database was created, it is
-/// dropped again ([`undo_create`]), since callers record only successes
+/// dropped again ([`drop_created`]), since callers record only successes
 /// (spawn's rollback). A `CREATE` that times out ([`DbError::IoTimeout`]) is
 /// not undone: e2sp cannot prove it created the database (it may be
 /// another's), so it may remain; the error names `delete --force`.
@@ -716,14 +776,35 @@ fn create_database(conn: &mut Conn, db_name: &str) -> Result<(), DbError> {
 /// # Errors
 ///
 /// Any failed statement, e.g. 1007 (exists), a missing WordPress user, or a
-/// timeout ([`DbError::LockWaitTimeout`], [`DbError::IoTimeout`]).
-fn create_database_with(conn: &mut Conn, db_name: &str, limits: &DbLimits) -> Result<(), DbError> {
+/// timeout ([`DbError::LockWaitTimeout`], [`DbError::IoTimeout`]), with what
+/// may be left behind.
+fn create_database_with(
+    conn: &mut Conn,
+    db_name: &str,
+    limits: &DbLimits,
+) -> Result<(), CreateFailure> {
     let create_query =
         format!("CREATE DATABASE `{db_name}` CHARACTER SET {DB_CHARSET} COLLATE {DB_COLLATION}");
+    let mut refused = false;
     run_bounded(conn, limits, TimeoutHint::LeftoverDatabase, |c| {
-        c.exec_drop(&create_query, ())
+        let created = c.exec_drop(&create_query, ());
+        created.inspect_err(|e| refused = is_answer(e))
+    })
+    .map_err(|cause| CreateFailure {
+        cause,
+        left: (!refused).then_some(LeftByCreate::Unknown),
     })?;
-    grant_privileges(conn, db_name, limits).map_err(|e| undo_create(db_name, limits, e))
+    grant_privileges(conn, db_name, limits).map_err(|cause| CreateFailure {
+        cause,
+        left: drop_created(db_name, limits),
+    })
+}
+
+/// Whether `err` is the server's answer to a statement, i.e. the statement was
+/// refused. Any other error (timeout, lost connection) leaves open whether it
+/// took effect.
+fn is_answer(err: &mysql::Error) -> bool {
+    matches!(err, mysql::Error::MySqlError(_))
 }
 
 /// Grants the WordPress user ([`DB_USER`]@[`DB_HOST`]) all privileges on
@@ -740,7 +821,7 @@ fn create_database_with(conn: &mut Conn, db_name: &str, limits: &DbLimits) -> Re
 /// The first failed statement.
 fn grant_privileges(conn: &mut Conn, db_name: &str, limits: &DbLimits) -> Result<(), DbError> {
     let grant_query = format!("GRANT ALL PRIVILEGES ON `{db_name}`.* TO '{DB_USER}'@'{DB_HOST}'");
-    // A failure is undone by the caller ([`undo_create`]): no hint.
+    // A failure is undone by the caller ([`drop_created`]): no hint.
     run_bounded(conn, limits, TimeoutHint::None, |c| {
         c.exec_drop(&grant_query, ())
     })?;
@@ -750,8 +831,8 @@ fn grant_privileges(conn: &mut Conn, db_name: &str, limits: &DbLimits) -> Result
 }
 
 /// Drops `db_name`, just created, after setting up its privileges
-/// (`GRANT`/`FLUSH PRIVILEGES`) failed with `err`, on a fresh connection
-/// (`err` may have broken the current one); [`drop_database_with`] also
+/// (`GRANT`/`FLUSH PRIVILEGES`) failed, on a fresh connection (the failure
+/// may have broken the current one); [`drop_database_with`] also
 /// revokes a grant that was applied. A failed drop is reported on stderr (the
 /// database must be dropped manually).
 ///
@@ -759,17 +840,28 @@ fn grant_privileges(conn: &mut Conn, db_name: &str, limits: &DbLimits) -> Result
 ///
 /// * `db_name` - The database [`create_database_with`] created.
 /// * `limits` - The session's limits.
-/// * `err` - The `GRANT`/`FLUSH PRIVILEGES` error.
 ///
 /// # Returns
 ///
-/// `err`, unchanged: the operation failed either way.
-fn undo_create(db_name: &str, limits: &DbLimits, err: DbError) -> DbError {
-    if let Err(drop_err) = drop_database_with(db_name, limits) {
-        err!(
-            "✗ Database '{db_name}' was created but setting up its privileges failed, and dropping it failed: {drop_err}. Drop it manually."
-        );
+/// What is left; `None` if nothing is.
+fn drop_created(db_name: &str, limits: &DbLimits) -> Option<LeftByCreate> {
+    match drop_database_with(db_name, limits) {
+        Ok(DropOutcome::Clean) => None,
+        Ok(DropOutcome::GrantLeft) => Some(LeftByCreate::Grant),
+        Err(drop_err) => {
+            err!(
+                "✗ Database '{db_name}' was created but setting up its privileges failed, and dropping it failed: {drop_err}. Drop it manually."
+            );
+            Some(LeftByCreate::Database)
+        }
     }
+}
+
+/// [`drop_created`] that hands the original error `err` on; tests only.
+#[cfg(test)]
+fn undo_create(db_name: &str, limits: &DbLimits, err: DbError) -> DbError {
+    let left = drop_created(db_name, limits);
+    assert_eq!(left, None, "{db_name}");
     err
 }
 
@@ -854,7 +946,8 @@ pub fn validate_db_name(name: &str) -> Result<(), DbError> {
 ///
 /// # Returns
 ///
-/// * `Ok(())` - If the database was dropped or didn't exist
+/// * `Ok(DropOutcome)` - The database was dropped or didn't exist; whether its
+///   grant is gone too
 /// * `Err(DbError)` - If the operation failed
 ///
 /// # SQL Operation
@@ -870,7 +963,7 @@ pub fn validate_db_name(name: &str) -> Result<(), DbError> {
 /// use crate::utils::db::drop_database;
 ///
 /// match drop_database("old_wp_site") {
-///     Ok(()) => println!("Database removed"),
+///     Ok(_) => println!("Database removed"),
 ///     Err(e) => eprintln!("Failed to drop database: {}", e),
 /// }
 /// ```
@@ -890,8 +983,18 @@ pub fn validate_db_name(name: &str) -> Result<(), DbError> {
 ///
 /// This operation is **destructive** and **permanent**. All tables,
 /// data, and stored procedures in the database will be lost.
-pub fn drop_database(db_name: &str) -> Result<(), DbError> {
+pub fn drop_database(db_name: &str) -> Result<DropOutcome, DbError> {
     drop_database_with(db_name, &DbLimits::PRODUCTION)
+}
+
+/// What [`drop_database`] did to the grant of a dropped database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropOutcome {
+    /// The WordPress user has no grant on the name any more.
+    Clean,
+    /// Revoking the grant failed (reported on stderr with the statement to
+    /// run): a new database of that name would inherit it.
+    GrantLeft,
 }
 
 /// [`drop_database`] with explicit session `limits` (short ones in tests).
@@ -904,10 +1007,10 @@ pub fn drop_database(db_name: &str) -> Result<(), DbError> {
 /// # Errors
 ///
 /// See [`drop_database`].
-fn drop_database_with(db_name: &str, limits: &DbLimits) -> Result<(), DbError> {
+fn drop_database_with(db_name: &str, limits: &DbLimits) -> Result<DropOutcome, DbError> {
     validate_db_name(db_name)?;
     let mut conn = create_connection_with(&DbConfig::default(), limits)?;
-    let drop_query = format!("DROP DATABASE IF EXISTS `{db_name}`");
+    let drop_query = drop_statement(db_name);
     let hint = TimeoutHint::MaybeDropped {
         db_name: db_name.to_string(),
     };
@@ -917,8 +1020,34 @@ fn drop_database_with(db_name: &str, limits: &DbLimits) -> Result<(), DbError> {
             "⚠ Database '{db_name}' was dropped, but revoking its grant failed ({e}). As MySQL root, run: {}",
             revoke_statement(db_name)
         );
+        return Ok(DropOutcome::GrantLeft);
     }
-    Ok(())
+    Ok(DropOutcome::Clean)
+}
+
+/// SQL that drops the database `db_name`, whether it exists or not.
+///
+/// # Arguments
+///
+/// * `db_name` - The database (validated).
+pub fn drop_statement(db_name: &str) -> String {
+    format!("DROP DATABASE IF EXISTS `{db_name}`")
+}
+
+/// SQL that runs [`revoke_statement`] only if there is such a grant. Neither
+/// server has a form of `REVOKE` for that which the other one knows, and
+/// without a grant it fails with [`ER_NONEXISTING_GRANT`].
+///
+/// # Arguments
+///
+/// * `db_name` - The database (validated).
+pub fn manual_revoke_sql(db_name: &str) -> String {
+    let revoke = revoke_statement(db_name).replace('\'', "''");
+    format!(
+        "SET @revoke = IF(EXISTS(SELECT 1 FROM mysql.db WHERE Db = '{db_name}' \
+         AND User = '{DB_USER}' AND Host = '{DB_HOST}'), '{revoke}', 'DO 0'); \
+         PREPARE statement FROM @revoke; EXECUTE statement"
+    )
 }
 
 /// `REVOKE` of the WordPress user's ([`DB_USER`]@[`DB_HOST`]) grant on
@@ -1514,6 +1643,35 @@ mod tests {
         let reset =
             mysql::Error::IoError(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
         assert!(matches!(SHORT.classify(reset), DbError::MySqlError(_)));
+    }
+
+    /// Only the server's own error proves that a statement had no effect.
+    #[test]
+    fn test_is_answer() {
+        assert!(is_answer(&server_error(1007)));
+        assert!(is_answer(&server_error(1205)));
+        assert!(!is_answer(&codec_error(std::io::ErrorKind::WouldBlock)));
+        assert!(!is_answer(&codec_error(std::io::ErrorKind::UnexpectedEof)));
+        assert!(!is_answer(&std::io::Error::other("gone").into()));
+    }
+
+    #[test]
+    fn test_failure_before_the_create_leaves_nothing() {
+        let failure = create_site_database("1bad").unwrap_err();
+        assert!(matches!(failure.cause, DbError::InvalidDatabaseName(_)));
+        assert_eq!(failure.left, None);
+    }
+
+    #[test]
+    fn test_manual_sql() {
+        assert_eq!(drop_statement("wp_a"), "DROP DATABASE IF EXISTS `wp_a`");
+        assert_eq!(
+            manual_revoke_sql("wp_a"),
+            "SET @revoke = IF(EXISTS(SELECT 1 FROM mysql.db WHERE Db = 'wp_a' \
+             AND User = 'wordpress' AND Host = 'localhost'), \
+             'REVOKE ALL PRIVILEGES ON `wp_a`.* FROM ''wordpress''@''localhost''', 'DO 0'); \
+             PREPARE statement FROM @revoke; EXECUTE statement"
+        );
     }
 
     #[test]
@@ -2370,6 +2528,54 @@ mod tests {
         );
         assert!(!database_exists(&db_name, None).unwrap());
         assert!(!wordpress_grant_exists(&db_name));
+    }
+
+    /// With `mysql.db` locked the drop works and the revoke does not: the
+    /// caller is told that the grant stays.
+    #[test]
+    #[ignore] // Requires root + MySQL server; briefly write-locks mysql.db
+    fn test_drop_database_reports_a_grant_that_stays() {
+        let _root = root_test_lock();
+        let db_name = unique_test_db_name("wp_test_grantleft");
+        let _cleanup = DropDbs(vec![db_name.clone()]);
+        create_wordpress_database(&db_name, false).unwrap();
+        let mut holder = create_connection(&DbConfig::default()).unwrap();
+        holder.query_drop("LOCK TABLES mysql.db WRITE").unwrap();
+        let dropped = drop_database_with(&db_name, &SHORT);
+        holder.query_drop("UNLOCK TABLES").unwrap();
+        assert_eq!(dropped, Ok(DropOutcome::GrantLeft));
+        assert!(!database_exists(&db_name, None).unwrap());
+        assert!(wordpress_grant_exists(&db_name));
+        assert_eq!(drop_database(&db_name), Ok(DropOutcome::Clean));
+        assert!(!wordpress_grant_exists(&db_name));
+    }
+
+    /// What a failed creation may leave: a grant that could not be revoked, or
+    /// anything if the `CREATE` got no answer.
+    #[test]
+    #[ignore] // Requires root + MySQL server; briefly locks mysql.db and all tables
+    fn test_failed_create_tells_what_may_be_left() {
+        let _root = root_test_lock();
+        let db_name = unique_test_db_name("wp_test_createleft");
+        let _cleanup = DropDbs(vec![db_name.clone()]);
+        let mut holder = create_connection(&DbConfig::default()).unwrap();
+        holder.query_drop("LOCK TABLES mysql.db WRITE").unwrap();
+        let left = |limits| try_create_database(&db_name, false, limits).map_err(|f| f.left);
+        let blocked_grant = left(&SHORT);
+        holder.query_drop("UNLOCK TABLES").unwrap();
+        assert_eq!(blocked_grant, Err(Some(LeftByCreate::Grant)));
+
+        holder.query_drop("FLUSH TABLES WITH READ LOCK").unwrap();
+        // The server answers "lock wait timeout": nothing was created.
+        assert_eq!(left(&SHORT), Err(None));
+        let impatient = DbLimits {
+            lock_wait_secs: 60,
+            io: Duration::from_secs(1),
+            ..SHORT
+        };
+        assert_eq!(left(&impatient), Err(Some(LeftByCreate::Unknown)));
+        drop(holder);
+        assert!(!database_exists(&db_name, None).unwrap());
     }
 
     // ===== Unit Tests for Private Functions (via public interface) =====

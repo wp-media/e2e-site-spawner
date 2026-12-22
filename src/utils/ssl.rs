@@ -1308,8 +1308,8 @@ pub fn rollback_acme_registration(
     Ok(action)
 }
 
-/// [`rollback_acme_registration`] for rollback paths: reports the outcome and
-/// never fails, so the original error stays the one that counts.
+/// [`rollback_acme_registration`] for rollback paths, which also prints the
+/// outcome. The original error stays the one that counts.
 ///
 /// Prints a `✓` line after an unregistration, and a `✗` line with the manual
 /// `acme.sh --remove` command on failure. [`AcmeRollbackAction::KeepPreExisting`]
@@ -1323,18 +1323,18 @@ pub fn rollback_acme_registration(
 ///
 /// # Returns
 ///
-/// * `Some(AcmeRollbackAction)` - What was done
-/// * `None` - The rollback failed (already reported)
+/// * `Ok(AcmeRollbackAction)` - What was done
+/// * `Err(String)` - Why the rollback failed (already printed)
 pub fn rollback_acme_registration_best_effort(
     site_name: &str,
     registered_before: bool,
-) -> Option<AcmeRollbackAction> {
+) -> Result<AcmeRollbackAction, String> {
     match rollback_acme_registration(site_name, registered_before) {
         Ok(action) => {
             if action == AcmeRollbackAction::Unregister {
                 out!("✓ Removed '{}' from acme.sh (no renewals)", site_name);
             }
-            Some(action)
+            Ok(action)
         }
         Err(e) => {
             err!("✗ Failed to remove '{}' from acme.sh: {}", site_name, e);
@@ -1342,7 +1342,7 @@ pub fn rollback_acme_registration_best_effort(
                 "  Run `acme.sh --remove -d {}` to stop its renewals.",
                 site_name
             );
-            None
+            Err(e)
         }
     }
 }

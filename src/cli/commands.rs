@@ -1255,8 +1255,9 @@ fn drop_database_step(
         )));
     }
     match db_drop_decision(site_name, configured, site_may_use_db) {
+        // A grant that stays is only a warning, already printed.
         DbDrop::Drop => db::drop_database(db_name)
-            .map(|()| StepDone::Removed)
+            .map(|_| StepDone::Removed)
             .map_err(|e| format!("Failed to drop database '{db_name}': {e}")),
         DbDrop::KeepShared(sites) => Ok(StepDone::Skipped(format!(
             "Database '{db_name}' is used by site '{}'; not dropped.",
@@ -3769,7 +3770,7 @@ fn update_with_wordpress(
 
             // Rollback: Remove the database since configuration failed
             match db::drop_database(&db_name) {
-                Ok(()) => {
+                Ok(_) => {
                     out!("  Database '{}' has been removed.", db_name);
                 }
                 Err(drop_err) => {
@@ -4067,7 +4068,7 @@ fn acme_registration_before_update(site_name: &str) -> Result<bool, StepFailure>
 /// * `registered_before` - From [`acme_registration_before_update`].
 fn release_acme_registration(site_name: &str, registered_before: bool) {
     if ssl::rollback_acme_registration_best_effort(site_name, registered_before)
-        == Some(ssl::AcmeRollbackAction::KeepPreExisting)
+        == Ok(ssl::AcmeRollbackAction::KeepPreExisting)
     {
         ssl::print_acme_tracking_note(site_name, "update");
     }

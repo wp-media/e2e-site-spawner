@@ -72,6 +72,14 @@ pub enum FileCreationError {
         /// Why it could not be removed
         reason: String,
     },
+    /// The private download directory could not be removed
+    DownloadLeft {
+        /// The error to report: why the installation failed, or if it worked,
+        /// why the directory could not be removed
+        cause: Box<FileCreationError>,
+        /// The directory
+        path: String,
+    },
 }
 
 impl std::fmt::Display for FileCreationError {
@@ -95,6 +103,7 @@ impl std::fmt::Display for FileCreationError {
                 path,
                 reason,
             } => write!(f, "{cause}. '{path}' could not be removed again: {reason}"),
+            FileCreationError::DownloadLeft { cause, .. } => write!(f, "{cause}"),
         }
     }
 }
@@ -224,7 +233,7 @@ pub fn revert_site_spawn(
             }
             SpawnSteps::CreateDatabase(db_name) => {
                 out!("Reverting: Dropping database: {}", db_name);
-                db::drop_database(db_name).unwrap_or_else(|e| {
+                db::drop_database(db_name).map(drop).unwrap_or_else(|e| {
                     err!("✗ Failed to drop database: {}: {}", db_name, e);
                 });
             }
@@ -358,7 +367,7 @@ fn revert_directory(site_name: &str, kind: &str, dir: Option<&str>) {
 fn revert_acme_registration(site_name: &str, registered_before: bool) {
     out!("Reverting: acme.sh registration for site: {}", site_name);
     if ssl::rollback_acme_registration_best_effort(site_name, registered_before)
-        == Some(ssl::AcmeRollbackAction::KeepPreExisting)
+        == Ok(ssl::AcmeRollbackAction::KeepPreExisting)
     {
         ssl::print_acme_tracking_note(site_name, "spawn");
     }
@@ -797,15 +806,23 @@ fn fetch_and_unpack(
 
 /// Combines the install result with the download directory's removal: the
 /// install error wins; otherwise a failed removal is reported (a root-owned
-/// leftover in the temp dir should not go unnoticed).
+/// leftover in the temp dir should not go unnoticed). Either way the error
+/// names a directory that is still there ([`FileCreationError::DownloadLeft`]).
 fn with_cleanup(
     installed: Result<(), FileCreationError>,
     cleanup: io::Result<()>,
     dir: &Path,
 ) -> Result<(), FileCreationError> {
-    installed?;
-    cleanup.map_err(|e| {
-        FileCreationError::FileWriteFailed(format!("Failed to remove {}: {e}", dir.display()))
+    let Err(e) = cleanup else {
+        return installed;
+    };
+    let not_removed = format!("Failed to remove {}: {e}", dir.display());
+    let cause = installed
+        .err()
+        .unwrap_or(FileCreationError::FileWriteFailed(not_removed));
+    Err(FileCreationError::DownloadLeft {
+        cause: Box::new(cause),
+        path: dir.display().to_string(),
     })
 }
 
@@ -3693,6 +3710,25 @@ require_once ABSPATH . 'wp-settings.php';
         );
 
         assert!(with_cleanup(Ok(()), Ok(()), dir).is_ok());
+    }
+
+    #[test]
+    fn with_cleanup_names_a_directory_that_stays() {
+        let dir = Path::new("/tmp/e2sp-wp-download-x");
+        let failed = || Err(FileCreationError::FileWriteFailed("install".into()));
+        for installed in [Ok(()), failed()] {
+            let left = with_cleanup(installed, Err(io::Error::other("busy")), dir);
+            assert!(
+                matches!(&left, Err(FileCreationError::DownloadLeft { path, .. })
+                    if path == "/tmp/e2sp-wp-download-x"),
+                "{left:?}"
+            );
+        }
+        let removed = with_cleanup(failed(), Ok(()), dir);
+        assert!(matches!(
+            removed,
+            Err(FileCreationError::FileWriteFailed(_))
+        ));
     }
 
     #[test]
