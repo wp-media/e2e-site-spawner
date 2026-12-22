@@ -108,6 +108,12 @@ pub enum SpawnSteps {
     /// at `/var/www/html/{site_name}/`
     CreateSiteDirectory,
 
+    /// When Nginx first loaded the site.
+    ///
+    /// Recorded after the first successful reload: from then on, removing the
+    /// config file is not enough, the rollback must reload Nginx again.
+    NginxReloaded,
+
     /// When the directory to store SSL certificates was created.
     ///
     /// Tracks the creation of the SSL certificate directory
@@ -270,7 +276,8 @@ pub const REMOVE_SSL_DIRECTORY: [SpawnSteps; 2] =
 /// If any step fails, the function:
 /// 1. Stops execution immediately
 /// 2. Reverts all completed steps in reverse order
-/// 3. Exits the process with status code 1
+/// 3. Reloads Nginx if it had already loaded the site
+/// 4. Exits the process with status code 1
 ///
 /// # Directory Structure Created
 ///
@@ -437,6 +444,8 @@ pub fn spawn_site(
         eprintln!("✗ Failed to reload Nginx: {}", e);
         revert_site_spawn(site_name, &steps_completed, &nginx_config);
     });
+    steps_completed.push(SpawnSteps::NginxReloaded);
+
     // Phase 4: SSL setup (if enabled)
     if let Some(ssl_root) = &nginx_config.ssl_root {
         println!("SSL will be enabled for this site.");

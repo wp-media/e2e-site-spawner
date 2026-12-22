@@ -5454,6 +5454,239 @@ exec /usr/sbin/nginx "$@"
 
     // ===== END nginx-limits =====
 
+    // ===== BEGIN rollback reload (J0.3): nginx drops a reverted spawn's site =====
+    // Root-only `#[ignore]` tests on dedicated `unload-*.e2sp.test` names.
+
+    /// Start of the line for a rollback that could not make nginx drop a site.
+    const STILL_SERVED: &str = "✗ Nginx may still serve site '";
+
+    /// The command that line ends with.
+    const RELOAD_BY_HAND: &str = "then run: sudo nginx -t && sudo systemctl reload nginx";
+
+    /// Stands in for nginx: numbers its runs per command (`-t`, `-sreload`)
+    /// and fails or hangs those listed in `$NGINX_PLAN` as
+    /// `<command><run>:<fail|hang>`; every other run is the real nginx.
+    const PLANNED_NGINX: &str = r#"
+dir=$(dirname "$0")
+key=$(echo "$*" | tr -d ' ')
+echo run >> "$dir/$key"
+run="$key$(wc -l < "$dir/$key")"
+case " $NGINX_PLAN " in
+    *" $run:fail "*) echo "nginx: [alert] stub fails $run" >&2; exit 1 ;;
+    *" $run:hang "*) sh -c 'echo $$ > "$1/hang.pid"; exec sleep 600' sh "$dir" ;;
+esac
+exec /usr/sbin/nginx "$@""#;
+
+    /// nginx's answer to `GET /` for `host`, without the `Date` header.
+    fn answer_for(host: &str) -> String {
+        let (status, response) = http_get(host, "/");
+        assert_ne!(status, 0, "nginx does not answer: {response}");
+        response
+            .lines()
+            .filter(|line| !line.to_lowercase().starts_with("date:"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Waits until nginx answers `site` exactly like a name it never knew,
+    /// i.e. no server block of `site` is loaded.
+    fn assert_answers_like_unknown_host(site: &str) {
+        let unknown = answer_for("unload-unknown.e2sp.test");
+        // A removed site answers 404: the comparison must be able to tell.
+        assert!(!unknown.contains(" 404 "), "{unknown}");
+        retry_until(&format!("{site} is still loaded by nginx"), || {
+            let answer = answer_for(site);
+            if answer == unknown {
+                Ok(())
+            } else {
+                Err(answer)
+            }
+        });
+    }
+
+    /// `e2sp spawn <site> --no-wp` with [`PLANNED_NGINX`] following `plan`,
+    /// which must make it fail. Asserts exit 1, that the rollback finished and
+    /// left nothing, and that a hung nginx is dead.
+    ///
+    /// # Returns
+    ///
+    /// e2sp's stderr.
+    fn failed_spawn_with_nginx_plan(site: &SslTestSite, plan: &str) -> String {
+        let (dir, path) = urls_path_shim("nginx", PLANNED_NGINX);
+        let out = cmd!()
+            .args(["spawn", site.0, "--no-wp"])
+            .env("PATH", path)
+            .env("NGINX_PLAN", plan)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(1), "{plan}: {stdout}{stderr}");
+        assert!(
+            stdout.contains("Site creation process reverted"),
+            "{plan}: {stdout}"
+        );
+        assert_eq!(site.site_leftovers(), Vec::<String>::new(), "{plan}");
+        if plan.contains(":hang") {
+            let sleep = std::fs::read_to_string(dir.path().join("hang.pid")).unwrap();
+            assert!(poll_for(5, || pid_dead(sleep.trim())), "{plan}: {sleep}");
+        }
+        stderr
+    }
+
+    /// `e2sp spawn <site> --ssl --no-wp` whose certificate request fails (fake
+    /// acme.sh) only once nginx serves the site: `nginx -s reload` is
+    /// asynchronous, so otherwise "no longer served" could be observed before
+    /// the site was ever loaded. Asserts exit 1 and a complete rollback.
+    ///
+    /// # Arguments
+    ///
+    /// * `cleanup` - Guard of the site.
+    /// * `before_failure` - Shell command to run just before the request fails.
+    ///
+    /// # Returns
+    ///
+    /// e2sp's stderr.
+    fn failed_spawn_of_a_served_site(cleanup: &mut SslCleanup, before_failure: &str) -> String {
+        let site = cleanup.site.0;
+        // The site directory is still empty, so its server block answers 403.
+        let script = format!(
+            r#"case " $* " in *" --issue "*)
+    for _ in $(seq 50); do
+        code=$(curl -s -o /dev/null -w '%{{http_code}}' -H 'Host: {site}' http://127.0.0.1/)
+        [ "$code" = 403 ] && break
+        sleep 0.1
+    done
+    [ "$code" = 403 ] || echo "SITE NEVER SERVED ($code)" >&2
+    {before_failure} ;;
+esac
+exec /usr/local/bin/acme.sh "$@""#
+        );
+        let (_dir, path) = urls_path_shim("acme.sh", &script);
+        let out = cmd!()
+            .args(["spawn", site, "--ssl", "--no-wp"])
+            .env("PATH", path)
+            .env(FAKE_ACME_FAIL_ENV, "issue")
+            .output()
+            .unwrap();
+        cleanup.delete_site = out.status.success();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("Domain verification failed"), "{stderr}");
+        assert!(!stderr.contains("SITE NEVER SERVED"), "{stderr}");
+        assert_rolled_back(&cleanup.site);
+        stderr
+    }
+
+    /// The one line of `stderr` saying nginx may still serve `site`.
+    fn still_served_line<'a>(stderr: &'a str, site: &str) -> &'a str {
+        let prefix = format!("{STILL_SERVED}{site}': ");
+        let lines: Vec<&str> = stderr
+            .lines()
+            .filter(|line| line.starts_with(STILL_SERVED))
+            .collect();
+        assert_eq!(lines.len(), 1, "{stderr}");
+        assert!(lines[0].starts_with(&prefix), "{stderr}");
+        assert!(lines[0].ends_with(RELOAD_BY_HAND), "{stderr}");
+        lines[0]
+    }
+
+    /// After a `spawn --ssl` that fails once nginx serves the site (injected
+    /// verification error), nginx no longer knows the name, and the rollback
+    /// prints nothing about its reload, not even nginx's own notice.
+    #[test]
+    #[ignore]
+    fn test_unload_failed_ssl_spawn_is_no_longer_served_as_root() {
+        let _root = root_test_lock();
+        if !fake_acme_or_skip("test_unload_failed_ssl_spawn_is_no_longer_served_as_root") {
+            return;
+        }
+        let mut cleanup = x67_guard("unload-ssl.e2sp.test");
+        let stderr = failed_spawn_of_a_served_site(&mut cleanup, "true");
+        assert!(!stderr.contains(STILL_SERVED), "{stderr}");
+        let rollback = stderr.split_once("reverting changes").unwrap().1;
+        assert!(!rollback.contains("signal process started"), "{stderr}");
+        assert_answers_like_unknown_host(cleanup.site.0);
+    }
+
+    /// Someone else's config breaks during the spawn: the rollback removes
+    /// everything but does not reload, and says so (the site's server block
+    /// does still answer). Once the config is fixed, a reload drops the site.
+    #[test]
+    #[ignore]
+    fn test_unload_reports_an_unrelated_broken_config_as_root() {
+        let _root = root_test_lock();
+        if !fake_acme_or_skip("test_unload_reports_an_unrelated_broken_config_as_root") {
+            return;
+        }
+        let mut cleanup = x67_guard("unload-broken.e2sp.test");
+        let site = cleanup.site.0;
+        let broken = "/etc/nginx/conf.d/unload-foreign.e2sp.test.conf";
+        assert!(std::fs::symlink_metadata(broken).is_err(), "{broken}");
+        let _broken_guard = RemoveOnDrop(broken.to_string());
+        let stderr =
+            failed_spawn_of_a_served_site(&mut cleanup, &format!("echo 'broken' > {broken}"));
+        let line = still_served_line(&stderr, site);
+        assert!(line.contains("configuration is invalid"), "{stderr}");
+        let (status, response) = http_get(site, "/");
+        assert_eq!(status, 404, "{response}");
+
+        std::fs::remove_file(broken).unwrap();
+        reload_nginx_checked();
+        assert_answers_like_unknown_host(site);
+    }
+
+    /// The spawn's final reload fails; then, in its rollback, nginx works,
+    /// fails or hangs (real 60 s limit; the spawns run at the same time). The
+    /// rollback always finishes and tells unless nginx was reloaded.
+    #[test]
+    #[ignore]
+    fn test_unload_survives_a_failing_or_hanging_nginx_as_root() {
+        let _root = root_test_lock();
+        assert!(std::path::Path::new(REAL_NGINX).exists());
+        // `-t` runs: before, after the config, rollback. Reloads: first, final, rollback.
+        let cases = [
+            ("unload-ok.e2sp.test", "", None),
+            (
+                "unload-fail.e2sp.test",
+                "-sreload3:fail",
+                Some("Nginx reload failed with status: exit status: 1"),
+            ),
+            (
+                "unload-hang-t.e2sp.test",
+                "-t3:hang",
+                Some("nginx -t timed out after 60 s and was killed"),
+            ),
+            (
+                "unload-hang-reload.e2sp.test",
+                "-sreload3:hang",
+                Some("nginx -s reload timed out after 60 s and was killed"),
+            ),
+        ];
+        let guards = cases.map(|(site, ..)| LifecycleCleanup::fresh(site));
+        std::thread::scope(|scope| {
+            for (guard, (site, plan, cause)) in guards.iter().zip(cases) {
+                scope.spawn(move || {
+                    let plan = format!("-sreload2:fail {plan}");
+                    let stderr = failed_spawn_with_nginx_plan(&guard.site, &plan);
+                    match cause {
+                        None => assert!(!stderr.contains(STILL_SERVED), "{stderr}"),
+                        Some(cause) => {
+                            let line = still_served_line(&stderr, site);
+                            assert!(line.contains(cause), "{stderr}");
+                        }
+                    }
+                });
+            }
+        });
+        reload_nginx_checked();
+        for (site, ..) in cases {
+            assert_answers_like_unknown_host(site);
+        }
+    }
+
+    // ===== END rollback reload =====
+
     // ===== BEGIN WordPress download mirror (follow-up): [wordpress] download_url =====
     // Container only (they write /etc/e2sp/config.toml, see
     // `support::e2e_image_or_skip`). Domains `mirror-*.e2sp.test`. Reuses the

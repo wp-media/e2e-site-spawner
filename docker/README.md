@@ -98,6 +98,8 @@ No public DNS or Let's Encrypt here, so `acme.sh` is emulated. It accepts exactl
 
 `test_hanging_nginx_ends_at_the_limit_and_undoes_as_root` (a stub on `PATH` hangs one nginx call of six parallel commands; takes the real 60 s limit) and `test_delete_reads_large_nginx_dumps_and_refuses_cut_ones_as_root` (3 MiB and 65 MiB `nginx -T`) use `nginx-*.e2sp.test` domains.
 
+`test_unload_*_as_root` (domains `unload-*.e2sp.test`; the first two need the fake acme.sh): after a reverted `spawn`, nginx answers the name like an unknown host. If another config broke meanwhile, or nginx fails or hangs (real 60 s limit) in the rollback, everything is still removed and one line names the cause and the command to run.
+
 ## Download mirror tests
 
 `test_mirror_*_as_root` (domains `mirror-*.e2sp.test`; write `/etc/e2sp/config.toml`, so `E2SP_E2E=1` only, else `SKIPPED`): `download_url_is_used_by_spawn_and_update` (a pinned `wordpress.org/wordpress-<ver>.tar.gz` is what `spawn` and `update --wp` install; output names only the host); `refused_url_changes_nothing` (an `http://` URL stops `spawn` and `update --wp` before any change, naming the rule, never the URL; `spawn --no-wp` still works).
