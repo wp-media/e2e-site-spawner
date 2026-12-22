@@ -112,7 +112,7 @@ pub fn find_leftovers(
         });
     }
     found.extend(checked(
-        db::database_exists(db_name, None).map_err(|e| e.to_string()),
+        database_present(db_name, |name| db::database_exists(name, None)),
         database_leftover(site_name, db_name, configured),
         format!("database {db_name}"),
     ));
@@ -122,6 +122,27 @@ pub fn find_leftovers(
         format!("acme.sh registration of {site_name}"),
     ));
     found
+}
+
+/// Whether the database `db_name` exists; a name no database can have (site
+/// names over 61 characters) does not, without asking the server.
+///
+/// # Arguments
+///
+/// * `db_name` - The derived database name.
+/// * `database_exists` - Asks the server ([`db::database_exists`]).
+///
+/// # Errors
+///
+/// The server's error, as text.
+fn database_present(
+    db_name: &str,
+    database_exists: impl FnOnce(&str) -> Result<bool, db::DbError>,
+) -> Result<bool, String> {
+    if db::validate_db_name(db_name).is_err() {
+        return Ok(false);
+    }
+    database_exists(db_name).map_err(|e| e.to_string())
 }
 
 /// How an existing database of `site_name` is reported: its own, or
@@ -296,6 +317,20 @@ mod tests {
                 error: "boom".into()
             })
         );
+    }
+
+    #[test]
+    fn database_present_asks_only_about_possible_names() {
+        let long = db::create_db_name(&"a".repeat(62));
+        assert_eq!(
+            database_present(&long, |_| panic!("asked the server")),
+            Ok(false)
+        );
+        for exists in [true, false] {
+            assert_eq!(database_present("wp_x", |_| Ok(exists)), Ok(exists));
+        }
+        let down = |_: &str| Err(db::DbError::ConnectionError("no socket".into()));
+        assert!(database_present("wp_x", down).is_err());
     }
 
     #[test]

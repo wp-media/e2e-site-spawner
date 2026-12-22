@@ -1,6 +1,6 @@
 # Plan: machine-readable output (`--json`)
 
-**Status (2026-12-22):** audited, approved for implementation. Shipped: J0.1, J0.2. Line numbers refer to commit `453328e`; other work shifts them, so search by function name.
+**Status (2026-12-22):** audited, approved for implementation. Shipped: J0.1, J0.2, J0.4. Line numbers refer to commit `453328e`; other work shifts them, so search by function name.
 
 ## TLDR
 
@@ -269,7 +269,7 @@ Error codes and where they come from. "Rollback" = `rolled_back` or `partial`, b
 | `files_in_use` | :1193 | unchanged |
 | `target_exists` | :1381 | unchanged |
 | `php_unavailable`, `php_undetectable` | :2207 / :2068 | unchanged |
-| `filesystem_failed` | :399, :786, :1387, :1881, :2928; rollback: :411, :418, :448, :476, :539, :551, :565 | unchanged / rollback |
+| `filesystem_failed` | SSL path cannot be checked (J0.4); :399, :786, :1387, :1881, :2928; rollback: :411, :418, :448, :476, :539, :551, :565 | unchanged / rollback |
 | `nginx_config_failed` | rollback: :428, :490; `delete` :1555 if every removal worked | rollback / partial |
 | `nginx_reload_failed` | rollback: :434, :577; `delete` :1565 if every removal worked; `activate`/`deactivate` :1667, :1766 | rollback / partial |
 | `ssl_failed` | rollback: :457, :482 | rollback |
@@ -345,7 +345,7 @@ Rust 2024, MSRV 1.100. `serde` 1.0.230, `colored` 3 (present); `nix` 0.32 (prese
 | J0.1 ✅ | No partial files; no crash on odd program paths | none | J0.2, J0.4, E | S | Easy |
 | J0.2 ✅ | Time limits on nginx commands | none | J0.1, J0.4, E | S | Easy |
 | J0.3 | nginx reload after a rollback | J0.1, J0.2 | J0.4, E | S | Easy |
-| J0.4 | `spawn` refuses existing SSL directory or database up front | none | J0.1-J0.3, E | S | Easy |
+| J0.4 ✅ | `spawn` refuses existing SSL directory or database up front | none | J0.1-J0.3, E | S | Easy |
 | J0.5 | Golden tests for human output | J0.1-J0.4 | none | M | Easy |
 | J0.6 | Print macros that survive a closed pipe | J0.5 | **nothing** | S | Easy |
 | J1.1 | JSON core + `list --json` | J0.6 | E | M | Medium |
@@ -396,17 +396,12 @@ After a rolled-back spawn, nginx keeps the removed site loaded until its next re
 
 **Tests:** unit for the decision; root e2e: after a failed `spawn --ssl`, the name answers like an unknown host.
 
-### J0.4: `spawn` refuses leftovers up front
+### J0.4: `spawn` refuses leftovers up front ✅
 
-`check_if_site_exists` (`sites.rs:1825`) ignores the SSL directory, and the database is only checked when it is created. Both cases already fail today, but late, after a certificate request or a download.
-
-- With `--ssl`: refuse if `/etc/nginx/ssl/<site>` exists (`symlink_metadata`, so a dangling symlink counts).
-- With WordPress: refuse if `wp_<site>` exists (`db::database_exists`), if MySQL cannot be asked, or if the database name is too long (`InvalidDatabaseName`, site names from 62 characters): that one is about the name, not about MySQL, so say so.
-- Do both after the name checks and before `prepare_spawn_setup`. Name the path or database, and say that nothing was changed.
-- Keep the later checks: they cover another process creating it in between.
-
-**Tests:** root e2e for both; afterwards the existing directory and database are untouched.
-**Done when:** the site directory, config, SSL directory (`--ssl`) and database (WordPress) of a failed spawn can only come from that run. Exception, by design: an acme.sh registration that existed before is kept by the rollback and never listed in `recovery`. J2.1 relies on this.
+- **Shipped:** `cli::spawn_checks` (`check_spawn_obstacles` → `SpawnObstacle`, `refusal`), called by `commands::exit_on_spawn_obstacle` after the name and PHP-FPM checks and before `prepare_spawn_setup`. First hit wins: database name too long (WordPress), anything at the SSL path (`--ssl`, `symlink_metadata`), database exists or MySQL cannot be asked (WordPress, one query). A path that cannot be checked is refused too.
+- **Audit fixes:** `utils::wp_config_scan` looks for the existing database in `/var/www/html/*/wp-config.php`; a hit or an unreadable file is listed instead of a `DROP` command. `check_if_site_exists` uses `symlink_metadata` (a dangling symlink at the site directory path is refused early). `delete` treats a derived database name that is too long as "no database".
+- The creating steps keep their own checks, for another process creating it in between; the rollback leaves such a directory or database alone (tested).
+- **For J2.1:** the site directory, config, SSL directory (`--ssl`) and database (WordPress) of a failed spawn can only come from that run, if `steps` records them. Exception, by design: an acme.sh registration that existed before is kept by the rollback and never listed in `recovery`. Codes: `DatabaseName` → `invalid_site_name`, `SslDirectory` → `leftovers_found`, `SslDirectoryUnknown` → `filesystem_failed`, `Database` → `database_exists`, `DatabaseUnknown` → `database_failed`; all `unchanged`.
 
 ### J0.5: Golden tests for human output
 
@@ -545,6 +540,7 @@ Limits to document: the wait is not first come, first served; after a `kill -9` 
 
 ### J4.2: `delete --json`
 
+- **Open, waits for the user:** which resources `delete` may remove, see "What `delete` may remove" in [`wp-auto-setup.md`](wp-auto-setup.md#follow-ups). Settle it first: it decides which steps are skipped, and their text.
 - First add golden human files.
 - `report_delete_step` (:1038) also returns the step entry. Codes of failed steps: `site_directory`, `nginx_config`, `ssl_directory` → `filesystem_failed`; `acme_registration` → `ssl_failed`; `database` → `database_failed`. A grant that stays is only the warning `grant_not_revoked`, exit 0 as today.
 - Nothing to delete → `ok: true`, `existed: false`, `steps: []`.

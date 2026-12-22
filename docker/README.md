@@ -106,6 +106,10 @@ No public DNS or Let's Encrypt here, so `acme.sh` is emulated. It accepts exactl
 
 `test_tree_*_as_root` (domains `tree-*.e2sp.test`): links into a throwaway root-owned directory. `update --wp` refuses a symlinked `wp-content`/`uploads` before installing; one planted during a `spawn`'s download fails and reverts it; symlinked and hard-linked files keep their owner; a site root symlinked by the admin still works, and `delete` removes only the link; with `/var/www/html` writable by others that link is refused, naming the directory and the fix (`E2SP_E2E=1` only).
 
+## Early refusal tests
+
+`test_early_*_as_root` (domains `early-*.e2sp.test`; the SSL ones need the fake acme.sh): `spawn` refuses an existing SSL path (directory, file, dangling symlink), an existing database and a 62-character name, with host listings, certificate bytes, table rows and grants unchanged and no `--issue`; it works once the leftover is removed. No `DROP` is suggested when another site's `wp-config.php` names the database. A dangling symlink at the site directory path is refused too. A static site with a 62-character name can be deleted (with a test-made `server_names_hash_bucket_size`). An SSL directory or database created by another process after the check survives the rollback (`nginx`/`curl` shims on `PATH`), and so does an earlier acme.sh registration. With the MySQL socket hidden (`E2SP_E2E=1` only) a WordPress `spawn` changes nothing and a static one works.
+
 ## Setup + SSL tests
 
 `test_x67_*_as_root` (block `P6.7`; domains `x67-*.e2sp.test`, fake acme.sh required; the two that write `/etc/e2sp/config.toml` also need `E2SP_E2E=1`): `spawn --setup --ssl`, `update --ssl --setup` and `update --wp --ssl --setup` install with an `https` site URL; the `update --setup` re-run hint drops flags whose feature exists and works as printed; `update --wp --setup` on an installed site is refused before any change; after a (simulated) restore the kept certificates block `--ssl` until removed as the message says; a failed setup (invalid locale) reverts the spawn with and without `--ssl` (acme.sh unregistered). Profile secrets never appear in the output.
