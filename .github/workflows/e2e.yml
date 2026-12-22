@@ -1,11 +1,12 @@
 name: E2E
 
 # Reusable Docker e2e suite: the root-only `#[ignore]`d tests run as root inside
-# a throwaway LNMP container (docker/README.md). Called by ci.yml (part of the
-# `CI` gate) and release-cli.yml (before publishing), so both run the exact
-# same steps. External dependencies: every run downloads WordPress from
-# wordpress.org (retried once below, only on a network error of that
-# download), and an uncached image rebuild pulls live Debian/sury packages.
+# a throwaway LNMP container (docker/README.md), once per image variant
+# (MariaDB, MySQL). Called by ci.yml (part of the `CI` gate) and
+# release-cli.yml (before publishing), so both run the exact same steps.
+# External dependencies: every run downloads WordPress from
+# wordpress.org (retried once below, only on a network error of that download),
+# and an uncached image rebuild pulls live Debian/sury packages.
 # Callers must grant `contents: read` and `actions: read` (see the job).
 on:
   workflow_call:
@@ -26,7 +27,7 @@ env:
 jobs:
   # x64 only: the image is arch-neutral, an arm64 leg would only double cost.
   e2e:
-    name: E2E (${{ matrix.server }})
+    name: E2E (${{ matrix.variant }})
     runs-on: ubuntu-24.04
     # The test step's 30 min plus a cold image + cargo build (~10 min).
     timeout-minutes: 45
@@ -40,8 +41,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # One entry per docker/<server>/ flavour (a future `apache` joins here).
-        server: [nginx]
+        # One entry per image variant: docker/<server>/Dockerfile built with
+        # DB=<db> (a future `apache` joins here). `variant` names the job, the
+        # image tag, the cache scope and the log artifact, so keep it unique.
+        # Every variant runs the full suite: most tests use the database
+        # (spawn/update/delete, WP-CLI setup) and a full run takes ~2 min.
+        include:
+          - variant: nginx
+            server: nginx
+            db: mariadb
+          - variant: nginx-mysql
+            server: nginx
+            db: mysql
     steps:
       - uses: actions/checkout@v7
         with:
@@ -73,14 +84,14 @@ jobs:
           # Path context: the root .dockerignore allowlist sends only docker/.
           context: .
           file: docker/${{ matrix.server }}/Dockerfile
-          tags: e2sp-e2e:${{ matrix.server }}
+          build-args: DB=${{ matrix.db }}
+          tags: e2sp-e2e:${{ matrix.variant }}
           # Into the runner's Docker for `docker run`; never pushed anywhere.
           load: true
-          # One scope per flavour, or each build would overwrite the other's
-          # cache. mode=max keeps intermediate stages too, should the
-          # Dockerfile ever become multi-stage.
-          cache-from: type=gha,scope=e2e-${{ matrix.server }}
-          cache-to: type=gha,scope=e2e-${{ matrix.server }},mode=max
+          # One scope per variant, or each build would overwrite the other's
+          # cache. mode=max keeps the intermediate stages too.
+          cache-from: type=gha,scope=e2e-${{ matrix.variant }}
+          cache-to: type=gha,scope=e2e-${{ matrix.variant }},mode=max
       - name: Run e2e tests in the container
         id: run
         # A full run takes ~2 min. One WordPress download gives up within
@@ -89,7 +100,7 @@ jobs:
         # (~12 min): curl's own error and the retry below fire before this.
         timeout-minutes: 30
         env:
-          SERVER: ${{ matrix.server }}
+          VARIANT: ${{ matrix.variant }}
           # e2sp's WordPress-download error, emitted only for a failed curl run
           # (`utils::sites::download_error`: "Command failed with status exit
           # status: N:"), which already retried up to 3 times. N here is a network or
@@ -112,7 +123,7 @@ jobs:
           # streamed and kept in $RUNNER_TEMP/NAME.out for the retry decision.
           run_attempt() {
             docker run --name "$1" -e E2SP_E2E_TIMEOUT=60 \
-              -v "$PWD:$PWD" -w "$PWD" "e2sp-e2e:$SERVER" \
+              -v "$PWD:$PWD" -w "$PWD" "e2sp-e2e:$VARIANT" \
               e2sp-e2e-run-tests --e2sp "$PWD/target/debug/e2sp" "${bins[@]}" 2>&1 \
               | tee "$RUNNER_TEMP/$1.out"
           }
@@ -125,8 +136,8 @@ jobs:
           run_attempt e2sp-e2e-retry
       - name: Collect service logs
         if: failure() || steps.run.outputs.retried == 'true'
-        # MariaDB, nginx and PHP-FPM all log under /var/log (docker/README.md),
-        # one directory per attempt, next to each attempt's console output.
+        # The database, nginx and PHP-FPM all log under /var/log
+        # (docker/README.md), one directory per attempt, next to each attempt's console output.
         # `|| true`: a container that never started (or no retry) has nothing
         # to copy.
         run: |
@@ -138,7 +149,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: failure() || steps.run.outputs.retried == 'true'
         with:
-          name: e2e-logs-${{ matrix.server }}
+          name: e2e-logs-${{ matrix.variant }}
           path: ${{ runner.temp }}/e2e-logs
           if-no-files-found: ignore
           retention-days: 7

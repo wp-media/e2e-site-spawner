@@ -1,13 +1,16 @@
 #!/bin/sh
 # e2sp e2e container entrypoint (web-server agnostic).
 #
-# Starts MariaDB, every installed PHP-FPM version and the web server (via the
-# image's start-web hook), waits until each is ready, then `exec "$@"`.
+# Starts the image's database server (MariaDB or MySQL), every installed
+# PHP-FPM version and the web server (via the image's start-web hook), waits
+# until each is ready, then `exec "$@"`.
 # No service manager: daemons are plain background processes. The image runs
 # this script under tini (PID 1), which reaps them and forwards signals.
 #
 # Env: E2SP_E2E_TIMEOUT  seconds to wait for each service (positive integer,
 #                        default 30).
+#      E2SP_E2E_DB       database server installed in the image: `mariadb` or
+#                        `mysql`. Set by the Dockerfile, not a runtime choice.
 set -eu
 
 LIB_DIR=/usr/local/lib/e2sp-e2e
@@ -43,14 +46,24 @@ wait_for_socket() {
     done
 }
 
-# start_mariadb — start mariadbd as `mysql`, wait for its socket, then apply
-# the idempotent DB bootstrap (e2sp's `wordpress` user).
-start_mariadb() {
+# start_db — start the image's database server as `mysql`, wait for its
+# socket, then apply the idempotent DB bootstrap (e2sp's `wordpress` user, plus
+# the server's own db-init-*.sql, if any). Logs the server's version, so a run's
+# output proves which database it used.
+start_db() {
+    case "${E2SP_E2E_DB:-}" in
+        mariadb) daemon=mariadbd client=mariadb ;;
+        mysql) daemon=mysqld client=mysql ;;
+        *) die "E2SP_E2E_DB must be 'mariadb' or 'mysql', got '${E2SP_E2E_DB:-}'" ;;
+    esac
+    db_log="$LOG_DIR/$E2SP_E2E_DB.log"
     install -d -o mysql -g mysql -m 0755 /run/mysqld
-    mariadbd --user=mysql >"$LOG_DIR/mariadb.log" 2>&1 &
-    wait_for_socket "$DB_SOCKET" "MariaDB (log: $LOG_DIR/mariadb.log)" "$!"
-    mariadb --protocol=socket -uroot <"$LIB_DIR/db-init.sql" || die "DB bootstrap failed"
-    log "MariaDB ready"
+    "$daemon" --user=mysql >"$db_log" 2>&1 &
+    wait_for_socket "$DB_SOCKET" "$daemon (log: $db_log)" "$!"
+    cat "$LIB_DIR"/db-init*.sql | "$client" --protocol=socket -uroot || die "DB bootstrap failed"
+    db_version=$("$client" --protocol=socket -uroot -N -e 'SELECT VERSION()') \
+        || die "cannot query $daemon"
+    log "$E2SP_E2E_DB $db_version ready"
 }
 
 # start_php_fpm — start every installed php-fpmX.Y (Debian layout); each pool
@@ -79,7 +92,7 @@ start_web() {
 [ "$(id -u)" -eq 0 ] || die "must run as root (the stack and e2sp need it)"
 check_timeout
 install -d -m 0755 "$LOG_DIR"
-start_mariadb
+start_db
 start_php_fpm
 start_web
 exec "$@"

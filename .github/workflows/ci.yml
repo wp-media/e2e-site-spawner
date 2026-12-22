@@ -206,7 +206,7 @@ jobs:
 
   # ── Docker e2e ───────────────────────────────────────────────────────────
   # Shared with release-cli.yml through the reusable e2e.yml (shown as
-  # "e2e / E2E (<server>)"). Part of the CI gate.
+  # "e2e / E2E (<variant>)"). Part of the CI gate.
   # Deliberately no `needs: [check]`: starts in parallel for faster feedback;
   # the `ci` gate waits for both anyway.
   e2e:

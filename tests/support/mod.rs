@@ -3,10 +3,10 @@
 //! (`src/main.rs` includes this file as `crate::test_support`). One copy, so
 //! the gates behave the same everywhere. It must not use the e2sp crate.
 //!
-//! Root tests mutate shared system state (nginx `conf.d` + reloads, MariaDB,
-//! acme.sh's home, the WordPress fixture), so within one test binary they
-//! run one at a time ([`root_test_lock`]); `cargo test` runs the binaries
-//! themselves one after another.
+//! Root tests mutate shared system state (nginx `conf.d` + reloads, the
+//! database server, acme.sh's home, the WordPress fixture), so within one test
+//! binary they run one at a time ([`root_test_lock`]); `cargo test` runs the
+//! binaries themselves one after another.
 
 #![allow(dead_code, reason = "each including test crate uses a subset")]
 
@@ -36,6 +36,31 @@ pub fn root_test_lock() -> MutexGuard<'static, ()> {
 /// `()` it guards has no state to corrupt).
 pub fn lock_ignoring_poison(mutex: &Mutex<()>) -> MutexGuard<'_, ()> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The command-line clients of MariaDB and MySQL, in lookup order. MariaDB's
+/// own name first: its `mysql` alias is deprecated (and prints a warning).
+pub const DB_CLIENTS: [&str; 2] = ["mariadb", "mysql"];
+
+/// First of `names` found as a file in one of the directories of `path` (a
+/// `PATH` value); an earlier name wins over an earlier directory.
+pub fn first_in_path<'a>(names: &[&'a str], path: &OsStr) -> Option<&'a str> {
+    names
+        .iter()
+        .copied()
+        .find(|name| std::env::split_paths(path).any(|dir| dir.join(name).is_file()))
+}
+
+/// The installed database client ([`DB_CLIENTS`]) as a command: as root
+/// without options it connects over the Unix socket, like e2sp.
+///
+/// # Panics
+/// When neither client is on `PATH`: a test must not read that as "absent".
+pub fn db_client() -> std::process::Command {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let name = first_in_path(&DB_CLIENTS, &path)
+        .unwrap_or_else(|| panic!("none of {DB_CLIENTS:?} is on PATH"));
+    std::process::Command::new(name)
 }
 
 /// Whether an [`E2E_IMAGE_ENV`] value means "inside the e2e image": exactly
@@ -162,6 +187,21 @@ pub fn fixture_or_skip(test: &str) -> Option<Fixture> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_in_path_prefers_the_earlier_name() {
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let path = std::env::join_paths([a.path(), b.path()]).unwrap();
+        assert_eq!(first_in_path(&DB_CLIENTS, &path), None);
+        // A directory of that name is not a client.
+        std::fs::create_dir(a.path().join("mariadb")).unwrap();
+        std::fs::write(a.path().join("mysql"), "").unwrap();
+        assert_eq!(first_in_path(&DB_CLIENTS, &path), Some("mysql"));
+        // The name's rank counts, not the directory's.
+        std::fs::write(b.path().join("mariadb"), "").unwrap();
+        assert_eq!(first_in_path(&DB_CLIENTS, &path), Some("mariadb"));
+        assert_eq!(first_in_path(&DB_CLIENTS, OsStr::new("")), None);
+    }
 
     #[test]
     fn e2e_image_value_is_exactly_one() {

@@ -1,13 +1,20 @@
 # syntax=docker/dockerfile:1
 #
 # e2sp e2e stack, nginx flavour: nginx + PHP-FPM (several versions) + MariaDB
-# + WP-CLI in ONE container, laid out like a QA LNMP host so the root-only
-# `#[ignore]` tests and real CLI flows run unchanged. Test/throwaway use only.
-# Build from the repo root (see docker/README.md):
+# or MySQL + WP-CLI in ONE container, laid out like a QA LNMP host so the
+# root-only `#[ignore]` tests and real CLI flows run unchanged. Test/throwaway
+# use only. Build from the repo root (see docker/README.md):
 #   docker build -f docker/nginx/Dockerfile -t e2sp-e2e:nginx .
+#   docker build -f docker/nginx/Dockerfile --build-arg DB=mysql -t e2sp-e2e:nginx-mysql .
+#
+# Stages: `base` (everything but the database) → `db-<DB>` (one per database
+# server) → the final stage. Only the selected database is built or pulled.
+
+# Database server: `mariadb` or `mysql` (any other value fails the build).
+ARG DB=mariadb
 
 # Dated tag = reproducible base; bump it deliberately (hub.docker.com/_/debian).
-FROM debian:trixie-20261123-slim
+FROM debian:trixie-20261123-slim AS base
 
 # Space-separated PHP versions. The root tests need all three for their
 # success paths: test_spawn_with_php_as_root spawns on 8.3,
@@ -30,7 +37,6 @@ ADD --chmod=0755 \
 
 # - systemd-standalone-tmpfiles satisfies php-fpm's `systemd | systemd-tmpfiles`
 #   so full systemd is not pulled in (nothing here uses it).
-# - perl stays: it is a hard dependency of mariadb-server.
 # - /etc/nginx/ssl must exist even for `delete` (see README host requirements).
 # - ca-certificates first: the sury repo is HTTPS-only. `--error-on=any` makes
 #   a failed index fetch fatal instead of a warning.
@@ -50,9 +56,54 @@ RUN set -eu; \
     php_pkgs=""; \
     for v in $PHP_VERSIONS; do php_pkgs="$php_pkgs php$v-fpm php$v-cli php$v-mysql"; done; \
     apt-get install -y --no-install-recommends \
-        curl openssl nginx mariadb-server systemd-standalone-tmpfiles tini $php_pkgs; \
+        curl openssl nginx systemd-standalone-tmpfiles tini $php_pkgs; \
     rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /var/log/apt/* /var/log/dpkg.log; \
     install -d -m 0755 /etc/nginx/ssl
+
+# MariaDB from Debian (perl comes with it: a hard dependency).
+FROM base AS db-mariadb
+# hadolint ignore=DL3008
+RUN set -eu; \
+    export DEBIAN_FRONTEND=noninteractive; \
+    apt-get update --error-on=any; \
+    apt-get install -y --no-install-recommends mariadb-server; \
+    rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /var/log/apt/* /var/log/dpkg.log
+
+# MySQL 8.4, the 8.x LTS line (8.4.0: April 2024; 5 years of premier + 3 of
+# extended support: dev.mysql.com/doc/refman/8.4/en/mysql-releases.html).
+# From the official image, because Debian has no MySQL and Oracle's apt repo is
+# amd64-only. The digest pins the content (bump both parts together).
+FROM mysql:8.4.13.1@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea AS mysql-dist
+
+FROM base AS db-mysql
+COPY --from=mysql-dist /usr/sbin/mysqld /usr/sbin/
+COPY --from=mysql-dist /usr/bin/mysql /usr/bin/
+COPY --from=mysql-dist /usr/lib64/mysql/ /usr/lib64/mysql/
+COPY --from=mysql-dist /usr/share/mysql-8.4/ /usr/share/mysql-8.4/
+# Debian renamed this library's soname (libaio.so.1t64), so take MySQL's own:
+# `private/` is on mysqld's RUNPATH.
+COPY --from=mysql-dist /usr/lib64/libaio.so.1 /usr/lib64/mysql/private/
+COPY --chmod=0644 docker/common/mysql/my.cnf /etc/my.cnf
+COPY --chmod=0644 docker/common/mysql/db-init.sql /usr/local/lib/e2sp-e2e/db-init-mysql.sql
+# The data directory is created here, like a distro package does on install
+# (root without a password until the entrypoint runs db-init-mysql.sql).
+# /var/lib/mysql-files is the compiled-in secure_file_priv and must exist.
+# hadolint ignore=DL3008
+RUN set -eu; \
+    export DEBIAN_FRONTEND=noninteractive; \
+    apt-get update --error-on=any; \
+    apt-get install -y --no-install-recommends libncurses6 libssl3t64 libstdc++6 zlib1g; \
+    rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /var/log/apt/* /var/log/dpkg.log; \
+    useradd --system --user-group --no-create-home --home-dir /var/lib/mysql \
+        --shell /usr/sbin/nologin mysql; \
+    install -d -o mysql -g mysql -m 0750 /var/lib/mysql /var/lib/mysql-files; \
+    mysqld --initialize-insecure
+
+# hadolint ignore=DL3006
+FROM db-${DB}
+ARG DB
+# Which server the entrypoint starts.
+ENV E2SP_E2E_DB=${DB}
 
 # Web-server-agnostic parts live in docker/common; only start-web is nginx's.
 COPY --chmod=0755 docker/common/entrypoint.sh /usr/local/bin/e2sp-e2e-entrypoint

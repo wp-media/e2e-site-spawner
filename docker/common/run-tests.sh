@@ -18,6 +18,13 @@ extra=()
 # log MSG... — progress line on stderr.
 log() { printf '[e2sp-e2e] %s\n' "$*" >&2; }
 
+# db_client ARG... — run the server's command-line client (`mariadb`, else
+# `mysql`) as MySQL root over the Unix socket. Same choice as the tests'
+# `db_client` (tests/support/mod.rs).
+db_client() {
+    if command -v mariadb >/dev/null; then mariadb "$@"; else mysql "$@"; fi
+}
+
 # usage — print the usage text on stdout.
 usage() {
     cat <<EOF
@@ -77,7 +84,7 @@ fixture_leftover() {
         "$CONF_D/$FIXTURE_SITE.conf.deactivated"; do
         [ -e "$path" ] && { echo "$path"; return 0; }
     done
-    db=$(mariadb -N -e "SELECT 1 FROM information_schema.schemata WHERE schema_name = '$FIXTURE_DB'") \
+    db=$(db_client -N -e "SELECT 1 FROM information_schema.schemata WHERE schema_name = '$FIXTURE_DB'") \
         || return 2
     [ -n "$db" ] && { echo "database $FIXTURE_DB"; return 0; }
     return 1
@@ -92,7 +99,7 @@ spawn_fixture() {
     leftover=$(fixture_leftover) || rc=$?
     case "$rc" in
         0) log "ERROR: fixture leftover found ($leftover); run: e2sp delete $FIXTURE_SITE (add --force when no config is left)"; exit 1 ;;
-        2) log "ERROR: cannot query MariaDB for a leftover fixture DB"; exit 1 ;;
+        2) log "ERROR: cannot query the database server for a leftover fixture DB"; exit 1 ;;
     esac
     log "spawning WordPress fixture $FIXTURE_SITE (downloads wordpress.org)"
     "$e2sp" spawn "$FIXTURE_SITE" >/dev/null || { log "ERROR: fixture spawn failed"; exit 1; }
@@ -102,8 +109,8 @@ spawn_fixture() {
 }
 
 # run_bins — run every test binary's ignored tests serially (readable
-# output; they share nginx, MariaDB and acme.sh, and also serialize on a
-# per-binary lock); return 1 if any failed.
+# output; they share nginx, the database server and acme.sh, and also serialize
+# on a per-binary lock); return 1 if any failed.
 run_bins() {
     local failed=0
     for bin in "${bins[@]}"; do
