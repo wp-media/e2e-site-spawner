@@ -8,7 +8,7 @@ mod tests {
     use super::support::{
         AcmeFault, INSTALLED_ACME, LETS_ENCRYPT_HOST, StalledCa, addresses_of, challenge_tokens,
         db_client, e2e_image_or_skip, fake_acme_or_skip, fake_or_pebble_acme_or_skip, in_e2e_image,
-        only_loopback, pebble_acme_or_skip, print_skip, root_test_lock,
+        only_loopback, pebble_acme_or_skip, print_skip, root_test_lock, write_executable,
     };
     use predicates::prelude::*;
 
@@ -4304,11 +4304,9 @@ x67_license = "X67-LICENSE-VALUE-123"
     /// A directory with an executable `name` (shell `script`) and a `PATH`
     /// that finds it first.
     fn urls_path_shim(name: &str, script: &str) -> (tempfile::TempDir, String) {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::TempDir::new().unwrap();
-        let file = dir.path().join(name);
-        std::fs::write(&file, format!("#!/bin/sh\n{script}\n")).unwrap();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = format!("#!/bin/sh\n{script}\n");
+        write_executable(&dir.path().join(name), script.as_bytes(), 0o755);
         let path = format!(
             "{}:{}",
             dir.path().display(),
@@ -5497,7 +5495,6 @@ admin_user = "Non-Admin"
         /// Installs it; panics if [`ACME_FALLBACK`] already exists (never
         /// adopts foreign state).
         fn install(mode: u32) -> Self {
-            use std::os::unix::fs::PermissionsExt;
             let path = std::path::Path::new(ACME_FALLBACK);
             assert!(
                 std::fs::symlink_metadata(path).is_err(),
@@ -5507,8 +5504,7 @@ admin_user = "Non-Admin"
             let created_home = !home.exists();
             std::fs::create_dir_all(home).unwrap();
             let guard = Self { created_home };
-            std::fs::copy(FAKE_ACME_ON_PATH, path).unwrap();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            write_executable(path, &std::fs::read(FAKE_ACME_ON_PATH).unwrap(), mode);
             guard
         }
     }
@@ -5993,7 +5989,6 @@ admin_user = "Non-Admin"
     #[ignore]
     fn test_pebble_failed_reload_reverts_spawn_as_root() {
         let _root = root_test_lock();
-        use std::os::unix::fs::PermissionsExt;
         if !pebble_acme_or_skip("test_pebble_failed_reload_reverts_spawn_as_root") {
             return;
         }
@@ -6001,15 +5996,7 @@ admin_user = "Non-Admin"
         let site = SslTestSite(cleanup.site.0);
         let spawn = ["spawn", site.0, "--ssl", "--no-wp"];
         // Only the reload command runs systemctl (e2sp reloads nginx itself).
-        let shims = tempfile::TempDir::new().unwrap();
-        let systemctl = shims.path().join("systemctl");
-        std::fs::write(&systemctl, "#!/bin/sh\nexit 1\n").unwrap();
-        std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path = format!(
-            "{}:{}",
-            shims.path().display(),
-            std::env::var("PATH").unwrap()
-        );
+        let (_shims, path) = urls_path_shim("systemctl", "exit 1");
         let (code, out) = pebble_e2sp(&mut cleanup, &spawn, &[("PATH", &path)]);
         assert_eq!(code, Some(1), "{out}");
         assert!(out.contains("Failed to install SSL certificate"), "{out}");
@@ -6223,8 +6210,7 @@ admin_user = "Non-Admin"
     /// Stands in for nginx: its `$HANG_CALL`th run with the arguments
     /// `$HANG_ARGS` records the pid of a foreground `sleep` and hangs on it;
     /// every other run is the real nginx.
-    const HANGING_NGINX: &str = r#"#!/bin/sh
-dir=$(dirname "$0")
+    const HANGING_NGINX: &str = r#"dir=$(dirname "$0")
 if [ "$*" = "$HANG_ARGS" ]; then
     echo run >> "$dir/runs"
     if [ "$(wc -l < "$dir/runs")" -eq "$HANG_CALL" ]; then
@@ -6247,18 +6233,12 @@ exec /usr/sbin/nginx "$@"
     ///
     /// e2sp's stderr.
     fn e2sp_with_hanging_nginx(args: &[&str], hang: (&str, u32)) -> String {
-        let dir = tempfile::TempDir::new().unwrap();
-        let stub = dir.path().join("nginx");
-        std::fs::write(&stub, HANGING_NGINX).unwrap();
-        std::os::unix::fs::chown(&stub, Some(0), Some(0)).unwrap();
-        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
-        std::fs::set_permissions(&stub, mode).unwrap();
-        let path = std::env::var("PATH").unwrap();
+        let (dir, path) = urls_path_shim("nginx", HANGING_NGINX);
 
         let started = std::time::Instant::now();
         let out = cmd!()
             .args(args)
-            .env("PATH", format!("{}:{path}", dir.path().display()))
+            .env("PATH", path)
             .env("HANG_ARGS", hang.0)
             .env("HANG_CALL", hang.1.to_string())
             .output()
