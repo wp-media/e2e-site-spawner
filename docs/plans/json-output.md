@@ -61,7 +61,7 @@ User decisions are marked **(user)** and are final.
 | `e2sp_version` | string | `CARGO_PKG_VERSION` |
 | `command` | string or null | Subcommand; `null` when the command line did not parse |
 | `ok` | bool | `true` exactly when the exit code is 0 |
-| `result` | object or null | Per command. Can be set when `ok` is false (`activate`, `deactivate`, `delete`, `update`) |
+| `result` | object or null | Per command. `null` when the run was refused before its first step, and for every failed `spawn` (its site is rolled back, or removed by `recovery`). Otherwise set, even when `ok` is false |
 | `error` | object or null | `null` exactly when `ok` is true |
 | `warnings` | array | `{code, message}`; the run went on |
 
@@ -74,17 +74,19 @@ Every field listed in this contract is always present; "no value" is `null` or `
 | `code` | string | Stable, see [codes](#codes) |
 | `message` | string | One line for people |
 | `details` | string array | More lines for people |
-| `state` | string | `unchanged`: refused before any change. `rolled_back`: everything this run created is gone. `partial`: something is left, or e2sp cannot prove otherwise |
+| `state` | string | `unchanged`: this run changed nothing. `rolled_back`: it changed something, and all of it is undone. `partial`: a change remains (wanted or not), or e2sp cannot prove otherwise. **When in doubt: `partial`** |
 | `recovery` | string array | Shell commands, to run as root in order, that finish or undo **only what this run touched**. `[]`: nothing to run, or a person must look |
 | `rollback` | array or null | `[{step, ok, message}]` in execution order; `null` when no rollback ran |
 
-`recovery` for a failed spawn names the exact leftovers, e.g. `rm -r /var/www/html/<site>`. It never contains `e2sp delete --force`: that removes everything carrying the name, including an SSL directory, database or acme.sh registration that existed before.
+**Invariant: e2sp's rollback and `recovery` never destroy anything this run did not create.** So a failed spawn names its exact leftovers, e.g. `rm -r /var/www/html/<site>`, and never `e2sp delete --force`: that removes everything carrying the name, including an acme.sh registration that existed before. (`delete` itself removes what the user asked for; its recovery may repeat that command.)
+
+**Run `recovery` immediately, before any other run for this name; otherwise discard it.** Later, the same path or database name can belong to a new site.
 
 ### Text and passwords
 
-- All free text (`message`, `details`, `messages`) goes through one type, `SafeText`: split on newlines, drop control characters except tab (`char::is_control`), cut each line at 4 KiB and the whole list at 64 KiB, ending with `[truncated]`. acme.sh, nginx and WP-CLI output is untrusted and unlimited.
+- All free text (`message`, `details`, `messages`) goes through one type, `SafeText`: split on newlines, remove whole ANSI escape sequences (dropping only the ESC would leave `[1;31m`), drop the remaining control characters except tab (`char::is_control`), trim each line and skip empty ones, cut each line at 4 KiB and the whole list at 64 KiB, ending with `[truncated]`. acme.sh, nginx and WP-CLI output is untrusted and unlimited.
 - Passwords and other exact values are **never** cleaned or cut: a profile password may contain a tab.
-- A password appears only in a `password` field. stdout of a WP-CLI step that gets a secret on stdin (`core install`, `user create`) is never shown anywhere: `--prompt` echoes the whole command with the password. e2sp drops it today; J2.2 adds a test.
+- A password appears only in a `password` field. stdout of any step with `SetupStep.stdin_secret` (admin and user passwords, but also custom options, which can be licence keys) is never shown anywhere: `--prompt` echoes the whole command with the password. e2sp drops it today; J2.2 adds a test.
 
 ### Situations
 
@@ -103,7 +105,7 @@ Every field listed in this contract is always present; "no value" is `null` or `
 
 ### Results
 
-`e2sp_version` in the examples is illustrative.
+In the examples `e2sp_version` is illustrative and `details` is shortened.
 
 **`spawn --ssl --setup`:**
 
@@ -181,8 +183,8 @@ Every field listed in this contract is always present; "no value" is `null` or `
     "php_version": "8.5",
     "ssl": false,
     "steps": [
-      {"step": "wordpress", "status": "changed", "messages": []},
-      {"step": "setup", "status": "failed", "messages": ["WordPress setup step 'create user non-admin' failed: create user non-admin timed out after 300 s and was killed"]}
+      {"step": "wordpress", "status": "changed", "code": null, "messages": []},
+      {"step": "setup", "status": "failed", "code": "wordpress_setup_failed", "messages": ["WordPress setup step 'create user non-admin' failed: create user non-admin timed out after 300 s and was killed"]}
     ],
     "wordpress": {
       "installed": true,
@@ -198,7 +200,7 @@ Every field listed in this contract is always present; "no value" is `null` or `
   "error": {
     "code": "wordpress_setup_failed",
     "message": "WordPress setup step 'create user non-admin' failed: create user non-admin timed out after 300 s and was killed",
-    "details": ["These setup steps did not complete; finish them by hand:"],
+    "details": ["WordPress is installed, so `update --setup` will refuse to run again.", "These setup steps did not complete; finish them by hand:", "# create user non-admin"],
     "state": "partial",
     "recovery": [],
     "rollback": null
@@ -235,18 +237,20 @@ Every field listed in this contract is always present; "no value" is `null` or `
 | Command | Fields |
 |---|---|
 | `activate`, `deactivate` | `site`, `exists`, `active` (null if no such site), `changed`. An unknown site exits 0, as today, with `exists: false`. |
-| `delete` | `site`, `existed`, `steps: [{step, status, messages}]`; `status`: `removed`, `skipped`, `failed` |
-| `update` | As above; `status`: `changed`, `unchanged`, `failed`, `skipped`. `wordpress` is `null` unless `--wp` or `--setup` was requested |
+| `delete` | `site`, `existed`, `steps`; `status`: `removed`, `skipped`, `failed` |
+| `update` | `site`, `url`, `php_version`, `ssl`, `steps`, `wordpress`; `status`: `changed`, `unchanged`, `undone`, `failed`, `skipped`. Details in J5.2 and J5.3 |
+
+`steps` is `[{step, status, code, messages}]` in execution order for both; `code` is an error code when `status` is `failed`, else `null`. A step code can repeat (`delete` removes an active and a deactivated config). `nginx_reload` is listed only when the final `nginx -t` or reload **failed**.
 
 ### Codes
 
-Error codes and where they come from. "Rollback" = `rolled_back`, or `partial` by the rule in J2.1.
+Error codes and where they come from. "Rollback" = `rolled_back` or `partial`, by the rule in J2.1. `update` steps use the same codes; J5.2 maps them.
 
 | Code | Exit sites (`commands.rs` unless named) | State |
 |---|---|---|
 | `usage` | clap error | unchanged |
 | `not_root` | `main.rs:163` | unchanged |
-| `internal_error` | caught panic | `list`: unchanged; `spawn`: after its rollback; others: partial |
+| `internal_error` | caught panic | `list`: unchanged; others, `spawn` after its rollback included: partial |
 | `busy`, `lock_failed` | J3 | unchanged |
 | `acme_unavailable` | `main.rs:193`; `delete` refused because the registration cannot be checked (:900) | unchanged |
 | `wp_cli_unavailable` | `main.rs:254` | unchanged |
@@ -255,29 +259,30 @@ Error codes and where they come from. "Rollback" = `rolled_back`, or `partial` b
 | `setup_preflight_failed` | `setup.rs:311`; `setup/update.rs:93` when it cannot tell whether WordPress is installed | unchanged |
 | `not_wordpress`, `wordpress_already_installed` | `setup/update.rs:93` (`setup_precondition`) | unchanged |
 | `nginx_invalid` | first `nginx -t` of a command: :336, :1492, :1645, :1744, :1970 | unchanged |
-| `invalid_site_name` | :341, :362, :1505, :1658, :1757, :1869, :1964 (for the last six: only if `validate_site_name` fails, else `filesystem_failed`) | unchanged |
+| `invalid_site_name` | J0.4: database name too long; :341, :362, :1505, :1658, :1757, :1869, :1964 (for the last six: only if `validate_site_name` fails, else `filesystem_failed`) | unchanged |
 | `site_exists` | :354 | unchanged |
 | `site_deactivated` | :358; :1980 `Deactivated` | unchanged |
 | `site_not_found`, `site_not_managed` | :1980 `Missing` / `Unmanaged`; `site_not_managed` also :1379, :1521 and :2037 (config is a symlink) | unchanged |
 | `name_conflict` | :792 (shared DB name, letter case), :856, :915 | unchanged |
 | `leftovers_found` | :876; `spawn --ssl` with an existing SSL directory (J0.4) | unchanged |
-| `database_exists` | `spawn` with an existing database (J0.4); :520 on `DbError::DatabaseExists`; `update --wp` :3126 | unchanged / rollback / see J5.2 |
+| `database_exists` | `spawn` with an existing database (J0.4); :520 on `DbError::DatabaseExists`; `update --wp` | unchanged / rollback / unchanged |
 | `files_in_use` | :1193 | unchanged |
 | `target_exists` | :1381 | unchanged |
 | `php_unavailable`, `php_undetectable` | :2207 / :2068 | unchanged |
 | `filesystem_failed` | :399, :786, :1387, :1881, :2928; rollback: :411, :418, :448, :476, :539, :551, :565 | unchanged / rollback |
-| `nginx_config_failed` | rollback: :428, :490; after `delete`: :1555 | rollback / partial |
-| `nginx_reload_failed` | rollback: :434, :577; `delete` :1565; `activate`/`deactivate` :1667, :1766 | rollback / partial |
+| `nginx_config_failed` | rollback: :428, :490; `delete` :1555 if every removal worked | rollback / partial |
+| `nginx_reload_failed` | rollback: :434, :577; `delete` :1565 if every removal worked; `activate`/`deactivate` :1667, :1766 | rollback / partial |
 | `ssl_failed` | rollback: :457, :482 | rollback |
 | `wordpress_download_failed` | rollback: :506 (download or extraction) | rollback |
 | `database_failed` | rollback: :520 (any other `DbError`); J0.4 check cannot reach MySQL | rollback / unchanged |
 | `wordpress_setup_failed` | rollback: :631; `update --setup` | rollback / partial |
-| `delete_incomplete` | :1569 | partial |
-| `update_failed` | :2507 with more than one failed step | see J5.2 |
+| `delete_incomplete` | :1555, :1565 or :1569 with a failed removal | partial |
+| `already_enabled`, `wordpress_urls_failed` | `update` steps | J5.2 |
+| `update_failed` | :2507 with more than one failed entry in `steps` | J5.2 |
 
 Not errors (`ok: true`): :874 nothing to delete, :1377 nothing to toggle, :1865 no update requested.
 
-Warning codes: `conf_dir_missing`, `config_skipped` (`list`), `php_cli_fallback` (`setup.rs:267`), `grant_not_revoked` (`db.rs:848`), `mysql_session_not_ended` (`db.rs:281`), `acme_unusable` (`ssl.rs:1070`), `ssl_ownership_failed` (:494, :3574), `index_not_created` (:557), plus one per notice of the `update --ssl` URL switch. A failed acme.sh rollback is only in `rollback[]`.
+Warning codes: `conf_dir_missing`, `config_skipped` (`list`), `php_cli_fallback` (`setup.rs:267`), `grant_not_revoked` (`db.rs:848`), `mysql_session_not_ended` (`db.rs:281`), `acme_unusable` (`ssl.rs:1070`), `ssl_ownership_failed` (:494, :3574), `index_not_created` (:557), `wordpress_url_kept`, `wordpress_multisite`, `wordpress_urls_unknown` (`update --ssl`). A failed acme.sh rollback is only in `rollback[]`.
 
 Step codes: `nginx_config`, `site_directory`, `ssl_directory`, `acme_registration`, `database`, `nginx_reload`; `update`: `php`, `wordpress`, `ssl`, `wordpress_urls`, `setup`.
 
@@ -306,7 +311,7 @@ Written in J1.1, applied to **every** `--json` test, extended by each phase:
 main() -> ExitCode
   parse ── error + "--json" ──► usage document
   --json? ──► StdoutGuard: save fd 1, point fd 1 at stderr, colours off
-  root check ► preflight checks ► host lock ► command (inside catch_unwind) ► unlock
+  catch_unwind { root check ► early checks ► host lock ► command } ► unlock
   human: exit code only (text already printed)   json: envelope to the saved fd
 ```
 
@@ -320,7 +325,7 @@ main() -> ExitCode
 
 Rules:
 
-1. `CommandError::report(code, state, lines)` prints `lines` to stderr where today's code prints them and returns the error. Split the text on `\n` first, because nginx and acme.sh errors span several lines in one string. `message` = first line without `✗ `, `details` = the other non-empty lines. `not_root` sets its message explicitly ("This command must run as root (use sudo)"): its banner starts with a line of dashes. Mark the type `#[must_use]`.
+1. `CommandError::report(code, state, lines)` prints `lines` to stderr where today's code prints them and returns the error. Split the text on `\n` first, because nginx and acme.sh errors span several lines in one string. `message` = first line without `✗ `, `details` = the other non-empty lines. `not_root` sets its text explicitly (`message`: "This command must run as root (use sudo)", `details: []`): its banner starts with a line of dashes. Mark the type `#[must_use]`.
 2. Commands return; only `main` ends the process. Unconverted callers of shared helpers use a shim, `or_exit(result)`, removed in J5.1.
 3. `Secret` must not implement `Serialize`. Only `UserJson` calls `expose()`; its `Debug` prints `***`.
 4. In JSON mode, code that prints a password prints `Login: see the JSON result` instead.
@@ -346,20 +351,21 @@ Rust 2024, MSRV 1.100. `serde` 1.0.230, `colored` 3 (present); `nix` 0.32 (prese
 | J1.1 | JSON core + `list --json` | J0.6 | E | M | Medium |
 | J1.2 | Hardening: panics, slow readers, untrusted text | J1.1 | J1.3, E | S | Medium |
 | J1.3 | Preflight checks return errors | J1.1 | J1.2 | S | Easy |
-| J2.1 | `spawn` returns errors, one rollback call | J1.3 | J1.2, J3 | M | Hard |
-| J2.2 | **`spawn --json`** | J1.2, J2.1, **E** | J3 | M | Medium |
-| J3 | Host lock and `--wait` | J1.3 | J2.1, J2.2, J4.x | M | Medium |
+| J2.1 | `spawn` returns errors, one rollback call | J1.3 | J1.2 | M | Hard |
+| J2.2 | **`spawn --json`** | J1.2, J2.1, **E** | none | M | Medium |
+| J3 | Host lock and `--wait` | J2.2 | J4.1, J4.2 | M | Medium |
 | J4.1 | `activate`/`deactivate --json` | J2.2 | J3, J4.2 | S | Easy |
 | J4.2 | `delete --json` | J2.2 | J3, J4.1 | S | Medium |
-| J5.1 | `update` returns errors | J4.x | none | M | Hard |
-| J5.2 | `update --json` | J5.1 | none | M | Medium |
-| J6 | Consumer guide, final contract test | J3, J5.2 | none | S | Easy |
+| J5.1 | `update` returns errors | J4.x, **A** | none | M | Hard |
+| J5.2 | `update --json`: steps and final nginx result | J5.1 | none | M | Medium |
+| J5.3 | `update --setup --json`: setup outcome | J5.2 | none | S | Medium |
+| J6 | Consumer guide, final contract test | J3, J5.3 | none | S | Easy |
 
 At most three workers at a time. Overlaps with other work:
 
 | Work | Files it shares | Rule |
 |---|---|---|
-| **A** `update --ssl` URL switch (in progress) | `commands.rs`, `setup.rs`, `setup/update.rs`, `args.rs` | Merge before J0.6. J5.x builds on its code (`cli/https_urls.rs`). |
+| **A** `update --ssl` URL switch (`ffcfd86`, in audit) | `commands.rs`, `setup.rs`, `setup/update.rs`, `args.rs` | Merge before J0.6. J5.x builds on `cli/https_urls.rs`: re-check the J5.2 table against what was merged. |
 | **E** non-admin user | `setup_profile.rs`, `wp_setup.rs`, `setup.rs`, `setup/update.rs` | Merge before J2.2, never while J0.6 is open. If it lands after J0.5, it updates the `--setup` golden files on purpose. It must track "password generated" **per user**, and its manual-finish text must not say "the profile's value" for a generated password. |
 | **C** MySQL 8 e2e (in progress) | `db.rs`, `tests/support/mod.rs`, `docker/` | Merge before J0.6. Tests here must not match server error texts. |
 | **D** real-ACME e2e | `docker/`, `tests/support/mod.rs` | No source conflict. SSL tests here use the fake through `fake_acme_or_skip`. |
@@ -370,19 +376,20 @@ Every phase: validation suite and Docker e2e green; from J0.5 on the golden file
 ### J0.1: No partial files; no crash on odd program paths
 
 - `create_nginx_file` (`nginx/utils.rs:248`): if writing fails after `create_new`, remove the file, as the `chmod` branch below it already does. A truncated file in `conf.d` makes every later e2sp command fail its first `nginx -t`, `delete --force` included.
-- `create_directory_if_not_exists` (`sites.rs:1183`): if `chmod` fails, remove the directory it just made (`fs::remove_dir`, the leaf only).
+- `create_directory_if_not_exists` (`sites.rs:1171`): it checks `exists()` and then calls `create_dir_all`, which also succeeds on a directory someone else made in between. e2sp would record that directory as its own and delete it in a rollback. Create the parents with `create_dir_all`, then the leaf with `fs::create_dir`; `AlreadyExists` gives today's "Directory already exists" error. If `chmod` fails, remove the leaf (`fs::remove_dir`).
+- If one of these cleanups fails too, return a new variant `FileCreationError::Leftover { cause: Box<FileCreationError>, path: String }`. Text: the cause, then that `<path>` was left behind and must be removed by hand. J2.1 needs it.
 - `spawn_site` (:404): push `CreateSiteDirectory` right after the directory is created, before setting its owner, and drop the separate `remove_directory` at :410. Its error is ignored today, so the directory can stay.
 - `print_privilege_error` (`main.rs:610`): `std::env::args()` panics when the program path is not UTF-8 (reproduced: exit 101 mid-banner). Use `args_os()` with `to_string_lossy()`.
 
-**Tests:** make the write and `chmod` fail through a small injected closure; run the binary with a non-UTF-8 `arg0`.
-**Done when:** a failed write or `chmod` leaves nothing behind.
+**Tests:** make the write, the `chmod` and the cleanup fail through small injected closures; an existing leaf directory is refused and untouched; run the binary with a non-UTF-8 `arg0`.
+**Done when:** a failed write or `chmod` leaves nothing behind, or says exactly what.
 
 ### J0.2: Time limits on nginx commands
 
 - Run `nginx -t`, `nginx -T` (`nginx/config.rs:531`, `:562`, `:657`) and `nginx -s reload` (`nginx/utils.rs:580`) through `utils::bounded_process::run`, with a new constant `NGINX_TIMEOUT` = 60 s. They normally finish at once, but nginx resolves upstream names while loading its config, so broken DNS can slow them down.
-- `reload_nginx` lets nginx write to the terminal today; after the change, forward the captured output to stderr so the user still sees nginx's notices.
+- `reload_nginx` lets nginx write to the terminal today; after the change, forward captured stdout to stdout and stderr to stderr, so the user still sees nginx's notices.
 - Also bound the `openssl x509` call (`ssl.rs:914`) with the same limit; a timeout counts as "not expiring", like a missing openssl today.
-- Keep today's error texts; a timeout adds "timed out after 60 s and was killed".
+- Keep the text of a failed check (nginx's own stderr). "Cannot start nginx" may be worded differently, since `ProcError` carries no OS error for a missing program; no test asserts it. A timeout says "timed out after 60 s and was killed".
 
 **Tests:** a stub `nginx` that sleeps, with a short injected limit.
 **Done when:** no `Command` in `src/nginx` runs without a limit.
@@ -402,12 +409,12 @@ After a rolled-back spawn, nginx keeps the removed site loaded until its next re
 `check_if_site_exists` (`sites.rs:1825`) ignores the SSL directory, and the database is only checked when it is created. Both cases already fail today, but late, after a certificate request or a download.
 
 - With `--ssl`: refuse if `/etc/nginx/ssl/<site>` exists (`symlink_metadata`, so a dangling symlink counts).
-- With WordPress: refuse if `wp_<site>` exists (`db::database_exists`), or if MySQL cannot be asked.
+- With WordPress: refuse if `wp_<site>` exists (`db::database_exists`), if MySQL cannot be asked, or if the database name is too long (`InvalidDatabaseName`, site names from 62 characters): that one is about the name, not about MySQL, so say so.
 - Do both after the name checks and before `prepare_spawn_setup`. Name the path or database, and say that nothing was changed.
 - Keep the later checks: they cover another process creating it in between.
 
 **Tests:** root e2e for both; afterwards the existing directory and database are untouched.
-**Done when:** whatever carries the site's name after a failed spawn was created by that run. J2.1 relies on this.
+**Done when:** the site directory, config, SSL directory (`--ssl`) and database (WordPress) of a failed spawn can only come from that run. Exception, by design: an acme.sh registration that existed before is kept by the rollback and never listed in `recovery`. J2.1 relies on this.
 
 ### J0.5: Golden tests for human output
 
@@ -446,12 +453,12 @@ After a rolled-back spawn, nginx keeps the removed site loaded until its next re
 
 ### J1.2: Hardening
 
-- **Panics:** `guarded(command)` wraps the command in `catch_unwind(AssertUnwindSafe(…))` in both modes and returns `internal_error`, exit 1.
+- **Panics:** `guarded(run)` wraps **everything after `StdoutGuard::take()`** except writing the document, i.e. root check, early checks, lock and command, in `catch_unwind(AssertUnwindSafe(…))`. Both modes; returns `internal_error`, exit 1.
 - **Slow readers:** if stdout is a non-blocking pipe, `write_all` stops with `WouldBlock` and cuts the document. Write in a loop: retry on `Interrupted`, `poll` for `POLLOUT` on `WouldBlock` (checked: 300,000 bytes arrive complete).
 - **Write failure:** exit 1; stderr says the result was lost. If it held a password, name the reset command (`wp user update <user> --prompt=user_pass`), never the password.
 - **Untrusted text:** `SafeText` as described in [Text and passwords](#text-and-passwords). Use the type for the fields, so nobody can forget it.
 
-**Tests:** `guarded(|| panic!())`; the non-blocking pipe case; `SafeText` with ESC, NUL, DEL, C1, tab, long lines and long lists.
+**Tests:** `guarded(|| panic!())`; the non-blocking pipe case; `SafeText` with colour and title sequences, a lone ESC, NUL, DEL, C1, tab, indented and empty lines, long lines and long lists.
 
 ### J1.3: Preflight checks return errors
 
@@ -469,18 +476,26 @@ No visible change.
 2. `spawn_site` runs both. If `provision` returns an error **or panics** (`catch_unwind`), it calls the rollback once and attaches the report. If `steps` is empty, skip the rollback and its message, as today.
 3. `revert_site_spawn` returns `Vec<RollbackStep>`. Remove all 16 call sites. A leftover one would continue a spawn after its rollback.
 4. Turn `refuse()` and the `exit_on_*` / `exit_unless_*` helpers into `check_*` functions returning `Result`; `update` and `delete` call them through `or_exit`.
-5. `state` is `rolled_back` if every rollback step succeeded and no database may be left, otherwise `partial`. A database may be left when `CREATE DATABASE` got no answer (`DbError::IoTimeout`, `db.rs:636`) or when `undo_create` could not drop it (`db.rs:699`). Give `DbError` a way to say so (e.g. `may_leave_database()`); keep the printed text.
-6. `recovery`: one command per failed rollback step or possible leftover. Site names are validated, so the paths need no quoting:
+5. `state` is `rolled_back` only if e2sp can prove it. It is `partial` if any of these holds:
+   - `provision` panicked: the step in progress may have created something nobody recorded, however clean the rollback was.
+   - A rollback step failed.
+   - The error is `FileCreationError::Leftover` (J0.1), even if `steps` is empty.
+   - A database may be left: `CREATE DATABASE` got no answer (`DbError::IoTimeout`, `db.rs:636`), or `undo_create` could not drop it (`db.rs:699`). Give `DbError` a way to say so (e.g. `may_leave_database()`).
+   - The database was dropped but its grant was not revoked (`db.rs:847`). `drop_database` returns `Ok` then: change it to `Ok(DropOutcome::{Clean, GrantLeft})`. In the document: a failed `database` step.
+
+   With empty `steps` and no leftover, the state is `unchanged` and `rollback` is `null`. Keep all printed text.
+6. `recovery`: one command per failed rollback step or leftover, in this order. Site names are validated, so the paths need no quoting:
 
 | Leftover | Command |
 |---|---|
-| `nginx_config` | `rm /etc/nginx/conf.d/<site>.conf` |
-| `site_directory`, `ssl_directory` | `rm -r <path>` |
-| `acme_registration` | `<resolved acme.sh path> --remove -d <site>` |
 | `database` | ``mysql -e 'DROP DATABASE IF EXISTS `wp_…`'`` |
-| `nginx_reload` | `nginx -t && nginx -s reload` (always last) |
+| Grant of a dropped database | `mysql -e "…"` with the statement from `revoke_statement`, backticks escaped |
+| `acme_registration` | `<resolved acme.sh path> --remove -d <site>` |
+| `site_directory`, `ssl_directory` | `rm -r <path>` |
+| `nginx_config` | `rm /etc/nginx/conf.d/<site>.conf` |
+| `nginx_config` or `nginx_reload` | `nginx -t && nginx -s reload`, always last. Also needed when only the config removal failed: the rollback's own reload then loaded the site again |
 
-**Tests:** the state and recovery decisions as pure functions; "error or panic → exactly one rollback" with closures. Existing rollback e2e tests pass unmodified.
+**Tests:** the state and recovery decisions as pure functions, one case per bullet and row; "error or panic → exactly one rollback" with closures. Existing rollback e2e tests pass unmodified.
 
 ### J2.2: `spawn --json`
 
@@ -495,7 +510,7 @@ No visible change.
 - Failed SSL (`issue`, `install`) and failed setup → `rolled_back`, nothing left. Name taken → `site_exists`. SIGINT during the fake's `hang` → empty stdout, killed by the signal.
 - Contract tests 5 and 6.
 
-**Done when:** the spawn examples match real output.
+**Done when:** real output matches the spawn examples in fields, codes and state.
 
 ### J3: Host lock
 
@@ -503,13 +518,12 @@ No visible change.
 
 Why a lock: `delete`, `update` and `spawn` of the **same** site can overlap and remove or rewrite files the other one uses, and nothing is known about parallel runs of the real acme.sh. Parallel spawns of **different** sites already work (36 static and 6 `--ssl --setup` in Docker), so "N spawns succeed" would test nothing.
 
-- `/run/e2sp.lock`, mode 0600. Open without truncating, then `File::try_lock()` every 500 ms until the limit.
-- `main` takes it for every command except `list`, after the preflight checks and before the command function. Everything before it only reads, apart from the shared WP-CLI state directory.
+- `/run/e2sp.lock`, mode 0600. Open without truncating, then `File::try_lock()` every 500 ms until the limit. Only `WouldBlock` means "held"; any other error, or a file that cannot be opened, gives `lock_failed`.
+- `main` takes it for every command except `list`. **Before the lock:** only root, acme.sh, WP-CLI phar and config file (the checks in `main.rs`). **After it:** everything about the site, i.e. `check_spawn`, `prepare_setup`, `validate`, every existence, database and SSL check, and `update`'s config backup. That is today's structure; do not move a check out, or its answer can be stale once the lock is granted.
 - **Keep the `File` in a named variable** until the command ends. `let _ = …` or a temporary closes the file and frees the lock at once.
 - Release it **before** writing the document, so a slow reader does not block other runs.
-- After locking, write pid, command with site name, and start time (Unix seconds) into the file. Waiting run, once, on stderr: `Waiting for another e2sp run (pid 1234, spawn shop.example.com, running for 95 s)...`. The same facts go into the `busy` message. They are information only: never decide anything from them, never steal the lock, never delete the file.
+- After locking, truncate the file (`set_len(0)`, else the end of a longer old entry stays), then write pid, command with site name, and start time (Unix seconds) into the file. Waiting run, once, on stderr: `Waiting for another e2sp run (pid 1234, spawn shop.example.com, running for 95 s)...`. The same facts go into the `busy` message. If writing them fails, or a waiting run cannot read them, carry on without. They are information only: never decide anything from them, never steal the lock, never delete the file.
 - `--wait <SECONDS>` (0 to 86400) on every command that locks; `0` fails at once. Default `HOST_LOCK_WAIT` = **2400 s**.
-- The lock file cannot be opened → `lock_failed`.
 
 **Why 2400 s:** a run that hangs in its longest step and then hits every limit of the rollback still ends in time:
 
@@ -517,16 +531,16 @@ Why a lock: `delete`, `update` and `spawn` of the **same** site can overlap and 
 |---|---|---|
 | Longest single step | `max(ACME_ISSUE_TIMEOUT, WP_CLI_NETWORK_TIMEOUT)` | 900 |
 | Rollback, acme.sh: `--info`, `--remove` | 2 × `ACME_LOCAL_TIMEOUT` | 600 |
-| Rollback, database: `DROP`, `REVOKE`, then `KILL` on a second connection | 3 × `DB_IO_TIMEOUT` + 2 × `DB_CONNECT_TIMEOUT` | 380 |
+| Rollback, database: connect, `DROP`, `REVOKE`, then connect and `KILL` | 5 × `DB_IO_TIMEOUT` (it also limits the handshake on the Unix socket) | 600 |
 | Rollback, nginx: `-t`, reload | 2 × `NGINX_TIMEOUT` | 120 |
-| **Sum** | | **2000** |
-| Room for the steps that ran normally | | 400 |
+| **Sum** | | **2220** |
+| Room for the steps that ran normally | | 180 |
 
-The non-admin user is one local step (300 s), so the longest step does not change. A run in which every step hits its limit needs about two hours; waiting for that helps nobody. A `const _: () = assert!(HOST_LOCK_WAIT.as_secs() >= …)` in `constants.rs`, built from these constants, breaks the build if one of them outgrows the wait (checked).
+This is the worst case: a language download that hangs after the database exists. A hung certificate request has no database yet: 900 + 600 + 120 = 1620 s. The non-admin user is one local step (300 s), so the longest step does not change. A run in which every step hits its limit needs about two hours; waiting for that helps nobody. In `constants.rs`, `const _: () = assert!(HOST_LOCK_WAIT.as_secs() >= max(issue, network) + 2 * acme_local + 5 * db_io + 2 * nginx)` breaks the build if a limit outgrows the wait (checked; `max` needs a small `const fn`).
 
 Limits to document: the wait is not first come, first served; after a `kill -9` a child such as acme.sh can live a moment longer; acme.sh's own renewal cron does not take the lock.
 
-**Tests:** unit with a temp file: free, held, released, expired, holder killed while its child lives. Root e2e, the test holds the lock: `spawn` waits and changes nothing, then continues after the release; `--wait 0` gives `busy`, `unchanged`; `list` still works.
+**Tests:** unit with a temp file: free, held, released, expired, holder killed while its child lives, short entry after a long one. Root e2e, the test holds the lock: `spawn` waits and changes nothing, then continues after the release; two spawns of **one name**: the second waits, then gets `site_exists`, `unchanged`; `--wait 0` gives `busy`, `unchanged`; `list` still works.
 
 ### J4.1: `activate` / `deactivate --json`
 
@@ -539,40 +553,122 @@ Limits to document: the wait is not first come, first served; after a `kill -9` 
 ### J4.2: `delete --json`
 
 - First add golden human files.
-- `report_delete_step` (:1038) also returns the step entry.
-- Nothing to delete → `ok: true`, `existed: false`.
-- A failed step → `delete_incomplete`, `partial`, `steps` filled, `recovery: ["e2sp delete <site> --force"]`. That is safe here: the user asked to delete this site, and `--force` only matters once its config is gone.
-- nginx invalid afterwards → `nginx_config_failed`, `partial`, `recovery: []`, steps still filled.
+- `report_delete_step` (:1038) also returns the step entry. Codes of failed steps: `site_directory`, `nginx_config`, `ssl_directory` → `filesystem_failed`; `acme_registration` → `ssl_failed`; `database` → `database_failed`. A grant that stays is only the warning `grant_not_revoked`, exit 0 as today.
+- Nothing to delete → `ok: true`, `existed: false`, `steps: []`.
+- Outcome after the removals (`steps` always filled, state always `partial`):
+
+| Removals | Final nginx | `error.code` | `recovery` |
+|---|---|---|---|
+| all fine | `nginx -t` fails | `nginx_config_failed` | `[]`: a person must fix the config first |
+| all fine | reload fails | `nginx_reload_failed` | `nginx -t && nginx -s reload` |
+| one failed | fine | `delete_incomplete` | `e2sp delete <site> --force` |
+| one failed | `nginx -t` fails | `delete_incomplete` | `[]`, as above |
+| one failed | reload fails | `delete_incomplete` | `e2sp delete <site> --force`, then `nginx -t && nginx -s reload` |
+
+- Repeating `delete --force` is safe here: the user asked to delete this site, and `--force` only matters once its config is gone. Today a failed reload (:1565) exits before the "partially deleted" line; keep that text as it is.
 - Refused leftovers → one per entry in `details`, `recovery: []`: they may belong to someone else.
 
 ### J5.1: `update` returns errors
 
-No visible change. First add golden human files for `--php`, `--wp`, `--ssl` and `--setup`.
+No visible change. First add golden human files for `--php`, `--wp`, `--ssl` (new, already enabled, resumed URL switch) and `--setup`.
 
 - Convert the checks in `update_site` (:1855) and its helpers; `exit_with_update_status` returns; delete `or_exit`.
-- Steps keep returning `StepFailure`. Their error lines go through a new `diag::error_line` (same text), and `run_update_steps` drains the recorder after each step to get that step's `messages`. Do the same around the URL switch and setup.
+- A failed step returns `StepError { failure: StepFailure, code: ErrorCode, state: SiteState }`. `StepFailure` keeps its meaning (what happened to the config) and still drives the restore and the re-run hints; `code` and `state` come from the J5.2 table.
+- Step error lines go through a new `diag::error_line` (same text). Drain the recorder after each step, after the URL switch and after setup, to get each one's `messages`.
+- `UrlSwitch::finish` and `setup_after_update` return an outcome instead of an exit code; the exit code is computed from it.
 - Keep the step order, the rule that a failed PHP switch skips SSL, and the exit code calculation.
 
 **Done when:** no `process::exit` and no `#[expect(clippy::exit)]` is left in `src`.
 
-### J5.2: `update --json`
+### J5.2: `update --json`: steps and final nginx result
 
-- `error.code`: the specific code if exactly one step failed, otherwise `update_failed`. `database_exists`, `ssl_failed` and the others from the table apply to steps too.
-- `state`: `unchanged` if every step was refused or undone, otherwise `partial`. `recovery`: the reload command after a failed reload, else `[]`. Commands to finish a setup by hand can need a secret on stdin, so they stay in `details`.
-- `wordpress_urls`: `changed`, `unchanged` or `failed`. What the switch leaves alone on purpose is a warning, as in human mode.
-- An already present feature counts as failed (exit 1), as today.
-- **Setup outcome.** Always include the users if WordPress may be installed:
+`update --json --setup` stays a usage error until J5.3 (`conflicts_with`).
 
-| Failure | `installed` | `users` |
+**After the run, read `ssl`, `php_version` and `url` from the config on disk**, never from the request: an undone change must not show up as done. Use the detection `list` uses; `null` if unreadable. `wordpress`: `null` unless `--wp` or `--setup` was requested and `wp-config.php` exists at the end. With `--wp` alone: `installed: false` if this run added the files, `null` if they were there before; `users: []`.
+
+**No update requested** (:1865, before the name is even checked): `ok: true`, `steps: []`, everything else except `site` is `null`.
+
+**Failed steps:**
+
+| Step | Cause | Code | State |
+|---|---|---|---|
+| `php` | config not readable or not writable | `filesystem_failed` | unchanged |
+| `php` | config cannot be rewritten (`set_php_version`) | `php_undetectable` | unchanged |
+| `php` | `nginx -t` fails after the switch | `nginx_config_failed` | rolled_back; partial if the restore failed |
+| `wordpress` | `wp-config.php` exists | `already_enabled` | unchanged |
+| `wordpress` | database exists | `database_exists` | unchanged |
+| `wordpress` | database cannot be checked; its name is too long | `database_failed`; `invalid_site_name` | unchanged |
+| `wordpress` | download or extraction | `wordpress_download_failed` | partial: files may be there |
+| `wordpress` | database not created | `database_failed` | partial: files stay |
+| `wordpress` | `wp-config.php`, uploads directory or ownership | `filesystem_failed` | partial |
+| `ssl` | HTTPS block exists | `already_enabled` | unchanged |
+| `ssl` | SSL directory exists without an HTTPS block | `leftovers_found` | unchanged |
+| `ssl` | registration cannot be checked | `ssl_failed` | unchanged |
+| `ssl` | SSL directory not created | `filesystem_failed` | unchanged; partial with `Leftover` |
+| `ssl` | certificate not issued or installed | `ssl_failed` | rolled_back; partial if the directory or the new registration stayed |
+| `ssl` | config not read or not extended | `filesystem_failed` | as above; partial if the restore failed |
+| `ssl` | `nginx -t` fails with the HTTPS block | `nginx_config_failed` | same |
+
+- PHP already at that version: `unchanged`, no error. SSL not tried because PHP failed: `skipped`, not a failure of its own.
+- **`already_enabled` for `ssl` exits 1 today.** Whether `update --ssl` on a fully-https site becomes a no-op (exit 0) is pending with the user. If yes, this row becomes status `unchanged` with `ok: true`; nothing else changes.
+
+**Final nginx result** (`NginxApply`):
+
+| Result | Effect on the document |
+|---|---|
+| `NotNeeded`, `Reloaded` | none |
+| `ReloadFailed` | steps stay `changed` (it is on disk, not live); add `nginx_reload`, `failed`, `nginx_reload_failed` |
+| `Restored`, `RestoreFailed` after the combined `nginx -t` failed | add `nginx_reload`, `failed`, `nginx_config_failed` |
+| `Restored`, `RestoreFailed` because a step left the config modified | no extra entry: that step is already `failed` |
+| any `Restored` | also turn `changed` of `php` and `ssl` into `undone`; `ssl` files stay on disk |
+| any `RestoreFailed` | `php` and `ssl` stay `changed`: the modified config is still there |
+
+**URL switch** (item A, `https_urls.rs`), entry `wordpress_urls`:
+
+| Outcome | Status | Also |
 |---|---|---|
-| `core install` could not start (`NotFound`, `Insecure`, `InsecureParent`, `Io`, `Spawn`) | `false` | `[]` |
-| `core install` ran and failed or timed out (`Failed`, `TimedOut`, `Unexpected`) | `null` | all; administrator `created: null`, others `false` |
-| `core install` says already installed | `true` | `[]`: these passwords are not the site's |
-| A later step | `true` | all; `created` is `true` for finished steps, `null` for the failed one, `false` for steps not reached |
+| Not requested, static site, `ssl` failed or undone, WordPress added in this run | no entry | |
+| All switchable URLs switched | `changed` | warning `wordpress_url_kept` per URL left on purpose |
+| Nothing to switch | `unchanged` | same warnings |
+| Multisite | `unchanged` | warning `wordpress_multisite` |
+| WordPress not installed yet | `skipped` | |
+| Site or WP-CLI cannot be asked | `skipped` | warning `wordpress_urls_unknown`; exit 0 as today |
+| Postponed because the reload failed | `skipped` | |
+| Write failed, check failed, or a plugin overrides the value | `failed` | `wordpress_urls_failed`, state partial |
 
-- `installed_login_lines` (`setup/update.rs:304`) prints passwords to stderr: Architecture rule 4 applies.
+In a **resumed** switch the SSL step does not run: list `ssl` as `unchanged`, then `wordpress_urls`. If HTTPS exists and nothing is pending, `ssl` fails with `already_enabled` and `wordpress_urls` reports what was found.
 
-**Done when:** a root e2e run matches the partial-setup example, and each row of the table has a test.
+**Combining:**
+- `error.code`: the code of the only `failed` entry, or `update_failed` with several. `skipped` and `undone` do not count.
+- `message`: the first line of the first `failed` entry; `details`: the other error lines in order.
+- `state`: `partial` if any entry is `changed`, if a failed one is `partial`, if `ssl` was undone (its files stay) or if the restore failed; else `rolled_back` if anything was undone or rolled back; else `unchanged`.
+- `recovery`: after `ReloadFailed`, `nginx -t && nginx -s reload`. After `Restored` with an undone `ssl` step, `rm -r /etc/nginx/ssl/<site>`, but only if the config no longer refers to it (`ssl_dir_referenced`). Else `[]`.
+
+**Tests:** the combining rules as pure functions, one case per table row; golden JSON for one failed, two failed and an undone run; root e2e for a resumed switch.
+
+### J5.3: `update --setup --json`: setup outcome
+
+Entry `setup`. `installed` and `users`:
+
+| Outcome | Status, code | `installed` | `users` |
+|---|---|---|---|
+| All steps done | `changed` | `true` | all, `created: true` |
+| Skipped because a step or nginx failed | `skipped` | `false`: this run checked it, or added the files | `[]` |
+| Second check: already installed | `failed`, `wordpress_already_installed` | `true` | `[]`: these passwords are not the site's |
+| Second check: no `wp-config.php` | `failed`, `not_wordpress` | object is `null` | |
+| Second check could not run | `failed`, `setup_preflight_failed` | `null` | `[]`: `core install` never started |
+| `core install` never started | `failed`, `wordpress_setup_failed` | `false` | `[]` |
+| `core install` started, any failure | `failed`, `wordpress_setup_failed` | `null` | all; administrator `created: null`, others `false` |
+| `core install` says already installed | `failed`, `wordpress_already_installed` | `true` | `[]` |
+| A later step failed | `failed`, `wordpress_setup_failed` | `true` | all; `created` is `true` for finished steps, `null` for the failed one, `false` for steps not reached |
+
+- **Credentials are left out only when it is proven that this run's `core install` never started or did nothing.** Proof of "never started" is `NotFound`, `Insecure`, `InsecureParent` or `Io`. **`Spawn` is not proof:** it is also returned after the command ran, even after exit 0 ("writing stdin of…", `bounded_process.rs:652`). Match the variants without a wildcard, so a new one must be classified.
+- The state of a failed `setup` is `unchanged` if `core install` never started or did nothing, else `partial`.
+- Commands to finish by hand can need a secret on stdin, so they stay in `details`, not in `recovery`.
+- `installed_login_lines` (`setup/update.rs:304`) prints passwords to stderr: Architecture rule 4 applies, and the lines are not in `details` either.
+- Remove the `conflicts_with` from J5.2.
+
+**Done when:** each row has a test, `Spawn` included, and a root e2e run matches the partial-setup example in fields, codes, statuses and state.
 
 ### J6: Wrap-up
 
@@ -597,7 +693,7 @@ Rules for consumers:
 - Read `result` even when `ok` is false: it can hold the only copy of a password.
 - Do not kill a running spawn, since nothing is rolled back. A timeout of your own must cover `--wait` plus the run.
 - Store the document with mode 0600. In GitHub Actions, mask each password (`::add-mask::`) before anything prints it.
-- Run `recovery` commands only as given.
+- Run `recovery` commands only as given, and only right after the run.
 
 **Done when:** the README example runs as written in Docker for all three branches.
 
@@ -606,7 +702,7 @@ Rules for consumers:
 | Risk | Mitigation |
 |---|---|
 | A spawn continues after its rollback (J2.1) | `provision` never rolls back; `#[must_use]` errors; rollback tests |
-| An automation deletes data it did not create | J0.4 refuses early; `recovery` names only this run's leftovers; unknown outcome → no automatic delete |
+| An automation deletes data it did not create | J0.4 refuses early; J0.1 never adopts an existing directory; `recovery` names only this run's leftovers and expires at once; unknown outcome → no automatic delete |
 | Human output changes by accident | Golden files from J0.5 on |
 | Passwords in logs | Only on stdout, only in `password`; README on file mode and masking; D4 accepted by the user |
 | The mechanical replacement (J0.6) conflicts with other branches | It runs alone |
