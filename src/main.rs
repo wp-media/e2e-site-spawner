@@ -44,6 +44,7 @@ use cli::commands::{
 };
 use cli::json_output::{StdoutGuard, asks_for_json};
 use cli::outcome::{CommandError, CommandOutput, ErrorCode, Outcome, SiteState, exit_code};
+use cli::panic_guard::{guarded, install_hook};
 use std::path::Path;
 use std::process::{self, ExitCode};
 
@@ -78,10 +79,12 @@ use std::process::{self, ExitCode};
 /// # Exit Codes
 ///
 /// - `0` - Successful execution
-/// - `1` - Error during execution (missing privileges, failed operations, etc.),
-///   or the `--json` document could not be written
+/// - `1` - Error during execution (missing privileges, failed operations, a
+///   panic, etc.), or the `--json` document or a generated password could not
+///   be written
 /// - `2` - The command line does not parse
 fn main() -> ExitCode {
+    install_hook();
     // Before any child runs: an inherited ignored SIGCHLD breaks every wait.
     utils::bounded_process::reset_sigchld();
     match cli::args::try_get_matches() {
@@ -130,7 +133,8 @@ fn run(matches: &clap::ArgMatches) -> ExitCode {
     if cli::args::json_requested(args) {
         return with_document(Some(command), || run_command(command, args));
     }
-    ExitCode::from(exit_code(&run_command(command, args)))
+    let outcome = guarded(Some(command), || run_command(command, args));
+    ExitCode::from(exit_code(&outcome))
 }
 
 /// Calls `run` with stdout reserved, then writes the document of its outcome.
@@ -138,14 +142,14 @@ fn run(matches: &clap::ArgMatches) -> ExitCode {
 /// # Arguments
 ///
 /// * `command` - Subcommand; `None` when the command line did not parse.
-/// * `run` - Does the work; whatever it prints goes to stderr.
+/// * `run` - Does the work; whatever it prints goes to stderr. May panic.
 ///
 /// # Returns
 ///
 /// The exit code; 1 without calling `run` if stdout cannot be reserved.
 fn with_document(command: Option<&str>, run: impl FnOnce() -> Outcome) -> ExitCode {
     match StdoutGuard::take() {
-        Ok(stdout) => stdout.finish(command, &run()),
+        Ok(stdout) => stdout.finish(command, &guarded(command, run)),
         Err(e) => {
             err!("✗ Cannot reserve stdout for the JSON result: {e}. Nothing was changed.");
             ExitCode::FAILURE
@@ -754,6 +758,91 @@ fn display_command_line(args: impl IntoIterator<Item = std::ffi::OsString>) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Turns [`panic_helper`] on; its value is the run to do.
+    const PANIC_HELPER_ENV: &str = "E2SP_TEST_PANIC_HELPER";
+
+    /// Not a test by itself: the process [`panicking_run`] starts, because the
+    /// hook and the reserved stdout belong to the whole process.
+    #[test]
+    #[expect(clippy::exit, reason = "the exit code of the run is what is tested")]
+    fn panic_helper() {
+        let Ok(run) = std::env::var(PANIC_HELPER_ENV) else {
+            return;
+        };
+        let bug = || -> Outcome {
+            out!("working");
+            panic!("{}", ["hidden", "s3cr3t"].join(" "))
+        };
+        let thread_bug = || -> Outcome {
+            let bug = || panic!("constant message");
+            let thread = std::thread::Builder::new().name("helper".into());
+            assert!(thread.spawn(bug).unwrap().join().is_err());
+            Ok(CommandOutput::default())
+        };
+        install_hook();
+        let code = match run.as_str() {
+            "json" => with_document(Some("spawn"), bug),
+            "json-thread" => with_document(Some("spawn"), thread_bug),
+            _ => ExitCode::from(exit_code(&guarded(Some("spawn"), bug))),
+        };
+        let code = (0..=u8::MAX).find(|&n| ExitCode::from(n) == code);
+        process::exit(code.unwrap().into());
+    }
+
+    /// Runs [`panic_helper`]: `(exit code, stdout without libtest's text,
+    /// stderr)`.
+    fn panicking_run(run: &str, backtrace: &str) -> (Option<i32>, String, String) {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["tests::panic_helper", "--exact", "--nocapture"])
+            .arg("--test-threads=1")
+            .env(PANIC_HELPER_ENV, run)
+            .env("RUST_BACKTRACE", backtrace)
+            .env_remove("RUST_LIB_BACKTRACE")
+            .output()
+            .unwrap();
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        let stdout = text(out.stdout);
+        let own = stdout.split_once("running 1 test\n").unwrap().1;
+        (out.status.code(), own.to_string(), text(out.stderr))
+    }
+
+    /// A bug in the middle of a run: exit 1 instead of 101, a document that
+    /// does not claim that nothing changed, and no panic text anywhere.
+    #[test]
+    fn a_panic_ends_as_an_internal_error() {
+        let place = "✗ Internal error at src/main.rs:";
+        let stopped = "✗ e2sp stopped because of an internal error.";
+        for backtrace in ["0", "1"] {
+            let (code, stdout, stderr) = panicking_run("json", backtrace);
+            assert_eq!(code, Some(1), "{stderr}");
+            let json = &stdout[stdout.find('{').unwrap()..];
+            let document: serde_json::Value = serde_json::from_str(json).unwrap();
+            assert_eq!(document["ok"], false);
+            assert_eq!(document["result"], serde_json::Value::Null);
+            assert_eq!(document["error"]["code"], "internal_error");
+            assert_eq!(document["error"]["state"], "partial");
+            assert!(stderr.starts_with("working\n✗ Internal"), "{stderr}");
+            assert!(stderr.contains(place) && stderr.contains(stopped));
+            assert!(!format!("{stdout}{stderr}").contains("s3cr3t"), "{stderr}");
+            assert_eq!(stderr.contains("panic_guard::guarded"), backtrace == "1");
+        }
+        let (code, stdout, stderr) = panicking_run("human", "0");
+        assert_eq!(code, Some(1), "{stderr}");
+        assert!(stdout.ends_with("working\n"), "{stdout}");
+        assert!(stderr.contains(place) && stderr.contains(stopped));
+        assert!(!stderr.contains("s3cr3t"), "{stderr}");
+    }
+
+    /// Whoever started the thread handles its end: the run goes on.
+    #[test]
+    fn a_panic_in_a_helper_thread_does_not_end_the_run() {
+        let (code, stdout, stderr) = panicking_run("json-thread", "0");
+        assert_eq!(code, Some(0), "{stderr}");
+        assert!(stdout.contains(r#""ok":true"#), "{stdout}");
+        assert!(stderr.starts_with("✗ Internal error at "), "{stderr}");
+        assert!(stderr.ends_with("thread 'helper'): constant message\n"));
+    }
 
     #[test]
     fn display_command_line_joins_args_and_replaces_invalid_utf8() {

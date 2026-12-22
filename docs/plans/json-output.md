@@ -1,6 +1,6 @@
 # Plan: machine-readable output (`--json`)
 
-**Status (2026-12-22):** audited, approved for implementation. Shipped: J0.1-J0.6, J1.1. Line numbers refer to commit `453328e`; other work shifts them, so search by function name.
+**Status (2026-12-22):** audited, approved for implementation. Shipped: J0.1-J0.6, J1.1, J1.2. Line numbers refer to commit `453328e`; other work shifts them, so search by function name.
 
 ## TLDR
 
@@ -323,6 +323,7 @@ main() -> ExitCode
 |---|---|
 | `src/cli/outcome.rs` (pure) | `ErrorCode`, `SiteState`, `RollbackStep`, `CommandError`, `CommandOutput`, report structs, `SafeText`, envelope |
 | `src/cli/json_output.rs` (I/O) | `StdoutGuard`, argv scan, document writer |
+| `src/cli/panic_guard.rs` | Panic hook, `guarded` |
 | `src/utils/term.rs` (J0.6) | `out!`, `out_part!`, `err!` macros |
 | `src/utils/diag.rs` (J2.2) | Thread-local warning recorder |
 | `src/utils/host_lock.rs` (J3) | Host lock |
@@ -353,7 +354,7 @@ Rust 2024, MSRV 1.100. `serde` 1.0.230, `colored` 3 (present); `nix` 0.32 (prese
 | J0.5 ✅ | Golden tests for human output | J0.1-J0.4 | none | M | Easy |
 | J0.6 ✅ | Print macros that survive a closed pipe | J0.5 | **nothing** | S | Easy |
 | J1.1 ✅ | JSON core + `list --json` | J0.6 | E | M | Medium |
-| J1.2 | Hardening: panics, slow readers, untrusted text | J1.1 | J1.3, E | S | Medium |
+| J1.2 ✅ | Hardening: panics, slow readers, untrusted text | J1.1 | J1.3, E | S | Medium |
 | J1.3 | Preflight checks return errors | J1.1 | J1.2 | S | Easy |
 | J2.1 | `spawn` returns errors, one rollback call | J1.3 | J1.2 | M | Hard |
 | J2.2 | **`spawn --json`** | J1.2, J2.1, **E** | none | M | Medium |
@@ -418,7 +419,7 @@ Every phase: validation suite and Docker e2e green; from J0.5 on the golden file
 - **Shipped:** `utils::term`: `out!`, `out_part!` (no line end) and `err!` replace all 283 `println!`/`print!`/`eprintln!` lines outside tests and doc comments. A failed write (reader gone, full disk) is ignored: the run goes on, rolls back if it must, and keeps its exit code. Buffering, order and argument evaluation are as before. `main.rs` denies `clippy::print_stdout`/`print_stderr`/`dbg_macro`; `clippy.toml` allows the prints in tests.
 - **Checked:** macro names turned back with `sed`, `cargo fmt`, `diff -r` against the old `src`: only `term.rs`, its imports and `mod` line, and the `deny` attribute differ. Golden files unchanged.
 - **Needed no change:** `finish_reload` already ignored write errors; clap ignores them for help, version and usage errors; every child's output is piped, none inherits e2sp's streams; std resets SIGPIPE for children; std opens `/dev/null` for closed descriptors at startup (`>&-` never crashed).
-- **Known:** a generated password that could not be printed is lost. Until J1.2 a human-mode run still exits 0 and says nothing about it. The site works: set a new password with WP-CLI (`wp user update <user> --prompt=user_pass`, checked; WP-CLI echoes the new password on stdout).
+- **Known:** a generated password that could not be printed is lost. Since J1.2 the run says so and exits 1.
 - libtest does not capture direct writes, so `cargo test` output is noisier.
 
 ### J1.1: JSON core + `list --json` ✅
@@ -431,17 +432,18 @@ Every phase: validation suite and Docker e2e green; from J0.5 on the golden file
 - **For J2.1:** `CommandError::rollback` is `Option<()>` (always `null`): replace it with the rollback steps. `SiteState` has only `Unchanged`, `recovery` is always empty.
 - **For J4 and J5:** an error has no `result` and no `warnings` yet; `Outcome` needs both for a failed `delete` or `update`.
 
-### J1.2: Hardening
+### J1.2: Hardening ✅
 
-- **Panics:** `guarded(run)` wraps **everything after `StdoutGuard::take()`** except writing the document, i.e. root check, early checks, lock and command, in `catch_unwind(AssertUnwindSafe(…))`. Both modes; returns `internal_error`, exit 1.
-- **Slow readers:** if stdout is a non-blocking pipe, `write_all` stops with `WouldBlock` and cuts the document. Write in a loop: retry on `Interrupted`, `poll` for `POLLOUT` on `WouldBlock` (checked: 300,000 bytes arrive complete).
-- **Write failure** (exit 1 and the line on stderr exist since J1.1): if it held a password, name the reset command (`wp user update <user> --prompt=user_pass`), never the password.
-- **Lost login, human mode (decided):** if writing the login block of `--setup` fails (any line, or the final `flush`: stdout can keep a failed line in its buffer) **and** a password was generated, print to stderr that the login could not be shown, with the reset command for each user whose password was generated, never the password. Exit 1, no rollback: the site works. Only this block checks its writes (`setup::print_setup_summary`, used by `spawn` and `update`); everything else keeps ignoring them. The same on every `update --setup` path; when a later setup step failed, the login goes to stderr and the exit code is already 1, so the note may be lost with it.
-- **Reset command:** WP-CLI echoes the new password on stdout with `--prompt=user_pass` (checked). Say so next to the command, in both modes.
-- **Untrusted text:** `SafeText` (J1.1) already splits, cleans and trims; add the limits from [Text and passwords](#text-and-passwords).
-- **Raw nginx output:** `reload_nginx` (`finish_reload`) passes nginx's stderr on unquoted, as before J0.2; `reload_nginx_quietly` does so only for a failed reload. Only root-written configs influence it. If it is ever recorded as a warning, it must go through `SafeText`.
-
-**Tests:** `guarded(|| panic!())`; the non-blocking pipe case; lost login, root e2e: `spawn --setup` and `update --setup` with stdout on `/dev/full`, with a reader that closes after the first line, and with a nearly full non-blocking pipe whose reader is alive but reads only 20 s later (today all three `spawn` cases exit 0 without a word): exit 1, site kept, the note on stderr, no password there, the printed command works; with profile passwords only: exit 0, no note; `SafeText` with colour and title sequences, a lone ESC, NUL, DEL, C1, tab, indented and empty lines, long lines and long lists.
+- **Panics:** `cli::panic_guard`. `guarded` wraps everything after `StdoutGuard::take()` except writing the document, in both modes: `internal_error`, exit 1 (was 101), `unchanged` only for `list` and usage errors, else `partial`. The hook prints place, version and thread; the message only if it is a constant of the program, since one built at run time can quote a password (a bad string slice quotes the whole string). `RUST_BACKTRACE` still works. A profile with `panic = "abort"` does not compile.
+- **Helper threads** (pipe readers and writer, MySQL connect): their panic was already turned into an error of the call; only the printed text changed.
+- **Not covered:** a second panic while unwinding, or a stack overflow, aborts: killed by a signal, stdout empty.
+- **Slow readers:** `write_fully` repeats `Interrupted`, waits with `poll` on `WouldBlock`, without a limit, as a blocking write would. A reader that leaves ends it (exit 1), signals still kill. If `poll` says "writable" but nothing is taken (a terminal with one free byte), it pauses 10 ms.
+- **Lost login, human mode:** `print_setup_summary` flushes std's buffer, then writes the block straight to the descriptor (`term::write_stdout`), so a failed line cannot surface later. If that fails and a password was generated: exit 1, no rollback, and a note on stderr with one command per such user. A full non-blocking pipe counts as failed at once. When a later step of `update --setup` failed, the login goes to stderr and may be lost with it (exit 1 already). Not detectable: text the system took but nobody read, and `>&-` or `/dev/null`.
+- **Reset command:** the sandboxed argv e2sp itself uses (`manual_step_lines`), `wp user update <user> --skip-email --prompt=user_pass`. Without `--skip-email` WordPress mails the user (seen: `sendmail: not found`). An empty answer changes nothing; WP-CLI shows the new password, and the note says so (all checked, WP-CLI 3.0.1).
+- **`SafeText`:** 4 KiB per line and 64 KiB per text, mark included, cut between characters. `warnings` has no limit on the number of entries, and `path` is never cut: tools need them.
+- **For J2.2 and J5.3:** put `setup::password_reset_lines` into `CommandOutput::if_lost`: `StdoutGuard::finish` prints it when the document cannot be written. An `Err` outcome that holds passwords (J5.3) needs the same field.
+- **For J2.1:** `spawn_site` still ends with `process::exit(1)` after a lost login. In human mode only: return an error without rollback there. A code is not needed, since in JSON mode the block is not printed.
+- **Raw nginx output:** `reload_nginx` (`finish_reload`) passes nginx's stderr on unquoted, `reload_nginx_quietly` only for a failed reload. Only root-written configs influence it. If it is ever recorded as a warning, it must go through `SafeText`.
 
 ### J1.3: Preflight checks return errors
 

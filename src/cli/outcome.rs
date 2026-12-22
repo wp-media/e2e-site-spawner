@@ -53,6 +53,8 @@ codes! {
         NotRoot = "not_root",
         /// A file or directory cannot be read, created or changed.
         FilesystemFailed = "filesystem_failed",
+        /// e2sp panicked: a bug.
+        InternalError = "internal_error",
     }
 }
 
@@ -77,30 +79,62 @@ codes! {
 pub enum SiteState {
     /// This run changed nothing.
     Unchanged,
+    /// A change remains, or it is not known that none does.
+    Partial,
 }
 
+/// Most bytes of one [`SafeText`], [`TRUNCATED`] included.
+const LINE_LIMIT: usize = 4 * 1024;
+
+/// Most bytes of all lines of one text together, [`TRUNCATED`] included.
+const LIST_LIMIT: usize = 64 * 1024;
+
+/// Ends a line or a list of lines that was cut.
+const TRUNCATED: &str = "[truncated]";
+
 /// One line of text for people, safe to show anywhere: cleaned by
-/// [`clean_line`], trimmed. The only type for free text in the document, so
+/// [`clean_line`], trimmed, at most [`LINE_LIMIT`] long. The only type for free text in the document, so
 /// text from others (file names, child output, the command line) cannot get in
-/// uncleaned. Never use it for exact values such as names or commands.
+/// uncleaned. Never use it for exact values such as names, paths, commands or
+/// passwords.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct SafeText(String);
 
 impl SafeText {
-    /// The non-empty lines of `text`.
+    /// The non-empty lines of `text`; at [`LIST_LIMIT`] the rest is replaced
+    /// by [`TRUNCATED`].
     fn lines(text: &str) -> Vec<Self> {
-        text.split('\n')
-            .map(|line| clean_line(line).trim().to_string())
-            .filter(|line| !line.is_empty())
-            .map(Self)
-            .collect()
+        let mut lines = Vec::new();
+        let mut room = LIST_LIMIT - TRUNCATED.len();
+        let cleaned = text
+            .split('\n')
+            .map(|line| Self::cut(clean_line(line).trim()));
+        for line in cleaned.filter(|line| !line.0.is_empty()) {
+            let Some(left) = room.checked_sub(line.0.len()) else {
+                lines.push(Self(TRUNCATED.to_string()));
+                break;
+            };
+            room = left;
+            lines.push(line);
+        }
+        lines
     }
 
     /// `text` as one line: its non-empty lines, joined with a space.
     fn one_line(text: &str) -> Self {
         let lines: Vec<String> = Self::lines(text).into_iter().map(|line| line.0).collect();
-        Self(lines.join(" "))
+        Self::cut(&lines.join(" "))
+    }
+
+    /// The clean `line`; one over [`LINE_LIMIT`] is cut between two characters
+    /// and ends with [`TRUNCATED`].
+    fn cut(line: &str) -> Self {
+        if line.len() <= LINE_LIMIT {
+            return Self(line.to_string());
+        }
+        let end = line.floor_char_boundary(LINE_LIMIT - TRUNCATED.len() - 1);
+        Self(format!("{} {TRUNCATED}", &line[..end]))
     }
 }
 
@@ -167,6 +201,9 @@ pub struct CommandOutput {
     pub result: Option<Report>,
     /// `warnings`, in the order they came up.
     pub warnings: Vec<Warning>,
+    /// Not in the document: lines for stderr if it cannot be written, i.e. how
+    /// to replace a password that only the document holds. Never a password.
+    pub if_lost: Vec<String>,
 }
 
 /// Why a run was refused or failed (`error`). The text for people is already
@@ -323,6 +360,7 @@ mod tests {
                 WarningCode::ConfigUnreadable,
                 "x \"y\" \\ z\u{7}",
             )],
+            if_lost: vec!["not in the document".into()],
         });
         assert_eq!(
             rendered(Some("list"), &outcome),
@@ -390,6 +428,55 @@ mod tests {
         assert_eq!(SafeText::one_line(hostile).0, "a\tb \\u{202e}c");
         assert!(SafeText::lines(" \n\t\n").is_empty());
         assert_eq!(SafeText::one_line("").0, "");
+    }
+
+    /// Lists of lines at, below and above both limits.
+    #[test]
+    fn long_text_is_cut_visibly_and_only_then() {
+        let full = "x".repeat(LINE_LIMIT);
+        assert_eq!(texts(&SafeText::lines(&full)), [&full]);
+        let cut = SafeText::lines(&format!("{full}y\nnext"));
+        assert_eq!(cut[0].0.len(), LINE_LIMIT);
+        assert!(cut[0].0.ends_with("x [truncated]"));
+        assert_eq!(cut[1].0, "next");
+
+        let many = |lines| SafeText::lines(&format!("{full}\n").repeat(lines));
+        assert_eq!(texts(&many(15)), [&full; 15]);
+        let cut = many(17); // 16 fill the limit, the mark needs room too.
+        assert_eq!(texts(&cut[..15]), [&full; 15]);
+        assert_eq!(texts(&cut[15..]), [TRUNCATED]);
+
+        // Whatever the alignment, characters stay whole.
+        for shift in 0..4 {
+            let line = "a".repeat(shift) + &"\u{1f600}".repeat(LINE_LIMIT);
+            let text = SafeText::one_line(&line).0;
+            assert!(text.len() <= LINE_LIMIT && text.len() > LINE_LIMIT - 4);
+            let kept = text.strip_suffix(" [truncated]").unwrap();
+            assert!(line.starts_with(kept));
+        }
+        let joined = SafeText::one_line(&"word\n".repeat(LINE_LIMIT)).0;
+        assert_eq!(joined.len(), LINE_LIMIT);
+        assert!(joined.starts_with("word word ") && joined.ends_with(TRUNCATED));
+    }
+
+    /// The limits apply to what is shown: removed characters do not count, the
+    /// escapes of invisible ones do.
+    #[test]
+    fn limits_count_the_cleaned_text() {
+        let coloured = "\u{1b}[31mx\u{1b}[0m\u{0}".repeat(LINE_LIMIT);
+        assert_eq!(SafeText::one_line(&coloured).0, "x".repeat(LINE_LIMIT));
+        let bidi = SafeText::one_line(&"\u{202e}".repeat(LINE_LIMIT / 3)).0;
+        assert!(bidi.len() <= LINE_LIMIT && bidi.ends_with(TRUNCATED));
+    }
+
+    /// Paths are exact values: never cut.
+    #[test]
+    fn a_long_path_stays_whole() {
+        let path = "/p".repeat(LINE_LIMIT);
+        let code = WarningCode::ConfigUnreadable;
+        let warning = Warning::about(Path::new(&path), code, &path);
+        assert_eq!(warning.path, Some(path));
+        assert_eq!(warning.message.0.len(), LINE_LIMIT);
     }
 
     /// The source and the published list name the same codes, so a code cannot

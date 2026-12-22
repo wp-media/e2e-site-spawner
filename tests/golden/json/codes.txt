@@ -4,6 +4,7 @@
 error usage
 error not_root
 error filesystem_failed
+error internal_error
 warning conf_dir_missing
 warning config_unreadable
 warning config_not_a_site

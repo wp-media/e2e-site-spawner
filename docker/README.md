@@ -159,7 +159,7 @@ Not covered: public DNS, Let's Encrypt's own limits and wording, IPv6 validation
 
 ## Unwritable output tests
 
-`test_unwritable_output_*_as_root` and `test_reader_leaving_midway_*_as_root` (domains `pipe-*.e2sp.test`; the failing spawns need the fake acme.sh, the last one also `E2SP_E2E=1`): with stdout and stderr closed or on `/dev/full`, `spawn`, `list` and `delete` complete and exit 0; a failing `spawn` whose reader is gone (stderr, both, or stdout after its first line as with `| head -1`) exits 1 and leaves nothing behind.
+`test_unwritable_output_*_as_root` and `test_reader_leaving_midway_*_as_root` (domains `pipe-*.e2sp.test`; the failing spawns need the fake acme.sh, the last one also `E2SP_E2E=1`): with stdout and stderr closed or on `/dev/full`, `spawn`, `list` and `delete` complete and exit 0; a failing `spawn` whose reader is gone (stderr, both, or stdout after its first line as with `| head -1`) exits 1 and leaves nothing behind. `lost_login_is_reported`: `spawn --setup` and `update --setup` whose login cannot be written (`/dev/full`, a reader that left, a nearly full non-blocking pipe read only after the run) exit 1, keep the site and print commands that set new passwords, run here as printed; `with_profile_passwords` (`E2SP_E2E=1` only): nothing is lost, exit 0.
 
 ## JSON contract tests
 

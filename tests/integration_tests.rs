@@ -3873,6 +3873,153 @@ x67_license = "X67-LICENSE-VALUE-123"
         cleanup.delete_site = false;
     }
 
+    /// A stdout that loses the login of `--setup`.
+    #[derive(Clone, Copy, Debug)]
+    enum LosingStdout {
+        /// Every write fails.
+        FullDisk,
+        /// The reader leaves after the first line.
+        ReaderLeaves,
+        /// Non-blocking with 200 free bytes; its reader is alive but reads
+        /// only after the run.
+        LateReader,
+    }
+
+    impl LosingStdout {
+        /// Runs `e2sp <args>` on it. Returns the exit code, what a reader got
+        /// in the end, and stderr.
+        fn run(self, args: &[&str]) -> (Option<i32>, String, String) {
+            let (seen, out) = match self {
+                Self::FullDisk => {
+                    let piped = std::process::Stdio::piped();
+                    (String::new(), e2sp_into(args, full_disk(), piped))
+                }
+                Self::ReaderLeaves => e2sp_into_head(args),
+                Self::LateReader => {
+                    let (mut reader, writer) = nearly_full_pipe();
+                    let out = e2sp_into(args, writer, std::process::Stdio::piped());
+                    let mut seen = String::new();
+                    std::io::Read::read_to_string(&mut reader, &mut seen).unwrap();
+                    (seen, out)
+                }
+            };
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            (out.status.code(), seen, stderr)
+        }
+    }
+
+    /// A non-blocking pipe that takes 200 more bytes.
+    fn nearly_full_pipe() -> (std::io::PipeReader, std::io::PipeWriter) {
+        use nix::fcntl::{FcntlArg, OFlag, fcntl};
+        use std::io::{Read, Write};
+        const PAGE: usize = 4096;
+        let (mut reader, mut writer) = std::io::pipe().unwrap();
+        fcntl(&writer, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).unwrap();
+        while writer.write_all(&[b'.'; PAGE]).is_ok() {}
+        reader.read_exact(&mut [0; PAGE]).unwrap();
+        writer.write_all(&[b'.'; PAGE - 200]).unwrap();
+        (reader, writer)
+    }
+
+    /// Runs `e2sp <args>` on `stdout` and asserts that the lost login is
+    /// reported without a password, that the site still works, and that the
+    /// printed commands give both users a new password.
+    fn assert_lost_login(site: &SslTestSite, stdout: LosingStdout, args: &[&str]) {
+        let (code, seen, stderr) = stdout.run(args);
+        let run = format!("{stdout:?}, {args:?}:\n{stderr}");
+        assert_eq!(code, Some(1), "{run}");
+        assert!(
+            stderr.contains("✗ The login could not be written to stdout"),
+            "{run}"
+        );
+        assert!(!stderr.contains("revert"), "{run}");
+        for output in [&seen, &stderr] {
+            assert!(!output.contains("Password:"), "{output}");
+            // Generated passwords are 24 letters or digits.
+            let mut words = output.split(|c: char| !c.is_ascii_alphanumeric());
+            assert!(words.all(|word| word.len() != 24), "{output}");
+        }
+        for (user, role) in [("test", "administrator"), ("non-admin", "contributor")] {
+            let label = format!("set a new password for {user}");
+            let password = format!("New 'pass' $1 for {user}");
+            let reset = std::process::Command::new("sh")
+                .args(["-c", r#"printf '%s\n' "$1" | sh -c "$0""#])
+                .args([printed_command(&stderr, &label), &password])
+                .output()
+                .unwrap();
+            assert!(reset.status.success(), "{reset:?}");
+            // It sends no mail: the image has no sendmail, PHP would complain.
+            assert!(reset.stderr.is_empty(), "{reset:?}");
+            assert_wp_user(site, user, role, user == "test", &password);
+        }
+    }
+
+    /// Empties the site's database, so that `update --setup` runs again.
+    fn uninstall_wordpress(site: &SslTestSite) {
+        let db = site.db_name();
+        let empty = format!("DROP DATABASE `{db}`; CREATE DATABASE `{db}`");
+        assert!(sql_exec(&empty), "{db}");
+    }
+
+    /// `spawn --setup` and `update --setup` whose login with generated
+    /// passwords cannot be written: exit 1, nothing reverted, and stderr has
+    /// commands that work. Downloads wordpress.org.
+    #[test]
+    #[ignore]
+    fn test_unwritable_output_lost_login_is_reported_as_root() {
+        let _root = root_test_lock();
+        for (domain, stdout) in [
+            ("pipe-login-full.e2sp.test", LosingStdout::FullDisk),
+            ("pipe-login-head.e2sp.test", LosingStdout::ReaderLeaves),
+            ("pipe-login-late.e2sp.test", LosingStdout::LateReader),
+        ] {
+            let mut cleanup = x67_guard(domain);
+            cleanup.delete_site = true; // `spawn` exits 1 but keeps the site.
+            assert_lost_login(&cleanup.site, stdout, &["spawn", domain, "--setup"]);
+            uninstall_wordpress(&cleanup.site);
+            assert_lost_login(&cleanup.site, stdout, &["update", domain, "--setup"]);
+        }
+    }
+
+    /// Passwords from a profile are not lost with the login: exit 0, no note.
+    /// With one generated password, only its user is named. Downloads
+    /// wordpress.org.
+    #[test]
+    #[ignore]
+    fn test_unwritable_output_with_profile_passwords_as_root() {
+        let _root = root_test_lock();
+        const TEST: &str = "test_unwritable_output_with_profile_passwords_as_root";
+        if !e2e_image_or_skip(TEST, &format!("writes {E2SP_CONFIG_FILE}")) {
+            return;
+        }
+        let _config = ConfigFileGuard::install(
+            "[profiles.both]\n\
+             admin_password = \"From-the-profile-1\"\n\
+             non_admin_password = \"From-the-profile-2\"\n\
+             [profiles.one]\n\
+             admin_password = \"From-the-profile-1\"\n",
+        );
+        let mut cleanup = x67_guard("pipe-profile.e2sp.test");
+        let domain = cleanup.site.0;
+        cleanup.delete_site = true;
+        let run = |command, profile| {
+            let args = [command, domain, "--setup", "--profile", profile];
+            let (code, _, stderr) = LosingStdout::FullDisk.run(&args);
+            assert!(!stderr.contains("From-the-profile"), "printed a secret");
+            (code, stderr)
+        };
+        for command in ["spawn", "update"] {
+            let (code, stderr) = run(command, "both");
+            assert_eq!(code, Some(0), "{stderr}");
+            assert!(!stderr.contains("login"), "{stderr}");
+            uninstall_wordpress(&cleanup.site);
+        }
+        let (code, stderr) = run("update", "one");
+        assert_eq!(code, Some(1), "{stderr}");
+        assert!(!stderr.contains("password for test"), "{stderr}");
+        printed_command(&stderr, "set a new password for non-admin");
+    }
+
     // ===== END output nobody reads =====
 
     // ===== BEGIN update --ssl on an installed WordPress (http -> https URLs) =====
@@ -4746,17 +4893,21 @@ x67_license = "X67-LICENSE-VALUE-123"
         }
     }
 
-    /// Runs, as printed, the command below the `# <label>` comment of
-    /// `stderr`, with `VALUE` set to `value`.
-    fn run_printed_command(stderr: &str, label: &str, value: &str) -> std::process::Output {
+    /// The command below the `# <label>` comment of `stderr`, as printed.
+    fn printed_command<'a>(stderr: &'a str, label: &str) -> &'a str {
         let comment = format!("    # {label}");
-        let command = stderr
+        stderr
             .lines()
             .skip_while(|l| !l.starts_with(&comment))
             .nth(1)
-            .unwrap_or_else(|| panic!("no command for {label:?} in:\n{stderr}"));
+            .unwrap_or_else(|| panic!("no command for {label:?} in:\n{stderr}"))
+    }
+
+    /// Runs, as printed, the command below the `# <label>` comment of
+    /// `stderr`, with `VALUE` set to `value`.
+    fn run_printed_command(stderr: &str, label: &str, value: &str) -> std::process::Output {
         std::process::Command::new("sh")
-            .args(["-c", command])
+            .args(["-c", printed_command(stderr, label)])
             .env("VALUE", value)
             .output()
             .unwrap()

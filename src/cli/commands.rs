@@ -281,7 +281,8 @@ pub const REMOVE_SSL_DIRECTORY: [SpawnSteps; 2] =
 ///      `www-data` (URL `https://` iff `ssl`); a failure reverts the spawn
 ///    - Reloads Nginx service
 ///    - With `setup`: prints the login URL and each user's login, role and (if generated)
-///      password
+///      password. If that fails, a generated password is lost: prints how to
+///      set a new one and exits 1, keeping the site
 ///
 /// # Rollback Behavior
 ///
@@ -613,8 +614,10 @@ pub fn spawn_site(
         err!("✗ Failed to reload Nginx: {}", e);
         revert_site_spawn(site_name, &steps_completed, &nginx_config);
     });
-    if let (Some(prepared), Some(url)) = (&setup, &setup_url) {
-        print_setup_summary(prepared, url);
+    if let (Some(prepared), Some(url)) = (&setup, &setup_url)
+        && print_setup_summary(prepared, url).is_err()
+    {
+        process::exit(1); // No rollback: the site works.
     }
 }
 
@@ -3379,6 +3382,7 @@ fn list_output(listing: Option<SiteListing>) -> CommandOutput {
         result: Some(Report::List {
             sites: sites.into_iter().map(site_report).collect(),
         }),
+        if_lost: Vec::new(),
     }
 }
 
