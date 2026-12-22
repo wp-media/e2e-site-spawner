@@ -138,9 +138,12 @@ jobs:
         # must pass in full, so a real failure still fails the job.
         # `retried=true` makes the steps below keep the logs even when the
         # retry passes.
+        # `exec`: on a timeout or cancel the runner signals only this shell, which
+        # would not pass it on; the script then stops the containers and prints
+        # what they wrote.
         run: |
           readarray -t bins < "$RUNNER_TEMP/e2e-bins"
-          docker/run-shards.sh --shards "$SHARDS" --image "e2sp-e2e:$VARIANT" \
+          exec docker/run-shards.sh --shards "$SHARDS" --image "e2sp-e2e:$VARIANT" \
             --out "$RUNNER_TEMP/e2e-logs" --retry-on "$WP_DOWNLOAD_NET_ERROR" -- \
             --db "$DB" --acme "$ACME" --e2sp "$PWD/target/debug/e2sp" "${bins[@]}"
       - name: Collect service logs

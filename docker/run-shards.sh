@@ -27,8 +27,8 @@ Usage: docker/run-shards.sh --shards N --image IMAGE --out DIR [--name PREFIX]
   --retry-on REGEX  a failed container whose output matches is repeated once,
                     alone, in a fresh container (PREFIX-I-retry)
   RUNNER_ARG        arguments of e2sp-e2e-run-tests, without --shard
-Mounts the current directory at the same path. Prints each output once its
-container ended, as GitHub log groups. In GitHub Actions a retry sets the step
+Mounts the current directory at the same path. Prints a line when a container
+starts and ends, and each output after its end, as GitHub log groups. In GitHub Actions a retry sets the step
 output retried=true.
 Exit: 0 all tests ran and passed, 1 not, 2 usage error.
 USAGE
@@ -66,13 +66,17 @@ parse_args() {
     [ ${#runner_args[@]} -gt 0 ] || usage_error "no runner arguments after --"
 }
 
-# run_container SHARD CONTAINER — run one shard; its output goes to a file. A
-# slow shared runner gets 60 s (default 30) per service to come up.
+# run_container SHARD CONTAINER — run one shard; its output goes to a file, and
+# a line at its start and end shows which one hangs. A slow shared runner gets
+# 60 s (default 30) per service to come up.
 run_container() {
-    local shard_args=()
+    local shard_args=() code=0 started=$SECONDS
     [ "$shards" -eq 1 ] || shard_args=(--shard "$1/$shards")
+    echo "Shard $1/$shards: $2 started"
     docker run --name "$2" -e E2SP_E2E_TIMEOUT=60 -v "$PWD:$PWD" -w "$PWD" "$image" \
-        e2sp-e2e-run-tests "${shard_args[@]}" "${runner_args[@]}" >"$out/$2.out" 2>&1
+        e2sp-e2e-run-tests "${shard_args[@]}" "${runner_args[@]}" >"$out/$2.out" 2>&1 || code=$?
+    echo "Shard $1/$shards: $2 ended after $((SECONDS - started)) s, exit $code"
+    return "$code"
 }
 
 # final_container SHARD — name of the container whose result counts.
@@ -90,15 +94,15 @@ run_with_retry() {
     run_container "$1" "$name-$1-retry"
 }
 
-# print_outputs SHARD RESULT — every attempt's output; that of the attempt that
-# failed the run is not folded. Always ends with a newline, which a killed
+# print_outputs SHARD RESULT — every attempt's output. RESULT is passed, failed
+# or stopped; unless passed, the last attempt's output is not folded. Always ends with a newline, which a killed
 # container's output may lack: GitHub reads `::` only at the start of a line.
 print_outputs() {
     local container
     for container in "$name-$1" "$name-$1-retry"; do
         [ -e "$out/$container.out" ] || continue
         if [ "$2" != passed ] && [ "$container" = "$(final_container "$1")" ]; then
-            echo "::error::E2E shard $1/$shards failed; output of $container:"
+            echo "::error::E2E shard $1/$shards $2; output of $container:"
             printf '%s\n' "$(cat "$out/$container.out")"
         else
             echo "::group::Shard $1/$shards: output of $container"
@@ -121,17 +125,20 @@ check_reports() {
 }
 
 # stop_containers — on Ctrl-C or a CI timeout: end the running containers (kept
-# for their logs), print what they wrote, exit 1.
+# for their logs), print what was not printed yet, exit 1. GitHub's runner sends
+# SIGINT, 7.5 s later SIGTERM, then SIGKILL: ignore further signals, and stop
+# all containers, in one call, before printing.
 # shellcheck disable=SC2329 # Called by the trap.
 stop_containers() {
-    trap - INT TERM
-    local shard container
+    trap '' INT TERM
+    local shard containers=()
     kill "${pids[@]}" 2>/dev/null || true # Before the containers: no retry.
     for shard in $(seq "$shards"); do
-        for container in "$name-$shard" "$name-$shard-retry"; do
-            docker kill "$container" >/dev/null 2>&1 || true
-        done
-        print_outputs "$shard" failed
+        containers+=("$name-$shard" "$name-$shard-retry")
+    done
+    docker kill "${containers[@]}" >/dev/null 2>&1 || true # Some do not exist.
+    for shard in $(seq $((printed + 1)) "$shards"); do
+        print_outputs "$shard" stopped
     done
     exit 1
 }
@@ -139,6 +146,7 @@ stop_containers() {
 parse_args "$@"
 mkdir "$out"
 pids=()
+printed=0 # Shards whose output was printed (in order).
 trap stop_containers INT TERM
 for shard in $(seq "$shards"); do
     run_with_retry "$shard" &
@@ -149,6 +157,7 @@ for shard in $(seq "$shards"); do
     result=passed
     wait "${pids[shard - 1]}" || { result=failed; failed=1; }
     print_outputs "$shard" "$result"
+    printed=$shard
 done
 if [ "$failed" -eq 0 ] && [ "$shards" -gt 1 ]; then
     check_reports || { echo "::error::The E2E shards did not run every test."; failed=1; }

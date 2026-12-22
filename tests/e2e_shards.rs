@@ -13,7 +13,8 @@ use support::write_executable;
 
 /// Stands in for a libtest binary; its tests are the lines of `<self>.tests`.
 /// Like libtest it ignores an unknown `--exact` name. The files `<self>.fail`
-/// (a test that fails) and `<self>.says` (extra output) change a run.
+/// (a test that fails), `<self>.says` (extra output) and `<self>.exit` (exit
+/// code after a good result) change a run.
 const TEST_BINARY: &str = r#"#!/bin/sh
 case "$*" in "--ignored --list --format terse") sed 's/$/: test/' "$0.tests"; exit ;; esac
 [ "$1 $2 $3" = "--ignored --test-threads=1 --exact" ] || exit 9
@@ -31,13 +32,15 @@ for name in "$@"; do
 done
 cat "$0.says" 2>/dev/null
 echo "test result: ok. $passed passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
+exit "$(cat "$0.exit" 2>/dev/null || echo 0)"
 "#;
 
 /// Stands in for `docker`; logs its calls in `$STUB/calls`, container state is
 /// in `$STUB/<container>/`. `run`
 /// does what the runner does with `--shard`, unless a file says otherwise:
 /// `<container>.crash` (print it, exit 137, no report), `<container>.shard`
-/// (run that shard instead), `<container>.hang` (wait to be killed).
+/// (run that shard instead), `<container>.hang` (wait to be killed). With
+/// `slow-kill`, `kill` takes 1 s.
 const DOCKER: &str = r#"#!/bin/bash
 echo "$*" >> "$STUB/calls"
 case "$1" in
@@ -51,7 +54,10 @@ case "$1" in
         "$SHARDS_SH" plan "$shard" "$STUB/$name/shard" "$STUB"/bin-? || exit
         "$SHARDS_SH" run "$STUB/$name/shard" "$STUB"/bin-? ;;
     cp) from="${2%%:*}"; cp -r "$STUB/$from/shard" "$3" ;;
-    kill) kill "$(cat "$STUB/$2/pid")" ;;
+    kill)
+        [ ! -e "$STUB/slow-kill" ] || sleep 1
+        shift
+        for name in "$@"; do [ ! -e "$STUB/$name/pid" ] || kill "$(cat "$STUB/$name/pid")"; done ;;
 esac
 "#;
 
@@ -127,21 +133,27 @@ impl Fixture {
     /// retrying after "network error".
     fn host_command(&self, shards: &str) -> Command {
         let mut command = Command::new(self.path("docker/run-shards.sh"));
+        command
+            .args(["--shards", shards, "--image", "img", "--out", "out"])
+            .args(["--name", "c", "--retry-on", "network (error|down)", "--"])
+            .args(["--db", "mariadb"]);
+        self.with_stubs(&mut command);
+        command
+    }
+
+    /// Makes `command` run in the temporary directory, with the `docker` stub.
+    fn with_stubs<'a>(&self, command: &'a mut Command) -> &'a mut Command {
         let search = format!(
             "{}:{}",
             self.path("path").display(),
             std::env::var("PATH").unwrap()
         );
         command
-            .args(["--shards", shards, "--image", "img", "--out", "out"])
-            .args(["--name", "c", "--retry-on", "network (error|down)", "--"])
-            .args(["--db", "mariadb"])
             .current_dir(self.dir.path())
             .env("PATH", search)
             .env("STUB", self.dir.path())
             .env("SHARDS_SH", self.path("docker/common/shards.sh"))
-            .env("GITHUB_OUTPUT", self.path("github-output"));
-        command
+            .env("GITHUB_OUTPUT", self.path("github-output"))
     }
 
     /// Runs [`Self::host_command`] with 3 shards.
@@ -172,6 +184,17 @@ impl Run {
             code: status.code(),
             text,
         }
+    }
+
+    /// Without the lines about a container's start and end: the containers run
+    /// at the same time, so one can appear between any two other lines.
+    fn without_progress(mut self) -> Self {
+        let is_progress = |line: &str| {
+            line.starts_with("Shard ") && (line.contains(" started") || line.contains(" ended "))
+        };
+        let lines = self.text.split_inclusive('\n');
+        self.text = lines.filter(|line| !is_progress(line)).collect();
+        self
     }
 
     /// Asserts the exit code.
@@ -269,6 +292,11 @@ fn test_run_fails_unless_exactly_its_tests_passed() {
         .shards(&["check", "3", "s1", "s2", "s3"])
         .assert_code(1);
 
+    // All tests passed, but the binary failed at its end.
+    let fixture = Fixture::new();
+    fixture.write("bin-0.exit", "3");
+    fixture.run_shard(1).assert_code(1);
+
     fixture.shards(&["run", "none", "./bin-0"]).assert_code(1);
 }
 
@@ -321,6 +349,8 @@ fn test_host_runs_and_checks_all_shards() {
     let fixture = Fixture::new();
     let run = fixture.host();
     run.assert_code(0)
+        .assert_says("Shard 3/3: c-3 started")
+        .assert_says("Shard 3/3: c-3 ended after ")
         .assert_says("::group::Shard 3/3: output of c-3")
         .assert_says("3 shards ran all 10 tests");
     assert!(!fixture.path("github-output").exists());
@@ -344,9 +374,9 @@ fn test_host_fails_with_one_shard_and_does_not_retry_it() {
     crashed.write("c-2.crash", "Killed"); // Cut off: no newline.
     for (fixture, text) in [
         (failing, "test b::t3 ... FAILED"),
-        (crashed, "output of c-2:\nKilled\n::group::"),
+        (crashed, "output of c-2:\nKilled\n"),
     ] {
-        let run = fixture.host();
+        let run = fixture.host().without_progress();
         run.assert_code(1).assert_says(text);
         assert_eq!(run.text.matches("::error::").count(), 1, "{}", run.text);
         assert!(!run.text.contains("retry"), "{}", run.text);
@@ -357,7 +387,7 @@ fn test_host_fails_with_one_shard_and_does_not_retry_it() {
 fn test_host_retries_only_the_shard_with_a_network_error() {
     let fixture = Fixture::new();
     fixture.write("c-2.crash", "network down\n");
-    let run = fixture.host();
+    let run = fixture.host().without_progress();
     run.assert_code(0)
         .assert_says("::warning::E2E shard 2/3")
         .assert_says("::group::Shard 2/3: output of c-2\nnetwork down")
@@ -399,46 +429,101 @@ fn test_host_refuses_a_missing_shard_count() {
     }
 }
 
-/// `SIGTERM` (a CI timeout): the containers are stopped, their output is
-/// printed, nothing is retried and the script fails.
-#[test]
-fn test_host_stops_its_containers_when_terminated() {
-    let fixture = Fixture::new();
-    for container in ["c-1.hang", "c-2.hang", "c-3.hang"] {
-        fixture.write(container, "");
-    }
-    let mut command = fixture.host_command("3");
-    let output = std::fs::File::create(fixture.path("log")).unwrap();
-    let mut host = command.stdout(output).spawn().unwrap();
-    let pids = ["c-1/pid", "c-2/pid", "c-3/pid"].map(|name| fixture.path(name));
+/// The script of the workflow step that runs the tests, from e2e.yml.
+fn workflow_step() -> String {
+    let workflow = include_str!("../.github/workflows/e2e.yml");
+    let step = workflow
+        .split("\n      - ")
+        .find(|step| step.starts_with("name: Run e2e tests in the containers\n"))
+        .expect("the step");
+    let (_, script) = step.split_once("\n        run: |\n").expect("its script");
+    script.to_string()
+}
+
+/// Polls until `done`, at most 30 s.
+#[track_caller]
+fn wait_until(what: &str, done: impl Fn() -> bool) {
     let started = std::time::Instant::now();
-    let read = |path: &PathBuf| std::fs::read_to_string(path).unwrap_or_default();
-    while pids.iter().any(|path| !read(path).ends_with('\n')) {
-        assert!(started.elapsed().as_secs() < 30, "containers did not start");
+    while !done() {
+        assert!(started.elapsed().as_secs() < 30, "never: {what}");
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    let terminated = Command::new("kill").arg(host.id().to_string()).status();
-    assert!(terminated.unwrap().success());
-    assert_eq!(host.wait().unwrap().code(), Some(1));
-    assert!(
-        started.elapsed().as_secs() < 50,
-        "waited for the containers"
-    );
-    let log = std::fs::read_to_string(fixture.path("log")).unwrap();
-    assert!(log.contains("output of c-3:\nhanging"), "{log}");
+}
+
+/// Sends `signal` to process `pid`.
+fn send(signal: &str, pid: u32) {
+    let status = Command::new("kill")
+        .args([signal, &pid.to_string()])
+        .status();
+    assert!(status.unwrap().success());
+}
+
+/// A CI timeout or cancel: GitHub's runner signals only the step's shell,
+/// first SIGINT, then (7.5 s later) SIGTERM. All containers are stopped before
+/// anything is printed, a SIGTERM meanwhile changes nothing, every output is
+/// printed and nothing is retried. Runs the workflow's own step.
+#[test]
+fn test_workflow_step_stops_its_containers_on_a_timeout() {
+    let fixture = Fixture::new();
+    let containers = ["e2sp-e2e-1", "e2sp-e2e-2", "e2sp-e2e-3"];
+    for container in containers {
+        fixture.write(&format!("{container}.hang"), "");
+    }
+    fixture.write("slow-kill", "");
+    fixture.write("e2e-bins", "bin-0\nbin-1\n");
+    fixture.write("step.sh", &workflow_step());
+    let log = || std::fs::read_to_string(fixture.path("log")).unwrap();
+    let mut command = Command::new("bash");
+    command
+        .args(["--noprofile", "--norc", "-eo", "pipefail", "step.sh"])
+        .env("RUNNER_TEMP", fixture.dir.path())
+        .env("WP_DOWNLOAD_NET_ERROR", "hanging")
+        .envs([("SHARDS", "3"), ("VARIANT", "nginx")])
+        .envs([("DB", "mariadb"), ("ACME", "fake")])
+        .stdout(std::fs::File::create(fixture.path("log")).unwrap());
+    let mut step = fixture.with_stubs(&mut command).spawn().unwrap();
+    wait_until("all containers run", || {
+        containers.iter().all(|container| {
+            let pid = std::fs::read_to_string(fixture.path(&format!("{container}/pid")));
+            pid.is_ok_and(|pid| pid.ends_with('\n'))
+        })
+    });
+
+    send("-INT", step.id());
+    wait_until("the containers are stopped", || {
+        fixture.lines("calls").iter().any(|c| c.starts_with("kill"))
+    });
+    assert!(!log().contains("output of"), "{}", log());
+    send("-TERM", step.id());
+
+    assert_eq!(step.wait().unwrap().code(), Some(1), "{}", log());
+    let log = log();
+    for (index, container) in containers.iter().enumerate() {
+        let shard = index + 1;
+        for text in [
+            format!("Shard {shard}/3: {container} started\n"),
+            format!("::error::E2E shard {shard}/3 stopped; output of {container}:\nhanging\n"),
+        ] {
+            assert!(log.contains(&text), "no {text:?} in:\n{log}");
+        }
+    }
     assert!(!log.contains("retry"), "{log}");
 }
 
 /// A renamed slow test is found here, not only by the Docker run.
 #[test]
 fn test_slow_tests_exist() {
-    let sources = [
-        include_str!("integration_tests.rs"),
-        include_str!("human_golden.rs"),
-    ];
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let sources: Vec<String> = ["src", "tests"]
+        .iter()
+        .flat_map(|dir| walkdir::WalkDir::new(root.join(dir)))
+        .map(|entry| entry.unwrap().into_path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
+        .map(|path| std::fs::read_to_string(path).unwrap())
+        .collect();
     let listed = include_str!("../docker/common/slow-tests.txt")
         .lines()
-        .filter(|line| !line.starts_with('#'));
+        .filter(|line| !line.is_empty() && !line.starts_with('#'));
     for line in listed {
         let (name, seconds) = line.split_once(' ').unwrap();
         assert!(seconds.parse::<f64>().unwrap() > 0.0, "{line}");
