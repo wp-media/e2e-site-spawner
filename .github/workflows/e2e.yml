@@ -45,7 +45,7 @@ jobs:
         # DB=<db> (a future `apache` joins here). `variant` names the job, the
         # image tag, the cache scope and the log artifact, so keep it unique.
         # Every variant runs the full suite: most tests use the database
-        # (spawn/update/delete, WP-CLI setup) and a full run takes ~2 min.
+        # (spawn/update/delete, WP-CLI setup) and a full run takes 5-7 min.
         include:
           - variant: nginx
             server: nginx
@@ -94,10 +94,10 @@ jobs:
           cache-to: type=gha,scope=e2e-${{ matrix.variant }},mode=max
       - name: Run e2e tests in the container
         id: run
-        # A full run takes ~2 min. One WordPress download gives up within
+        # A full run takes 5-7 min. One WordPress download gives up within
         # ~10 min (e2sp's WORDPRESS_DOWNLOAD_LIMITS), so a first attempt that
-        # hits that worst case (~12 min) still leaves room for a full retry
-        # (~12 min): curl's own error and the retry below fire before this.
+        # hits that worst case (~17 min) still leaves room for a normal retry
+        # (~7 min), not for a second download that slow.
         timeout-minutes: 30
         env:
           VARIANT: ${{ matrix.variant }}
