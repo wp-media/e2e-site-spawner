@@ -30,6 +30,7 @@ use crate::cli::setup::{
     PreparedSetup, SetupCommand, prepare_setup, print_setup_failure, print_setup_summary,
     run_spawn_setup, spawn_setup_url,
 };
+use crate::cli::spawn_checks::check_spawn_obstacles;
 use crate::cli::update_steps::{
     NginxApply, NginxChange, StepFailure, UpdateStep, UpdateStepOutcome,
 };
@@ -231,6 +232,9 @@ pub const REMOVE_SSL_DIRECTORY: [SpawnSteps; 2] =
 ///      (letter case, shared database name)
 ///    - Preflights the chosen PHP-FPM socket (`php`); if it is missing,
 ///      exits 1 listing the installed versions, before anything is written
+///    - Refuses an existing SSL directory (`ssl`) or database (`wordpress`),
+///      a site name too long for a database name, and a MySQL server that
+///      cannot be asked: whatever a rollback removes was made by this run
 ///    - With `setup`: resolves the profile and runs the WP-CLI preflight
 ///      (`wp cli version`, PHP `mysqli`, timezone) as `www-data`; before
 ///      anything is created, exits 1 listing every profile error or the
@@ -369,6 +373,7 @@ pub fn spawn_site(
         },
     );
     exit_unless_fpm_available(nginx_config.php_version);
+    exit_on_spawn_obstacle(&nginx_config, wordpress.is_some());
     let setup = setup.map(|profile| prepare_spawn_setup(&profile, site_name, &nginx_config));
 
     if ssl {
@@ -834,6 +839,28 @@ fn exit_on_name_conflict(site_name: &str, action: NewSiteAction) {
     });
     if let Some(conflict) = name_conflict(site_name, &configured, check_case, needs_db) {
         refuse(&name_conflict_refusal(site_name, action, &conflict));
+    }
+}
+
+/// Exits `1` before any change when the SSL directory or database this spawn
+/// would create already exists, or that cannot be checked
+/// ([`check_spawn_obstacles`]).
+///
+/// Runs after [`exit_on_name_conflict`], which names the other site if the
+/// database belongs to one.
+///
+/// # Arguments
+///
+/// * `nginx_config` - The spawn's config (`ssl_root` is set only with `--ssl`).
+/// * `wordpress` - WordPress is installed, so a database is created.
+fn exit_on_spawn_obstacle(nginx_config: &nginx::config::NginxConfig, wordpress: bool) {
+    let site_name = &nginx_config.site_name;
+    let ssl_root = nginx_config.ssl_root.as_deref();
+    let found = check_spawn_obstacles(site_name, ssl_root, wordpress, |name| {
+        db::database_exists(name, None)
+    });
+    if let Err(obstacle) = found {
+        refuse(&obstacle.refusal(site_name));
     }
 }
 

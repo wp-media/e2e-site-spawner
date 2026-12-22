@@ -5610,6 +5610,429 @@ x67_license = "X67-LICENSE-VALUE-123"
 
     // ===== END site tree hardening =====
 
+    // ===== BEGIN early spawn refusals: SSL directory or database exists =====
+    // Domains `early-*.e2sp.test`. Reuses the P6.3-P6.6 helpers.
+
+    /// What a refused `spawn` could have changed: the listings of the three
+    /// directories it creates things in (whole host), and the content of the
+    /// site's own SSL directory and database.
+    #[derive(Debug, PartialEq)]
+    struct EarlyState {
+        conf_d: Vec<String>,
+        sites: Vec<String>,
+        ssl: Vec<String>,
+        ssl_content: Vec<(String, u32, u32, u32, Vec<u8>)>,
+        database: Option<String>,
+        granted: bool,
+    }
+
+    impl EarlyState {
+        /// Reads the state around `site`.
+        fn read(site: &SslTestSite) -> Self {
+            Self {
+                conf_d: tree_listing("/etc/nginx/conf.d"),
+                sites: tree_listing("/var/www/html"),
+                ssl: tree_listing("/etc/nginx/ssl"),
+                ssl_content: ssl_content(&site.ssl_root()),
+                database: database_dump(&site.db_name()),
+                granted: wordpress_grant_exists(&site.db_name()),
+            }
+        }
+    }
+
+    /// `(path, mode, uid, gid, bytes)` of `path` and, if it is a directory,
+    /// of each entry in it, sorted; the bytes of a symlink are its target,
+    /// of a directory none. Empty if nothing is there.
+    fn ssl_content(path: &str) -> Vec<(String, u32, u32, u32, Vec<u8>)> {
+        use std::os::unix::ffi::OsStringExt;
+        use std::os::unix::fs::MetadataExt;
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return Vec::new();
+        };
+        let mut children = Vec::new();
+        let bytes = if meta.is_symlink() {
+            std::fs::read_link(path)
+                .unwrap()
+                .into_os_string()
+                .into_vec()
+        } else if meta.is_dir() {
+            for entry in std::fs::read_dir(path).unwrap() {
+                children.extend(ssl_content(entry.unwrap().path().to_str().unwrap()));
+            }
+            Vec::new()
+        } else {
+            std::fs::read(path).unwrap()
+        };
+        children.sort();
+        let own = (path.into(), meta.mode(), meta.uid(), meta.gid(), bytes);
+        std::iter::once(own).chain(children).collect()
+    }
+
+    /// SQL creating database `name` with table `owned` and one row.
+    fn foreign_database_sql(name: &str) -> String {
+        format!(
+            "CREATE DATABASE {name} CHARACTER SET latin1; CREATE TABLE {name}.owned (v TEXT); INSERT INTO {name}.owned VALUES ('keep me')"
+        )
+    }
+
+    /// Definition of database `name`, and definition and rows of its table
+    /// `owned` ([`foreign_database_sql`]); `None` if it does not exist.
+    fn database_dump(name: &str) -> Option<String> {
+        database_exists(name).then(|| {
+            let sql = format!(
+                "SHOW CREATE DATABASE {name}; SHOW TABLES FROM {name}; SHOW CREATE TABLE {name}.owned; SELECT * FROM {name}.owned"
+            );
+            let out = db_client().args(["-N", "-e", &sql]).output().unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        })
+    }
+
+    /// Drops a database the test itself made, on drop (also after a panic).
+    struct DropDatabase(String);
+
+    impl Drop for DropDatabase {
+        /// `DROP DATABASE IF EXISTS` (best effort, reported).
+        fn drop(&mut self) {
+            if !sql_exec(&format!("DROP DATABASE IF EXISTS {}", self.0)) {
+                eprintln!("cleanup failed: drop database {} manually", self.0);
+            }
+        }
+    }
+
+    /// An [`urls_path_shim`] for `program` that runs the shell command
+    /// `before` and then the real program with the same arguments.
+    fn early_shim(program: &str, before: &str) -> (tempfile::TempDir, String) {
+        let out = std::process::Command::new("sh")
+            .args(["-c", &format!("command -v {program}")])
+            .output()
+            .unwrap();
+        let real = String::from_utf8(out.stdout).unwrap();
+        assert!(real.starts_with('/'), "{program}: {real:?}");
+        urls_path_shim(program, &format!("{before}\nexec {} \"$@\"", real.trim()))
+    }
+
+    /// `spawn --ssl` with a directory, a file or a dangling symlink at the
+    /// SSL path (WordPress or static): refused before acme.sh is asked for
+    /// anything, naming path and removal; host state byte-identical. Without
+    /// `--ssl` the path is not in the way and stays untouched. Once removed
+    /// as the message says, `spawn --ssl` works.
+    #[test]
+    #[ignore]
+    fn test_early_spawn_refuses_existing_ssl_path_as_root() {
+        let _root = root_test_lock();
+        if !fake_acme_or_skip("test_early_spawn_refuses_existing_ssl_path_as_root") {
+            return;
+        }
+        let site = SslTestSite("early-ssl.e2sp.test");
+        site.assert_fresh();
+        let mut cleanup = SslCleanup {
+            site: SslTestSite(site.0),
+            delete_site: false,
+        };
+        let path = site.ssl_root();
+        assert!(std::fs::symlink_metadata(&path).is_err(), "{path} exists");
+        let path_guard = RemoveOnDrop(path.clone());
+        let make_dir = || {
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(format!("{path}/fullchain.pem"), "foreign\0cert").unwrap();
+        };
+        let kinds: [(&str, &dyn Fn()); 3] = [
+            ("dangling symlink", &|| {
+                std::os::unix::fs::symlink("/nonexistent/e2sp-early", &path).unwrap()
+            }),
+            ("file", &|| std::fs::write(&path, "foreign").unwrap()),
+            ("directory", &make_dir),
+        ];
+        for (kind, make) in kinds {
+            remove_test_path(&path);
+            make();
+            let before = EarlyState::read(&site);
+            for args in [&["--ssl", "--no-wp"][..], &["--ssl"], &["--ssl", "--setup"]] {
+                let log = AcmeCallLog::new(&site);
+                let out = cmd!()
+                    .args(["spawn", site.0])
+                    .args(args)
+                    .env(FAKE_ACME_LOG_ENV, &log.0)
+                    .output()
+                    .unwrap();
+                cleanup.delete_site = out.status.success();
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert_eq!(out.status.code(), Some(1), "{kind} {args:?}: {stderr}");
+                for expected in [
+                    format!("SSL directory '{path}' already exists"),
+                    "Nothing was changed".to_string(),
+                    format!("sudo rm -r {path}\n"),
+                ] {
+                    assert!(stderr.contains(&expected), "{kind} {args:?}: {stderr}");
+                }
+                assert!(!stderr.contains("reverting"), "{stderr}");
+                assert_eq!(EarlyState::read(&site), before, "{kind} {args:?}");
+                let calls = log.calls();
+                for command in ["--issue", "--install-cert", "--remove"] {
+                    assert!(!calls.contains(command), "{kind} {args:?}: {calls}");
+                }
+            }
+        }
+
+        let content = ssl_content(&path);
+        let out = e2sp(&["spawn", site.0, "--no-wp"]);
+        cleanup.delete_site = out.status.success();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(ssl_content(&path), content, "spawn without --ssl");
+        std::fs::rename(&path, format!("{path}.parked")).unwrap(); // keep it from `delete`
+        let _parked_guard = RemoveOnDrop(format!("{path}.parked"));
+        e2sp_ok(&["delete", site.0]);
+        cleanup.delete_site = false;
+
+        // From here on the path is the spawned site's, removed by `delete`.
+        drop(path_guard);
+        let log = AcmeCallLog::new(&site);
+        e2sp_ssl_ok(&["spawn", site.0, "--ssl", "--no-wp"], &log, &mut cleanup);
+        assert_ssl_installed(&site);
+        https_get(&site, 200);
+    }
+
+    /// A WordPress `spawn` (plain, `--setup`) of a name whose database exists
+    /// but belongs to no configured site: refused before the download, naming
+    /// the database and how to drop only it; database, rows, grants and host
+    /// state unchanged. Once it is dropped, `spawn` works.
+    #[test]
+    #[ignore]
+    fn test_early_spawn_refuses_existing_database_as_root() {
+        let _root = root_test_lock();
+        let mut life = LifecycleCleanup::fresh("early-db.e2sp.test");
+        let db = life.site.db_name();
+        let foreign = DropDatabase(db.clone());
+        assert!(sql_exec(&foreign_database_sql(&db)));
+        let before = EarlyState::read(&life.site);
+
+        for args in [
+            &["spawn", life.site.0][..],
+            &["spawn", life.site.0, "--setup"],
+        ] {
+            let stderr = e2sp_refused(args);
+            for expected in [
+                format!("database '{db}' already exists"),
+                "Nothing was changed".to_string(),
+                format!("DROP DATABASE `{db}`;"),
+            ] {
+                assert!(stderr.contains(&expected), "{args:?}: {stderr}");
+            }
+            assert!(!stderr.contains("reverting"), "{args:?}: {stderr}");
+            assert_eq!(EarlyState::read(&life.site), before, "{args:?}");
+        }
+
+        drop(foreign); // what the message says
+        life.spawn(&[]);
+        assert_serves_wp_installer(life.site.0);
+        life.delete();
+        assert_eq!(life.site.site_leftovers(), Vec::<String>::new());
+    }
+
+    /// A WordPress site name of 62 characters (database name: 65) is refused
+    /// up front with a message about the name; nothing is created.
+    #[test]
+    #[ignore]
+    fn test_early_spawn_refuses_too_long_name_as_root() {
+        let _root = root_test_lock();
+        let site = SslTestSite("early-long-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.e2sp.test");
+        assert_eq!(site.0.len(), 62);
+        site.assert_fresh();
+        let before = EarlyState::read(&site);
+        for args in [&["spawn", site.0][..], &["spawn", site.0, "--setup"]] {
+            let stderr = e2sp_refused(args);
+            assert!(stderr.contains("at most 61 characters"), "{stderr}");
+            assert!(stderr.contains("Nothing was changed"), "{stderr}");
+            assert!(!stderr.contains("reverting"), "{stderr}");
+            assert_eq!(EarlyState::read(&site), before, "{args:?}");
+        }
+    }
+
+    /// Renames the server's socket away; put back on drop.
+    struct HiddenDbSocket;
+
+    impl HiddenDbSocket {
+        /// The socket e2sp and the client use.
+        const SOCKET: &'static str = "/var/run/mysqld/mysqld.sock";
+
+        /// Hides it (the listening server is not affected). Only in the image.
+        fn hide() -> Self {
+            std::fs::rename(Self::SOCKET, format!("{}.parked", Self::SOCKET)).unwrap();
+            Self
+        }
+    }
+
+    impl Drop for HiddenDbSocket {
+        /// Restores the socket.
+        fn drop(&mut self) {
+            if let Err(e) = std::fs::rename(format!("{}.parked", Self::SOCKET), Self::SOCKET) {
+                eprintln!("cleanup failed: restore {}: {e}", Self::SOCKET);
+            }
+        }
+    }
+
+    /// With the MySQL server unreachable a WordPress `spawn` is refused before
+    /// any change, naming the connection as the cause; a static one works.
+    #[test]
+    #[ignore]
+    fn test_early_spawn_without_mysql_changes_nothing_as_root() {
+        let _root = root_test_lock();
+        let test = "test_early_spawn_without_mysql_changes_nothing_as_root";
+        if !e2e_image_or_skip(test, "hides the MySQL socket") {
+            return;
+        }
+        let mut life = LifecycleCleanup::fresh("early-down.e2sp.test");
+        let before = EarlyState::read(&life.site);
+        let hidden = HiddenDbSocket::hide();
+        let stderr = e2sp_refused(&["spawn", life.site.0]);
+        drop(hidden);
+        for expected in [
+            format!(
+                "cannot check whether its database '{}' already exists: Connection failed",
+                life.site.db_name()
+            ),
+            "Nothing was changed".to_string(),
+        ] {
+            assert!(stderr.contains(&expected), "{stderr}");
+        }
+        assert!(!stderr.contains("reverting"), "{stderr}");
+        assert_eq!(EarlyState::read(&life.site), before);
+
+        let hidden = HiddenDbSocket::hide();
+        life.spawn(&["--no-wp"]);
+        drop(hidden);
+        life.delete();
+    }
+
+    /// An acme.sh registration that predates the spawn is no reason to
+    /// refuse, and the rollback of a failed spawn never `--remove`s it.
+    #[test]
+    #[ignore]
+    fn test_early_spawn_keeps_existing_acme_registration_as_root() {
+        let _root = root_test_lock();
+        if !fake_acme_or_skip("test_early_spawn_keeps_existing_acme_registration_as_root") {
+            return;
+        }
+        let site = SslTestSite("early-acme.e2sp.test");
+        site.assert_fresh();
+        let mut cleanup = SslCleanup {
+            site: SslTestSite(site.0),
+            delete_site: false,
+        };
+        let webroot = tempfile::TempDir::new().unwrap();
+        std::process::Command::new("acme.sh")
+            .args(["--issue", "-d", site.0, "--webroot"])
+            .arg(webroot.path())
+            .args(["--server", "letsencrypt"])
+            .env(FAKE_ACME_FAIL_ENV, "issue")
+            .output()
+            .unwrap();
+        assert!(std::path::Path::new(&site.acme_conf()).is_file());
+
+        let log = AcmeCallLog::new(&site);
+        let out = cmd!()
+            .args(["spawn", site.0, "--ssl", "--no-wp"])
+            .env(FAKE_ACME_FAIL_ENV, "issue")
+            .env(FAKE_ACME_LOG_ENV, &log.0)
+            .output()
+            .unwrap();
+        cleanup.delete_site = out.status.success();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("reverting changes"), "{stderr}");
+        assert_eq!(site.site_leftovers(), Vec::<String>::new());
+        assert!(std::path::Path::new(&site.acme_conf()).is_file());
+        let calls = log.calls();
+        assert!(calls.contains("--issue"), "{calls}");
+        assert!(!calls.contains("--remove"), "{calls}");
+
+        e2sp_ssl_ok(&["spawn", site.0, "--ssl", "--no-wp"], &log, &mut cleanup);
+        assert_ssl_installed(&site);
+    }
+
+    /// The SSL directory appears after the check (here: during the first nginx
+    /// reload): the creating step still refuses it, and the rollback removes
+    /// what the spawn made but not that directory.
+    #[test]
+    #[ignore]
+    fn test_early_spawn_late_ssl_directory_survives_rollback_as_root() {
+        let _root = root_test_lock();
+        if !fake_acme_or_skip("test_early_spawn_late_ssl_directory_survives_rollback_as_root") {
+            return;
+        }
+        let mut life = LifecycleCleanup::fresh("early-race-ssl.e2sp.test");
+        let ssl = life.site.ssl_root();
+        let _ssl_guard = RemoveOnDrop(ssl.clone());
+        let (_dir, path) = early_shim(
+            "nginx",
+            &format!(
+                "case \"$*\" in *reload*) mkdir '{ssl}' 2>/dev/null && echo foreign > '{ssl}/key';; esac"
+            ),
+        );
+        let out = cmd!()
+            .args(["spawn", life.site.0, "--ssl", "--no-wp"])
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        life.delete_site = out.status.success();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains("Failed to create SSL directory"),
+            "{stderr}"
+        );
+        assert_eq!(file_bytes(&format!("{ssl}/key")).unwrap(), b"foreign\n");
+        assert_eq!(life.site.site_leftovers(), [ssl]);
+    }
+
+    /// The database appears after the check (here: during the download): the
+    /// creating step still refuses it, and the rollback removes the site but
+    /// neither the database nor its rows.
+    #[test]
+    #[ignore]
+    fn test_early_spawn_late_database_survives_rollback_as_root() {
+        let _root = root_test_lock();
+        let mut life = LifecycleCleanup::fresh("early-race-db.e2sp.test");
+        let db = life.site.db_name();
+        let _db_guard = DropDatabase(db.clone());
+        let client = db_client();
+        let (_dir, path) = early_shim(
+            "curl",
+            &format!(
+                "{} -e \"{}\" 2>/dev/null",
+                client.get_program().to_str().unwrap(),
+                foreign_database_sql(&db)
+            ),
+        );
+        let out = cmd!()
+            .args(["spawn", life.site.0])
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        life.delete_site = out.status.success();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "Failed to create database: Database '{db}' already exists"
+            )),
+            "{stderr}"
+        );
+        assert_eq!(life.site.site_leftovers(), [format!("database {db}")]);
+        assert!(database_dump(&db).unwrap().contains("keep me"));
+    }
+
+    // ===== END early spawn refusals =====
+
     // ===== Output Format Tests =====
 
     #[test]

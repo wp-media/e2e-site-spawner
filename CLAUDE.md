@@ -49,6 +49,7 @@ src/
 │   ├── args.rs              # CLI definition (subcommands, flags, help, styling)
 │   ├── commands.rs          # spawn / delete / deactivate / activate / update / list
 │   ├── https_urls.rs        # update --ssl beyond the certificate: already-on-https no-op, WordPress URLs to https, resume, messages
+│   ├── spawn_checks.rs      # spawn preflight: existing SSL dir / database, DB name length (nothing changed)
 │   ├── setup.rs             # --setup preflight, spawn setup run, summary, failure hints
 │   ├── setup/update.rs      # update --setup: context, guards, re-run plan, manual-finish commands
 │   └── update_steps.rs      # update sub-steps + outcomes (pure data shared by commands and setup/update)
@@ -276,8 +277,8 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 935 unit + 50 integration pass; 116
-are `#[ignore]`d (35 unit + 81 integration: root / Nginx / MySQL / WP-CLI /
+**zero warnings**. `cargo test --locked`: 944 unit + 50 integration pass; 123
+are `#[ignore]`d (35 unit + 88 integration: root / Nginx / MySQL / WP-CLI /
 network / acme.sh), all green in the Docker e2e stack on both databases.
 **Keep it green — do not introduce new fmt/clippy violations, test failures, or
 rustdoc warnings.**
