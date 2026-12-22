@@ -8,7 +8,7 @@ CLI for provisioning and managing WordPress or static sites on the QA LNMP serve
 
 - **End-to-end lifecycle** – `spawn`, `delete`, `deactivate`, `activate`, `update`, and `list` commands cover the entire site lifecycle.
 - **Safe automation** – every provisioning step is tracked so the tool can roll back partial work automatically when failures occur.
-- **WordPress aware** – downloads the latest WordPress build, creates a dedicated database, and generates a salted `wp-config.php` file. With `--setup` it also finishes the install through WP-CLI (admin user, title, permalinks, …), so no setup wizard is needed.
+- **WordPress aware** – downloads the latest WordPress build, creates a dedicated database, and generates a salted `wp-config.php` file. With `--setup` it also finishes the install through WP-CLI (admin and non-admin user, title, permalinks, …), so no setup wizard is needed.
 - **HTTPS ready** – integrates with [`acme.sh`](https://github.com/acmesh-official/acme.sh) to request and install Let's Encrypt certificates, then appends the HTTPS server block to nginx.
 - **Static sites supported** – `--no-wp` produces a static site skeleton backed by the bundled `default-index.html` template.
 - **Site inventory** – `list` command provides a comprehensive overview of all configured sites with their status and features.
@@ -211,9 +211,9 @@ posts_per_page = 20
 | Field | Type | Built-in default | Rules |
 | --- | --- | --- | --- |
 | `title` | string | `{site}` | 1–200 characters, no control characters. `{site}` → site name |
-| `admin_user` | string | `test` | 1–60 of `A-Z a-z 0-9 space _ . @ -`; no leading `-`, no leading/trailing/double spaces |
-| `admin_email` | string | `admin@{site}` | Valid address after rendering `{site}`, ≤100 characters |
-| `admin_password` | string | generated (24 alphanumeric), printed once | 8–128 characters, no line breaks, no leading/trailing whitespace |
+| `admin_user` | string | `test` | 1–60 of `A-Z a-z 0-9 space _ . @ -`; no leading `-`, no leading/trailing/double spaces; a letter, digit or `_` in the first 50 characters, and not just `0` (WordPress refuses e.g. `.` and `0`) |
+| `admin_email` | string | `admin@{site}` | Valid address after rendering `{site}`, ≤100 characters, no `&` (WordPress would store `&amp;`) |
+| `admin_password` | string | generated (24 alphanumeric), printed once | 8–128 characters, no line breaks or NUL, no leading/trailing whitespace |
 | `non_admin` | bool | `true` | `false` creates no second user and ignores the other `non_admin_*` fields |
 | `non_admin_user` | string | `non-admin` | Like `admin_user`; must differ from `admin_user` and `admin_email` (letter case ignored, as in WordPress) |
 | `non_admin_email` | string | `non-admin@{site}` | Like `admin_email`, no leading `-`; must differ from `admin_email` and `admin_user` (letter case ignored) |
@@ -358,7 +358,7 @@ sudo e2sp list
 | PHP-FPM socket | `/var/run/php/php<X.Y>-fpm.sock` | Referenced by every `fastcgi_pass` in the site config (HTTP and HTTPS). `X.Y` is `--php` (default `8.5`); the socket must exist before spawning. `update --php X.Y` switches it later. |
 | SSL material | `/etc/nginx/ssl/<site>/` | Contains `privkey.pem` and `fullchain.pem`. Created only when SSL is requested. |
 | Database | `wp_<site>` | Created through the MySQL root account and granted to the `wordpress` user with password `pleaseadvise` (see `src/constants.rs`). Dropping it (`delete`, rollback) also revokes that grant. |
-| WordPress install | site DB + site root | Only with `spawn --setup` / `update --setup`: admin user, title, URL, locale, timezone, permalinks, search-engine visibility and custom options from the [setup profile](#setup-profiles), applied by WP-CLI as `www-data`. Without it, the install wizard is left to the user. |
+| WordPress install | site DB + site root | Only with `spawn --setup` / `update --setup`: admin and non-admin user, title, URL, locale, timezone, permalinks, search-engine visibility and custom options from the [setup profile](#setup-profiles), applied by WP-CLI as `www-data`. Without it, the install wizard is left to the user. |
 | WP-CLI state | `/var/cache/e2sp/wp-cli/{home,cache}` | Only with `--setup`. Shared by all sites (parent root-owned `0755`, leaves `www-data` `0700`); created on first use and kept on `delete`/rollback. |
 
 Everything under the site root is owned by the web server user because the tool

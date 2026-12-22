@@ -138,13 +138,13 @@ Steps 2+ (including P7 plugin steps) get `--user=<admin_user>` (D15). Step 1 nev
 
 ### Validation (`resolve`, all errors collected)
 - profile name `^[a-z0-9][a-z0-9_-]{0,31}$`.
-- admin_user: 1–60 chars of `[A-Za-z0-9 _.@-]` (WP `sanitize_user` strict set), not starting with `-`, no leading/trailing or repeated spaces.
+- admin_user: 1–60 chars of `[A-Za-z0-9 _.@-]` (WP `sanitize_user` strict set), not starting with `-`, no leading/trailing or repeated spaces, and a non-empty slug (`has_nicename`: letters/digits/`_` within the first 50 chars, not a lone `0`; matches `wp_insert_user()` of WordPress 7.2 on 615 odd logins).
 - site name: `validate_db_name(create_db_name(site))` (≤ 61-char names) before any mutation.
-- admin_email (after rendering): ≤ 100 chars and WordPress' `is_email()` structure (≥ 6 bytes, local-part charset, ≥ 2 non-empty `[A-Za-z0-9-]` domain labels without edge hyphens).
+- admin_email (after rendering): ≤ 100 chars and WordPress' `is_email()` structure (≥ 6 bytes, local-part charset, ≥ 2 non-empty `[A-Za-z0-9-]` domain labels without edge hyphens). No `&`: the only accepted email character WordPress changes (stored as `&amp;`), and the reported address must be the stored one.
 - non_admin_user / non_admin_email / non_admin_password: same rules as the admin's; the email must not start with `-` (positional argument: WP-CLI would read a flag). Login and email must each differ from the admin's login **and** email, ignoring case (WordPress compares both that way and logs in by either). Skipped entirely with `non_admin = false`.
 - non_admin_role: `editor`, `author`, `contributor`, `subscriber`.
 - title: 1–200 chars, no control chars.
-- passwords (if given): 8–128 chars, no `\n`/`\r`, no leading/trailing PHP `trim()` chars (`wp_install()` trims before hashing).
+- passwords (if given): 8–128 chars, no `\n`/`\r`, no NUL (PHP cuts the password there), no leading/trailing PHP `trim()` chars (`wp_install()` trims before hashing).
 - locale `^[a-z]{2,3}(_[A-Z]{2})?(_[a-z0-9]+)?$`.
 - timezone: 1–64 chars of `[A-Za-z0-9/_+-]`; authoritative check against PHP's list in preflight.
 - permalink: `""` (keep WP's plain default, skip step 4) or starts with `/`, no whitespace/control chars, ≤ 200.

@@ -33,9 +33,9 @@ use crate::utils::wp_setup::{
 };
 
 use super::{
-    PreparedSetup, SetupCommand, announce_setup, exit_with_lines, non_admin_lines, password_text,
-    prepare_setup, print_setup_summary, setup_failure_lines, setup_summary_lines,
-    update_setup_command,
+    ADMIN_ROLE, PreparedSetup, SetupCommand, announce_setup, exit_with_lines, non_admin_lines,
+    password_text, prepare_setup, print_setup_summary, role_line, setup_failure_lines,
+    setup_summary_lines, update_setup_command,
 };
 
 /// File whose presence marks a WordPress site (created by `--wp`/`spawn`).
@@ -292,6 +292,8 @@ fn update_setup_failure_lines(
         let state = non_admin_state(plan, failed);
         lines.extend(installed_login_lines(url, setup));
         if let (Some(user), Some(NonAdminState::Created)) = (user, state) {
+            // Two users: say which is which, as the summary does.
+            lines.push(role_line(ADMIN_ROLE));
             lines.extend(non_admin_lines(user, &setup.profile_name));
         }
         lines.extend(manual_finish_lines(&setup.cli, plan, failed));
@@ -1308,7 +1310,8 @@ mod tests {
         let (setup, lines) = lines_when_fails(&profile_with_option(), "set option x");
         assert_eq!(lines[1..=4], installed_login_lines(&url(), &setup)[..]);
         let user = setup.resolved.non_admin().expect("second user");
-        assert_eq!(lines[5..=8], non_admin_lines(user, "default")[..]);
+        assert_eq!(lines[5], "  Role:     administrator");
+        assert_eq!(lines[6..=9], non_admin_lines(user, "default")[..]);
         let pw = non_admin_password(&setup);
         assert_eq!(lines.iter().filter(|l| l.contains(pw)).count(), 1);
         assert!(

@@ -1012,6 +1012,25 @@ mod tests {
     }
 
     #[test]
+    fn create_step_uses_the_configured_user_and_role() {
+        let steps = plan(&SetupProfile {
+            non_admin_user: Some("Jane Doe".into()),
+            non_admin_email: Some("jane@{site}".into()),
+            non_admin_role: Some("editor".into()),
+            ..SetupProfile::default()
+        });
+        let create = steps
+            .iter()
+            .find(|s| matches!(s.kind, StepKind::CreateNonAdmin { .. }))
+            .expect("create step");
+        assert_eq!(create.cli.label, "create user Jane Doe");
+        assert_eq!(
+            create.cli.args[2..5],
+            args(&["Jane Doe", "jane@example.com", "--role=editor"])
+        );
+    }
+
+    #[test]
     fn create_step_knows_where_its_password_comes_from() {
         let generated = |p: &SetupProfile| {
             plan(p).iter().find_map(|s| match s.kind {

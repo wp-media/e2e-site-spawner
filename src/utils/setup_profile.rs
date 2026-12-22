@@ -733,7 +733,7 @@ fn validate_filled(filled: &Filled<'_>, password: Option<&Secret>, site: &str) -
     collect(
         &mut errors,
         SetupField::AdminEmail,
-        check_admin_email(&filled.admin_email),
+        check_stored_email(&filled.admin_email),
     );
     if let Some(password) = password {
         collect(
@@ -818,13 +818,13 @@ fn check_not_admin(value: &str, admin: &Filled<'_>) -> Result<(), String> {
     ))
 }
 
-/// [`check_admin_email`] for an address passed as a positional argument:
+/// [`check_stored_email`] for an address passed as a positional argument:
 /// WP-CLI reads one starting with `-` as a flag.
 fn check_positional_email(email: &str) -> Result<(), String> {
     if email.starts_with('-') {
         return Err("must not start with '-'".to_string());
     }
-    check_admin_email(email)
+    check_stored_email(email)
 }
 
 /// The profile's password, or a generated one; the flag tells which
@@ -908,7 +908,8 @@ fn check_title(title: &str) -> Result<(), String> {
 
 /// User login: 1-60 characters of `[A-Za-z0-9 _.@-]` (WordPress' strict
 /// `sanitize_user` set), not starting with `-`, and no leading, trailing or
-/// repeated spaces (WordPress would trim/collapse them, changing the login).
+/// repeated spaces (WordPress would trim/collapse them, changing the login),
+/// and yielding a user slug ([`has_nicename`]).
 fn check_admin_user(user: &str) -> Result<(), String> {
     check_no_placeholder(user)?;
     if user.is_empty() || user.len() > ADMIN_USER_MAX_LEN {
@@ -923,7 +924,32 @@ fn check_admin_user(user: &str) -> Result<(), String> {
     if user.starts_with(' ') || user.ends_with(' ') || user.contains("  ") {
         return Err("must not have leading, trailing or repeated spaces".to_string());
     }
+    if !has_nicename(user) {
+        return Err(format!(
+            "must have a letter, a digit or '_' in its first {NICENAME_SOURCE_LEN} characters, and more than a single '0'"
+        ));
+    }
     Ok(())
+}
+
+/// Characters of the login `wp_insert_user()` builds the user slug from.
+const NICENAME_SOURCE_LEN: usize = 50;
+
+/// Whether WordPress can build a slug (`user_nicename`) from a login that
+/// passed the other rules of [`check_admin_user`]; it refuses the user
+/// otherwise.
+///
+/// `sanitize_title()` keeps only letters, digits and `_`, joined by inner
+/// `-`, so two of them never yield an empty slug and a lone `0` counts as
+/// empty in PHP. Checked against WordPress 7.2 with every login of up to 3
+/// characters over `a Z 0 1 space _ . @ -` and long ones around the cut.
+fn has_nicename(login: &str) -> bool {
+    let kept: String = login
+        .chars()
+        .take(NICENAME_SOURCE_LEN)
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    !matches!(kept.as_str(), "" | "0")
 }
 
 /// Whether `c` belongs to WordPress' strict login character set.
@@ -955,6 +981,16 @@ fn check_admin_email(email: &str) -> Result<(), String> {
         return Ok(());
     }
     Err("must be a valid address like user@example.com".to_string())
+}
+
+/// [`check_admin_email`], without `&`: WordPress accepts it but stores
+/// `&amp;`, so the reported address would not be the stored one. It is the
+/// only character `is_email()` allows that WordPress 7.2 changes.
+fn check_stored_email(email: &str) -> Result<(), String> {
+    if email.contains('&') {
+        return Err("must not contain '&' (WordPress would store it as '&amp;')".to_string());
+    }
+    check_admin_email(email)
 }
 
 /// Minimum email length accepted by WordPress' `is_email()`, in bytes.
@@ -991,7 +1027,8 @@ fn is_email_domain_label(label: &str) -> bool {
 const PHP_TRIM_CHARS: [char; 6] = [' ', '\t', '\n', '\r', '\0', '\x0B'];
 
 /// Profile password: 8-128 characters, no `\n`/`\r` (it is sent as one STDIN
-/// line, so a newline would truncate it), and no leading/trailing
+/// line, so a newline would truncate it), no NUL (PHP cuts the password there,
+/// so the configured one would be refused at login), and no leading/trailing
 /// [`PHP_TRIM_CHARS`]: `wp_install()` `trim()`s the password before hashing,
 /// so the stored login would silently differ from the configured one.
 fn check_password(password: &str) -> Result<(), String> {
@@ -1004,6 +1041,9 @@ fn check_password(password: &str) -> Result<(), String> {
     }
     if password.contains(['\n', '\r']) {
         return Err("must not contain line breaks".to_string());
+    }
+    if password.contains('\0') {
+        return Err("must not contain NUL characters".to_string());
     }
     if password.trim_matches(PHP_TRIM_CHARS.as_slice()) != password {
         return Err("must not start or end with whitespace".to_string());
@@ -1115,7 +1155,8 @@ fn check_option_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Option value: at most 64 KiB, and no literal [`SITE_PLACEHOLDER`].
+/// Option value: at most 64 KiB, and no literal [`SITE_PLACEHOLDER`]. Control
+/// characters are fine: WordPress stores them unchanged, NUL included.
 fn check_option_value(value: &str) -> Result<(), String> {
     check_no_placeholder(value)?;
     if value.len() > OPTION_VALUE_MAX_BYTES {
@@ -1363,7 +1404,75 @@ mod tests {
         assert_eq!(failed_fields(&profile), vec![SetupField::AdminUser]);
     }
 
+    #[test]
+    fn login_without_a_wordpress_slug_is_rejected() {
+        // Verdicts of WordPress 7.2's `wp_insert_user()`.
+        let accepted = [
+            "_",
+            "1",
+            "00",
+            "0_",
+            "0a",
+            "0.0",
+            "0 0",
+            ".a",
+            "@_@",
+            "a@b.co",
+            &format!("{}a", ".".repeat(49)),
+            &format!("{}00", ".".repeat(48)),
+        ];
+        for u in accepted {
+            assert_eq!(check_admin_user(u), Ok(()), "{u:?}");
+        }
+        let refused = [
+            "0",
+            ".",
+            "@",
+            ".-",
+            ". @",
+            "0.",
+            "@0",
+            ".0-",
+            "0 .",
+            &"@".repeat(60),
+            &format!("{}a", ".".repeat(50)),
+            &format!("{}00", ".".repeat(49)),
+        ];
+        for u in refused {
+            let reason = check_admin_user(u).expect_err(u);
+            assert!(reason.contains("first 50 characters"), "{u:?}: {reason}");
+        }
+        // Both users.
+        let profile = SetupProfile {
+            admin_user: Some("0".into()),
+            non_admin_user: Some(".".into()),
+            ..SetupProfile::default()
+        };
+        assert_eq!(
+            failed_fields(&profile),
+            [SetupField::AdminUser, SetupField::NonAdminUser]
+        );
+    }
+
     // ===== Admin email =====
+
+    #[test]
+    fn ampersand_in_an_email_is_rejected_for_both_users() {
+        let profile = SetupProfile {
+            admin_email: Some("a&b@{site}".into()),
+            non_admin_email: Some("c&d@{site}".into()),
+            ..SetupProfile::default()
+        };
+        let errors = resolve(&profile, SITE).expect_err("&");
+        assert_eq!(errors[0].field, SetupField::AdminEmail);
+        assert_eq!(errors[1].field, SetupField::NonAdminEmail);
+        assert_eq!(errors.len(), 2);
+        for e in &errors {
+            assert!(e.reason.contains("&amp;"), "{e}");
+        }
+        assert_eq!(check_stored_email("o'neil!#$%*/=?^_`{|}~-@x.org"), Ok(()));
+        assert!(check_stored_email("nope").is_err());
+    }
 
     #[test]
     fn admin_email_rules() {
@@ -1462,6 +1571,25 @@ mod tests {
                 vec![SetupField::AdminPassword]
             );
         }
+    }
+
+    #[test]
+    fn nul_in_a_password_is_rejected_for_both_users() {
+        let pw = || Some(Secret::new("abcd\0efgh".into()));
+        let profile = SetupProfile {
+            admin_password: pw(),
+            non_admin_password: pw(),
+            ..SetupProfile::default()
+        };
+        let errors = resolve(&profile, SITE).expect_err("NUL");
+        assert_eq!(errors[0].field, SetupField::AdminPassword);
+        assert_eq!(errors[1].field, SetupField::NonAdminPassword);
+        assert_eq!(errors.len(), 2);
+        for e in &errors {
+            assert!(e.reason.contains("NUL"), "{e}");
+        }
+        // Other control characters work in WordPress.
+        ok(&with_password("abcd\x01\x04\x1b\x7fefgh"));
     }
 
     #[test]
