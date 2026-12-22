@@ -111,10 +111,10 @@ const LIST_LIMIT: usize = 64 * 1024;
 const TRUNCATED: &str = "[truncated]";
 
 /// One line of text for people, safe to show anywhere: cleaned by
-/// [`clean_line`], trimmed, at most [`LINE_LIMIT`] long. The only type for free text in the document, so
-/// text from others (file names, child output, the command line) cannot get in
-/// uncleaned. Never use it for exact values such as names, paths, commands or
-/// passwords.
+/// [`clean_line`], trimmed, at most [`LINE_LIMIT`] long. The only type for free
+/// text in the document, so text from others (file names, child output, the
+/// command line) cannot get in uncleaned. Never use it for exact values such as
+/// names, paths, commands or passwords.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct SafeText(String);

@@ -25,7 +25,11 @@ pub fn install_hook() {
     panic::set_hook(Box::new(report_panic));
 }
 
-/// Prints where e2sp panicked. The message is shown only when it is part of
+/// Path of e2sp's own source files, as Cargo compiles them.
+const OWN_SOURCE: &str = "src/";
+
+/// Prints where e2sp panicked; for a place outside its source, e.g. in std,
+/// also which of its functions led there ([`own_frame`]). The message is shown only when it is part of
 /// the program ([`constant_message`]). A backtrace follows if
 /// `RUST_BACKTRACE` asks for one: it names functions and source files, never
 /// values.
@@ -36,11 +40,36 @@ pub fn install_hook() {
 fn report_panic(info: &PanicHookInfo<'_>) {
     let thread = thread::current();
     let message = constant_message(info.payload());
-    err!("{}", panic_line(thread.name(), info.location(), message));
+    let outside = info
+        .location()
+        .is_none_or(|place| !place.file().starts_with(OWN_SOURCE));
+    let trace = outside.then(|| Backtrace::force_capture().to_string());
+    let caller = trace.as_deref().and_then(own_frame);
+    let line = panic_line(thread.name(), info.location(), caller, message);
+    err!("{line}");
     let backtrace = Backtrace::capture();
     if backtrace.status() == BacktraceStatus::Captured {
         err!("{backtrace}");
     }
+}
+
+/// The innermost function of e2sp in a backtrace, this module's own left out
+/// (pure). An inlined one may be missing; its caller is named then.
+///
+/// # Arguments
+///
+/// * `backtrace` - [`Backtrace`] as text: `<number>: <function>` per frame.
+///
+/// # Returns
+///
+/// `None` if no frame names one: std does not promise this format, and a
+/// binary stripped of its symbols has no names (the release build keeps them).
+fn own_frame(backtrace: &str) -> Option<&str> {
+    backtrace
+        .lines()
+        .filter_map(|line| line.trim_start().split_once(": "))
+        .map(|(_, function)| function)
+        .find(|f| f.starts_with("e2sp::") && !f.starts_with("e2sp::cli::panic_guard::"))
 }
 
 /// The panic message if it is a constant of the program (pure). One with
@@ -59,15 +88,18 @@ fn constant_message(payload: &(dyn Any + Send)) -> Option<&'static str> {
 ///
 /// * `thread` - Name of the thread, if it has one.
 /// * `location` - Where in the source.
+/// * `caller` - From [`own_frame`].
 /// * `message` - From [`constant_message`].
 fn panic_line(
     thread: Option<&str>,
     location: Option<&Location<'_>>,
+    caller: Option<&str>,
     message: Option<&str>,
 ) -> String {
     let place = location.map_or_else(|| "an unknown place".to_string(), ToString::to_string);
+    let caller = caller.map_or_else(String::new, |f| format!(", called from {f}"));
     format!(
-        "✗ Internal error at {place} (e2sp {}, thread '{}'): {}",
+        "✗ Internal error at {place}{caller} (e2sp {}, thread '{}'): {}",
         env!("CARGO_PKG_VERSION"),
         thread.unwrap_or("unnamed"),
         message.unwrap_or(HIDDEN_MESSAGE)
@@ -155,18 +187,33 @@ mod tests {
     #[test]
     fn panic_line_names_place_version_thread_and_message() {
         let here = Location::caller();
-        let line = panic_line(Some("main"), Some(here), Some("why"));
+        let line = panic_line(Some("main"), Some(here), Some("e2sp::f"), Some("why"));
         let version = env!("CARGO_PKG_VERSION");
         assert_eq!(
             line,
-            format!("✗ Internal error at {here} (e2sp {version}, thread 'main'): why")
+            format!(
+                "✗ Internal error at {here}, called from e2sp::f (e2sp {version}, thread 'main'): why"
+            )
         );
         assert_eq!(
-            panic_line(None, None, None),
+            panic_line(None, None, None, None),
             format!(
                 "✗ Internal error at an unknown place (e2sp {version}, thread 'unnamed'): {HIDDEN_MESSAGE}"
             )
         );
+    }
+
+    #[test]
+    fn own_frame_is_the_innermost_function_outside_this_module() {
+        let trace = "   0: std::backtrace::Backtrace::force_capture\n\
+                     \x20  1: e2sp::cli::panic_guard::report_panic\n\
+                     \x20            at ./src/cli/panic_guard.rs:9:9\n\
+                     \x20  2: core::str::slice_error_fail\n\
+                     \x20 13: e2sp::utils::a::b\n\
+                     \x20 14: e2sp::main\n";
+        assert_eq!(own_frame(trace), Some("e2sp::utils::a::b"));
+        assert_eq!(own_frame("   0: <unknown>\n   1: <unknown>\n"), None);
+        assert_eq!(own_frame(""), None);
     }
 
     #[test]

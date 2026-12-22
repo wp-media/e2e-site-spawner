@@ -9,19 +9,15 @@
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Write};
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use nix::errno::Errno;
-use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
-
 use crate::cli::outcome::{EXIT_FAILURE, Outcome, document, exit_code};
 use crate::utils::term::err;
 
-/// Pause when a descriptor is reported as writable but still takes nothing (a
-/// terminal with one free byte does that), instead of asking at full speed.
+/// Pause before writing again to a non-blocking stdout without room.
 const RETRY_PAUSE: Duration = Duration::from_millis(10);
 
 /// Whether the command line asks for JSON: `--json` or `--json=…` before the
@@ -101,7 +97,8 @@ impl StdoutGuard {
 
 /// `write_all` that also completes on a non-blocking descriptor: whoever
 /// started e2sp may have set the pipe up like that. Waits as long as the
-/// reader takes, as a blocking write does.
+/// reader takes, as a blocking write does; a reader that leaves ends the wait
+/// with the error of the next write.
 ///
 /// # Arguments
 ///
@@ -111,49 +108,17 @@ impl StdoutGuard {
 /// # Errors
 ///
 /// The write error, e.g. the reader is gone; a part may have been written.
-fn write_fully(mut target: impl Write + AsFd, mut rest: &[u8]) -> io::Result<()> {
-    let mut waited = false;
+fn write_fully(mut target: impl Write, mut rest: &[u8]) -> io::Result<()> {
     while !rest.is_empty() {
         match target.write(rest) {
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-            Ok(n) => {
-                rest = &rest[n..];
-                waited = false;
-            }
+            Ok(n) => rest = &rest[n..],
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                if waited {
-                    std::thread::sleep(RETRY_PAUSE);
-                }
-                wait_until_writable(target.as_fd())?;
-                waited = true;
-            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(RETRY_PAUSE),
             Err(e) => return Err(e),
         }
     }
     Ok(())
-}
-
-/// Sleeps until `fd` can take data, or a signal handler ran.
-///
-/// # Errors
-///
-/// `BrokenPipe` when it never will (the reader left, the terminal hung up), or
-/// the error of `poll`.
-fn wait_until_writable(fd: BorrowedFd<'_>) -> io::Result<()> {
-    let mut fds = [PollFd::new(fd, PollFlags::POLLOUT)];
-    match poll(&mut fds, PollTimeout::NONE) {
-        Ok(_) | Err(Errno::EINTR) => {}
-        Err(e) => return Err(e.into()),
-    }
-    // Nothing reported: a signal. Any report without POLLOUT is an error or
-    // hang-up; with it, the next write returns the exact cause.
-    match fds[0].revents() {
-        Some(events) if !events.is_empty() && !events.contains(PollFlags::POLLOUT) => {
-            Err(io::ErrorKind::BrokenPipe.into())
-        }
-        _ => Ok(()),
-    }
 }
 
 #[cfg(test)]
@@ -212,15 +177,14 @@ mod tests {
         Fail(io::ErrorKind),
     }
 
-    /// A target that is always reported as writable (`/dev/null`) but answers
-    /// as told, the last answer first.
-    struct ScriptedTarget(File, Vec<Answer>, Vec<u8>);
+    /// A target that answers as told, the last answer first, and what it took.
+    struct ScriptedTarget(Vec<Answer>, Vec<u8>);
 
     impl Write for &mut ScriptedTarget {
         fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-            match self.1.pop().unwrap() {
+            match self.0.pop().unwrap() {
                 Answer::Take(n) => {
-                    self.2.extend_from_slice(&data[..n]);
+                    self.1.extend_from_slice(&data[..n]);
                     Ok(n)
                 }
                 Answer::Fail(kind) => Err(kind.into()),
@@ -232,33 +196,26 @@ mod tests {
         }
     }
 
-    impl AsFd for &mut ScriptedTarget {
-        fn as_fd(&self) -> BorrowedFd<'_> {
-            self.0.as_fd()
-        }
-    }
-
     #[test]
     fn write_fully_repeats_interrupted_and_partial_writes_only() {
         use io::ErrorKind::{Interrupted, StorageFull, WouldBlock, WriteZero};
         let run = |mut answers: Vec<Answer>| {
             answers.reverse();
-            let null = File::options().write(true).open("/dev/null").unwrap();
-            let mut target = ScriptedTarget(null, answers, Vec::new());
+            let mut target = ScriptedTarget(answers, Vec::new());
             let result = write_fully(&mut target, b"document").map_err(|e| e.kind());
-            (result, target.2, target.1.len())
+            (result, target.1, target.0.len())
         };
         let started = std::time::Instant::now();
         let bumpy = vec![
             Answer::Fail(Interrupted),
             Answer::Take(3),
             Answer::Fail(WouldBlock),
-            Answer::Fail(WouldBlock), // Writable, but no room: pauses.
+            Answer::Fail(WouldBlock),
             Answer::Take(1),
             Answer::Take(4),
         ];
         assert_eq!(run(bumpy), (Ok(()), b"document".to_vec(), 0));
-        assert!(started.elapsed() >= RETRY_PAUSE);
+        assert!(started.elapsed() >= 2 * RETRY_PAUSE);
         for (answer, kind) in [
             (Answer::Fail(StorageFull), StorageFull),
             (Answer::Take(0), WriteZero),

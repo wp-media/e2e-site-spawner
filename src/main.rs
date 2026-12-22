@@ -56,15 +56,16 @@ use std::process::ExitCode;
 ///
 /// # Command Flow
 ///
-/// 1. Parse command-line arguments using clap ([`finish_unparsed`] on failure)
-/// 2. With `--json`: reserve stdout for the document ([`run`])
-/// 3. Check for required privileges (root/sudo)
-/// 4. Validate prerequisites (acme.sh for `--ssl`, WP-CLI for `--setup`)
+/// 1. Prepare the process ([`start`])
+/// 2. Parse command-line arguments using clap ([`finish_unparsed`] on failure)
+/// 3. With `--json`: reserve stdout for the document ([`run`])
+/// 4. Check for required privileges (root/sudo)
+/// 5. Validate prerequisites (acme.sh for `--ssl`, WP-CLI for `--setup`)
 ///    and, when WordPress is installed or set up, load [`E2SP_CONFIG_PATH`]
 ///    once (download URL and `--setup` profile)
-/// 5. Execute the requested command
-/// 6. With `--json`: write the document
-/// 7. Return the exit code
+/// 6. Execute the requested command
+/// 7. With `--json`: write the document
+/// 8. Return the exit code
 ///
 /// # Commands
 ///
@@ -84,13 +85,23 @@ use std::process::ExitCode;
 ///   be written
 /// - `2` - The command line does not parse
 fn main() -> ExitCode {
+    start(|| match cli::args::try_get_matches() {
+        Ok(matches) => run(&matches),
+        Err(e) => finish_unparsed(&e),
+    })
+}
+
+/// Prepares the process, then calls `work`. Separate from [`main`] so that the
+/// tests start a run the same way.
+///
+/// # Arguments
+///
+/// * `work` - Everything else e2sp does; returns the exit code.
+fn start(work: impl FnOnce() -> ExitCode) -> ExitCode {
     install_hook();
     // Before any child runs: an inherited ignored SIGCHLD breaks every wait.
     utils::bounded_process::reset_sigchld();
-    match cli::args::try_get_matches() {
-        Ok(matches) => run(&matches),
-        Err(e) => finish_unparsed(&e),
-    }
+    work()
 }
 
 /// Answers a command line that names nothing to run: prints clap's text
@@ -119,8 +130,7 @@ fn finish_unparsed(error: &clap::Error) -> ExitCode {
     u8::try_from(error.exit_code()).map_or(ExitCode::FAILURE, ExitCode::from)
 }
 
-/// Runs the parsed command and reports its end: with `--json` the document,
-/// else only the exit code (its text is already printed).
+/// Runs the parsed command and reports its end ([`finish`]).
 ///
 /// # Arguments
 ///
@@ -130,11 +140,23 @@ fn run(matches: &clap::ArgMatches) -> ExitCode {
     let Some((command, args)) = matches.subcommand() else {
         return ExitCode::SUCCESS;
     };
-    if cli::args::json_requested(args) {
-        return with_document(Some(command), || run_command(command, args));
+    let json = cli::args::json_requested(args);
+    finish(command, json, || run_command(command, args))
+}
+
+/// Calls `run` and reports its end: with `json` the document, else only the
+/// exit code (its text is already printed).
+///
+/// # Arguments
+///
+/// * `command` - Subcommand.
+/// * `json` - `--json` was given.
+/// * `run` - Does the work. May panic.
+fn finish(command: &str, json: bool, run: impl FnOnce() -> Outcome) -> ExitCode {
+    if json {
+        return with_document(Some(command), run);
     }
-    let outcome = guarded(Some(command), || run_command(command, args));
-    ExitCode::from(exit_code(&outcome))
+    ExitCode::from(exit_code(&guarded(Some(command), run)))
 }
 
 /// Calls `run` with stdout reserved, then writes the document of its outcome.
@@ -816,12 +838,17 @@ mod tests {
             assert!(thread.spawn(bug).unwrap().join().is_err());
             Ok(CommandOutput::default())
         };
-        install_hook();
-        let code = match run.as_str() {
-            "json" => with_document(Some("spawn"), bug),
-            "json-thread" => with_document(Some("spawn"), thread_bug),
-            _ => ExitCode::from(exit_code(&guarded(Some("spawn"), bug))),
+        let library_bug = || -> Outcome {
+            let text = ["hidden", "s3cr3t"].join(" ");
+            out!("{}", text.split_at(99).0);
+            Ok(CommandOutput::default())
         };
+        let code = start(|| match run.as_str() {
+            "json" => finish("spawn", true, bug),
+            "json-thread" => finish("spawn", true, thread_bug),
+            "library" => finish("spawn", false, library_bug),
+            _ => finish("spawn", false, bug),
+        });
         let code = (0..=u8::MAX).find(|&n| ExitCode::from(n) == code);
         std::process::exit(code.unwrap().into());
     }
@@ -868,6 +895,21 @@ mod tests {
         assert!(stdout.ends_with("working\n"), "{stdout}");
         assert!(stderr.contains(place) && stderr.contains(stopped));
         assert!(!stderr.contains("s3cr3t"), "{stderr}");
+    }
+
+    /// A panic inside std names the e2sp function that caused it.
+    #[test]
+    fn a_panic_outside_e2sp_names_its_caller() {
+        let (code, _, stderr) = panicking_run("library", "0");
+        assert_eq!(code, Some(1), "{stderr}");
+        let line = stderr.lines().next().unwrap();
+        assert!(
+            line.contains(", called from e2sp::tests::panic_helper"),
+            "{line}"
+        );
+        assert!(!stderr.contains("s3cr3t"), "{stderr}");
+        let (_, _, own) = panicking_run("human", "0");
+        assert!(!own.contains("called from"), "{own}");
     }
 
     /// Whoever started the thread handles its end: the run goes on.

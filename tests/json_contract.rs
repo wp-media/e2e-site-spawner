@@ -255,11 +255,15 @@ fn full_pipe(flags: libc::c_int) -> (std::io::PipeReader, std::io::PipeWriter) {
 
 /// Starts `e2sp <args>` with every signal at its default: under `nohup` or in
 /// the background of a script, the tests inherit ignored ones.
-fn start_with_default_signals(args: &[&str], log: impl Into<Stdio>) -> Child {
+fn start_with_default_signals(
+    args: &[&str],
+    stdout: impl Into<Stdio>,
+    log: impl Into<Stdio>,
+) -> Child {
     use nix::sys::signal::{SigHandler, SigSet, Signal, signal};
     use std::os::unix::process::CommandExt;
     let mut command = Command::new(E2SP);
-    command.args(args).stdout(Stdio::piped()).stderr(log);
+    command.args(args).stdout(stdout).stderr(log);
     let reset = || {
         for name in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP] {
             // SAFETY: installs no handler.
@@ -293,7 +297,7 @@ fn wait_or_kill(mut child: Child) -> Output {
 fn a_signal_leaves_stdout_empty() {
     for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGKILL] {
         let (_reader, log) = full_pipe(0);
-        let child = start_with_default_signals(&["list", "--json"], log);
+        let child = start_with_default_signals(&["list", "--json"], Stdio::piped(), log);
         let fd = |n| std::fs::read_link(format!("/proc/{}/fd/{n}", child.id())).ok();
         let started = Instant::now();
         // Its stdout is switched to the log: e2sp runs.
@@ -319,11 +323,11 @@ fn cpu_ticks(child: &Child) -> u64 {
     fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
 }
 
-/// Starts a run whose document finds no room on its non-blocking stdout.
-/// Returns it while it waits, with the reader.
+/// Starts a run whose document finds no room on its non-blocking stdout, with
+/// every signal at its default. Returns it while it waits, with the reader.
 fn waiting_for_room() -> (std::io::PipeReader, Child) {
     let (reader, stdout) = full_pipe(libc::O_NONBLOCK);
-    let mut child = start(&["list", "--json=x"], stdout, Stdio::null());
+    let mut child = start_with_default_signals(&["list", "--json=x"], stdout, Stdio::null());
     std::thread::sleep(Duration::from_millis(500));
     assert!(child.try_wait().unwrap().is_none(), "did not wait");
     (reader, child)

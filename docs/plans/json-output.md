@@ -341,7 +341,7 @@ Rejected: a `Reporter` trait passed everywhere. It touches most signatures and d
 
 ## Stack
 
-Rust 2024, MSRV 1.100. `serde` 1.0.230, `colored` 3 (present); `nix` 0.32 (present, add feature `poll`); `serde_json` 1.0.157 (new direct dependency, latest stable on 2026-12-22); `std::fs::File::try_lock` for the lock. Tests: `assert_cmd`, `tempfile`, the Docker e2e stack.
+Rust 2024, MSRV 1.100. `serde` 1.0.230, `colored` 3 (present); `nix` 0.32 (present); `serde_json` 1.0.157 (new direct dependency, latest stable on 2026-12-22); `std::fs::File::try_lock` for the lock. Tests: `assert_cmd`, `tempfile`, the Docker e2e stack.
 
 ## Phases
 
@@ -434,10 +434,10 @@ Every phase: validation suite and Docker e2e green; from J0.5 on the golden file
 
 ### J1.2: Hardening ✅
 
-- **Panics:** `cli::panic_guard`. `guarded` wraps everything after `StdoutGuard::take()` except writing the document, in both modes: `internal_error`, exit 1 (was 101), `unchanged` only for `list` and usage errors, else `partial`. The hook prints place, version and thread; the message only if it is a constant of the program, since one built at run time can quote a password (a bad string slice quotes the whole string). `RUST_BACKTRACE` still works. A profile with `panic = "abort"` does not compile.
+- **Panics:** `cli::panic_guard`. `guarded` wraps everything after `StdoutGuard::take()` except writing the document, in both modes: `internal_error`, exit 1 (was 101), `unchanged` only for `list` and usage errors, else `partial`. The hook prints place, version and thread, plus the calling e2sp function when the place is outside `src/` (e.g. in std; found by name in a backtrace, release build included); the message only if it is a constant of the program, since one built at run time can quote a password (a bad string slice quotes the whole string). `RUST_BACKTRACE` still works. A profile with `panic = "abort"` does not compile.
 - **Helper threads** (pipe readers and writer, MySQL connect): their panic was already turned into an error of the call; only the printed text changed.
 - **Not covered:** a second panic while unwinding, or a stack overflow, aborts: killed by a signal, stdout empty.
-- **Slow readers:** `write_fully` repeats `Interrupted`, waits with `poll` on `WouldBlock`, without a limit, as a blocking write would. A reader that leaves ends it (exit 1), signals still kill. If `poll` says "writable" but nothing is taken (a terminal with one free byte), it pauses 10 ms.
+- **Slow readers:** `write_fully` repeats `Interrupted`, sleeps 10 ms on `WouldBlock`, without a limit, as a blocking write would wait. A reader that leaves ends it (exit 1), signals still kill.
 - **Lost login, human mode:** `print_setup_summary` flushes std's buffer, then writes the block straight to the descriptor (`term::write_stdout`), so a failed line cannot surface later. If that fails and a password was generated: exit 1, no rollback, and a note on stderr with one command per such user. A full non-blocking pipe counts as failed at once. When a later step of `update --setup` failed, the login goes to stderr and may be lost with it (exit 1 already). Not detectable: text the system took but nobody read, and `>&-` or `/dev/null`.
 - **Reset command:** the sandboxed argv e2sp itself uses (`manual_step_lines`), `wp user update <user> --skip-email --prompt=user_pass`. Without `--skip-email` WordPress mails the user (seen: `sendmail: not found`). An empty answer changes nothing; WP-CLI shows the new password, and the note says so (all checked, WP-CLI 3.0.1).
 - **`SafeText`:** 4 KiB per line and 64 KiB per text, mark included, cut between characters. `warnings` has no limit on the number of entries, and `path` is never cut: tools need them.
