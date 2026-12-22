@@ -7,7 +7,8 @@ Throwaway all-in-one container laid out like a QA LNMP host (Debian trixie-slim:
 | `common/entrypoint.sh` | Runs under `tini` (PID 1: reaps daemons, forwards signals). Starts the image's database server (+ its bootstrap SQL; logs its version), every `php-fpmX.Y`, then the flavour's `start-web` and, with `ACME=pebble`, `pebble/start-acme.sh`; waits until each is ready; `exec "$@"`. `docker stop` + `start` works. |
 | `common/db-init.sql` | Creates the `wordpress` DB user e2sp grants to (it never creates it). |
 | `common/mysql/` | MySQL variant only: `my.cnf` (server defaults, Debian socket path, `auth_socket` plugin) and `db-init.sql` (passwordless `root` over the socket). |
-| `common/run-tests.sh` | `e2sp-e2e-run-tests` (`--help`): spawns a WordPress fixture for the `qa_*` tests (aborts the run if that fails), runs each test binary with `--ignored --test-threads=1`, deletes the fixture. With `--acme pebble`: only the tests in `pebble/tests.txt`, no fixture. |
+| `common/run-tests.sh` | `e2sp-e2e-run-tests` (`--help`): spawns a WordPress fixture for the `qa_*` tests (aborts the run if that fails), runs each test binary with `--ignored --test-threads=1`, deletes the fixture. With `--acme pebble`: only the tests in `pebble/tests.txt`, no fixture. With `--shard I/N`: only that part of the tests ([Sharded run](#sharded-run)). |
+| `run-shards.sh`, `common/shards.sh`, `common/slow-tests.txt` | Host script that runs the suite split over containers; the split and its checks; seconds of the slow tests, for the balance only. |
 | `common/fake-acme.sh` | Installed as `/usr/local/bin/acme.sh`: offline acme.sh for the SSL tests (details below). |
 | `common/pebble/` | `ACME=pebble` images only ([Real acme.sh](#real-acmesh-pebble)): `start-acme.sh` (start hook), `pebble.json`, `proxy.conf` (nginx in front of Pebble), `curlrc` (root's `~/.curlrc`), `tests.txt` (what `--acme pebble` runs). |
 | `common/shims/{sudo,systemctl}` | Only for the reloadcmd e2sp gives acme.sh (`sudo systemctl reload nginx && chown …`): `sudo` runs its argv as root (no options), `systemctl` supports only `reload nginx` (→ `nginx -s reload`). Anything else exits 1. Neither exists in the image otherwise. |
@@ -44,6 +45,20 @@ docker run --rm -v "$PWD:$PWD" -v "$target:$target" -w "$PWD" e2sp-e2e:nginx \
 - Needs internet: the fixture and every WordPress spawn download `wordpress.org/latest.tar.gz` (the `test_mirror_*` tests a pinned `wordpress.org/wordpress-<ver>.tar.gz`, set through `[wordpress] download_url`).
 - Binaries must not need a glibc newer than trixie's (2.41). If they do (`GLIBC_2.4x not found`), build them in `rust:<ver>-slim-trixie` (`<ver>` ≥ 1.100, the MSRV) with the same mount path.
 - Service logs: database `/var/log/e2sp-e2e/{mariadb,mysql}.log`, nginx `/var/log/nginx/`, PHP-FPM `/var/log/phpX.Y-fpm.log`, Pebble `/var/log/e2sp-e2e/{pebble,challtestsrv,acme-proxy}.log`. Startup timeout per service: `-e E2SP_E2E_TIMEOUT=60` (seconds, default 30).
+
+## Sharded run
+
+The suite mostly waits, so CI runs it in 3 containers at once on one runner. Same after steps 1 and 2 above, if the target directory is inside the repo:
+
+```bash
+docker/run-shards.sh --shards 3 --image e2sp-e2e:nginx --out target/e2e-out -- \
+  --db mariadb --e2sp "$target/debug/e2sp" $bins   # --out must not exist yet
+docker rm e2sp-e2e-1 e2sp-e2e-2 e2sp-e2e-3         # kept for their logs
+```
+
+- **Split:** every container lists the ignored tests of all binaries and gives each to the least loaded shard, slowest first. New tests and binaries need no change; add a test to `slow-tests.txt` only if it takes far longer than the rest.
+- **No test can be lost.** The run fails if: a binary cannot list its tests; a shard did not pass exactly its tests (libtest accepts unknown names silently) or skipped one that is not for the Pebble leg; a container fails; the shards saw different test lists, or together did not run each test exactly once. `tests/e2e_shards.rs` (plain `cargo test`) breaks each of these on purpose.
+- `--shards 1` is one normal run, in any runner mode (CI's Pebble leg).
 
 ## Databases
 
@@ -178,4 +193,4 @@ E2SP_UPDATE_GOLDEN=1 cargo test --test human_golden  # as a normal user: cases w
 
 ## CI
 
-The reusable `.github/workflows/e2e.yml` (jobs in parallel: `E2E (nginx)` = MariaDB and `E2E (nginx-mysql)`, both the full suite with the fake acme.sh; `E2E (nginx-pebble)` = the acme.sh tests with the real one) runs the steps above on `ubuntu-24.04` (x64). `ci.yml` calls it (`e2e / E2E (…)`) for every push/PR on `develop`, the weekly schedule and manual dispatch, as part of the `CI` gate (`develop` has no branch protection, so it does not block merges); `release-cli.yml` calls it before publishing a release. Differences from the local commands: the image is built with buildx, cached in the GHA cache (scope `e2e-<variant>`) and never pushed; the container runs without `--rm`, so on failure its `/var/log` can be copied out and uploaded as artifact `e2e-logs-<variant>` (7 days, one directory plus console output per attempt; also uploaded when a retry passed); if the run fails and its output holds e2sp's wordpress.org download error with a curl network exit code (`Command failed with status exit status: <6|7|18|22|28|35|52|56|92>:`, i.e. after e2sp's own curl retries), the whole run is retried once in a fresh container (`e2sp-e2e-retry`, logged as a warning) and that retry must pass. Any other failure fails at once. New variants join through its `matrix.include`.
+The reusable `.github/workflows/e2e.yml` (jobs in parallel: `E2E (nginx)` = MariaDB and `E2E (nginx-mysql)`, both the full suite with the fake acme.sh in 3 [shards](#sharded-run); `E2E (nginx-pebble)` = the acme.sh tests with the real one) runs the steps above on `ubuntu-24.04` (x64). `ci.yml` calls it (`e2e / E2E (…)`) for every push/PR on `develop`, the weekly schedule and manual dispatch, as part of the `CI` gate (`develop` has no branch protection, so it does not block merges); `release-cli.yml` calls it before publishing a release. Differences from the local commands: the image is built with buildx, cached in the GHA cache (scope `e2e-<variant>`) and never pushed; the log shows a line when a container starts and ends, and its console output after that, one group each (on a timeout: what each wrote so far); on failure every container's `/var/log` and console output are uploaded as artifact `e2e-logs-<variant>` (7 days; also when a retry passed); if a container fails and its output holds e2sp's wordpress.org download error with a curl network exit code (`Command failed with status exit status: <6|7|18|22|28|35|52|56|92>:`, i.e. after e2sp's own curl retries), that container's run is retried once in a fresh one (`e2sp-e2e-<shard>-retry`, logged as a warning), which must pass. Any other failure fails at once. New variants join through its `matrix.include`.

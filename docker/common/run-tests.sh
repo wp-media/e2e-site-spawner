@@ -14,9 +14,15 @@ readonly CONF_D="/etc/nginx/conf.d"
 # Tests of the Pebble leg, one name per line (in ACME=pebble images only).
 readonly PEBBLE_TESTS="/usr/local/lib/e2sp-e2e/pebble/tests.txt"
 
+# Splits and counts the tests for --shard (in the image only).
+readonly SHARDS="/usr/local/lib/e2sp-e2e/shards.sh"
+# Its report; docker/run-shards.sh copies it out of the container.
+readonly SHARD_REPORT="/var/log/e2sp-e2e/shard"
+
 e2sp=""
 expected_db=""
 expected_acme="fake"
+shard=""
 bins=()
 extra=()
 
@@ -33,7 +39,7 @@ db_client() {
 # usage — print the usage text on stdout.
 usage() {
     cat <<EOF
-Usage: e2sp-e2e-run-tests --db SERVER [--acme KIND] --e2sp PATH TEST_BIN... [-- LIBTEST_ARG...]
+Usage: e2sp-e2e-run-tests --db SERVER [--acme KIND] [--shard I/N] --e2sp PATH TEST_BIN... [-- LIBTEST_ARG...]
   --db SERVER   the database server this run is meant for: mariadb or mysql
                 (incl. MySQL derivatives). If the running server is another
                 one, the run aborts (exit 1) before any test.
@@ -42,6 +48,9 @@ Usage: e2sp-e2e-run-tests --db SERVER [--acme KIND] --e2sp PATH TEST_BIN... [-- 
                 run aborts (exit 1). pebble runs only the tests that depend on
                 acme.sh ($PEBBLE_TESTS),
                 without the fixture.
+  --shard I/N   run only part I of N (e2e image only; not with --acme pebble or
+                LIBTEST_ARGs). One part alone does not prove a full run: use
+                docker/run-shards.sh, which runs and checks all of them.
   --e2sp PATH   e2sp binary used to spawn/delete the WordPress fixture site
   TEST_BIN      libtest executables from 'cargo test --no-run'
   LIBTEST_ARG   extra args for every binary (e.g. a test-name filter; with
@@ -71,6 +80,7 @@ parse_args() {
             -h|--help) usage; exit 0 ;;
             --db) [ $# -ge 2 ] || usage_error "--db needs a server"; expected_db="$2"; shift 2 ;;
             --acme) [ $# -ge 2 ] || usage_error "--acme needs a kind"; expected_acme="$2"; shift 2 ;;
+            --shard) [ $# -ge 2 ] || usage_error "--shard needs I/N"; shard="$2"; shift 2 ;;
             --e2sp) [ $# -ge 2 ] || usage_error "--e2sp needs a path"; e2sp="$2"; shift 2 ;;
             --) shift; extra=("$@"); break ;;
             -*) usage_error "unknown option $1" ;;
@@ -89,6 +99,11 @@ parse_args() {
             done ;;
         *) usage_error "--acme must be 'fake' or 'pebble', got '$expected_acme'" ;;
     esac
+    if [ -n "$shard" ]; then
+        [ "$expected_acme" = fake ] || usage_error "--shard does not work with --acme $expected_acme"
+        [ ${#extra[@]} -eq 0 ] || usage_error "--shard takes no arguments after --"
+        [ -x "$SHARDS" ] || usage_error "--shard works only in the e2e image"
+    fi
     [ -n "$e2sp" ] || usage_error "--e2sp is required"
     [ -x "$e2sp" ] || usage_error "not executable: $e2sp"
     [ ${#bins[@]} -gt 0 ] || usage_error "no test binaries given"
@@ -245,6 +260,11 @@ check_db
 check_acme
 if [ "$expected_acme" = pebble ]; then
     run_pebble_bins
+elif [ -n "$shard" ]; then
+    # Planned first: a bad split must fail before anything is spawned.
+    "$SHARDS" plan "$shard" "$SHARD_REPORT" "${bins[@]}"
+    spawn_fixture
+    "$SHARDS" run "$SHARD_REPORT" "${bins[@]}"
 else
     spawn_fixture
     run_bins
