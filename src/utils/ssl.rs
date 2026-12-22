@@ -547,6 +547,19 @@ fn acme_run_label(args: &[&str]) -> String {
     }
 }
 
+/// Whether an `acme.sh --issue` output reports that the domain validation
+/// failed (pure): refused by the CA, or, with the same wording, its result
+/// could not be read (unknown status, failed poll).
+///
+/// The wording depends on the release: `Verify error` up to 3.0.7 (e.g.
+/// `Invalid status, <d>:Verify error detail:…`), `Verification error` since
+/// 3.0.8 (e.g. `<d>: Invalid status. Verification error details: …`).
+fn is_validation_failure(acme_output: &str) -> bool {
+    ["Verify error", "Verification error"]
+        .iter()
+        .any(|wording| acme_output.contains(wording))
+}
+
 /// Builds the error reported when an issuance attempt produced no certificate.
 ///
 /// A failed domain validation is by far the most common cause, so it gets the
@@ -562,7 +575,7 @@ fn acme_run_label(args: &[&str]) -> String {
 ///
 /// The user-facing error message.
 fn describe_issuance_failure(site_name: &str, webroot: &str, acme_output: &str) -> String {
-    if acme_output.contains("Verify error") {
+    if is_validation_failure(acme_output) {
         return format!(
             "Domain verification failed for '{}'.\n\
             Please ensure:\n\
@@ -1556,9 +1569,11 @@ mod tests {
     // Tests that make e2sp run `acme.sh --issue` would request real
     // certificates from Let's Encrypt (for domains we do not own) wherever a
     // real acme.sh is on PATH. They are `#[ignore]`d, hold the root-test lock
-    // and run only against the offline fake of the Docker e2e image
-    // (docker/common/fake-acme.sh); see `tests/support/mod.rs`.
-    use crate::test_support::{fake_acme_or_skip, root_test_lock};
+    // and run only in the Docker e2e image, against the offline fake
+    // (docker/common/fake-acme.sh) or Pebble; see `tests/support/mod.rs`.
+    use crate::test_support::{
+        StalledCa, challenge_tokens, fake_acme_or_skip, pebble_acme_or_skip, root_test_lock,
+    };
 
     // ===== Bounded acme.sh runs =====
 
@@ -1772,6 +1787,46 @@ mod tests {
 
         // The conf saved before the hang is this run's registration: removed.
         assert!(is_registered_with_acme(site).unwrap());
+        assert_eq!(
+            rollback_acme_registration(site, false),
+            Ok(AcmeRollbackAction::Unregister)
+        );
+        assert!(!is_registered_with_acme(site).unwrap());
+        assert!(cert_dir.join(format!("{site}.conf.removed")).is_file());
+    }
+
+    /// The same with the real acme.sh, whose challenge request the CA never
+    /// answers: killed at the limit, it leaves its HTTP-01 token in the webroot
+    /// (it only removes it itself), and its registration can be rolled back.
+    #[test]
+    #[ignore] // Runs `acme.sh --issue`: only against Pebble (Docker e2e image, ACME=pebble)
+    fn test_pebble_issue_timeout_leaves_token_and_rolls_back_as_root() {
+        let _root = root_test_lock();
+        if !pebble_acme_or_skip("test_pebble_issue_timeout_leaves_token_and_rolls_back_as_root") {
+            return;
+        }
+        let site = "pebble-timeout.e2sp.test";
+        let cert_dir = Path::new(ACME_CONFIG_HOME).join(format!("{site}_ecc"));
+        assert!(!cert_dir.exists(), "leftover {}", cert_dir.display());
+        let _cleanup = RemoveDirOnDrop(cert_dir.clone());
+        let webroot = TempDir::new().unwrap();
+        let webroot = webroot.path().to_str().unwrap();
+        let ca = StalledCa::start();
+
+        let args = issue_args(site, webroot, false);
+        let mut acme = acme_command().unwrap();
+        acme.args(&args).env("CURL_HOME", ca.curl_home.path());
+        // Enough to reach the challenge (~1 s) on a slow runner too.
+        let limit = Duration::from_secs(10);
+        let err =
+            issue_output(run_acme_command(acme, &args, limit, TimeoutOutput::Show)).unwrap_err();
+
+        assert!(
+            err.starts_with("acme.sh --issue timed out after 10 s and was killed:"),
+            "{err}"
+        );
+        assert!(err.contains(&format!("Verifying: {site}")), "{err}");
+        assert_eq!(challenge_tokens(webroot).len(), 1);
         assert_eq!(
             rollback_acme_registration(site, false),
             Ok(AcmeRollbackAction::Unregister)
@@ -2564,6 +2619,26 @@ mod tests {
                 .forced_issuance_reason()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn test_is_validation_failure_knows_every_release_wording() {
+        for output in [
+            // acme.sh 3.0.7
+            "Invalid status, a.test:Verify error detail:Invalid response from http://a.test",
+            // acme.sh 3.0.8 to 3.1.8
+            "a.test: Invalid status. Verification error details: DNS problem: NXDOMAIN",
+            "a.test: Invalid status, Verification error: \"error\":{}",
+        ] {
+            assert!(is_validation_failure(output), "{output}");
+        }
+        for output in [
+            "",
+            "Error creating new order. Le_OrderFinalize not found. {\"status\":429}",
+            "Verification finished, beginning signing.\nSigning failed.",
+        ] {
+            assert!(!is_validation_failure(output), "{output}");
+        }
     }
 
     #[test]

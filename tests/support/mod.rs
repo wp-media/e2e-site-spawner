@@ -12,6 +12,7 @@
 
 use std::ffi::OsStr;
 use std::io::Write;
+use std::net::{IpAddr, ToSocketAddrs};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Env var the e2e image sets (`ENV E2SP_E2E=1`). Only the exact value `1`
@@ -88,6 +89,164 @@ pub fn acme_is_fake() -> bool {
         .arg("--version")
         .output()
         .is_ok_and(|o| is_fake_acme_version(o.status.success(), &o.stdout))
+}
+
+/// Env var naming the image's acme.sh: `fake`, or `pebble` for the real one
+/// against Pebble (`ENV E2SP_E2E_ACME`, docker/nginx/Dockerfile).
+pub const E2E_ACME_ENV: &str = "E2SP_E2E_ACME";
+
+/// Let's Encrypt's API host, i.e. what `acme.sh --server letsencrypt` calls.
+pub const LETS_ENCRYPT_HOST: &str = "acme-v02.api.letsencrypt.org";
+
+/// Terms of service in Pebble's ACME directory (no real CA has them); same as
+/// in docker/common/pebble/start-acme.sh.
+pub const PEBBLE_MARKER: &str = "Do%20what%20thou%20wilt";
+
+/// acme.sh as its documented root installer leaves it: not on `PATH`.
+pub const INSTALLED_ACME: &str = "/root/.acme.sh/acme.sh";
+
+/// Whether the two env values describe an image built with `ACME=pebble`.
+pub fn is_pebble_image_value(image: Option<&OsStr>, acme: Option<&OsStr>) -> bool {
+    is_e2e_image_value(image) && acme.is_some_and(|v| v == "pebble")
+}
+
+/// Whether this process runs inside an e2e image built with `ACME=pebble`.
+pub fn in_pebble_image() -> bool {
+    is_pebble_image_value(
+        std::env::var_os(E2E_IMAGE_ENV).as_deref(),
+        std::env::var_os(E2E_ACME_ENV).as_deref(),
+    )
+}
+
+/// Whether there is at least one address and all are loopback.
+pub fn only_loopback(addrs: &[IpAddr]) -> bool {
+    !addrs.is_empty() && addrs.iter().all(IpAddr::is_loopback)
+}
+
+/// The addresses `host` resolves to here (empty when it does not resolve).
+pub fn addresses_of(host: &str) -> Vec<IpAddr> {
+    (host, 443)
+        .to_socket_addrs()
+        .map(|addrs| addrs.map(|a| a.ip()).collect())
+        .unwrap_or_default()
+}
+
+/// Checks that the real acme.sh is installed and that Let's Encrypt's API is
+/// the local Pebble: loopback addresses only, Pebble's directory behind it.
+///
+/// # Errors
+/// What is wrong; then no certificate may be requested.
+pub fn check_pebble_acme() -> Result<(), String> {
+    let addrs = addresses_of(LETS_ENCRYPT_HOST);
+    if !only_loopback(&addrs) {
+        return Err(format!("{LETS_ENCRYPT_HOST} resolves to {addrs:?}"));
+    }
+    let run = |program: &str, args: &[&str]| {
+        let out = std::process::Command::new(program).args(args).output();
+        out.map_err(|e| format!("{program}: {e}"))
+    };
+    let version = run(INSTALLED_ACME, &["--version"])?;
+    if !version.status.success() || is_fake_acme_version(true, &version.stdout) {
+        return Err(format!("{INSTALLED_ACME} is not a working real acme.sh"));
+    }
+    let url = format!("https://{LETS_ENCRYPT_HOST}/directory");
+    let directory = run("curl", &["-fsS", "--max-time", "10", &url])?;
+    if !String::from_utf8_lossy(&directory.stdout).contains(PEBBLE_MARKER) {
+        return Err(format!("{url} is not Pebble: {directory:?}"));
+    }
+    Ok(())
+}
+
+/// Returns `true` in an `ACME=pebble` image; otherwise prints
+/// `SKIPPED (<test>): needs the real acme.sh with Pebble …` and returns
+/// `false`. Gate of tests that only the real acme.sh can prove. List each in
+/// docker/common/pebble/tests.txt (a meta-test checks it).
+///
+/// # Panics
+/// In that image when [`check_pebble_acme`] fails.
+pub fn pebble_acme_or_skip(test: &str) -> bool {
+    if !in_pebble_image() {
+        print_skip(
+            test,
+            "needs the real acme.sh with Pebble (e2e image built with ACME=pebble)",
+        );
+        return false;
+    }
+    if let Err(problem) = check_pebble_acme() {
+        panic!("{test}: {E2E_ACME_ENV}=pebble, but {problem}");
+    }
+    true
+}
+
+/// Gate of tests that must pass with the fake and with the real acme.sh
+/// alike: [`pebble_acme_or_skip`] in an `ACME=pebble` image, else
+/// [`fake_acme_or_skip`]. Listed like the tests of the former.
+///
+/// # Panics
+/// Inside the e2e image when its acme.sh is not the one it was built with.
+pub fn fake_or_pebble_acme_or_skip(test: &str) -> bool {
+    if in_pebble_image() {
+        pebble_acme_or_skip(test)
+    } else {
+        fake_acme_or_skip(test)
+    }
+}
+
+/// CA behaviours Pebble cannot produce; each is a port of the proxy in front
+/// of it (docker/common/pebble/proxy.conf).
+#[derive(Debug, Clone, Copy)]
+pub enum AcmeFault {
+    /// `newOrder` is refused with 429 `rateLimited`.
+    RateLimited = 14444,
+    /// One request gets `badNonce`, its repetition works.
+    OneBadNonce = 14445,
+    /// Every request gets `badNonce`.
+    OnlyBadNonces = 14446,
+    /// The challenge request, sent once the token is written, is never
+    /// answered (while a [`StalledCa`] exists).
+    StalledChallenge = 14447,
+}
+
+impl AcmeFault {
+    /// A directory to use as `CURL_HOME`: its `.curlrc` sends acme.sh's
+    /// requests to this fault's port instead of the healthy one.
+    pub fn curl_home(self) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let port = self as u16;
+        let route = format!("connect-to = \"{LETS_ENCRYPT_HOST}:443:127.0.0.1:{port}\"\n");
+        std::fs::write(dir.path().join(".curlrc"), route).expect("write .curlrc");
+        dir
+    }
+}
+
+/// The server behind [`AcmeFault::StalledChallenge`]: accepts connections (in
+/// the kernel's backlog) and never answers, like a hung CA.
+pub struct StalledCa {
+    /// `CURL_HOME` of the acme.sh run to stall.
+    pub curl_home: tempfile::TempDir,
+    /// Keeps the port open.
+    _listener: std::net::TcpListener,
+}
+
+impl StalledCa {
+    /// Starts listening (port 14999, see proxy.conf).
+    pub fn start() -> Self {
+        Self {
+            curl_home: AcmeFault::StalledChallenge.curl_home(),
+            _listener: std::net::TcpListener::bind("127.0.0.1:14999").expect("bind 14999"),
+        }
+    }
+}
+
+/// Names of the HTTP-01 tokens in `webroot` (empty without the directory).
+pub fn challenge_tokens(webroot: &str) -> Vec<String> {
+    std::fs::read_dir(format!("{webroot}/.well-known/acme-challenge"))
+        .map(|entries| {
+            entries
+                .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Prints `SKIPPED (<test>): <reason>` straight to the stderr handle:
@@ -222,6 +381,60 @@ mod tests {
             b"https://github.com/acmesh-official/acme.sh\nv3.1.8\n"
         ));
         assert!(!is_fake_acme_version(true, b""));
+    }
+
+    #[test]
+    fn pebble_image_needs_both_values() {
+        let some = |v: &'static str| Some(OsStr::new(v));
+        assert!(is_pebble_image_value(some("1"), some("pebble")));
+        for (image, acme) in [
+            (some("1"), some("fake")),
+            (some("1"), some("")),
+            (some("1"), None),
+            (some("0"), some("pebble")),
+            (None, some("pebble")),
+        ] {
+            assert!(!is_pebble_image_value(image, acme), "{image:?} {acme:?}");
+        }
+    }
+
+    #[test]
+    fn only_loopback_refuses_any_other_address_and_none() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert!(only_loopback(&[ip("127.0.0.1"), ip("::1")]));
+        assert!(!only_loopback(&[]));
+        assert!(!only_loopback(&[ip("127.0.0.1"), ip("172.65.32.248")]));
+        assert!(!only_loopback(&[ip("2606:4700:60::1")]));
+    }
+
+    #[test]
+    fn addresses_of_a_literal_and_of_an_unresolvable_name() {
+        assert_eq!(
+            addresses_of("127.0.0.1"),
+            ["127.0.0.1".parse::<IpAddr>().unwrap()]
+        );
+        assert!(addresses_of("not a host name").is_empty());
+    }
+
+    #[test]
+    fn curl_home_routes_lets_encrypt_to_the_fault_port() {
+        let home = AcmeFault::RateLimited.curl_home();
+        assert_eq!(
+            std::fs::read_to_string(home.path().join(".curlrc")).unwrap(),
+            "connect-to = \"acme-v02.api.letsencrypt.org:443:127.0.0.1:14444\"\n"
+        );
+    }
+
+    #[test]
+    fn challenge_tokens_lists_files_or_nothing() {
+        let webroot = tempfile::tempdir().unwrap();
+        let root = webroot.path().to_str().unwrap();
+        assert!(challenge_tokens(root).is_empty());
+        let dir = webroot.path().join(".well-known/acme-challenge");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(challenge_tokens(root).is_empty());
+        std::fs::write(dir.join("tok"), "").unwrap();
+        assert_eq!(challenge_tokens(root), ["tok"]);
     }
 
     #[test]
