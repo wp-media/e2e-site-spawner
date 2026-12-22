@@ -6,10 +6,10 @@
 //! another program). So a TLS handshake with the site's name (SNI) is made
 //! from this host and the served certificate compared with the installed
 //! file. Comparing instead of validating needs no CA, no DNS and no HTTP
-//! request (no site PHP runs).
+//! request (no site PHP runs); the expiry date is checked on the file.
 //!
 //! Uses `openssl s_client`: acme.sh itself requires `openssl`, so every host
-//! where `--ssl` works has it.
+//! where `--ssl` works should have it.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::Path;
@@ -19,7 +19,8 @@ use std::time::{Duration, Instant};
 
 use crate::constants::TLS_PROBE_TIMEOUT;
 use crate::nginx::https_block::loopback_for;
-use crate::utils::bounded_process::{self, Input, is_truncated};
+use crate::utils::bounded_process::{self, Input, ProcError, is_truncated};
+use crate::utils::ssl::is_certificate_expiring;
 
 /// First line of a PEM certificate.
 const PEM_BEGIN: &str = "-----BEGIN CERTIFICATE-----";
@@ -29,6 +30,20 @@ const PEM_END: &str = "-----END CERTIFICATE-----";
 
 /// Pause between two rounds while waiting for Nginx to apply a reload.
 const RETRY_PAUSE: Duration = Duration::from_millis(250);
+
+/// Why a site's HTTPS does not count as live.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HttpsProblem {
+    /// The installed certificate file is missing, unreadable or empty.
+    CertificateUnreadable,
+    /// The installed certificate has expired: browsers refuse it even though
+    /// Nginx serves it.
+    CertificateExpired,
+    /// `openssl` could not run (cause): nothing is known about Nginx.
+    ProbeFailed(String),
+    /// No tried address answered with the installed certificate.
+    NotServed,
+}
 
 /// The base64 body of the first certificate in `pem` without whitespace
 /// (pure): the site's own certificate, both in a full chain file and in
@@ -64,17 +79,22 @@ fn s_client_args(address: SocketAddr, site: &str) -> [String; 5] {
 ///
 /// # Returns
 ///
-/// `None` if nothing answers TLS there (or openssl cannot run). The exit
-/// status is ignored: only a certificate counts.
-fn served_certificate(address: SocketAddr, site: &str) -> Option<String> {
+/// `Ok(None)` if nothing answers TLS there in time. The exit status is
+/// ignored: only a certificate counts.
+///
+/// # Errors
+///
+/// [`HttpsProblem::ProbeFailed`] if openssl cannot run.
+fn served_certificate(address: SocketAddr, site: &str) -> Result<Option<String>, HttpsProblem> {
     let mut openssl = Command::new("openssl");
     openssl.args(s_client_args(address, site));
     let label = "openssl s_client";
-    let output = bounded_process::run(label, openssl, Input::Null, TLS_PROBE_TIMEOUT).ok()?;
-    if is_truncated(&output.stdout) {
-        return None;
+    match bounded_process::run(label, openssl, Input::Null, TLS_PROBE_TIMEOUT) {
+        Ok(output) if is_truncated(&output.stdout) => Ok(None),
+        Ok(output) => Ok(first_certificate(&String::from_utf8_lossy(&output.stdout))),
+        Err(ProcError::TimedOut { .. }) => Ok(None),
+        Err(error) => Err(HttpsProblem::ProbeFailed(error.to_string())),
     }
-    first_certificate(&String::from_utf8_lossy(&output.stdout))
 }
 
 /// This host's own address on the route to `remote`: connecting a UDP socket
@@ -115,42 +135,41 @@ fn probe_targets(listen: SocketAddr) -> Vec<SocketAddr> {
     targets
 }
 
-/// Whether `site` is served over HTTPS with the certificate in `fullchain`,
-/// on at least one of `listens`.
+/// Checks that `site` is served over HTTPS with the unexpired certificate in
+/// `fullchain`, on at least one of `listens`.
 ///
 /// # Arguments
 ///
-/// * `listens` - From
-///   [`crate::nginx::https_block::active_https_addresses`].
+/// * `listens` - From [`crate::nginx::https_block::https_block`].
 /// * `site` - Validated site name.
 /// * `fullchain` - The installed certificate chain.
-/// * `patience` - How long to retry (a reload is asynchronous); at least one
-///   round is always made.
+/// * `patience` - How long to retry (a reload is asynchronous); returns at the
+///   first success, and at least one round is always made.
 ///
-/// # Returns
+/// # Errors
 ///
-/// `false` also when it cannot be determined (no `listens`, unreadable
-/// certificate, no openssl).
-pub fn serves_https(
+/// The [`HttpsProblem`]; only [`HttpsProblem::NotServed`] is waited for.
+pub fn check_https(
     listens: &[SocketAddr],
     site: &str,
     fullchain: &Path,
     patience: Duration,
-) -> bool {
+) -> Result<(), HttpsProblem> {
     let installed = std::fs::read_to_string(fullchain)
         .ok()
-        .and_then(|pem| first_certificate(&pem));
-    let Some(installed) = installed else {
-        return false;
-    };
+        .and_then(|pem| first_certificate(&pem))
+        .ok_or(HttpsProblem::CertificateUnreadable)?;
+    if is_certificate_expiring(fullchain, 0) {
+        return Err(HttpsProblem::CertificateExpired);
+    }
     let targets: Vec<SocketAddr> = listens.iter().copied().flat_map(probe_targets).collect();
-    any_serves(&targets, &installed, patience, |target| {
+    wait_until_served(&targets, &installed, patience, |target| {
         served_certificate(target, site)
     })
 }
 
 /// Rounds over `targets` until one returns `installed` or `patience` is over
-/// ([`serves_https`] without its I/O).
+/// ([`check_https`] without its I/O).
 ///
 /// # Arguments
 ///
@@ -158,22 +177,25 @@ pub fn serves_https(
 /// * `installed` - Expected certificate body.
 /// * `patience` - No new round starts after it.
 /// * `served` - Certificate body served at an address, if any.
-fn any_serves(
+///
+/// # Errors
+///
+/// [`HttpsProblem::NotServed`], or at once the error of `served`.
+fn wait_until_served(
     targets: &[SocketAddr],
     installed: &str,
     patience: Duration,
-    served: impl Fn(SocketAddr) -> Option<String>,
-) -> bool {
+    served: impl Fn(SocketAddr) -> Result<Option<String>, HttpsProblem>,
+) -> Result<(), HttpsProblem> {
     let started = Instant::now();
     loop {
-        if targets
-            .iter()
-            .any(|&t| served(t).as_deref() == Some(installed))
-        {
-            return true;
+        for &target in targets {
+            if served(target)?.as_deref() == Some(installed) {
+                return Ok(());
+            }
         }
         if targets.is_empty() || started.elapsed() + RETRY_PAUSE > patience {
-            return false;
+            return Err(HttpsProblem::NotServed);
         }
         thread::sleep(RETRY_PAUSE);
     }
@@ -222,41 +244,76 @@ mod tests {
     }
 
     #[test]
-    fn any_serves_needs_the_installed_certificate_on_one_target() {
+    fn one_target_must_serve_the_installed_certificate() {
         let targets = [addr("127.0.0.1:443"), addr("10.0.0.5:443")];
-        let second = |t: SocketAddr| (t == targets[1]).then(|| "OWN".to_string());
-        assert!(any_serves(&targets, "OWN", Duration::ZERO, second));
-        assert!(!any_serves(&targets, "NEW", Duration::ZERO, second));
-        assert!(!any_serves(&[], "OWN", Duration::from_secs(60), second));
+        let second = |t: SocketAddr| Ok((t == targets[1]).then(|| "OWN".to_string()));
+        let check = |targets: &[SocketAddr], installed, patience| {
+            wait_until_served(targets, installed, patience, second)
+        };
+        assert_eq!(check(&targets, "OWN", Duration::ZERO), Ok(()));
+        let not_served = Err(HttpsProblem::NotServed);
+        assert_eq!(check(&targets, "NEW", Duration::ZERO), not_served);
+        assert_eq!(check(&[], "OWN", Duration::from_secs(60)), not_served);
     }
 
     #[test]
-    fn any_serves_waits_for_a_reload_but_not_forever() {
+    fn a_reload_is_waited_for_but_not_forever() {
         let targets = [addr("127.0.0.1:443")];
         let rounds = Cell::new(0);
         let third = |_| {
             rounds.set(rounds.get() + 1);
-            (rounds.get() == 3).then(|| "OWN".to_string())
+            Ok((rounds.get() == 3).then(|| "OWN".to_string()))
         };
-        assert!(any_serves(&targets, "OWN", Duration::from_secs(30), third));
+        let patience = Duration::from_secs(30);
+        assert_eq!(wait_until_served(&targets, "OWN", patience, third), Ok(()));
         assert_eq!(rounds.get(), 3);
 
         let started = Instant::now();
-        assert!(!any_serves(&targets, "OWN", RETRY_PAUSE * 2, |_| None));
+        assert_eq!(
+            wait_until_served(&targets, "OWN", RETRY_PAUSE * 2, |_| Ok(None)),
+            Err(HttpsProblem::NotServed)
+        );
         assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[test]
-    fn serves_https_is_false_without_certificate_or_listener() {
+    fn a_probe_that_cannot_run_is_reported_at_once() {
+        let targets = [addr("127.0.0.1:443"), addr("10.0.0.5:443")];
+        let rounds = Cell::new(0);
+        let broken = HttpsProblem::ProbeFailed("no openssl".to_string());
+        let result = wait_until_served(&targets, "OWN", Duration::from_secs(60), |_| {
+            rounds.set(rounds.get() + 1);
+            Err(broken.clone())
+        });
+        assert_eq!((result, rounds.get()), (Err(broken.clone()), 1));
+    }
+
+    #[test]
+    fn a_missing_or_unusable_certificate_is_told_apart() {
         let dir = TempDir::new().expect("tempdir");
         let file = dir.path().join("fullchain.pem");
-        // A port this test owns but never answers TLS on: closed at once.
+        let check = || check_https(&[], "x.test", &file, Duration::ZERO);
+        assert_eq!(check(), Err(HttpsProblem::CertificateUnreadable));
+        std::fs::write(&file, "no certificate").expect("write");
+        assert_eq!(check(), Err(HttpsProblem::CertificateUnreadable));
+        // Not parseable by openssl: counts as expired; without openssl the
+        // check goes on and finds no listener.
+        std::fs::write(&file, pem("QUJD")).expect("write");
+        assert!(matches!(
+            check(),
+            Err(HttpsProblem::CertificateExpired | HttpsProblem::NotServed)
+        ));
+    }
+
+    #[test]
+    fn a_port_without_tls_serves_no_certificate() {
+        // A port this test owned but nobody listens on any more.
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .and_then(|l| l.local_addr())
             .expect("port");
-        assert!(!serves_https(&[port], "x.test", &file, Duration::ZERO));
-        std::fs::write(&file, pem("QUJD")).expect("write");
-        assert!(!serves_https(&[port], "x.test", &file, Duration::ZERO));
-        assert!(!serves_https(&[], "x.test", &file, Duration::ZERO));
+        assert!(matches!(
+            served_certificate(port, "x.test"),
+            Ok(None) | Err(HttpsProblem::ProbeFailed(_))
+        ));
     }
 }

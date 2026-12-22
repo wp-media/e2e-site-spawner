@@ -1940,7 +1940,7 @@ pub fn update_site(
     // On a site that already serves HTTPS the SSL step would only refuse
     let steps = UpdateStep::requested(wordpress, ssl && !url_switch.replaces_ssl_step(), php);
     let next = WpNextSteps::for_setup(prepared.is_some());
-    let outcomes = run_update_steps(&steps, &nginx_config, next);
+    let outcomes = run_update_steps(&steps, &nginx_config, next, &url_switch);
     let summary = UpdateSummary::from_outcomes(&outcomes).with_reload(url_switch.needs_reload());
     let apply = finish_update(&nginx_config, &pre_update_config, summary);
     let url_code = url_switch.finish(&nginx_config, UpdateRun::collect(&steps, &outcomes, apply));
@@ -2273,6 +2273,8 @@ impl UpdateStep {
     /// * `nginx_config` - The site being updated (built with SSL for `Ssl`,
     ///   and with the resolved PHP version).
     /// * `next` - What the `WordPress` step tells the user to do next.
+    /// * `url_switch` - May refuse the `Ssl` step
+    ///   ([`UrlSwitch::allow_ssl_step`]).
     ///
     /// # Returns
     ///
@@ -2281,6 +2283,7 @@ impl UpdateStep {
         &self,
         nginx_config: &nginx::config::NginxConfig,
         next: WpNextSteps,
+        url_switch: &UrlSwitch,
     ) -> UpdateStepOutcome {
         let changed = match self {
             Self::Php(version) => update_with_php(nginx_config, *version)?,
@@ -2290,7 +2293,10 @@ impl UpdateStep {
                     .map(|()| true)
                     .map_err(|()| StepFailure::ConfigIntact)?
             }
-            Self::Ssl => update_with_ssl(nginx_config).map(|()| true)?,
+            Self::Ssl => {
+                url_switch.allow_ssl_step(nginx_config)?;
+                update_with_ssl(nginx_config).map(|()| true)?
+            }
         };
         Ok(if changed {
             self.nginx_change()
@@ -2308,6 +2314,7 @@ impl UpdateStep {
 /// * `steps` - The requested steps, from [`UpdateStep::requested`].
 /// * `nginx_config` - The site being updated.
 /// * `next` - Passed to the `WordPress` step (see [`WpNextSteps`]).
+/// * `url_switch` - May refuse the SSL step ([`UrlSwitch::allow_ssl_step`]).
 ///
 /// # Returns
 ///
@@ -2316,10 +2323,11 @@ fn run_update_steps(
     steps: &[UpdateStep],
     nginx_config: &nginx::config::NginxConfig,
     next: WpNextSteps,
+    url_switch: &UrlSwitch,
 ) -> Vec<UpdateStepOutcome> {
     fold_step_outcomes(
         steps,
-        |step| step.run(nginx_config, next),
+        |step| step.run(nginx_config, next, url_switch),
         || {
             eprintln!(
                 "✗ Skipping SSL: the PHP version switch failed, so the HTTPS block would not match."
@@ -3512,7 +3520,7 @@ fn refuse_existing_ssl(
             "✗ SSL seems to already exist for site '{site_name}' (its config has an HTTPS block). Cannot update."
         );
         eprintln!(
-            "  If that block is commented out, edited or not live: enable it (or remove it and {ssl_root}), run `sudo nginx -t && sudo systemctl reload nginx`, then retry."
+            "  If that block is commented out, edited or uses a certificate other than {ssl_root}/fullchain.pem: restore it (or remove it and {ssl_root}), run `sudo nginx -t && sudo systemctl reload nginx`, then retry."
         );
         return Err(StepFailure::AlreadyPresent);
     }

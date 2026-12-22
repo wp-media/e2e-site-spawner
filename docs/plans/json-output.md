@@ -596,7 +596,7 @@ No visible change. First add golden human files for `--php`, `--wp`, `--ssl` (ne
 | `wordpress` | download or extraction | `wordpress_download_failed` | partial: files may be there |
 | `wordpress` | database not created | `database_failed` | partial: files stay |
 | `wordpress` | `wp-config.php`, uploads directory or ownership | `filesystem_failed` | partial |
-| `ssl` | HTTPS block exists but is disabled, edited, not live, or the WordPress URLs cannot be read | `already_enabled` | unchanged |
+| `ssl` | HTTPS block exists but is disabled, edited, not live (expired certificate included), or the WordPress URLs cannot be read | `already_enabled` | unchanged |
 | `ssl` | SSL directory exists without an HTTPS block | `leftovers_found` | unchanged |
 | `ssl` | registration cannot be checked | `ssl_failed` | unchanged |
 | `ssl` | SSL directory not created | `filesystem_failed` | unchanged; partial with `Leftover` |
@@ -629,9 +629,9 @@ No visible change. First add golden human files for `--php`, `--wp`, `--ssl` (ne
 | WordPress not installed yet | `skipped` | |
 | Site or WP-CLI cannot be asked | `skipped` | warning `wordpress_urls_unknown`; exit 0 as today |
 | Postponed because the reload failed | `skipped` | |
-| HTTPS not live, or any URL not switched (write failed, read-back failed, a plugin overrides it) | `failed` | `wordpress_urls_failed`, state partial if one was switched or a result is unknown, else unchanged |
+| HTTPS not live (expired certificate included), or any URL not switched (write failed, read-back failed, a plugin overrides it) | `failed` | `wordpress_urls_failed`, state partial if one was switched or a result is unknown, else unchanged |
 
-In a **resumed** switch and in the no-op the SSL step does not run (`UrlSwitch::replaces_ssl_step`, so it is not in `steps` of `update_site`): list `ssl` as `unchanged`, then `wordpress_urls` with what was found. If `--ssl` is refused, `ssl` fails with `already_enabled` and `wordpress_urls` still reports what was found. Each URL is written independently, so a `failed` `wordpress_urls` may have switched one of them.
+In a **resumed** switch and in the no-op the SSL step does not run (`UrlSwitch::replaces_ssl_step`, so it is not in `steps` of `update_site`): list `ssl` as `unchanged`, then `wordpress_urls` with what was found. If `--ssl` is refused (`UrlSwitch::Refused`), `ssl` fails with `already_enabled` and `wordpress_urls` still reports what was found; when the refusal is *because* the URLs cannot be read, the human text appears once, in `ssl`, and `wordpress_urls` is `skipped` with the `wordpress_urls_unknown` warning. Each URL is written independently, so a `failed` `wordpress_urls` may have switched one of them.
 
 **Combining:**
 - `error.code`: the code of the only `failed` entry, or `update_failed` with several. `skipped` and `undone` do not count.

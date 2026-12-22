@@ -11,6 +11,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use crate::constants::NGINX_CONF_PREFIX;
 use crate::nginx::conf_scan::normalize_config_path;
+use crate::utils::wp_setup::config_has_https;
 
 /// The only port an `https://<site>` URL without a port reaches.
 const HTTPS_PORT: u16 = 443;
@@ -163,6 +164,38 @@ fn serves_site(server: &[Directive], site: &str, ssl_root: &str) -> bool {
         })
 }
 
+/// State of e2sp's HTTPS block in a site's config.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HttpsBlock {
+    /// No e2sp HTTPS marker.
+    Missing,
+    /// Active: Nginx serves the site on these addresses once the config is
+    /// live.
+    Active(Vec<SocketAddr>),
+    /// The marker is there but the block is not recognised as active
+    /// (commented out, edited, another certificate): HTTPS may not work.
+    Unrecognised,
+}
+
+/// Classifies e2sp's HTTPS block in `config`.
+///
+/// # Arguments
+///
+/// * `config` - The site's nginx config.
+/// * `site` - Validated site name.
+/// * `ssl_root` - The site's SSL directory.
+pub fn https_block(config: &str, site: &str, ssl_root: &str) -> HttpsBlock {
+    if !config_has_https(config) {
+        return HttpsBlock::Missing;
+    }
+    let addresses = active_https_addresses(config, site, ssl_root);
+    if addresses.is_empty() {
+        HttpsBlock::Unrecognised
+    } else {
+        HttpsBlock::Active(addresses)
+    }
+}
+
 /// Addresses on which `config` actively serves `site` over HTTPS with e2sp's
 /// certificate.
 ///
@@ -177,7 +210,7 @@ fn serves_site(server: &[Directive], site: &str, ssl_root: &str) -> bool {
 /// The `listen` addresses (wildcards as `0.0.0.0` / `[::]`), in order; empty
 /// if the block is missing, commented out, altered beyond recognition or
 /// the config cannot be parsed.
-pub fn active_https_addresses(config: &str, site: &str, ssl_root: &str) -> Vec<SocketAddr> {
+fn active_https_addresses(config: &str, site: &str, ssl_root: &str) -> Vec<SocketAddr> {
     server_blocks(config)
         .unwrap_or_default()
         .iter()
@@ -257,6 +290,23 @@ mod tests {
         assert!(addresses(&text).is_empty());
         // Only the `listen` disabled.
         assert!(addresses(&config.replace("listen 443", "#listen 443")).is_empty());
+    }
+
+    #[test]
+    fn https_block_needs_the_marker_and_an_active_server() {
+        let state = |config: &str| https_block(config, SITE, SSL_ROOT);
+        let config = generated();
+        let HttpsBlock::Active(listens) = state(&config) else {
+            panic!("the generated block is active");
+        };
+        assert_eq!(listens, ["0.0.0.0:443".parse().expect("address")]);
+        assert_eq!(state(&server("listen 443 ssl;")), HttpsBlock::Missing);
+        for edited in [
+            config.replace("listen 443", "#listen 443"),
+            config.replace(SSL_ROOT, "/etc/nginx/ssl/wildcard"),
+        ] {
+            assert_eq!(state(&edited), HttpsBlock::Unrecognised);
+        }
     }
 
     #[test]

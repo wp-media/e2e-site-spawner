@@ -1320,6 +1320,65 @@ mod tests {
         assert_eq!(cert(), cert_before);
     }
 
+    /// `update --ssl` with no pause after a reload (which nginx applies in the
+    /// background) is a no-op: right after `spawn --ssl`, and right after a
+    /// renewal, i.e. a new certificate plus `nginx -s reload`.
+    #[test]
+    #[ignore]
+    fn test_ssl_update_right_after_a_reload_is_a_no_op_as_root() {
+        let _root = root_test_lock();
+        if !fake_acme_or_skip("test_ssl_update_right_after_a_reload_is_a_no_op_as_root") {
+            return;
+        }
+        let site = SslTestSite("ssl-reload.e2sp.test");
+        site.assert_fresh();
+        let mut cleanup = SslCleanup {
+            site: SslTestSite(site.0),
+            delete_site: false,
+        };
+        let out = cmd!()
+            .args(["spawn", site.0, "--no-wp", "--ssl"])
+            .output()
+            .unwrap();
+        cleanup.delete_site = true;
+        assert!(out.status.success(), "{out:?}");
+        assert_ssl_no_op(&site);
+
+        for _ in 0..3 {
+            install_certificate(&site, &["-days", "30"]);
+            assert_ssl_no_op(&site);
+        }
+    }
+
+    /// Asserts `update <site> --ssl` succeeds with nothing to change.
+    fn assert_ssl_no_op(site: &SslTestSite) {
+        let out = cmd!().args(["update", site.0, "--ssl"]).output().unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.status.code(), Some(0), "{text}");
+        assert!(text.contains("nothing to change"), "{text}");
+        assert!(!text.contains('✗'), "{text}");
+    }
+
+    /// Replaces the site's certificate (same key) with a self-signed one of
+    /// this `validity` (`openssl req` options) and reloads nginx without
+    /// waiting, like a renewal by acme.sh.
+    fn install_certificate(site: &SslTestSite, validity: &[&str]) {
+        let dir = site.ssl_root();
+        let out = std::process::Command::new("openssl")
+            .args(["req", "-x509", "-key", &format!("{dir}/privkey.pem")])
+            .args(["-subj", &format!("/CN={}", site.0)])
+            .args(["-out", &format!("{dir}/fullchain.pem")])
+            .args(validity)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        reload_nginx_checked();
+    }
+
     /// Comments out every line of the site's HTTPS block (the markers stay),
     /// as an admin would to disable it, and reloads nginx. Returns the new
     /// config.
@@ -3445,8 +3504,8 @@ x67_license = "X67-LICENSE-VALUE-123"
 
     /// `update --wp --ssl --setup` on a WordPress site that already serves
     /// HTTPS: `--ssl` is a no-op, `--wp` is refused (already present), nothing
-    /// changes, and the printed re-run drops both flags (with a note for the
-    /// refused one). Running it as printed installs WordPress with https.
+    /// changes, and the printed re-run drops both flags (with a note for each
+    /// refused one: `--ssl` too once its block is disabled). Running it as printed installs WordPress with https.
     #[test]
     #[ignore]
     fn test_x67_rerun_hint_omits_present_features_as_root() {
@@ -3475,6 +3534,21 @@ x67_license = "X67-LICENSE-VALUE-123"
         let rerun = printed_rerun_args(&stderr);
         assert_eq!(rerun, ["update", site, "--setup"]);
         assert_eq!(std::fs::read_to_string(cleanup.site.conf()).unwrap(), conf);
+
+        // A disabled block makes `--ssl` refuse: a note for both flags.
+        disable_https_block(&cleanup.site);
+        let (code, _, stderr) =
+            x67_run(&mut cleanup, &["update", site, "--wp", "--ssl", "--setup"]);
+        assert_eq!(code, Some(1), "{stderr}");
+        for note in [
+            "--wp is not repeated: the site already has a wp-config.php.",
+            "--ssl is not repeated: the site already has an HTTPS block.",
+        ] {
+            assert!(stderr.contains(note), "{stderr}");
+        }
+        assert_eq!(printed_rerun_args(&stderr), rerun);
+        std::fs::write(cleanup.site.conf(), &conf).unwrap();
+        reload_nginx_checked();
 
         let rerun: Vec<&str> = rerun.iter().map(String::as_str).collect();
         let stdout = x67_ok(&mut cleanup, &rerun);
@@ -4077,15 +4151,8 @@ x67_license = "X67-LICENSE-VALUE-123"
             assert_ne!(custom, original);
             std::fs::write(stat.site.conf(), custom).unwrap();
             reload_nginx_checked();
-            let (stdout, _) = retry_until("custom listen never recognised", || {
-                let (code, stdout, stderr) = x67_run(&mut stat, &["update", domain, "--ssl"]);
-                if code == Some(0) {
-                    Ok((stdout, stderr))
-                } else {
-                    Err(format!("{listen}: {stdout}{stderr}"))
-                }
-            });
-            assert!(stdout.contains(NO_OP), "{stdout}");
+            let (stdout, _) = urls_update(&mut stat, &["--ssl"], 0);
+            assert!(stdout.contains(NO_OP), "{listen}: {stdout}");
         }
         std::fs::write(stat.site.conf(), &original).unwrap();
         reload_nginx_checked();
@@ -4145,10 +4212,14 @@ x67_license = "X67-LICENSE-VALUE-123"
         assert!(stderr.contains("WordPress URLs not checked"), "{stderr}");
         assert!(stderr.contains(&rerun), "{stderr}");
         assert_ssl_installed(&cleanup.site);
-        // Still unknown on a re-run: refused as always, with the warning.
-        let (_, stderr) = urls_update(&mut cleanup, &["--ssl"], 1);
-        assert!(stderr.contains("SSL seems to already exist"), "{stderr}");
-        assert!(stderr.contains("WordPress URLs not checked"), "{stderr}");
+        // Still unknown on a re-run: refused, naming only that cause.
+        for flags in [&["--ssl"][..], &["--ssl", "--php", "8.5"]] {
+            let (_, stderr) = urls_update(&mut cleanup, flags, 1);
+            assert!(stderr.contains("✗ WordPress URLs not checked"), "{stderr}");
+            assert_eq!(stderr.matches("not checked").count(), 1, "{stderr}");
+            assert!(!stderr.contains("SSL seems to already exist"), "{stderr}");
+            assert!(!stderr.contains("/etc/nginx/ssl"), "{stderr}");
+        }
         drop(hidden);
 
         assert_eq!(urls_of(&cleanup.site), (http.clone(), http));
@@ -4201,20 +4272,9 @@ x67_license = "X67-LICENSE-VALUE-123"
 
         // The wrapper lets acme.sh's own reload (the first) through and fails
         // e2sp's.
-        let shim = tempfile::TempDir::new().unwrap();
-        let wrapper = shim.path().join("nginx");
-        let marker = shim.path().join("reloaded");
-        let script = format!(
-            "#!/bin/sh\nif [ \"$1\" = -s ]; then\n  [ -e {0} ] && {{ echo refused >&2; exit 1; }}\n  touch {0}\nfi\nexec /usr/sbin/nginx \"$@\"\n",
-            marker.display()
-        );
-        std::fs::write(&wrapper, script).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path = format!(
-            "{}:{}",
-            shim.path().display(),
-            std::env::var("PATH").unwrap()
+        let (_shim, path) = urls_path_shim(
+            "nginx",
+            "marker=$(dirname \"$0\")/reloaded\nif [ \"$1\" = -s ]; then\n  [ -e \"$marker\" ] && { echo refused >&2; exit 1; }\n  touch \"$marker\"\nfi\nexec /usr/sbin/nginx \"$@\"",
         );
         let out = cmd!()
             .args(["update", domain, "--ssl"])
@@ -4238,6 +4298,113 @@ x67_license = "X67-LICENSE-VALUE-123"
         let conf = std::fs::read_to_string(cleanup.site.conf()).unwrap();
         assert_eq!(conf.matches("php8.3-fpm.sock").count(), 2, "{conf}");
         https_get(&cleanup.site, 200);
+    }
+
+    /// A directory with an executable `name` (shell `script`) and a `PATH`
+    /// that finds it first.
+    fn urls_path_shim(name: &str, script: &str) -> (tempfile::TempDir, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join(name);
+        std::fs::write(&file, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            dir.path().display(),
+            std::env::var("PATH").unwrap()
+        );
+        (dir, path)
+    }
+
+    /// An expired certificate is not live HTTPS on any path (first-time,
+    /// no-op, resumed switch, `--setup`): exit 1, the renewal command, URLs
+    /// untouched. With a valid certificate the printed re-run finishes.
+    #[test]
+    #[ignore]
+    fn test_urls_expired_certificate_never_switches_as_root() {
+        let _root = root_test_lock();
+        const TEST: &str = "test_urls_expired_certificate_never_switches_as_root";
+        if !x67_may_run(TEST, false) || !e2e_image_or_skip(TEST, "needs OpenSSL 3.4") {
+            return;
+        }
+        let mut cleanup = urls_installed_http_site("urls-expired.e2sp.test");
+        let domain = cleanup.site.0;
+        let (http, https) = (format!("http://{domain}"), format!("https://{domain}"));
+        let renew = format!("acme.sh --renew -d {domain} --force");
+        let assert_refused = |stderr: &str| {
+            assert!(stderr.contains("has expired"), "{stderr}");
+            assert!(stderr.contains(&renew), "{stderr}");
+            assert!(!stderr.contains("SSL seems to already exist"), "{stderr}");
+            assert!(!stderr.contains("does not answer"), "{stderr}");
+        };
+
+        // First-time: a fresh certificate is only ever expired by a wrong
+        // clock, so openssl's answer is faked.
+        let (_shim, path) = urls_path_shim(
+            "openssl",
+            "[ \"$1 $2 $3\" = 'x509 -checkend 0' ] && exit 1\nexec /usr/bin/openssl \"$@\"",
+        );
+        let out = cmd!()
+            .args(["update", domain, "--ssl"])
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert_refused(&String::from_utf8_lossy(&out.stderr));
+        assert_ssl_installed(&cleanup.site);
+        assert_eq!(urls_of(&cleanup.site), (http.clone(), http.clone()));
+
+        const EXPIRED: [&str; 4] = [
+            "-not_before",
+            "20200101000000Z",
+            "-not_after",
+            "20210101000000Z",
+        ];
+        // Resumed switch (both URLs are still on http).
+        install_certificate(&cleanup.site, &EXPIRED);
+        let (_, stderr) = urls_update(&mut cleanup, &["--ssl"], 1);
+        assert_refused(&stderr);
+        assert_eq!(urls_of(&cleanup.site), (http.clone(), http));
+
+        install_certificate(&cleanup.site, &["-days", "30"]);
+        urls_update(&mut cleanup, &["--ssl"], 0);
+        assert_eq!(urls_of(&cleanup.site), (https.clone(), https.clone()));
+
+        // Nothing left to switch: not a no-op either.
+        install_certificate(&cleanup.site, &EXPIRED);
+        let (stdout, stderr) = urls_update(&mut cleanup, &["--ssl"], 1);
+        assert_refused(&stderr);
+        assert!(!stdout.contains("already enabled"), "{stdout}");
+        assert_eq!(urls_of(&cleanup.site), (https.clone(), https));
+    }
+
+    /// Without `openssl` the message says so instead of blaming nginx. The
+    /// `PATH` holds only what e2sp needs besides it.
+    #[test]
+    #[ignore]
+    fn test_urls_missing_openssl_is_not_blamed_on_nginx_as_root() {
+        let _root = root_test_lock();
+        const TEST: &str = "test_urls_missing_openssl_is_not_blamed_on_nginx_as_root";
+        if !x67_may_run(TEST, false) || !e2e_image_or_skip(TEST, "knows the tools' paths") {
+            return;
+        }
+        let mut stat = x67_guard("urls-noopenssl.e2sp.test");
+        let domain = stat.site.0;
+        x67_ok(&mut stat, &["spawn", domain, "--no-wp", "--ssl"]);
+        let bin = tempfile::TempDir::new().unwrap();
+        for tool in ["/usr/sbin/nginx", "/usr/local/bin/acme.sh"] {
+            let name = std::path::Path::new(tool).file_name().unwrap();
+            std::os::unix::fs::symlink(tool, bin.path().join(name)).unwrap();
+        }
+        let out = cmd!()
+            .args(["update", domain, "--ssl"])
+            .env("PATH", bin.path())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("openssl did not run"), "{stderr}");
+        assert!(!stderr.contains("does not answer"), "{stderr}");
     }
 
     // ===== END update --ssl on an installed WordPress =====

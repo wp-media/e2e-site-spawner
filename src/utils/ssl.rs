@@ -935,7 +935,7 @@ fn find_acme_cert_dir(config_home: &Path, site_name: &str) -> Option<PathBuf> {
 /// * `false` - The certificate is valid for longer, or openssl is unavailable.
 ///   Treating an undeterminable certificate as valid keeps the tool from forcing
 ///   a needless re-issue; the install step still verifies what it copies.
-fn is_certificate_expiring(cert_path: &Path, within_secs: u64) -> bool {
+pub fn is_certificate_expiring(cert_path: &Path, within_secs: u64) -> bool {
     Command::new("openssl")
         .args([
             "x509",

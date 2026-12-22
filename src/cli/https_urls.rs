@@ -9,8 +9,8 @@
 //! not serve, so before any write (new certificate or not) HTTPS must be
 //! *live*: e2sp's block is active in the site's config
 //! ([`crate::nginx::https_block`]) and the running Nginx answers a local TLS
-//! handshake with the installed certificate ([`crate::utils::tls_probe`]).
-//! Nothing here ever reverts working SSL.
+//! handshake with the installed, unexpired certificate
+//! ([`crate::utils::tls_probe`]). Nothing here ever reverts working SSL.
 //!
 //! On a site that already has e2sp's active HTTPS block, the `--ssl` step
 //! (which would only refuse) is replaced when there is a better answer:
@@ -20,6 +20,9 @@
 //! - nothing is left to do and HTTPS is live: no-op, exit 0
 //!   (`UrlSwitch::AlreadyEnabled`).
 //!
+//! Otherwise the step refuses (exit 1) with the actual cause
+//! (`UrlSwitch::Refused`): HTTPS is not live, or the URLs cannot be read.
+//!
 //! Exit-code rule: `1` when a switch was needed and did not happen (HTTPS not
 //! live, a write failed, WordPress still uses the old value). What e2sp
 //! cannot look into (no WP-CLI, broken site) or leaves on purpose (constant,
@@ -27,21 +30,19 @@
 //! `--ssl`, which never requires WP-CLI.
 
 use std::net::SocketAddr;
-use std::path::Path;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
 
 use colored::Colorize;
 
 use crate::cli::setup::php_fallback_warning;
 use crate::cli::setup::update::{has_wp_config, manual_step_lines, update_ssl_outcome};
-use crate::cli::update_steps::{NginxApply, UpdateStep, UpdateStepOutcome};
+use crate::cli::update_steps::{NginxApply, StepFailure, UpdateStep, UpdateStepOutcome};
 use crate::constants::{HTTPS_LIVE_TIMEOUT, WP_CLI_PATH};
 use crate::nginx::config::NginxConfig;
-use crate::nginx::https_block::active_https_addresses;
-use crate::utils::php::PhpVersion;
-use crate::utils::tls_probe::serves_https;
+use crate::nginx::https_block::HttpsBlock;
+use crate::utils::tls_probe::{HttpsProblem, check_https};
 use crate::utils::wp_cli::{RunStep, WpCli, WpCliError, check_phar, ensure_wp_cli_state_dir};
-use crate::utils::wp_setup::{SslOutcome, config_has_https, is_installed};
+use crate::utils::wp_setup::{SslOutcome, is_installed};
 use crate::utils::wp_urls::{
     KeepReason, KeptUrl, SiteUrls, UrlChange, UrlPlan, Verdict, display_url, plan_urls,
     read_site_urls, switch_steps, verdict,
@@ -76,9 +77,19 @@ pub(super) enum UrlSwitch {
     /// HTTPS is live and nothing can be switched: replaces the `--ssl` step
     /// with a no-op. `None` with `--setup`, which reports WordPress itself.
     AlreadyEnabled(Option<WpUrlState>),
-    /// An HTTPS block exists but is not live, or WordPress cannot be read: the
-    /// `--ssl` step refuses, then this state is reported.
-    ReportOnly(WpUrlState),
+    /// The `--ssl` step must refuse for this reason.
+    Refused(SslRefusal),
+}
+
+/// Why `--ssl` is refused on a site with e2sp's active HTTPS block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SslRefusal {
+    /// HTTPS does not work; the state of WordPress is reported separately
+    /// (`None` with `--setup`).
+    NotLive(HttpsProblem, Option<WpUrlState>),
+    /// HTTPS works, but the WordPress URLs cannot be read (cause): a switch
+    /// may be pending, so this is never called "nothing to change".
+    UrlsUnknown(String),
 }
 
 /// How the update ended, as far as the URL switch cares.
@@ -151,19 +162,18 @@ impl UrlSwitch {
         current_config: &str,
         nginx_config: &NginxConfig,
     ) -> Self {
-        let has_https = ssl
-            && config_has_https(current_config)
-            && !https_addresses(current_config, nginx_config).is_empty();
-        if !ssl || (setup && !has_https) {
+        if !ssl {
             return Self::NotRequested;
         }
-        if !has_https {
-            return Self::AfterSsl;
-        }
+        let HttpsBlock::Active(listens) = nginx_config.https_block_in(current_config) else {
+            return if setup {
+                Self::NotRequested
+            } else {
+                Self::AfterSsl
+            };
+        };
         let state = (!setup).then(|| inspect_site(nginx_config));
-        let switch = Self::for_https_site(state, || {
-            https_is_live(current_config, nginx_config, Duration::ZERO)
-        });
+        let switch = Self::for_https_site(state, || check_site_https(&listens, nginx_config));
         if let Some(line) = switch.announcement(&nginx_config.site_name) {
             println!("{line}");
         }
@@ -175,15 +185,21 @@ impl UrlSwitch {
     /// # Arguments
     ///
     /// * `state` - From [`inspect_site`]; `None` with `--setup`.
-    /// * `is_live` - Whether HTTPS is live; asked only when it decides.
-    fn for_https_site(state: Option<WpUrlState>, is_live: impl FnOnce() -> bool) -> Self {
+    /// * `check` - Whether HTTPS is live; asked only when it decides (a
+    ///   resumed switch checks after its reload).
+    fn for_https_site(
+        state: Option<WpUrlState>,
+        check: impl FnOnce() -> Result<(), HttpsProblem>,
+    ) -> Self {
         match state {
             Some(WpUrlState::Installed(plan)) if !plan.changes.is_empty() => Self::Resume(plan),
-            // Something may be pending: never call that "nothing to do".
-            Some(state @ WpUrlState::Unknown(_)) => Self::ReportOnly(state),
-            state if is_live() => Self::AlreadyEnabled(state),
-            Some(state) => Self::ReportOnly(state),
-            None => Self::NotRequested,
+            state => match (check(), state) {
+                (Err(problem), state) => Self::Refused(SslRefusal::NotLive(problem, state)),
+                (Ok(()), Some(WpUrlState::Unknown(cause))) => {
+                    Self::Refused(SslRefusal::UrlsUnknown(cause))
+                }
+                (Ok(()), state) => Self::AlreadyEnabled(state),
+            },
         }
     }
 
@@ -204,6 +220,24 @@ impl UrlSwitch {
         matches!(self, Self::Resume(_) | Self::AlreadyEnabled(_))
     }
 
+    /// Lets the `--ssl` step run, or refuses it with the actual cause.
+    ///
+    /// # Arguments
+    ///
+    /// * `nginx_config` - The site being updated.
+    ///
+    /// # Errors
+    ///
+    /// [`StepFailure::AlreadyPresent`] (already reported) for
+    /// [`UrlSwitch::Refused`]; nothing was changed.
+    pub(super) fn allow_ssl_step(&self, nginx_config: &NginxConfig) -> Result<(), StepFailure> {
+        let Self::Refused(refusal) = self else {
+            return Ok(());
+        };
+        eprint_lines(&refusal_lines(refusal, nginx_config));
+        Err(StepFailure::AlreadyPresent)
+    }
+
     /// Whether Nginx must be reloaded even if no step changed its config: an
     /// earlier reload may have failed, leaving the HTTPS block on disk only.
     pub(super) fn needs_reload(&self) -> bool {
@@ -214,8 +248,13 @@ impl UrlSwitch {
     fn action(self, run: UpdateRun) -> UrlAction {
         match self {
             Self::NotRequested => UrlAction::Nothing,
-            Self::ReportOnly(state) | Self::AlreadyEnabled(Some(state)) => UrlAction::Report(state),
-            Self::AlreadyEnabled(None) => UrlAction::Nothing,
+            // "Finish the installation at https://…" would be wrong now.
+            Self::Refused(SslRefusal::NotLive(_, Some(WpUrlState::NotInstalled))) => {
+                UrlAction::Nothing
+            }
+            Self::Refused(SslRefusal::NotLive(_, Some(state)))
+            | Self::AlreadyEnabled(Some(state)) => UrlAction::Report(state),
+            Self::Refused(_) | Self::AlreadyEnabled(None) => UrlAction::Nothing,
             Self::Resume(plan) if run.apply == NginxApply::Reloaded => UrlAction::Switch(plan),
             Self::Resume(_) => UrlAction::Postpone,
             Self::AfterSsl if run.ssl != SslOutcome::Succeeded || run.wordpress_added => {
@@ -265,34 +304,32 @@ impl UrlSwitch {
     }
 }
 
-/// Addresses on which `config` actively serves the site with e2sp's
-/// certificate (see [`active_https_addresses`]).
-fn https_addresses(config: &str, nginx_config: &NginxConfig) -> Vec<SocketAddr> {
-    nginx_config
-        .ssl_root
-        .as_deref()
-        .map(|ssl_root| active_https_addresses(config, &nginx_config.site_name, ssl_root))
-        .unwrap_or_default()
-}
-
-/// Whether the running Nginx serves the site over HTTPS with the installed
-/// certificate (see [`serves_https`]).
+/// Checks that the running Nginx serves the site over HTTPS (see
+/// [`check_https`]), giving a reload [`HTTPS_LIVE_TIMEOUT`] to take effect.
 ///
 /// # Arguments
 ///
-/// * `config` - The site's nginx config text.
+/// * `listens` - Addresses of its active HTTPS block.
 /// * `nginx_config` - The site.
-/// * `patience` - How long to wait for a reload to take effect.
-fn https_is_live(config: &str, nginx_config: &NginxConfig, patience: Duration) -> bool {
-    let Some(ssl_root) = nginx_config.ssl_root.as_deref() else {
-        return false;
-    };
-    serves_https(
-        &https_addresses(config, nginx_config),
+///
+/// # Errors
+///
+/// Why HTTPS is not live.
+fn check_site_https(
+    listens: &[SocketAddr],
+    nginx_config: &NginxConfig,
+) -> Result<(), HttpsProblem> {
+    check_https(
+        listens,
         &nginx_config.site_name,
-        &Path::new(ssl_root).join("fullchain.pem"),
-        patience,
+        &fullchain_of(nginx_config),
+        HTTPS_LIVE_TIMEOUT,
     )
+}
+
+/// The site's installed certificate chain.
+fn fullchain_of(nginx_config: &NginxConfig) -> PathBuf {
+    Path::new(&nginx_config.ssl_dir()).join("fullchain.pem")
 }
 
 /// WP-CLI runner of the site, with the PHP CLI of its PHP-FPM version.
@@ -366,8 +403,13 @@ fn switch_urls(cli: &WpCli, plan: &UrlPlan, nginx_config: &NginxConfig) -> Resul
         return Ok(());
     }
     let config = std::fs::read_to_string(&nginx_config.nginx_config_file_path).unwrap_or_default();
-    if !https_is_live(&config, nginx_config, HTTPS_LIVE_TIMEOUT) {
-        eprint_lines(&not_live_lines(site_name));
+    let live = match nginx_config.https_block_in(&config) {
+        HttpsBlock::Active(listens) => check_site_https(&listens, nginx_config),
+        _ => Err(HttpsProblem::NotServed),
+    };
+    if let Err(problem) = live {
+        let headline = "✗ WordPress was not switched to https";
+        eprint_lines(&not_live_lines(headline, &problem, nginx_config));
         return Err(());
     }
     println!("Switching WordPress to https with WP-CLI...");
@@ -504,19 +546,76 @@ fn closing_lines(cli: &WpCli, retry: &[UrlChange], site_name: &str) -> Vec<Strin
     lines
 }
 
-/// Lines when the running Nginx does not serve the site's HTTPS (pure).
-fn not_live_lines(site_name: &str) -> Vec<String> {
-    vec![
-        format!(
-            "✗ WordPress was not switched to https: Nginx does not answer https://{site_name} on this server with the installed certificate."
+/// Lines refusing the `--ssl` step (pure).
+///
+/// # Arguments
+///
+/// * `refusal` - Why.
+/// * `nginx_config` - The site.
+fn refusal_lines(refusal: &SslRefusal, nginx_config: &NginxConfig) -> Vec<String> {
+    match refusal {
+        SslRefusal::NotLive(problem, _) => {
+            let headline = format!(
+                "✗ SSL is set up for site '{}', but HTTPS is not live",
+                nginx_config.site_name
+            );
+            not_live_lines(&headline, problem, nginx_config)
+        }
+        SslRefusal::UrlsUnknown(cause) => {
+            let mut lines = unknown_lines(cause, nginx_config);
+            lines[0].insert_str(0, "✗ ");
+            lines
+        }
+    }
+}
+
+/// Lines when HTTPS is not live: the cause and how to finish (pure).
+///
+/// # Arguments
+///
+/// * `headline` - What did not happen; the cause is appended.
+/// * `problem` - From [`check_site_https`].
+/// * `nginx_config` - The site.
+fn not_live_lines(
+    headline: &str,
+    problem: &HttpsProblem,
+    nginx_config: &NginxConfig,
+) -> Vec<String> {
+    let site_name = &nginx_config.site_name;
+    let fullchain = fullchain_of(nginx_config);
+    let fullchain = fullchain.display();
+    let rerun = rerun_command(site_name);
+    let (cause, remedy) = match problem {
+        HttpsProblem::CertificateUnreadable => (
+            format!("the certificate {fullchain} is missing or unreadable."),
+            vec![format!("  Restore that file, then run: {rerun}")],
         ),
-        "  Check that port 443 is not used by another program and see /var/log/nginx/error.log."
-            .to_string(),
-        format!(
-            "  Then run: sudo nginx -t && sudo systemctl reload nginx && {}",
-            rerun_command(site_name)
+        // `--force`: acme.sh may hold a newer certificate it failed to
+        // install, and would then skip the renewal as not due.
+        HttpsProblem::CertificateExpired => (
+            format!("the certificate {fullchain} has expired."),
+            vec![
+                format!("  Renew it as root: acme.sh --renew -d {site_name} --force"),
+                format!("  Then run: {rerun}"),
+            ],
         ),
-    ]
+        HttpsProblem::ProbeFailed(error) => (
+            format!("it could not be checked, because openssl did not run: {error}"),
+            vec![format!("  Fix or install openssl, then run: {rerun}")],
+        ),
+        HttpsProblem::NotServed => (
+            format!(
+                "Nginx does not answer https://{site_name} on this server with the installed certificate."
+            ),
+            vec![
+                "  Check that port 443 is not used by another program, that no site sets `proxy_protocol` on it (it then applies to all of them), and see /var/log/nginx/error.log.".to_string(),
+                format!("  Then run: sudo nginx -t && sudo systemctl reload nginx && {rerun}"),
+            ],
+        ),
+    };
+    std::iter::once(format!("{headline}: {cause}"))
+        .chain(remedy)
+        .collect()
 }
 
 /// Reassurance closing every failed switch.
@@ -594,15 +693,15 @@ fn postponed_lines(site_name: &str) -> Vec<String> {
 /// # Arguments
 ///
 /// * `cause` - Why, safe to print.
-/// * `site_name` - The site.
-/// * `php` - Its PHP version, for the package names.
-fn unknown_lines(cause: &str, site_name: &str, php: PhpVersion) -> Vec<String> {
+/// * `nginx_config` - The site (name, and PHP version for the package names).
+fn unknown_lines(cause: &str, nginx_config: &NginxConfig) -> Vec<String> {
+    let php = nginx_config.php_version;
     vec![
         format!("WordPress URLs not checked: {cause}"),
         "  If WordPress is installed, siteurl and home may still use http://.".to_string(),
         format!(
             "  Fix the cause (WP-CLI at {WP_CLI_PATH}, php{php}-cli, php{php}-mysql or the site itself), then run: {}",
-            rerun_command(site_name)
+            rerun_command(&nginx_config.site_name)
         ),
         "  Without WP-CLI: change both URLs in wp-admin > Settings > General.".to_string(),
     ]
@@ -626,7 +725,7 @@ fn report_state(state: &WpUrlState, nginx_config: &NginxConfig) {
             "WordPress multisite: its URLs were left unchanged; switch the network's sites to https by hand",
         ),
         WpUrlState::Unknown(cause) => {
-            warn(&unknown_lines(cause, site_name, nginx_config.php_version).join("\n"));
+            warn(&unknown_lines(cause, nginx_config).join("\n"));
         }
     }
 }
@@ -650,10 +749,20 @@ mod tests {
     use crate::utils::wp_cli::{PhpCliChoice, WpCliStep};
     use crate::utils::wp_urls::{ReportedUrl, UrlOption};
     use std::cell::RefCell;
-    use std::path::PathBuf;
     use tempfile::TempDir;
 
     const SITE: &str = "example.com";
+
+    /// [`SITE`] as `update --ssl` sees it, on PHP 8.3.
+    fn site() -> NginxConfig {
+        NginxConfig::new(
+            SITE.to_string(),
+            "/var/www/html".to_string(),
+            "/nonexistent".to_string(),
+            true,
+        )
+        .with_php_version(ver("8.3"))
+    }
 
     /// A `Failed` WP-CLI error.
     fn failed(status: i32, stderr: &str) -> WpCliError {
@@ -764,15 +873,21 @@ mod tests {
         let https = config.generate_config(NginxProtocol::Https);
         let prepare = |ssl, setup, text: &str| UrlSwitch::prepare(ssl, setup, text, &config);
         // An active block that is not live (no such certificate): refused.
+        let refused = |state| {
+            UrlSwitch::Refused(SslRefusal::NotLive(
+                HttpsProblem::CertificateUnreadable,
+                state,
+            ))
+        };
         assert_eq!(
             prepare(true, false, &https),
-            UrlSwitch::ReportOnly(WpUrlState::NotWordPress)
+            refused(Some(WpUrlState::NotWordPress))
         );
-        assert_eq!(prepare(true, true, &https), UrlSwitch::NotRequested);
+        assert_eq!(prepare(true, true, &https), refused(None));
         assert_eq!(prepare(false, false, &https), UrlSwitch::NotRequested);
         // Commented out, or without e2sp's marker: the --ssl step decides.
         let disabled: String = https.lines().map(|l| format!("# {l}\n")).collect();
-        assert!(config_has_https(&disabled));
+        assert_eq!(config.https_block_in(&disabled), HttpsBlock::Unrecognised);
         let unmarked = https.replace(NGINX_HTTPS_CONFIG_MARKER, "");
         for text in [disabled.as_str(), unmarked.as_str(), ""] {
             assert_eq!(prepare(true, false, text), UrlSwitch::AfterSsl);
@@ -784,7 +899,10 @@ mod tests {
 
     #[test]
     fn a_site_with_https_resumes_is_a_no_op_or_refuses() {
-        let decide = |state, live: bool| UrlSwitch::for_https_site(state, || live);
+        let expired = || Err(HttpsProblem::CertificateExpired);
+        let not_live = |state| {
+            UrlSwitch::Refused(SslRefusal::NotLive(HttpsProblem::CertificateExpired, state))
+        };
         // Pending changes: liveness is checked after the reload, not here.
         let resume =
             UrlSwitch::for_https_site(Some(WpUrlState::Installed(pending())), || panic!("asked"));
@@ -793,24 +911,61 @@ mod tests {
 
         // Unknown may hide something pending: refused even if live.
         let unknown = WpUrlState::Unknown("x".to_string());
-        let refused = decide(Some(unknown.clone()), true);
-        assert_eq!(refused, UrlSwitch::ReportOnly(unknown));
+        assert_eq!(
+            UrlSwitch::for_https_site(Some(unknown.clone()), || Ok(())),
+            UrlSwitch::Refused(SslRefusal::UrlsUnknown("x".to_string()))
+        );
+        assert_eq!(
+            UrlSwitch::for_https_site(Some(unknown.clone()), expired),
+            not_live(Some(unknown))
+        );
 
         for state in [
-            WpUrlState::Installed(UrlPlan::default()),
-            WpUrlState::NotInstalled,
-            WpUrlState::NotWordPress,
-            WpUrlState::Multisite,
+            Some(WpUrlState::Installed(UrlPlan::default())),
+            Some(WpUrlState::NotInstalled),
+            Some(WpUrlState::NotWordPress),
+            Some(WpUrlState::Multisite),
+            None,
         ] {
-            let no_op = decide(Some(state.clone()), true);
-            assert_eq!(no_op, UrlSwitch::AlreadyEnabled(Some(state.clone())));
+            let no_op = UrlSwitch::for_https_site(state.clone(), || Ok(()));
+            assert_eq!(no_op, UrlSwitch::AlreadyEnabled(state.clone()));
             assert!(no_op.replaces_ssl_step() && !no_op.needs_reload());
-            let refused = decide(Some(state.clone()), false);
-            assert_eq!(refused, UrlSwitch::ReportOnly(state));
+            let refused = UrlSwitch::for_https_site(state.clone(), expired);
+            assert_eq!(refused, not_live(state));
             assert!(!refused.replaces_ssl_step() && !refused.needs_reload());
         }
-        assert_eq!(decide(None, true), UrlSwitch::AlreadyEnabled(None));
-        assert_eq!(decide(None, false), UrlSwitch::NotRequested);
+    }
+
+    #[test]
+    fn only_a_refusal_stops_the_ssl_step() {
+        let refused = UrlSwitch::Refused(SslRefusal::UrlsUnknown("x".to_string()));
+        assert_eq!(
+            refused.allow_ssl_step(&site()),
+            Err(StepFailure::AlreadyPresent)
+        );
+        for allowed in [UrlSwitch::NotRequested, UrlSwitch::AfterSsl] {
+            assert_eq!(allowed.allow_ssl_step(&site()), Ok(()));
+        }
+    }
+
+    #[test]
+    fn a_refusal_reports_wordpress_without_repeating_or_misleading() {
+        let action = |refusal| UrlSwitch::Refused(refusal).action(run(NginxApply::NotNeeded));
+        let not_live = |state| action(SslRefusal::NotLive(HttpsProblem::NotServed, state));
+        for state in [
+            WpUrlState::Multisite,
+            WpUrlState::Unknown("x".to_string()),
+            WpUrlState::Installed(UrlPlan::default()),
+        ] {
+            assert_eq!(not_live(Some(state.clone())), UrlAction::Report(state));
+        }
+        // No "finish it at https://…" while HTTPS does not work.
+        assert_eq!(not_live(Some(WpUrlState::NotInstalled)), UrlAction::Nothing);
+        assert_eq!(not_live(None), UrlAction::Nothing);
+        assert_eq!(
+            action(SslRefusal::UrlsUnknown("x".to_string())),
+            UrlAction::Nothing
+        );
     }
 
     #[test]
@@ -823,7 +978,7 @@ mod tests {
         for silent in [
             UrlSwitch::NotRequested,
             UrlSwitch::AfterSsl,
-            UrlSwitch::ReportOnly(WpUrlState::Multisite),
+            UrlSwitch::Refused(SslRefusal::UrlsUnknown("x".to_string())),
         ] {
             assert_eq!(line(silent), None);
         }
@@ -869,10 +1024,6 @@ mod tests {
         assert_eq!(
             UrlSwitch::NotRequested.action(run(NginxApply::Reloaded)),
             UrlAction::Nothing
-        );
-        assert_eq!(
-            UrlSwitch::ReportOnly(WpUrlState::Multisite).action(run(NginxApply::NotNeeded)),
-            UrlAction::Report(WpUrlState::Multisite)
         );
         assert_eq!(
             UrlSwitch::AlreadyEnabled(Some(WpUrlState::Multisite))
@@ -1097,11 +1248,55 @@ mod tests {
     #[test]
     fn unknown_and_postponed_lines_print_the_rerun() {
         let rerun = "sudo e2sp update example.com --ssl";
-        let text = unknown_lines("no phar", SITE, ver("8.3")).join("\n");
+        let text = unknown_lines("no phar", &site()).join("\n");
         assert!(text.contains("not checked: no phar"), "{text}");
         assert!(text.contains("php8.3-cli, php8.3-mysql"), "{text}");
         assert!(text.contains(rerun), "{text}");
         assert!(postponed_lines(SITE).join("\n").contains(rerun));
-        assert!(not_live_lines(SITE).join("\n").contains(rerun));
+    }
+
+    #[test]
+    fn each_https_problem_names_only_its_own_cause() {
+        let lines = |problem| refusal_lines(&SslRefusal::NotLive(problem, None), &site());
+        let all = [
+            (HttpsProblem::CertificateUnreadable, "missing or unreadable"),
+            (HttpsProblem::CertificateExpired, "has expired"),
+            (
+                HttpsProblem::ProbeFailed("cannot start openssl: not found".to_string()),
+                "openssl did not run: cannot start openssl",
+            ),
+            (HttpsProblem::NotServed, "Nginx does not answer"),
+        ];
+        for (problem, cause) in &all {
+            let text = lines(problem.clone()).join("\n");
+            for (_, other) in &all {
+                assert_eq!(text.contains(other), other == cause, "{text}");
+            }
+            assert!(text.starts_with("✗ SSL is set up for site"), "{text}");
+            assert!(
+                text.ends_with("sudo e2sp update example.com --ssl"),
+                "{text}"
+            );
+        }
+        let expired = lines(HttpsProblem::CertificateExpired);
+        assert_eq!(
+            expired[1],
+            "  Renew it as root: acme.sh --renew -d example.com --force"
+        );
+        assert!(lines(HttpsProblem::NotServed)[1].contains("proxy_protocol"));
+    }
+
+    #[test]
+    fn unreadable_urls_are_refused_with_that_cause_only() {
+        let refusal = SslRefusal::UrlsUnknown("no phar".to_string());
+        let text = refusal_lines(&refusal, &site()).join("\n");
+        assert!(
+            text.starts_with("✗ WordPress URLs not checked: no phar\n"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("HTTPS block") && !text.contains("/etc/nginx"),
+            "{text}"
+        );
     }
 }
