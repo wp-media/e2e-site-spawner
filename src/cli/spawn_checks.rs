@@ -12,7 +12,7 @@
 
 use std::io::ErrorKind;
 
-use crate::constants::NGINX_CONF_D_PATH;
+use crate::constants::SITES_PATH;
 use crate::utils::db::{DbError, create_db_name, validate_db_name};
 
 /// Why `spawn` cannot start: something it would create is already there, or
@@ -42,6 +42,9 @@ pub(super) enum SpawnObstacle {
     Database {
         /// Its name.
         name: String,
+        /// The `wp-config.php` files that name it or cannot be read
+        /// ([`crate::utils::wp_config_scan::wp_configs_naming_db`]).
+        maybe_used_by: Vec<String>,
     },
     /// The server could not be asked whether the database exists.
     DatabaseUnknown {
@@ -64,6 +67,8 @@ pub(super) enum SpawnObstacle {
 ///   it MySQL is never contacted.
 /// * `database_exists` - Asks the server
 ///   ([`crate::utils::db::database_exists`]).
+/// * `configs_naming_db` - Finds the sites that may use an existing database
+///   ([`crate::utils::wp_config_scan::wp_configs_naming_db`]).
 ///
 /// # Errors
 ///
@@ -73,6 +78,7 @@ pub(super) fn check_spawn_obstacles(
     ssl_root: Option<&str>,
     wordpress: bool,
     database_exists: impl FnOnce(&str) -> Result<bool, DbError>,
+    configs_naming_db: impl FnOnce(&str) -> Vec<String>,
 ) -> Result<(), SpawnObstacle> {
     let db_name = wordpress.then(|| create_db_name(site_name));
     if let Some(name) = &db_name {
@@ -82,7 +88,7 @@ pub(super) fn check_spawn_obstacles(
         check_ssl_directory(path)?;
     }
     match db_name {
-        Some(name) => check_database(name, database_exists),
+        Some(name) => check_database(name, database_exists, configs_naming_db),
         None => Ok(()),
     }
 }
@@ -130,6 +136,8 @@ fn check_ssl_directory(path: &str) -> Result<(), SpawnObstacle> {
 ///
 /// * `name` - The database name (valid).
 /// * `database_exists` - Asks the server.
+/// * `configs_naming_db` - Finds the sites that may use it (asked only if it
+///   exists).
 ///
 /// # Errors
 ///
@@ -137,10 +145,14 @@ fn check_ssl_directory(path: &str) -> Result<(), SpawnObstacle> {
 fn check_database(
     name: String,
     database_exists: impl FnOnce(&str) -> Result<bool, DbError>,
+    configs_naming_db: impl FnOnce(&str) -> Vec<String>,
 ) -> Result<(), SpawnObstacle> {
     match database_exists(&name) {
         Ok(false) => Ok(()),
-        Ok(true) => Err(SpawnObstacle::Database { name }),
+        Ok(true) => Err(SpawnObstacle::Database {
+            maybe_used_by: configs_naming_db(&name),
+            name,
+        }),
         Err(e) => Err(SpawnObstacle::DatabaseUnknown {
             name,
             error: e.to_string(),
@@ -161,24 +173,23 @@ impl SpawnObstacle {
         match self {
             Self::DatabaseName { name, error } => vec![
                 because(format!("its database name '{name}' cannot be used: {error}")),
-                "  Nothing was changed. The database is named wp_<site>, so the name of a WordPress site can have at most 61 characters: choose a shorter one (a static site, --no-wp, has no database).".to_string(),
+                "  Nothing was changed. The database is named wp_<site>, so the name of a WordPress site can have at most 61 characters: choose a shorter one (or use --no-wp: a static site has no database, but nginx may need a larger server_names_hash_bucket_size for so long a name).".to_string(),
             ],
             Self::SslDirectory { path } => vec![
                 because(format!("its SSL directory '{path}' already exists.")),
                 "  Nothing was changed. It may hold certificates another Nginx config uses: look inside first.".to_string(),
                 format!("  If nobody needs it, remove only it and retry: sudo rm -r {path}"),
-                force_delete_note(site_name, &format!("database '{}'", create_db_name(site_name))),
+                force_delete_note(site_name),
             ],
             Self::SslDirectoryUnknown { path, error } => vec![
                 because(format!("cannot check whether its SSL directory '{path}' already exists: {error}")),
                 "  Nothing was changed.".to_string(),
             ],
-            Self::Database { name } => vec![
-                because(format!("its database '{name}' already exists.")),
-                format!("  Nothing was changed. No other site in {NGINX_CONF_D_PATH} uses that database name, but the data may still belong to someone: look inside first, or choose another site name."),
-                format!("  If nobody needs it, back it up, drop only it as MySQL root and retry: DROP DATABASE `{name}`;"),
-                force_delete_note(site_name, "SSL directory"),
-            ],
+            Self::Database { name, maybe_used_by } => {
+                let mut lines = vec![because(format!("its database '{name}' already exists."))];
+                lines.extend(database_advice(site_name, name, maybe_used_by));
+                lines
+            }
             Self::DatabaseUnknown { name, error } => vec![
                 because(format!("cannot check whether its database '{name}' already exists: {error}")),
                 "  Nothing was changed. WordPress needs the MySQL/MariaDB server: make sure it runs and answers, then retry.".to_string(),
@@ -187,15 +198,46 @@ impl SpawnObstacle {
     }
 }
 
-/// The line saying what `delete --force` would remove besides the obstacle.
+/// What to do about an existing database: how to drop it is only told when no
+/// `wp-config.php` was found that may use it, and never as proven unused.
+///
+/// # Arguments
+///
+/// * `site_name` - The site that was not created.
+/// * `name` - The database.
+/// * `maybe_used_by` - From [`SpawnObstacle::Database`].
+fn database_advice(site_name: &str, name: &str, maybe_used_by: &[String]) -> Vec<String> {
+    if maybe_used_by.is_empty() {
+        return vec![
+            format!(
+                "  Nothing was changed. No {SITES_PATH}/<site>/wp-config.php was found naming it, but that does not prove it is unused: look inside first, or choose another site name."
+            ),
+            format!(
+                "  If nobody needs it, back it up, drop only it as MySQL root and retry: DROP DATABASE `{name}`;"
+            ),
+            force_delete_note(site_name),
+        ];
+    }
+    let mut lines = vec![
+        "  Nothing was changed. Another site may use it; these files name it or cannot be read:"
+            .to_string(),
+    ];
+    lines.extend(maybe_used_by.iter().map(|path| format!("  - {path}")));
+    lines.push(
+        "  Do not drop it unless you are sure none of them needs it: choose another site name."
+            .to_string(),
+    );
+    lines
+}
+
+/// The line warning that `delete --force` removes more than the obstacle.
 ///
 /// # Arguments
 ///
 /// * `site_name` - The site.
-/// * `also` - The other resource of that name `spawn` creates.
-fn force_delete_note(site_name: &str, also: &str) -> String {
+fn force_delete_note(site_name: &str) -> String {
     format!(
-        "  Careful: `e2sp delete {site_name} --force` removes not only this but everything left under the name, i.e. also its {also} and acme.sh registration, if any."
+        "  Careful: `e2sp delete {site_name} --force` can remove more than this: anything left under the name (site and SSL directory, database, acme.sh registration)."
     )
 }
 
@@ -216,6 +258,11 @@ mod tests {
         panic!("asked the server about {name}")
     }
 
+    /// A search for sites using the database that must not run.
+    fn no_scan(name: &str) -> Vec<String> {
+        panic!("searched for users of {name}")
+    }
+
     /// `name` in `dir`, as a string.
     fn path_in(dir: &TempDir, name: &str) -> String {
         dir.path().join(name).to_str().unwrap().to_string()
@@ -232,7 +279,7 @@ mod tests {
         };
         let ssl = path_in(&tmp, "ssl");
         assert_eq!(
-            check_spawn_obstacles(SITE, Some(&ssl), true, absent),
+            check_spawn_obstacles(SITE, Some(&ssl), true, absent, no_scan),
             Ok(())
         );
         assert_eq!(queries.get(), 1);
@@ -241,7 +288,10 @@ mod tests {
     #[test]
     fn static_site_never_asks_the_server_nor_limits_the_name() {
         let long = "a".repeat(63);
-        assert_eq!(check_spawn_obstacles(&long, None, false, no_query), Ok(()));
+        assert_eq!(
+            check_spawn_obstacles(&long, None, false, no_query, no_scan),
+            Ok(())
+        );
     }
 
     #[test]
@@ -257,7 +307,7 @@ mod tests {
         std::os::unix::fs::symlink(path_in(&tmp, "missing"), &dangling).unwrap();
         for path in [dir, file, dangling] {
             assert_eq!(
-                check_spawn_obstacles(SITE, Some(&path), true, no_query),
+                check_spawn_obstacles(SITE, Some(&path), true, no_query, no_scan),
                 Err(SpawnObstacle::SslDirectory { path })
             );
         }
@@ -269,7 +319,8 @@ mod tests {
         std::fs::write(path_in(&tmp, "file"), "").unwrap();
         // ENOTDIR: neither "exists" nor "not found", for root too.
         let path = path_in(&tmp, "file/ssl");
-        let obstacle = check_spawn_obstacles(SITE, Some(&path), false, no_query).unwrap_err();
+        let obstacle =
+            check_spawn_obstacles(SITE, Some(&path), false, no_query, no_scan).unwrap_err();
         assert!(
             matches!(&obstacle, SpawnObstacle::SslDirectoryUnknown { path: p, .. } if *p == path),
             "{obstacle:?}"
@@ -279,8 +330,11 @@ mod tests {
     #[test]
     fn existing_database_is_an_obstacle() {
         assert_eq!(
-            check_spawn_obstacles(SITE, None, true, |_| Ok(true)),
-            Err(SpawnObstacle::Database { name: DB.into() })
+            check_spawn_obstacles(SITE, None, true, |_| Ok(true), |name| vec![name.into()]),
+            Err(SpawnObstacle::Database {
+                name: DB.into(),
+                maybe_used_by: vec![DB.into()]
+            })
         );
     }
 
@@ -292,7 +346,8 @@ mod tests {
         };
         for error in [DbError::ConnectionError("no socket".into()), timeout] {
             let cause = error.to_string();
-            let obstacle = check_spawn_obstacles(SITE, None, true, |_| Err(error)).unwrap_err();
+            let obstacle =
+                check_spawn_obstacles(SITE, None, true, |_| Err(error), no_scan).unwrap_err();
             let lines = obstacle.refusal(SITE).join("\n");
             assert!(lines.contains(&cause), "{lines}");
             assert!(lines.contains(DB), "{lines}");
@@ -306,13 +361,13 @@ mod tests {
     fn too_long_name_is_blamed_on_the_name() {
         let ok = |_: &str| Ok(false);
         assert_eq!(
-            check_spawn_obstacles(&"a".repeat(61), None, true, ok),
+            check_spawn_obstacles(&"a".repeat(61), None, true, ok, no_scan),
             Ok(())
         );
         let site = "a".repeat(62);
         let tmp = TempDir::new().unwrap();
         let existing = tmp.path().to_str();
-        let obstacle = check_spawn_obstacles(&site, existing, true, no_query).unwrap_err();
+        let obstacle = check_spawn_obstacles(&site, existing, true, no_query, no_scan).unwrap_err();
         assert!(matches!(obstacle, SpawnObstacle::DatabaseName { .. }));
         let lines = obstacle.refusal(&site).join("\n");
         assert!(lines.contains("too long"), "{lines}");
@@ -334,10 +389,17 @@ mod tests {
             },
             SpawnObstacle::SslDirectory { path: path.clone() },
             SpawnObstacle::SslDirectoryUnknown {
-                path,
+                path: path.clone(),
                 error: error.clone(),
             },
-            SpawnObstacle::Database { name: name.clone() },
+            SpawnObstacle::Database {
+                name: name.clone(),
+                maybe_used_by: vec![],
+            },
+            SpawnObstacle::Database {
+                name: name.clone(),
+                maybe_used_by: vec![path.clone()],
+            },
             SpawnObstacle::DatabaseUnknown { name, error },
         ] {
             let lines = obstacle.refusal(SITE);
@@ -349,34 +411,48 @@ mod tests {
         }
     }
 
-    /// The suggested command removes only the obstacle; the note on
-    /// `delete --force` names the rest it would take along.
+    /// The refusal text for an existing database used by `maybe_used_by`.
+    fn database_refusal(maybe_used_by: &[&str]) -> String {
+        SpawnObstacle::Database {
+            name: DB.into(),
+            maybe_used_by: maybe_used_by.iter().map(|s| s.to_string()).collect(),
+        }
+        .refusal(SITE)
+        .join("\n")
+    }
+
+    /// The suggested command removes only the obstacle, with a warning that
+    /// `delete --force` removes more.
     #[test]
     fn removal_hints_are_exact() {
         let ssl = SpawnObstacle::SslDirectory {
             path: "/etc/nginx/ssl/a-b.example.com".into(),
         };
-        let lines = ssl.refusal(SITE).join("\n");
+        let ssl = ssl.refusal(SITE).join("\n");
         assert!(
-            lines.contains("sudo rm -r /etc/nginx/ssl/a-b.example.com\n"),
-            "{lines}"
+            ssl.contains("sudo rm -r /etc/nginx/ssl/a-b.example.com\n"),
+            "{ssl}"
         );
-        assert!(
-            lines.contains(&format!(
-                "also its database '{DB}' and acme.sh registration"
-            )),
-            "{lines}"
-        );
+        let db = database_refusal(&[]);
+        assert!(db.contains(&format!("DROP DATABASE `{DB}`;")), "{db}");
+        assert!(db.contains("does not prove it is unused"), "{db}");
+        // `delete` of a static site of that name would drop the database.
+        assert!(!db.contains("--no-wp"), "{db}");
+        for lines in [ssl, db] {
+            assert!(
+                lines.contains("--force` can remove more than this"),
+                "{lines}"
+            );
+        }
+    }
 
-        let lines = SpawnObstacle::Database { name: DB.into() }
-            .refusal(SITE)
-            .join("\n");
-        assert!(lines.contains(&format!("DROP DATABASE `{DB}`;")), "{lines}");
-        assert!(
-            lines.contains("also its SSL directory and acme.sh registration"),
-            "{lines}"
-        );
-        // A static site of that name would own the database: `delete` drops it.
-        assert!(!lines.contains("--no-wp"), "{lines}");
+    #[test]
+    fn a_database_that_may_be_in_use_gets_no_drop_command() {
+        let file = "/var/www/html/other.test/wp-config.php";
+        let lines = database_refusal(&[file]);
+        assert!(lines.contains(&format!("\n  - {file}\n")), "{lines}");
+        for removal in ["DROP DATABASE", "--force"] {
+            assert!(!lines.contains(removal), "{lines}");
+        }
     }
 }

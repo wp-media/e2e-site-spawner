@@ -1791,10 +1791,10 @@ pub fn remove_directory_if_present(dir_path: &str) -> Result<bool, FileCreationE
 /// # Edge Cases
 ///
 /// The function handles these scenarios:
-/// - Symbolic links (follows links to check targets)
+/// - Symbolic links (not followed; a dangling one counts as existing, since
+///   nothing can be created at its path)
 /// - Empty directories (still returns true)
 /// - Permission denied (returns false, treats as non-existent)
-/// - Broken symbolic links (returns false)
 ///
 /// # Related Functions
 ///
@@ -1813,11 +1813,8 @@ pub fn remove_directory_if_present(dir_path: &str) -> Result<bool, FileCreationE
 ///
 /// # Implementation Note
 ///
-/// Uses `std::path::Path::exists()` which:
-/// - Returns false for non-existent paths
-/// - Returns false if permission denied
-/// - Follows symbolic links
-/// - Is atomic and thread-safe
+/// Uses `symlink_metadata` (`lstat(2)`), so the entry itself counts, whatever
+/// it points to.
 ///
 /// # Why Check Both Paths?
 ///
@@ -1837,10 +1834,9 @@ pub fn remove_directory_if_present(dir_path: &str) -> Result<bool, FileCreationE
 /// 5. check_if_site_exists() → false (cleaned up)
 /// ```
 pub fn check_if_site_exists(nginx_config: &nginx::config::NginxConfig) -> bool {
-    let site_root = Path::new(nginx_config.root.as_str());
-    let nginx_config_path = Path::new(nginx_config.nginx_config_file_path.as_str());
-
-    site_root.exists() || nginx_config_path.exists()
+    [&nginx_config.root, &nginx_config.nginx_config_file_path]
+        .into_iter()
+        .any(|path| fs::symlink_metadata(path).is_ok())
 }
 
 /// Removes a single file.
@@ -2513,6 +2509,33 @@ define('AUTH_KEY', 'put your unique phrase here');
 
         assert!(result.is_err());
         assert!(matches!(result, Err(FileCreationError::FileWriteFailed(_))));
+    }
+
+    /// Either path counts, as a file, directory or dangling symlink.
+    #[test]
+    fn test_check_if_site_exists_counts_every_kind_of_entry() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let config = nginx::config::NginxConfig::new(
+            "x.test".to_string(),
+            format!("{dir}/sites"),
+            format!("{dir}/conf.d"),
+            false,
+        );
+        fs::create_dir(format!("{dir}/sites")).unwrap();
+        fs::create_dir(format!("{dir}/conf.d")).unwrap();
+        assert!(!check_if_site_exists(&config));
+        for path in [&config.root, &config.nginx_config_file_path] {
+            fs::write(path, "").unwrap();
+            assert!(check_if_site_exists(&config), "file {path}");
+            fs::remove_file(path).unwrap();
+            fs::create_dir(path).unwrap();
+            assert!(check_if_site_exists(&config), "directory {path}");
+            fs::remove_dir(path).unwrap();
+            std::os::unix::fs::symlink("/nonexistent/e2sp", path).unwrap();
+            assert!(check_if_site_exists(&config), "dangling symlink {path}");
+            fs::remove_file(path).unwrap();
+        }
     }
 
     // ===== e2sp-managed wp-config Block Tests =====

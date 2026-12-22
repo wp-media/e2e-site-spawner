@@ -6009,6 +6009,19 @@ exec /usr/sbin/nginx "$@"
             assert_eq!(EarlyState::read(&life.site), before, "{args:?}");
         }
 
+        // Another site's wp-config.php names the database: no DROP command.
+        let user = SslTestSite("early-db-user.e2sp.test");
+        user.assert_fresh();
+        let _user_guard = RemoveOnDrop(user.root());
+        std::fs::create_dir(user.root()).unwrap();
+        let wp_config = format!("{}/wp-config.php", user.root());
+        std::fs::write(&wp_config, format!("<?php define('DB_NAME', '{db}');")).unwrap();
+        let before = EarlyState::read(&life.site);
+        let stderr = e2sp_refused(&["spawn", life.site.0]);
+        assert!(stderr.contains(&format!("  - {wp_config}\n")), "{stderr}");
+        assert!(!stderr.contains("DROP DATABASE"), "{stderr}");
+        assert_eq!(EarlyState::read(&life.site), before);
+
         drop(foreign); // what the message says
         life.spawn(&[]);
         assert_serves_wp_installer(life.site.0);
@@ -6033,6 +6046,54 @@ exec /usr/sbin/nginx "$@"
             assert!(!stderr.contains("reverting"), "{stderr}");
             assert_eq!(EarlyState::read(&site), before, "{args:?}");
         }
+    }
+
+    /// A static site with a name too long for a database can be deleted, and
+    /// a second `delete` (also `--force`) finds nothing. nginx's default
+    /// `server_names_hash_bucket_size` is too small for such a name, so a
+    /// test-made config raises it.
+    #[test]
+    #[ignore]
+    fn test_early_delete_static_site_with_long_name_as_root() {
+        let _root = root_test_lock();
+        let bucket = "/etc/nginx/conf.d/00-early-bucket.conf";
+        assert!(!std::path::Path::new(bucket).exists(), "{bucket} exists");
+        let _bucket_guard = RemoveOnDrop(bucket.to_string());
+        std::fs::write(bucket, "server_names_hash_bucket_size 128;\n").unwrap();
+        let mut life = LifecycleCleanup::fresh(
+            "early-gone-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.e2sp.test",
+        );
+        assert_eq!(life.site.0.len(), 62);
+        life.spawn(&["--no-wp"]);
+        assert_serves_static_index(life.site.0);
+        life.delete();
+        assert_eq!(life.site.site_leftovers(), Vec::<String>::new());
+        for args in [
+            &["delete", life.site.0][..],
+            &["delete", life.site.0, "--force"],
+        ] {
+            let stdout = e2sp_ok(args);
+            assert!(stdout.contains("nothing to delete"), "{args:?}: {stdout}");
+        }
+    }
+
+    /// A dangling symlink at the site directory path is refused before the
+    /// nginx config is written; the link stays.
+    #[test]
+    #[ignore]
+    fn test_early_spawn_refuses_dangling_site_root_link_as_root() {
+        let _root = root_test_lock();
+        let site = SslTestSite("early-link.e2sp.test");
+        site.assert_fresh();
+        let root = site.root();
+        assert!(std::fs::symlink_metadata(&root).is_err(), "{root} exists");
+        let _root_guard = RemoveOnDrop(root.clone());
+        std::os::unix::fs::symlink("/nonexistent/e2sp-early", &root).unwrap();
+        let before = EarlyState::read(&site);
+        let stderr = e2sp_refused(&["spawn", site.0, "--no-wp"]);
+        assert!(stderr.contains("seems to already exist"), "{stderr}");
+        assert!(!stderr.contains("reverting"), "{stderr}");
+        assert_eq!(EarlyState::read(&site), before);
     }
 
     /// Renames the server's socket away; put back on drop.
