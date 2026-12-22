@@ -34,8 +34,10 @@ use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Output;
 
 use crate::constants::{NGINX_HTTP_CONFIG_MARKER, NGINX_HTTPS_CONFIG_MARKER};
+use crate::nginx::command::run_nginx;
 use crate::utils::fs_new;
 use crate::utils::sites::FileCreationError;
 
@@ -533,6 +535,8 @@ fn write_temp_then_rename(
 /// - The `nginx` command is not found in PATH
 /// - The user lacks permission to reload Nginx (usually requires sudo/root)
 /// - Nginx is not running
+/// - It did not finish within [`crate::constants::NGINX_TIMEOUT`] and was killed
+///   (it signals the running Nginx last, so normally nothing was reloaded)
 /// - The current configuration has errors (nginx won't reload with invalid config)
 ///
 /// # Prerequisites
@@ -556,18 +560,36 @@ fn write_temp_then_rename(
 /// This function typically requires elevated privileges. In production environments,
 /// ensure proper sudo configuration or run the application with appropriate permissions.
 pub fn reload_nginx() -> Result<(), String> {
-    use std::process::Command;
+    let output = run_nginx(&["-s", "reload"])?;
+    finish_reload(&output, &mut io::stdout(), &mut io::stderr())
+}
 
-    let status = Command::new("nginx")
-        .arg("-s")
-        .arg("reload")
-        .status()
-        .map_err(|e| format!("Failed to execute nginx command: {}", e))?;
-
-    if !status.success() {
-        return Err(format!("Nginx reload failed with status: {}", status));
+/// Passes on what `nginx -s reload` printed (e.g. warnings about other
+/// configs) and checks its exit status. Failing to print is ignored: it says
+/// nothing about the reload.
+///
+/// # Arguments
+///
+/// * `output` - The finished run.
+/// * `out` - Receives its stdout.
+/// * `err` - Receives its stderr.
+///
+/// # Errors
+///
+/// The run's status if it is not a success.
+fn finish_reload(
+    output: &Output,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<(), String> {
+    let _ = out.write_all(&output.stdout).and_then(|()| out.flush());
+    let _ = err.write_all(&output.stderr).and_then(|()| err.flush());
+    if !output.status.success() {
+        return Err(format!(
+            "Nginx reload failed with status: {}",
+            output.status
+        ));
     }
-
     Ok(())
 }
 
@@ -1764,6 +1786,47 @@ mod tests {
     }
 
     // ===== Nginx Reload Tests =====
+
+    /// A finished run of a stub nginx executing `script`.
+    fn stub_reload(script: &str) -> Output {
+        use crate::nginx::command::{
+            run_within,
+            tests::{AMPLE, stub},
+        };
+        run_within(stub(script), &["-s", "reload"], AMPLE).expect("ran")
+    }
+
+    /// Both streams reach the user, whether or not the reload worked.
+    #[test]
+    fn test_finish_reload_passes_output_on_and_checks_the_status() {
+        for (code, expected) in [
+            (0, Ok(())),
+            (
+                1,
+                Err("Nginx reload failed with status: exit status: 1".to_string()),
+            ),
+        ] {
+            let output = stub_reload(&format!("echo out; echo warn >&2; exit {code}"));
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            assert_eq!(finish_reload(&output, &mut out, &mut err), expected);
+            assert_eq!(
+                (out.as_slice(), err.as_slice()),
+                (&b"out\n"[..], &b"warn\n"[..])
+            );
+        }
+    }
+
+    /// A closed stdout/stderr does not turn a successful reload into a failure.
+    #[test]
+    fn test_finish_reload_ignores_print_errors() {
+        let output = stub_reload("echo out; echo warn >&2");
+        // A zero-length buffer rejects every write.
+        let (mut out, mut err) = ([0u8; 0], [0u8; 0]);
+        assert_eq!(
+            finish_reload(&output, &mut &mut out[..], &mut &mut err[..]),
+            Ok(())
+        );
+    }
 
     /// Tests reload_nginx with mock (actual test would require nginx)
     #[test]

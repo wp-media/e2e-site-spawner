@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use crate::constants::TLS_PROBE_TIMEOUT;
 use crate::nginx::https_block::loopback_for;
 use crate::utils::bounded_process::{self, Input, ProcError, is_truncated};
-use crate::utils::ssl::is_certificate_expiring;
+use crate::utils::ssl::{CertificateExpiry, certificate_expiry};
 
 /// First line of a PEM certificate.
 const PEM_BEGIN: &str = "-----BEGIN CERTIFICATE-----";
@@ -39,6 +39,9 @@ pub enum HttpsProblem {
     /// The installed certificate has expired: browsers refuse it even though
     /// Nginx serves it.
     CertificateExpired,
+    /// Nginx serves the installed certificate, but `openssl` could not tell
+    /// whether it has expired (cause).
+    ExpiryUnknown(String),
     /// `openssl` could not run (cause): nothing is known about Nginx.
     ProbeFailed(String),
     /// No tried address answered with the installed certificate.
@@ -159,13 +162,34 @@ pub fn check_https(
         .ok()
         .and_then(|pem| first_certificate(&pem))
         .ok_or(HttpsProblem::CertificateUnreadable)?;
-    if is_certificate_expiring(fullchain, 0) {
-        return Err(HttpsProblem::CertificateExpired);
-    }
-    let targets: Vec<SocketAddr> = listens.iter().copied().flat_map(probe_targets).collect();
-    wait_until_served(&targets, &installed, patience, |target| {
-        served_certificate(target, site)
+    require_valid_and_served(certificate_expiry(fullchain, 0), || {
+        let targets: Vec<SocketAddr> = listens.iter().copied().flat_map(probe_targets).collect();
+        wait_until_served(&targets, &installed, patience, |target| {
+            served_certificate(target, site)
+        })
     })
+}
+
+/// Combines the certificate's expiry with whether it is served.
+///
+/// # Arguments
+///
+/// * `expiry` - Whether the installed certificate has expired.
+/// * `served` - Checks that Nginx serves it; not called if it has expired.
+///
+/// # Errors
+///
+/// [`HttpsProblem::CertificateExpired`], else the error of `served` (more
+/// useful than an unknown expiry), else [`HttpsProblem::ExpiryUnknown`].
+fn require_valid_and_served(
+    expiry: CertificateExpiry,
+    served: impl FnOnce() -> Result<(), HttpsProblem>,
+) -> Result<(), HttpsProblem> {
+    match expiry {
+        CertificateExpiry::Expiring => Err(HttpsProblem::CertificateExpired),
+        CertificateExpiry::Valid => served(),
+        CertificateExpiry::Unknown(cause) => served().and(Err(HttpsProblem::ExpiryUnknown(cause))),
+    }
 }
 
 /// Rounds over `targets` until one returns `installed` or `patience` is over
@@ -286,6 +310,24 @@ mod tests {
             Err(broken.clone())
         });
         assert_eq!((result, rounds.get()), (Err(broken.clone()), 1));
+    }
+
+    #[test]
+    fn https_is_confirmed_only_with_a_known_expiry() {
+        let unknown = || CertificateExpiry::Unknown("killed".to_string());
+        let not_served = || Err(HttpsProblem::NotServed);
+        let check = |expiry, served| require_valid_and_served(expiry, || served);
+        assert_eq!(check(CertificateExpiry::Valid, Ok(())), Ok(()));
+        assert_eq!(check(CertificateExpiry::Valid, not_served()), not_served());
+        assert_eq!(
+            check(unknown(), Ok(())),
+            Err(HttpsProblem::ExpiryUnknown("killed".to_string()))
+        );
+        assert_eq!(check(unknown(), not_served()), not_served());
+        assert_eq!(
+            require_valid_and_served(CertificateExpiry::Expiring, || panic!("asked")),
+            Err(HttpsProblem::CertificateExpired)
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Plan: machine-readable output (`--json`)
 
-**Status (2026-12-22):** audited, approved for implementation. Shipped: J0.1. Line numbers refer to commit `453328e`; other work shifts them, so search by function name.
+**Status (2026-12-22):** audited, approved for implementation. Shipped: J0.1, J0.2. Line numbers refer to commit `453328e`; other work shifts them, so search by function name.
 
 ## TLDR
 
@@ -343,7 +343,7 @@ Rust 2024, MSRV 1.100. `serde` 1.0.230, `colored` 3 (present); `nix` 0.32 (prese
 | Phase | Goal | Depends | Parallel with | Effort | Difficulty |
 |---|---|---|---|---|---|
 | J0.1 ✅ | No partial files; no crash on odd program paths | none | J0.2, J0.4, E | S | Easy |
-| J0.2 | Time limits on nginx commands | none | J0.1, J0.4, E | S | Easy |
+| J0.2 ✅ | Time limits on nginx commands | none | J0.1, J0.4, E | S | Easy |
 | J0.3 | nginx reload after a rollback | J0.1, J0.2 | J0.4, E | S | Easy |
 | J0.4 | `spawn` refuses existing SSL directory or database up front | none | J0.1-J0.3, E | S | Easy |
 | J0.5 | Golden tests for human output | J0.1-J0.4 | none | M | Easy |
@@ -379,15 +379,12 @@ Every phase: validation suite and Docker e2e green; from J0.5 on the golden file
 - **Added to the spec:** the append, and `restore_nginx_config` skips the write if the config already has the old content (on a full disk the write fails and an intact config was reported as broken); `spawn --no-wp` warns on stderr when `index.html` cannot be written (exit stays 0).
 - **For J2.1:** missing parent directories created on the way (e.g. `/etc/nginx/ssl`) stay after a failure. A `Leftover` `wp-config.php` lies inside the site directory, which the `spawn` rollback removes afterwards: check that the path still exists before listing it in `recovery`.
 
-### J0.2: Time limits on nginx commands
+### J0.2: Time limits on nginx commands ✅
 
-- Run `nginx -t`, `nginx -T` (`nginx/config.rs:531`, `:562`, `:657`) and `nginx -s reload` (`nginx/utils.rs:580`) through `utils::bounded_process::run`, with a new constant `NGINX_TIMEOUT` = 60 s. They normally finish at once, but nginx resolves upstream names while loading its config, so broken DNS can slow them down.
-- `reload_nginx` lets nginx write to the terminal today; after the change, forward captured stdout to stdout and stderr to stderr, so the user still sees nginx's notices.
-- Also bound the `openssl x509` call (`ssl.rs:914`) with the same limit; a timeout counts as "not expiring", like a missing openssl today.
-- Keep the text of a failed check (nginx's own stderr). "Cannot start nginx" may be worded differently, since `ProcError` carries no OS error for a missing program; no test asserts it. A timeout says "timed out after 60 s and was killed".
-
-**Tests:** a stub `nginx` that sleeps, with a short injected limit.
-**Done when:** no `Command` in `src/nginx` runs without a limit.
+- **Shipped:** `nginx::command::run_nginx`, used by every nginx call (`-t`, `-T`, `-s reload`): `NGINX_TIMEOUT` = 60 s, and at most `NGINX_OUTPUT_LIMIT` = 64 MiB per output stream (`bounded_process::run_with_output_limit`). A cut `nginx -T` is refused by `complete_dump`, so `delete` changes nothing. `reload_nginx` passes nginx's output on. The `openssl x509` expiry check has the same limit; if it cannot answer (`CertificateExpiry::Unknown`), `--install-cert` treats the certificate as valid, and the live HTTPS check refuses to confirm HTTPS (`HttpsProblem::ExpiryUnknown`).
+- A timeout takes each caller's normal failure path, and no undo runs nginx (a root test hangs each kind of call). Its message shows nginx's stderr, never the stdout of `-T`: that is the whole configuration.
+- **Why 60 s (measured, nginx 1.26):** `-t`, `-T` and reload take about 0.2 s with 300 HTTPS sites, under 2 s with 3000. An unresolvable upstream name makes nginx fail by itself after 10 s; a dead first DNS server costs 5 s per name.
+- **For J0.3:** `-s reload` loads the configuration first and signals the master last, so after a timeout normally nothing was reloaded.
 
 ### J0.3: nginx reload after a rollback
 
@@ -452,6 +449,7 @@ After a rolled-back spawn, nginx keeps the removed site loaded until its next re
 - **Slow readers:** if stdout is a non-blocking pipe, `write_all` stops with `WouldBlock` and cuts the document. Write in a loop: retry on `Interrupted`, `poll` for `POLLOUT` on `WouldBlock` (checked: 300,000 bytes arrive complete).
 - **Write failure:** exit 1; stderr says the result was lost. If it held a password, name the reset command (`wp user update <user> --prompt=user_pass`), never the password.
 - **Untrusted text:** `SafeText` as described in [Text and passwords](#text-and-passwords), on top of `utils::untrusted::clean_line` (character level, already tested; do not write a second one). Use the type for the fields, so nobody can forget it.
+- **Raw nginx output:** `reload_nginx` (`finish_reload`) passes nginx's stderr on unquoted, as before J0.2. Only root-written configs influence it. If it is ever recorded as a warning, it must go through `SafeText`.
 
 **Tests:** `guarded(|| panic!())`; the non-blocking pipe case; `SafeText` with colour and title sequences, a lone ESC, NUL, DEL, C1, tab, indented and empty lines, long lines and long lists.
 

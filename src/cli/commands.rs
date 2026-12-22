@@ -42,7 +42,9 @@ use crate::nginx::conf_scan::{
     DbDrop, NameConflict, case_variants, config_references_path, config_site_names,
     configs_referencing, db_drop_decision, dump_files_referencing, name_conflict, site_may_use_db,
 };
-use crate::nginx::config::{dump_nginx_configuration, validate_nginx_configuration};
+use crate::nginx::config::{
+    ConfigCheckError, dump_nginx_configuration, validate_nginx_configuration,
+};
 use crate::nginx::managed::{
     ConfigFileState, ConfigRole, DeleteDecision, RenameDecision, SiteConfigs, UpdateRefusal,
     content_state, delete_decision, rename_decision, update_refusal,
@@ -1293,15 +1295,74 @@ fn dirs_in_use_refusal(site_name: &str, uses: &[DirUse]) -> Option<Vec<String>> 
     if details.is_empty() {
         return None;
     }
-    let mut lines = vec![format!(
-        "✗ Cannot delete site '{site_name}': another Nginx config uses its files:"
-    )];
+    let in_use = uses
+        .iter()
+        .any(|(_, users)| users.as_ref().is_ok_and(|configs| !configs.is_empty()));
+    let (reason, closing) = if in_use {
+        (
+            "another Nginx config uses its files:",
+            [
+                "  Removing them would break that config; nothing was changed.".to_string(),
+                format!(
+                    "  Point that config elsewhere (or remove it), then re-run `e2sp delete {site_name}`."
+                ),
+            ],
+        )
+    } else {
+        (
+            "cannot check whether another Nginx config uses its files:",
+            [
+                "  Removing them could break such a config; nothing was changed.".to_string(),
+                format!("  Fix the cause above, then re-run `e2sp delete {site_name}`."),
+            ],
+        )
+    };
+    let mut lines = vec![format!("✗ Cannot delete site '{site_name}': {reason}")];
     lines.extend(details);
-    lines.push("  Removing them would break that config; nothing was changed.".to_string());
-    lines.push(format!(
-        "  Point that config elsewhere (or remove it), then re-run `e2sp delete {site_name}`."
-    ));
+    lines.extend(closing);
     Some(lines)
+}
+
+/// Message for a `delete` whose final `nginx -t` did not succeed.
+///
+/// # Arguments
+///
+/// * `site_name` - The site.
+/// * `error` - What the check found.
+/// * `step_failed` - A removal step also failed.
+fn after_delete_check_lines(
+    site_name: &str,
+    error: &ConfigCheckError,
+    step_failed: bool,
+) -> Vec<String> {
+    match error {
+        ConfigCheckError::Invalid(e) => invalid_after_delete_lines(site_name, e, step_failed),
+        ConfigCheckError::NotChecked(e) => unchecked_after_delete_lines(site_name, e, step_failed),
+    }
+}
+
+/// Message for a `delete` whose final `nginx -t` did not run to its end, so
+/// nothing is known about the configuration (Nginx is not reloaded).
+///
+/// # Arguments
+///
+/// See [`invalid_after_delete_lines`].
+fn unchecked_after_delete_lines(
+    site_name: &str,
+    nginx_error: &str,
+    step_failed: bool,
+) -> Vec<String> {
+    let mut lines = vec![
+        format!(
+            "✗ Nginx configuration could not be checked after deleting site '{site_name}'; Nginx was not reloaded."
+        ),
+        format!("Nginx error: \n{nginx_error}"),
+        "  Fix the cause, then run: sudo nginx -t && sudo systemctl reload nginx".to_string(),
+    ];
+    if step_failed {
+        lines.push(partial_delete_message(site_name));
+    }
+    lines
 }
 
 /// Message for a `delete` whose final `nginx -t` failed (Nginx is not
@@ -1596,7 +1657,7 @@ pub fn delete_site(site_name: &str, force: bool) {
 
     // Validate configuration after changes; never reload an invalid one
     if let Err(e) = validate_nginx_configuration() {
-        refuse(&invalid_after_delete_lines(
+        refuse(&after_delete_check_lines(
             site_name,
             &e,
             removed.contains(&false),
@@ -4981,6 +5042,46 @@ mod tests {
                     .to_string(),
             ])
         );
+    }
+
+    #[test]
+    fn test_dirs_in_use_refusal_claims_no_use_when_nothing_could_be_checked() {
+        let unknown: DirUse = ("/w/x".into(), Err("nginx -T timed out".into()));
+        let unused: DirUse = ("/s/x".into(), Ok(vec![]));
+        assert_eq!(
+            dirs_in_use_refusal("x", &[unknown, unused]),
+            Some(vec![
+                "✗ Cannot delete site 'x': cannot check whether another Nginx config uses its files:"
+                    .to_string(),
+                "  - /w/x: cannot check which configs use it: nginx -T timed out".to_string(),
+                "  Removing them could break such a config; nothing was changed.".to_string(),
+                "  Fix the cause above, then re-run `e2sp delete x`.".to_string(),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_after_delete_check_lines_say_invalid_only_when_nginx_said_so() {
+        let invalid = ConfigCheckError::Invalid("boom".into());
+        let hung = ConfigCheckError::NotChecked("nginx -t timed out".into());
+        for step_failed in [false, true] {
+            assert_eq!(
+                after_delete_check_lines("x.com", &invalid, step_failed),
+                invalid_after_delete_lines("x.com", "boom", step_failed)
+            );
+        }
+        let lines = after_delete_check_lines("x.com", &hung, false);
+        assert_eq!(
+            lines,
+            [
+                "✗ Nginx configuration could not be checked after deleting site 'x.com'; Nginx was not reloaded.",
+                "Nginx error: \nnginx -t timed out",
+                "  Fix the cause, then run: sudo nginx -t && sudo systemctl reload nginx",
+            ]
+        );
+        let partial = after_delete_check_lines("x.com", &hung, true);
+        assert_eq!(partial[..3], lines[..]);
+        assert_eq!(partial[3..], [partial_delete_message("x.com")]);
     }
 
     #[test]

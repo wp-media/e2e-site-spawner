@@ -3,6 +3,9 @@
 //! This module exposes the building blocks used to generate, validate,
 //! and apply Nginx configurations for managed sites.
 
+/// Runs the `nginx` program under a time limit.
+mod command;
+
 /// Public Nginx configuration primitives (structs, enums, helpers).
 pub mod config;
 
