@@ -547,6 +547,18 @@ fn acme_run_label(args: &[&str]) -> String {
     }
 }
 
+/// Whether an `acme.sh --issue` output reports that the CA refused the domain
+/// validation (pure).
+///
+/// The wording depends on the release: `Verify error` up to 3.0.7 (e.g.
+/// `Invalid status, <d>:Verify error detail:…`), `Verification error` since
+/// 3.0.8 (e.g. `<d>: Invalid status. Verification error details: …`).
+fn is_validation_failure(acme_output: &str) -> bool {
+    ["Verify error", "Verification error"]
+        .iter()
+        .any(|wording| acme_output.contains(wording))
+}
+
 /// Builds the error reported when an issuance attempt produced no certificate.
 ///
 /// A failed domain validation is by far the most common cause, so it gets the
@@ -562,7 +574,7 @@ fn acme_run_label(args: &[&str]) -> String {
 ///
 /// The user-facing error message.
 fn describe_issuance_failure(site_name: &str, webroot: &str, acme_output: &str) -> String {
-    if acme_output.contains("Verify error") {
+    if is_validation_failure(acme_output) {
         return format!(
             "Domain verification failed for '{}'.\n\
             Please ensure:\n\
@@ -2564,6 +2576,26 @@ mod tests {
                 .forced_issuance_reason()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn test_is_validation_failure_knows_every_release_wording() {
+        for output in [
+            // acme.sh 3.0.7
+            "Invalid status, a.test:Verify error detail:Invalid response from http://a.test",
+            // acme.sh 3.0.8 to 3.1.8
+            "a.test: Invalid status. Verification error details: DNS problem: NXDOMAIN",
+            "a.test: Invalid status, Verification error: \"error\":{}",
+        ] {
+            assert!(is_validation_failure(output), "{output}");
+        }
+        for output in [
+            "",
+            "Error creating new order. Le_OrderFinalize not found. {\"status\":429}",
+            "Verification finished, beginning signing.\nSigning failed.",
+        ] {
+            assert!(!is_validation_failure(output), "{output}");
+        }
     }
 
     #[test]

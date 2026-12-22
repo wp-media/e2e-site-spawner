@@ -16,7 +16,7 @@
 # (<D>.conf, <D>.key, <D>.cer, ca.cer, fullchain.cer). --issue proves HTTP-01
 # locally: it writes a token under <W>/.well-known/acme-challenge/ and fetches
 # it from nginx on 127.0.0.1, so a site nginx does not serve fails with
-# "Verify error" like the real CA would. The certificate is self-signed.
+# "Verification error" like the real CA would. The certificate is self-signed.
 # Deliberately stricter than acme.sh: a missing webroot is an error (the real
 # one would create it).
 #
@@ -166,7 +166,7 @@ verify_http01() {
         [ "$_try" -ge 5 ] || sleep 1
     done
     rm -rf "${_created:-$_challenge/$_token}"
-    [ "$_got" = "$_token" ] || { err "$opt_d:Verify error:Invalid response from http://$opt_d/.well-known/acme-challenge/$_token: $_got"; return 1; }
+    [ "$_got" = "$_token" ] || { err "$opt_d: Invalid status. Verification error details: Invalid response from http://$opt_d/.well-known/acme-challenge/$_token: $_got"; return 1; }
 }
 
 # save_issue_conf — create the domain dir and save the issue settings, as
@@ -206,7 +206,7 @@ cmd_issue() {
         return 1
     fi
     if [ "$FAIL" = issue ]; then
-        err "$opt_d:Verify error:injected by E2SP_FAKE_ACME_FAIL=issue"
+        err "$opt_d: Invalid status. Verification error details: injected by E2SP_FAKE_ACME_FAIL=issue"
         return 1
     fi
     if [ "$FAIL" = hang ]; then
