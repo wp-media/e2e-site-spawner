@@ -150,8 +150,10 @@ pub(super) enum NginxApply {
     /// The combined config is valid and on disk, but the reload failed: this
     /// update's Nginx changes are not live yet.
     ReloadFailed,
-    /// The pre-update config was written back (not reloaded): every Nginx
-    /// change of this update is undone; files the steps created are kept.
+    /// The pre-update config was written back (not reloaded): every change of
+    /// this update to the config file is undone; files the successful steps
+    /// created are kept. After `--php` with `--ssl` Nginx may still run the
+    /// new PHP version (`cli::commands::RunningNginx`).
     Restored,
     /// Writing the pre-update config back failed (reported as CRITICAL).
     RestoreFailed,

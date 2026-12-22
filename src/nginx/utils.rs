@@ -564,6 +564,38 @@ pub fn reload_nginx() -> Result<(), String> {
     finish_reload(&output, &mut io::stdout(), &mut io::stderr())
 }
 
+/// [`reload_nginx`] that prints nginx's output only if the reload failed.
+/// For a rollback: the command has already failed and reported why, so notices
+/// of a successful reload would only distract.
+///
+/// # Errors
+///
+/// See [`reload_nginx`].
+pub fn reload_nginx_quietly() -> Result<(), String> {
+    let output = run_nginx(&["-s", "reload"])?;
+    finish_quiet_reload(&output, &mut io::stdout(), &mut io::stderr())
+}
+
+/// [`finish_reload`] that prints nothing for a successful run.
+///
+/// # Arguments
+///
+/// See [`finish_reload`].
+///
+/// # Errors
+///
+/// See [`finish_reload`].
+fn finish_quiet_reload(
+    output: &Output,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<(), String> {
+    if output.status.success() {
+        return Ok(());
+    }
+    finish_reload(output, out, err)
+}
+
 /// Passes on what `nginx -s reload` printed (e.g. warnings about other
 /// configs) and checks its exit status. Failing to print is ignored: it says
 /// nothing about the reload.
@@ -1813,6 +1845,18 @@ mod tests {
                 (out.as_slice(), err.as_slice()),
                 (&b"out\n"[..], &b"warn\n"[..])
             );
+        }
+    }
+
+    #[test]
+    fn test_finish_quiet_reload_prints_only_a_failed_run() {
+        let failed = Err("Nginx reload failed with status: exit status: 1".to_string());
+        for (code, expected, printed) in [(0, Ok(()), ""), (1, failed, "warn\n")] {
+            let output = stub_reload(&format!("echo warn >&2; exit {code}"));
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            assert_eq!(finish_quiet_reload(&output, &mut out, &mut err), expected);
+            assert!(out.is_empty(), "{out:?}");
+            assert_eq!(err, printed.as_bytes());
         }
     }
 

@@ -98,7 +98,8 @@ Design and decisions of `--setup`: `docs/plans/wp-auto-setup.md`.
 - **Transactional rollback.** `spawn` records each completed action in a
   `Vec<SpawnSteps>` (see `cli/commands.rs`). On any failure it calls
   `utils::sites::revert_site_spawn`, which undoes steps in reverse (LIFO),
-  groups related steps to avoid redundant cleanup, then `process::exit(1)`.
+  groups related steps to avoid redundant cleanup, reloads Nginx if it had
+  loaded the site (`NginxReloaded`), then `process::exit(1)`.
   New multi-step, state-mutating operations should follow the same
   track-then-revert approach.
 - **Validate Nginx around every change.** Call `validate_nginx_configuration()`
@@ -280,8 +281,8 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 992 unit + 50 integration pass; 131
-are `#[ignore]`d (35 unit + 96 integration: root / Nginx / MySQL / WP-CLI /
+**zero warnings**. `cargo test --locked`: 1003 unit + 50 integration pass; 135
+are `#[ignore]`d (35 unit + 100 integration: root / Nginx / MySQL / WP-CLI /
 network / acme.sh), all green in the Docker e2e stack on both databases.
 **Keep it green — do not introduce new fmt/clippy violations, test failures, or
 rustdoc warnings.**

@@ -30,6 +30,7 @@ use crate::constants::{
     WP_CONFIG_E2SP_MARKER, WP_UPLOADS_PERMISSIONS, WP_UPLOADS_RELATIVE_PATH,
 };
 use crate::nginx;
+use crate::nginx::config::ConfigCheckError;
 use crate::utils::bounded_process::{self, Input, ProcError, timed_out_message};
 use crate::utils::db;
 use crate::utils::download_url::DownloadUrl;
@@ -173,8 +174,10 @@ fn is_step_group_reverted(step: &SpawnSteps, reverted_steps: &[SpawnSteps]) -> b
 /// 1. Processes steps in reverse order (LIFO)
 /// 2. Skips steps if another step from the same group was already reverted
 /// 3. Continues reverting even if individual rollback operations fail
-/// 4. Logs all operations and errors
-/// 5. Exits the process with status code 1 after completion
+/// 4. Once everything is removed, makes Nginx stop serving the site if it
+///    had loaded it ([`SpawnSteps::NginxReloaded`])
+/// 5. Logs all operations and errors
+/// 6. Exits the process with status code 1 after completion
 ///
 /// # Exit Status
 ///
@@ -222,11 +225,104 @@ pub fn revert_site_spawn(
                     eprintln!("✗ Failed to drop database: {}: {}", db_name, e);
                 });
             }
+            // Only useful once the config file is gone: done after the loop.
+            SpawnSteps::NginxReloaded => {}
         }
         reverted_steps_completed.push(step.clone());
     }
+    // Last, so a slow or interrupted nginx cannot keep anything from being
+    // removed. Until then Nginx only answers for a site without files, and
+    // needs no certificate file: it reads those when it loads a config.
+    if nginx_loaded_site(steps) {
+        unload_site(
+            &nginx_config.nginx_config_file_path,
+            || {
+                // Said first: a hanging nginx is silent for up to two minutes.
+                println!("Reverting: Reloading Nginx");
+                nginx::config::validate_nginx_configuration()
+            },
+            nginx::reload_nginx_quietly,
+        )
+        .unwrap_or_else(|cause| eprintln!("{}", still_served_message(site_name, &cause)));
+    }
     println!("Site creation process reverted for site: {}", site_name);
     process::exit(1);
+}
+
+/// Whether the spawn itself made Nginx load the site (pure). If not, the
+/// rollback runs no nginx command.
+///
+/// Not covered: someone else's reload (e.g. acme.sh's cron) in the short time
+/// between creating the config and the spawn's own first reload. If the spawn
+/// then fails, Nginx keeps the site until its next reload.
+///
+/// # Arguments
+///
+/// * `steps` - The spawn's completed steps
+fn nginx_loaded_site(steps: &[SpawnSteps]) -> bool {
+    steps
+        .iter()
+        .any(|step| matches!(step, SpawnSteps::NginxReloaded))
+}
+
+/// Makes Nginx drop a site whose config file was removed: checks the
+/// remaining configuration, then reloads.
+///
+/// Nothing runs while the config file is still there (or cannot be looked
+/// up): a reload would only load the site again.
+///
+/// # Arguments
+///
+/// * `config_path` - The site's removed config file
+/// * `check` - Checks the configuration (`nginx -t`)
+/// * `reload` - Reloads Nginx
+///
+/// # Errors
+///
+/// Why Nginx was not reloaded and what to do about it, on one line, for
+/// [`still_served_message`].
+fn unload_site(
+    config_path: &str,
+    check: impl FnOnce() -> Result<(), ConfigCheckError>,
+    reload: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let gone =
+        fs::symlink_metadata(config_path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+    if !gone {
+        return Err(format!("'{config_path}' could not be removed. Remove it"));
+    }
+    check().map_err(|e| match e {
+        // nginx's own output is left out: the printed command shows it again.
+        ConfigCheckError::Invalid(_) => {
+            "the remaining Nginx configuration is invalid. Fix it".to_string()
+        }
+        ConfigCheckError::NotChecked(e) => fix_cause_first(&e),
+    })?;
+    reload().map_err(|e| fix_cause_first(&e))
+}
+
+/// The first line of an nginx command's `error` and the advice to fix it
+/// (pure). The lines after it quote nginx's output.
+///
+/// # Arguments
+///
+/// * `error` - The command's error message
+fn fix_cause_first(error: &str) -> String {
+    let head = error.lines().next().unwrap_or_default();
+    format!("{}. Fix the cause", head.trim_end_matches(':'))
+}
+
+/// The line for a rollback that could not make Nginx drop the site (pure).
+/// It never says the site is gone.
+///
+/// # Arguments
+///
+/// * `site_name` - Name of the site being reverted
+/// * `cause` - From [`unload_site`]
+fn still_served_message(site_name: &str, cause: &str) -> String {
+    format!(
+        "✗ Nginx may still serve site '{site_name}': {cause}, then run: sudo nginx -t && sudo systemctl reload nginx"
+    )
 }
 
 /// Removes one of a spawn's directories during [`revert_site_spawn`], best
@@ -2418,6 +2514,134 @@ define('NONCE_SALT',       'put your unique phrase here');
             SpawnSteps::CreateNginxConfigWithSSL,
         ];
         assert!(!is_step_group_reverted(&step, &reverted));
+    }
+
+    #[test]
+    fn test_nginx_loaded_site_only_after_a_reload() {
+        assert!(!nginx_loaded_site(&[]));
+        let mut steps = vec![
+            SpawnSteps::CreateNginxConfig,
+            SpawnSteps::CreateSiteDirectory,
+        ];
+        assert!(!nginx_loaded_site(&steps));
+        steps.extend([SpawnSteps::NginxReloaded, SpawnSteps::CreateSSLDirectory]);
+        assert!(nginx_loaded_site(&steps));
+    }
+
+    #[test]
+    fn test_nginx_reloaded_step_hides_no_other_step() {
+        let reverted = [SpawnSteps::NginxReloaded];
+        for step in [
+            SpawnSteps::CreateNginxConfig,
+            SpawnSteps::CreateSiteDirectory,
+            SpawnSteps::CreateDatabase("db".to_string()),
+        ] {
+            assert!(!is_step_group_reverted(&step, &reverted));
+        }
+    }
+
+    /// Runs [`unload_site`] with canned nginx results; also returns which
+    /// commands ran, in order.
+    fn unload_with(
+        config_path: &Path,
+        check: Result<(), ConfigCheckError>,
+        reload: Result<(), String>,
+    ) -> (Result<(), String>, Vec<&'static str>) {
+        let ran = std::cell::RefCell::new(Vec::new());
+        let result = unload_site(
+            config_path.to_str().unwrap(),
+            || {
+                ran.borrow_mut().push("check");
+                check
+            },
+            || {
+                ran.borrow_mut().push("reload");
+                reload
+            },
+        );
+        (result, ran.into_inner())
+    }
+
+    #[test]
+    fn test_unload_site_checks_then_reloads() {
+        let dir = TempDir::new().unwrap();
+        let gone = dir.path().join("a.test.conf");
+        let (result, ran) = unload_with(&gone, Ok(()), Ok(()));
+        assert_eq!(result, Ok(()));
+        assert_eq!(ran, ["check", "reload"]);
+    }
+
+    #[test]
+    fn test_unload_site_runs_nothing_while_the_config_is_there() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("file.conf");
+        fs::write(&file, "server {}").unwrap();
+        // nginx opens `conf.d/*.conf` through links: a dangling one counts too.
+        let link = dir.path().join("link.conf");
+        std::os::unix::fs::symlink("/nonexistent/e2sp", &link).unwrap();
+        // Lookup fails with ENOTDIR: not proven gone.
+        let unknown = file.join("x.conf");
+        for path in [file, link, unknown] {
+            let (result, ran) = unload_with(&path, Ok(()), Ok(()));
+            assert_eq!(
+                result,
+                Err(format!(
+                    "'{}' could not be removed. Remove it",
+                    path.display()
+                ))
+            );
+            assert!(ran.is_empty(), "{ran:?}");
+        }
+    }
+
+    #[test]
+    fn test_unload_site_never_reloads_an_unproven_config() {
+        let dir = TempDir::new().unwrap();
+        let gone = dir.path().join("a.test.conf");
+        let invalid = ConfigCheckError::Invalid("failed:\n  | [emerg] x".into());
+        let hung =
+            ConfigCheckError::NotChecked("nginx -t timed out after 60 s and was killed".into());
+        for (error, expected) in [
+            (
+                invalid,
+                "the remaining Nginx configuration is invalid. Fix it",
+            ),
+            (
+                hung,
+                "nginx -t timed out after 60 s and was killed. Fix the cause",
+            ),
+        ] {
+            let (result, ran) = unload_with(&gone, Err(error), Ok(()));
+            assert_eq!(result, Err(expected.to_string()));
+            assert_eq!(ran, ["check"]);
+        }
+    }
+
+    #[test]
+    fn test_unload_site_reports_a_failed_reload() {
+        let dir = TempDir::new().unwrap();
+        let gone = dir.path().join("a.test.conf");
+        let error = "Nginx reload failed with status: exit status: 1";
+        let (result, ran) = unload_with(&gone, Ok(()), Err(error.into()));
+        assert_eq!(result, Err(format!("{error}. Fix the cause")));
+        assert_eq!(ran, ["check", "reload"]);
+    }
+
+    #[test]
+    fn test_fix_cause_first_keeps_one_line() {
+        let error = "nginx -t timed out after 60 s and was killed:\n  | host lookup";
+        assert_eq!(
+            fix_cause_first(error),
+            "nginx -t timed out after 60 s and was killed. Fix the cause"
+        );
+    }
+
+    #[test]
+    fn test_still_served_message() {
+        assert_eq!(
+            still_served_message("a.test", "'/c' could not be removed. Remove it"),
+            "✗ Nginx may still serve site 'a.test': '/c' could not be removed. Remove it, then run: sudo nginx -t && sudo systemctl reload nginx"
+        );
     }
 
     // ===== Error Display Tests =====

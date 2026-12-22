@@ -1,6 +1,6 @@
 # Plan: machine-readable output (`--json`)
 
-**Status (2026-12-22):** audited, approved for implementation. Shipped: J0.1, J0.2, J0.4. Line numbers refer to commit `453328e`; other work shifts them, so search by function name.
+**Status (2026-12-22):** audited, approved for implementation. Shipped: J0.1-J0.4. Line numbers refer to commit `453328e`; other work shifts them, so search by function name.
 
 ## TLDR
 
@@ -344,7 +344,7 @@ Rust 2024, MSRV 1.100. `serde` 1.0.230, `colored` 3 (present); `nix` 0.32 (prese
 |---|---|---|---|---|---|
 | J0.1 ✅ | No partial files; no crash on odd program paths | none | J0.2, J0.4, E | S | Easy |
 | J0.2 ✅ | Time limits on nginx commands | none | J0.1, J0.4, E | S | Easy |
-| J0.3 | nginx reload after a rollback | J0.1, J0.2 | J0.4, E | S | Easy |
+| J0.3 ✅ | nginx reload after a rollback | J0.1, J0.2 | J0.4, E | S | Easy |
 | J0.4 ✅ | `spawn` refuses existing SSL directory or database up front | none | J0.1-J0.3, E | S | Easy |
 | J0.5 | Golden tests for human output | J0.1-J0.4 | none | M | Easy |
 | J0.6 | Print macros that survive a closed pipe | J0.5 | **nothing** | S | Easy |
@@ -382,19 +382,17 @@ Every phase: validation suite and Docker e2e green; from J0.5 on the golden file
 ### J0.2: Time limits on nginx commands ✅
 
 - **Shipped:** `nginx::command::run_nginx`, used by every nginx call (`-t`, `-T`, `-s reload`): `NGINX_TIMEOUT` = 60 s, and at most `NGINX_OUTPUT_LIMIT` = 64 MiB per output stream (`bounded_process::run_with_output_limit`). A cut `nginx -T` is refused by `complete_dump`, so `delete` changes nothing. `reload_nginx` passes nginx's output on. The `openssl x509` expiry check has the same limit; if it cannot answer (`CertificateExpiry::Unknown`), `--install-cert` treats the certificate as valid, and the live HTTPS check refuses to confirm HTTPS (`HttpsProblem::ExpiryUnknown`).
-- A timeout takes each caller's normal failure path, and no undo runs nginx (a root test hangs each kind of call). Its message shows nginx's stderr, never the stdout of `-T`: that is the whole configuration.
+- A timeout takes each caller's normal failure path, and no undo needs nginx (a root test hangs each kind of call). Its message shows nginx's stderr, never the stdout of `-T`: that is the whole configuration.
 - **Why 60 s (measured, nginx 1.26):** `-t`, `-T` and reload take about 0.2 s with 300 HTTPS sites, under 2 s with 3000. An unresolvable upstream name makes nginx fail by itself after 10 s; a dead first DNS server costs 5 s per name.
-- **For J0.3:** `-s reload` loads the configuration first and signals the master last, so after a timeout normally nothing was reloaded.
+- `-s reload` loads the configuration first and signals the master last, so after a timeout normally nothing was reloaded.
 
-### J0.3: nginx reload after a rollback
+### J0.3: nginx reload after a rollback ✅
 
-After a rolled-back spawn, nginx keeps the removed site loaded until its next reload (reproduced: 404 from the removed site instead of the default page).
-
-- Add `SpawnSteps::NginxReloaded`, pushed after the first successful reload (:432).
-- In `revert_site_spawn`, handle it **after** the loop, once the files are gone: `nginx -t`, then reload. Without that step nginx never loaded the site: do nothing.
-- Best effort. On failure print one `✗` line with `sudo nginx -t && sudo systemctl reload nginx`. On success print nothing new.
-
-**Tests:** unit for the decision; root e2e: after a failed `spawn --ssl`, the name answers like an unknown host.
+- **Shipped:** `SpawnSteps::NginxReloaded`, recorded after `spawn`'s first successful reload. With it, `revert_site_spawn` ends with `sites::unload_site`: `nginx -t`, then reload. Without it no nginx command runs. The only new line on success is `Reverting: Reloading Nginx`, before the nginx calls: a hanging nginx is silent for up to 120 s. nginx's own notices are not shown (`reload_nginx_quietly`).
+- **After the loop, not right after the config removal:** a slow nginx (up to 2 × 60 s) or a Ctrl-C then cannot keep anything from being removed. Meanwhile the name answers 404. Missing certificate files do not matter: nginx reads them only when it loads a config.
+- If the config file is still there, `nginx -t` does not succeed or the reload fails: one line, `✗ Nginx may still serve site '…': <cause>, then run: sudo nginx -t && sudo systemctl reload nginx`. Nothing is reloaded in the first two cases; the rollback still finishes and exits 1.
+- **Not covered** (nothing is printed, the site stays loaded until the next reload): someone else reloads nginx between the config's creation and the spawn's own first reload, and the spawn then fails (J3 rules out another e2sp run, not acme.sh's cron); the running nginx rejects a config that passed `nginx -t` (e.g. a port in use; only its error log says so, as after every e2sp reload); Ctrl-C while the rollback's nginx call hangs.
+- **For J2.1:** `unload_site` returns the cause as `Err`. A config file that could not be removed fails both steps, `nginx_config` and `nginx_reload`.
 
 ### J0.4: `spawn` refuses leftovers up front ✅
 
@@ -444,7 +442,7 @@ After a rolled-back spawn, nginx keeps the removed site loaded until its next re
 - **Slow readers:** if stdout is a non-blocking pipe, `write_all` stops with `WouldBlock` and cuts the document. Write in a loop: retry on `Interrupted`, `poll` for `POLLOUT` on `WouldBlock` (checked: 300,000 bytes arrive complete).
 - **Write failure:** exit 1; stderr says the result was lost. If it held a password, name the reset command (`wp user update <user> --prompt=user_pass`), never the password.
 - **Untrusted text:** `SafeText` as described in [Text and passwords](#text-and-passwords), on top of `utils::untrusted::clean_line` (character level, already tested; do not write a second one). Use the type for the fields, so nobody can forget it.
-- **Raw nginx output:** `reload_nginx` (`finish_reload`) passes nginx's stderr on unquoted, as before J0.2. Only root-written configs influence it. If it is ever recorded as a warning, it must go through `SafeText`.
+- **Raw nginx output:** `reload_nginx` (`finish_reload`) passes nginx's stderr on unquoted, as before J0.2; `reload_nginx_quietly` does so only for a failed reload. Only root-written configs influence it. If it is ever recorded as a warning, it must go through `SafeText`.
 
 **Tests:** `guarded(|| panic!())`; the non-blocking pipe case; `SafeText` with colour and title sequences, a lone ESC, NUL, DEL, C1, tab, indented and empty lines, long lines and long lists.
 
@@ -481,7 +479,7 @@ No visible change.
 | `acme_registration` | `<resolved acme.sh path> --remove -d <site>` |
 | `site_directory`, `ssl_directory` | `rm -r <path>` |
 | `nginx_config` | `rm /etc/nginx/conf.d/<site>.conf` |
-| `nginx_config` or `nginx_reload` | `nginx -t && nginx -s reload`, always last. Also needed when only the config removal failed: the rollback's own reload then loaded the site again |
+| `nginx_config` or `nginx_reload` | `nginx -t && nginx -s reload`, always last. Also needed when only the config removal failed: the rollback then does not reload (J0.3) |
 
 **Tests:** the state and recovery decisions as pure functions, one case per bullet and row; "error or panic → exactly one rollback" with closures. Existing rollback e2e tests pass unmodified.
 
@@ -504,7 +502,7 @@ No visible change.
 
 **Goal:** overlapping runs take turns. The kernel frees the lock when its owner ends, even after `kill -9`. The wait limit is only for a run that is alive but slow or stuck.
 
-Why a lock: `delete`, `update` and `spawn` of the **same** site can overlap and remove or rewrite files the other one uses, and nothing is known about parallel runs of the real acme.sh. Parallel spawns of **different** sites already work (36 static and 6 `--ssl --setup` in Docker), so "N spawns succeed" would test nothing.
+Why a lock: `delete`, `update` and `spawn` of the **same** site can overlap and remove or rewrite files the other one uses, and nothing is known about parallel runs of the real acme.sh. Parallel spawns of **different** sites that all succeed already work (36 static and 6 `--ssl --setup` in Docker), so "N spawns succeed" would test nothing. But removing a config can break another site's run: nginx expands `conf.d/*.conf` and then opens each file, so a rollback or `delete` in between makes the other run's `nginx -t` fail with `open() "…/<other site>.conf" failed (2: No such file or directory)`, and a healthy spawn is reverted (seen in 4 of 60 runs of four parallel failing spawns, J0.3).
 
 - `/run/e2sp.lock`, mode 0600. Open without truncating, then `File::try_lock()` every 500 ms until the limit. Only `WouldBlock` means "held"; any other error, or a file that cannot be opened, gives `lock_failed`.
 - `main` takes it for every command except `list`. **Before the lock:** only root, acme.sh, WP-CLI phar and config file (the checks in `main.rs`). **After it:** everything about the site, i.e. `check_spawn`, `prepare_setup`, `validate`, every existence, database and SSL check, and `update`'s config backup. That is today's structure; do not move a check out, or its answer can be stale once the lock is granted.
@@ -565,6 +563,7 @@ No visible change. First add golden human files for `--php`, `--wp`, `--ssl` (ne
 - A failed step returns `StepError { failure: StepFailure, code: ErrorCode, state: SiteState }`. `StepFailure` keeps its meaning (what happened to the config) and still drives the restore and the re-run hints; `code` and `state` come from the J5.2 table.
 - Step error lines go through a new `diag::error_line` (same text). Drain the recorder after each step, after the URL switch and after setup, to get each one's `messages`.
 - `UrlSwitch::finish` and `setup_after_update` return an outcome instead of an exit code; the exit code is computed from it.
+- `finish_update` returns `RunningNginx` (what nginx may run after a restore) with its `NginxApply`: J5.2 needs it for `state` and `recovery`.
 - Keep the step order, the rule that a failed PHP switch skips SSL, and the exit code calculation.
 
 **Done when:** no `process::exit` and no `#[expect(clippy::exit)]` is left in `src`.
@@ -609,6 +608,7 @@ No visible change. First add golden human files for `--php`, `--wp`, `--ssl` (ne
 | `ReloadFailed` | steps stay `changed` (it is on disk, not live); add `nginx_reload`, `failed`, `nginx_reload_failed` |
 | `Restored`, `RestoreFailed` after the combined `nginx -t` failed | add `nginx_reload`, `failed`, `nginx_config_failed` |
 | `Restored`, `RestoreFailed` because a step left the config modified | no extra entry: that step is already `failed` |
+| `Restored`, `RestoreFailed` with `RunningNginx::MaybeNewPhp` (`--php` changed the config, then acme.sh ran) | nginx may run the new PHP version although the file does not say so: see "Combining" |
 | any `Restored` | also turn `changed` of `php` and `ssl` into `undone`; `ssl` files stay on disk |
 | any `RestoreFailed` | `php` and `ssl` stay `changed`: the modified config is still there |
 
@@ -630,8 +630,8 @@ In a **resumed** switch and in the no-op the SSL step does not run (`UrlSwitch::
 **Combining:**
 - `error.code`: the code of the only `failed` entry, or `update_failed` with several. `skipped` and `undone` do not count.
 - `message`: the first line of the first `failed` entry; `details`: the other error lines in order.
-- `state`: `partial` if any entry is `changed`, if a failed one is `partial`, if `ssl` was undone (its files stay) or if the restore failed; else `rolled_back` if anything was undone or rolled back; else `unchanged`.
-- `recovery`: after `ReloadFailed`, `nginx -t && nginx -s reload`. After `Restored` with an undone `ssl` step, `rm -r /etc/nginx/ssl/<site>`, but only if the config no longer refers to it (`ssl_dir_referenced`). Else `[]`.
+- `state`: `partial` if any entry is `changed`, if a failed one is `partial`, if `ssl` was undone (its files stay), if the restore failed or with `MaybeNewPhp` after a restore; else `rolled_back` if anything was undone or rolled back; else `unchanged`.
+- `recovery`: after `ReloadFailed`, or `Restored` with `MaybeNewPhp`, `nginx -t && nginx -s reload`. After `Restored` with an undone `ssl` step, `rm -r /etc/nginx/ssl/<site>`, but only if the config no longer refers to it (`ssl_dir_referenced`). Else `[]`.
 
 **Tests:** the combining rules as pure functions, one case per table row; golden JSON for one failed, two failed and an undone run; root e2e for a resumed switch.
 
