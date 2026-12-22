@@ -599,6 +599,10 @@ fn not_live_lines(
                 format!("  Then run: {rerun}"),
             ],
         ),
+        HttpsProblem::ExpiryUnknown(error) => (
+            format!("openssl could not tell whether the certificate {fullchain} has expired: {error}"),
+            vec![format!("  Fix openssl, then run: {rerun}")],
+        ),
         HttpsProblem::ProbeFailed(error) => (
             format!("it could not be checked, because openssl did not run: {error}"),
             vec![format!("  Fix or install openssl, then run: {rerun}")],
@@ -1284,6 +1288,19 @@ mod tests {
             "  Renew it as root: acme.sh --renew -d example.com --force"
         );
         assert!(lines(HttpsProblem::NotServed)[1].contains("proxy_protocol"));
+    }
+
+    #[test]
+    fn an_unknown_expiry_blames_openssl_not_the_certificate_or_nginx() {
+        let cause = "openssl x509 timed out after 60 s and was killed";
+        let problem = HttpsProblem::ExpiryUnknown(cause.to_string());
+        let lines = refusal_lines(&SslRefusal::NotLive(problem, None), &site());
+        assert!(lines[0].contains("could not tell whether"), "{lines:?}");
+        assert!(lines[0].ends_with(cause), "{lines:?}");
+        assert_eq!(
+            lines[1..],
+            ["  Fix openssl, then run: sudo e2sp update example.com --ssl"]
+        );
     }
 
     #[test]

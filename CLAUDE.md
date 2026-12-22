@@ -53,6 +53,7 @@ src/
 │   ├── setup/update.rs      # update --setup: context, guards, re-run plan, manual-finish commands
 │   └── update_steps.rs      # update sub-steps + outcomes (pure data shared by commands and setup/update)
 ├── nginx/
+│   ├── command.rs           # run_nginx: every nginx command, bounded in time and output
 │   ├── config.rs            # NginxConfig, NginxProtocol, config generation & `nginx -t`
 │   ├── conf_scan.rs         # cross-site checks: shared DB names, letter-case variants, `nginx -T` dump / path references
 │   ├── https_block.rs       # is e2sp's HTTPS block active in a site config? (tokenizer, pure)
@@ -61,7 +62,7 @@ src/
 │   └── utils.rs             # create/append config files, reload, managed-marker checks
 └── utils/
     ├── acme_bin.rs          # locate acme.sh: PATH, else trusted /root/.acme.sh/acme.sh
-    ├── bounded_process.rs   # run a command under a wall-clock limit (own process group, SIGKILL on expiry, parent-death SIGTERM): WP-CLI, acme.sh, curl/tar
+    ├── bounded_process.rs   # run a command under a wall-clock limit (own process group, SIGKILL on expiry, parent-death SIGTERM): WP-CLI, acme.sh, curl/tar, nginx
     ├── bounded_process/signals.rs # SIGINT/TERM/HUP to e2sp: SIGKILL the run's group, then die of the signal
     ├── db.rs                # MySQL create/drop/exists (DbError), bounded sessions (lock-wait + I/O limits), db-name derivation
     ├── download_url.rs      # DownloadUrl: wordpress.org or [wordpress] mirror, strict https validation
@@ -180,7 +181,8 @@ The codebase uses a deliberate two-layer strategy — follow it:
 - Follow the existing module boundaries: filesystem → `utils::sites`, DB →
   `utils::db`, SSL → `utils::ssl` (acme.sh lookup → `utils::acme_bin`),
   root-trust rules → `utils::trust`, child processes with a time limit →
-  `utils::bounded_process`, Nginx files → `nginx::utils`, Nginx config
+  `utils::bounded_process`, Nginx files → `nginx::utils`, running
+  the nginx program → `nginx::command` (never `Command::new("nginx")` elsewhere), Nginx config
   model → `nginx::config`, managed/cross-site decisions → `nginx::{managed,conf_scan}`,
   anything root does inside a site directory → `utils::safe_dir` (never `chown`/
   `chmod`/open by path there: any local user can swap an entry for a symlink;
@@ -276,8 +278,8 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 957 unit + 50 integration pass; 120
-are `#[ignore]`d (35 unit + 85 integration: root / Nginx / MySQL / WP-CLI /
+**zero warnings**. `cargo test --locked`: 972 unit + 50 integration pass; 122
+are `#[ignore]`d (35 unit + 87 integration: root / Nginx / MySQL / WP-CLI /
 network / acme.sh), all green in the Docker e2e stack on both databases.
 **Keep it green — do not introduce new fmt/clippy violations, test failures, or
 rustdoc warnings.**

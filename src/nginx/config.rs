@@ -36,12 +36,17 @@
 //! let https_config = config.generate_config(NginxProtocol::Https);
 //! ```
 
-use crate::constants::{NGINX_HTTP_TEMPLATE, NGINX_HTTPS_TEMPLATE, SITES_SSL_PATH};
+use crate::constants::{
+    NGINX_HTTP_TEMPLATE, NGINX_HTTPS_TEMPLATE, NGINX_OUTPUT_LIMIT, SITES_SSL_PATH,
+};
+use crate::nginx::command::run_nginx;
 use crate::nginx::https_block::{HttpsBlock, https_block};
+use crate::utils::bounded_process::is_truncated;
 use crate::utils::php::PhpVersion;
 use crate::utils::untrusted::quoted_block;
+use std::fmt;
 use std::path::Path;
-use std::process::Command;
+use std::process::Output;
 
 /// Represents the protocol type for Nginx configuration.
 ///
@@ -490,6 +495,27 @@ impl NginxConfig {
     }
 }
 
+/// Why [`validate_nginx_configuration`] did not succeed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigCheckError {
+    /// nginx refused the configuration (its output).
+    Invalid(String),
+    /// nginx could not start or finish in time (cause): nothing is known
+    /// about the configuration.
+    NotChecked(String),
+}
+
+impl fmt::Display for ConfigCheckError {
+    /// The message alone; it says which case it is.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(message) | Self::NotChecked(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for ConfigCheckError {}
+
 /// Validates the current system-wide Nginx configuration.
 ///
 /// Executes `nginx -t` to verify that the entire Nginx configuration
@@ -498,7 +524,8 @@ impl NginxConfig {
 /// # Returns
 ///
 /// * `Ok(())` - If the Nginx configuration is valid
-/// * `Err(String)` - If the configuration is invalid, containing the nginx error output
+/// * `Err(ConfigCheckError)` - If the configuration is invalid (with nginx's
+///   error output) or could not be checked
 ///
 /// # Command Execution
 ///
@@ -513,6 +540,7 @@ impl NginxConfig {
 ///
 /// This function will return an error if:
 /// - The `nginx` command cannot be executed (nginx not installed or not in PATH)
+/// - It did not finish within [`crate::constants::NGINX_TIMEOUT`] and was killed
 /// - The Nginx configuration contains syntax errors
 /// - Configuration files reference missing includes or upstreams
 /// - There are permission issues with configuration files
@@ -549,13 +577,17 @@ impl NginxConfig {
 /// - After generating new site configurations
 /// - Before removing site configurations
 /// - As part of CI/CD deployment pipelines
-pub fn validate_nginx_configuration() -> Result<(), String> {
-    // Execute nginx -t command
-    let output = Command::new("nginx")
-        .args(["-t"])
-        .output()
-        .map_err(|e| format!("Failed to execute nginx: {}.", e))?;
+pub fn validate_nginx_configuration() -> Result<(), ConfigCheckError> {
+    check_result(run_nginx(&["-t"]))
+}
 
+/// Interprets a finished or failed `nginx -t` run (pure).
+///
+/// # Errors
+///
+/// See [`ConfigCheckError`].
+fn check_result(run: Result<Output, String>) -> Result<(), ConfigCheckError> {
+    let output = run.map_err(ConfigCheckError::NotChecked)?;
     if output.status.success() {
         Ok(())
     } else {
@@ -563,10 +595,10 @@ pub fn validate_nginx_configuration() -> Result<(), String> {
         let stderr = String::from_utf8_lossy(&output.stderr);
 
         // Format a concise error message
-        Err(format!(
+        Err(ConfigCheckError::Invalid(format!(
             "Nginx configuration validation failed:{}",
             quoted_block(&stderr)
-        ))
+        )))
     }
 }
 
@@ -580,17 +612,31 @@ pub fn validate_nginx_configuration() -> Result<(), String> {
 ///
 /// # Errors
 ///
-/// nginx could not run, or `nginx -T` failed (its stderr, trimmed).
+/// nginx could not run or finish in time, `nginx -T` failed (its stderr,
+/// trimmed), or the dump is incomplete ([`complete_dump`]).
 pub fn dump_nginx_configuration() -> Result<String, String> {
-    let output = Command::new("nginx")
-        .arg("-T")
-        .output()
-        .map_err(|e| format!("Failed to execute nginx: {e}."))?;
+    let output = run_nginx(&["-T"])?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("nginx -T failed:{}", quoted_block(&stderr)));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    complete_dump(&output.stdout)
+}
+
+/// The stdout of `nginx -T` as text, only if complete (pure): a config
+/// missing from it would read as "does not use this directory".
+///
+/// # Errors
+///
+/// It was cut at [`NGINX_OUTPUT_LIMIT`].
+fn complete_dump(stdout: &[u8]) -> Result<String, String> {
+    if is_truncated(stdout) {
+        return Err(format!(
+            "nginx -T printed more than {} MiB, too much to check",
+            NGINX_OUTPUT_LIMIT >> 20
+        ));
+    }
+    Ok(String::from_utf8_lossy(stdout).into_owned())
 }
 
 /// Validates a specific Nginx configuration file in isolation.
@@ -630,7 +676,7 @@ pub fn dump_nginx_configuration() -> Result<String, String> {
 ///
 /// Returns an error if:
 /// - Cannot create the temporary configuration file
-/// - The nginx command fails to execute
+/// - The nginx command fails to execute, or does not finish in time
 /// - The configuration file contains syntax errors
 /// - The configuration references undefined variables or upstreams
 /// - SSL certificates referenced in the config don't exist
@@ -676,17 +722,10 @@ pub fn validate_nginx_config_file(config_path: &str) -> Result<(), String> {
     fs::write(&temp_config, include_content)
         .map_err(|e| format!("Failed to create temp config: {}", e))?;
 
-    // Test with the temporary config
-    let output = Command::new("nginx")
-        .args(["-t", "-c", &temp_config])
-        .output()
-        .map_err(|e| {
-            let _ = fs::remove_file(&temp_config);
-            format!("Failed to execute nginx: {}", e)
-        })?;
-
-    // Clean up
+    // Test with the temporary config, then clean up whatever happened
+    let tested = run_nginx(&["-t", "-c", &temp_config]);
     let _ = fs::remove_file(&temp_config);
+    let output = tested?;
 
     if output.status.success() {
         Ok(())
@@ -1129,6 +1168,62 @@ mod tests {
         assert_eq!(result.matches("multi.test.com").count(), 4); // 3 from !{{site_name}}! + 1 from path
         assert_eq!(result.matches("/var/www/sites/multi.test.com").count(), 1);
         assert!(!result.contains("!{{"));
+    }
+}
+
+#[cfg(test)]
+mod dump_tests {
+    use super::*;
+    use crate::nginx::command::{
+        run_within,
+        tests::{AMPLE, stub},
+    };
+
+    /// Prints 3 MiB of comments, then one more line.
+    const BIG_DUMP: &str = "head -c 3145728 /dev/zero | tr '\\0' '#'; echo; echo last";
+
+    #[test]
+    fn complete_dump_keeps_a_dump_of_many_sites_whole() {
+        let out = run_within(stub(BIG_DUMP), &["-T"], AMPLE).expect("ran");
+        let dump = complete_dump(&out.stdout).expect("complete");
+        assert_eq!(dump.len(), 3 * 1024 * 1024 + "\nlast\n".len());
+        assert!(dump.ends_with("#\nlast\n"));
+    }
+
+    #[test]
+    fn complete_dump_refuses_a_cut_dump() {
+        let limits = (AMPLE.0, 1 << 20);
+        let out = run_within(stub(BIG_DUMP), &["-T"], limits).expect("ran");
+        assert!(out.status.success());
+        let error = complete_dump(&out.stdout).expect_err("cut");
+        assert_eq!(
+            error,
+            "nginx -T printed more than 64 MiB, too much to check"
+        );
+    }
+
+    #[test]
+    fn check_result_tells_an_invalid_config_from_an_unfinished_check() {
+        let run = |script, limits| check_result(run_within(stub(script), &["-t"], limits));
+        assert_eq!(run("exit 0", AMPLE), Ok(()));
+        let Err(ConfigCheckError::Invalid(message)) = run("echo '[emerg] x' >&2; exit 1", AMPLE)
+        else {
+            panic!("not reported as invalid");
+        };
+        assert!(message.contains("[emerg] x"), "{message}");
+        let short = (std::time::Duration::from_millis(300), AMPLE.1);
+        assert_eq!(
+            run("sleep 30", short),
+            Err(ConfigCheckError::NotChecked(
+                "nginx -t timed out after 300 ms and was killed".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn complete_dump_reads_invalid_utf8_lossily() {
+        assert_eq!(complete_dump(b"a\xffb"), Ok("a\u{fffd}b".to_string()));
+        assert_eq!(complete_dump(b""), Ok(String::new()));
     }
 }
 

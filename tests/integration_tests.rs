@@ -5652,6 +5652,184 @@ admin_user = "Non-Admin"
 
     // ===== END acme.sh outside PATH =====
 
+    // ===== BEGIN nginx-limits (J0.2): hanging nginx, large `nginx -T` =====
+    // Root-only `#[ignore]` tests on dedicated `nginx-*.e2sp.test` names.
+
+    /// Where the nginx package installs the real program.
+    const REAL_NGINX: &str = "/usr/sbin/nginx";
+
+    /// Stands in for nginx: its `$HANG_CALL`th run with the arguments
+    /// `$HANG_ARGS` records the pid of a foreground `sleep` and hangs on it;
+    /// every other run is the real nginx.
+    const HANGING_NGINX: &str = r#"#!/bin/sh
+dir=$(dirname "$0")
+if [ "$*" = "$HANG_ARGS" ]; then
+    echo run >> "$dir/runs"
+    if [ "$(wc -l < "$dir/runs")" -eq "$HANG_CALL" ]; then
+        echo 'nginx: [warn] stub hangs' >&2
+        sh -c 'echo $$ > "$1/hang.pid"; exec sleep 600' sh "$dir"
+    fi
+fi
+exec /usr/sbin/nginx "$@"
+"#;
+
+    /// Runs `e2sp <args>` with [`HANGING_NGINX`] first on `PATH`. Asserts that
+    /// e2sp exits 1 because of the 60 s limit and that the hung group is dead.
+    ///
+    /// # Arguments
+    ///
+    /// * `args` - e2sp's arguments.
+    /// * `hang` - nginx arguments that hang, and on which run with them.
+    ///
+    /// # Returns
+    ///
+    /// e2sp's stderr.
+    fn e2sp_with_hanging_nginx(args: &[&str], hang: (&str, u32)) -> String {
+        let dir = tempfile::TempDir::new().unwrap();
+        let stub = dir.path().join("nginx");
+        std::fs::write(&stub, HANGING_NGINX).unwrap();
+        std::os::unix::fs::chown(&stub, Some(0), Some(0)).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&stub, mode).unwrap();
+        let path = std::env::var("PATH").unwrap();
+
+        let started = std::time::Instant::now();
+        let out = cmd!()
+            .args(args)
+            .env("PATH", format!("{}:{path}", dir.path().display()))
+            .env("HANG_ARGS", hang.0)
+            .env("HANG_CALL", hang.1.to_string())
+            .output()
+            .unwrap();
+        let elapsed = started.elapsed().as_secs();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {stderr}");
+        let expected = format!("nginx {} timed out after 60 s and was killed", hang.0);
+        assert!(stderr.contains(&expected), "{args:?}: {stderr}");
+        assert!(stderr.contains("stub hangs"), "{args:?}: {stderr}");
+        assert!((60..150).contains(&elapsed), "{args:?} took {elapsed} s");
+        let sleep = std::fs::read_to_string(dir.path().join("hang.pid")).unwrap();
+        assert!(poll_for(5, || pid_dead(sleep.trim())), "{args:?}: {sleep}");
+        stderr
+    }
+
+    /// nginx hangs at each kind of call. Every command ends at the limit and
+    /// its normal failure path still works: `spawn` (`nginx -t` after the
+    /// config was written; the final reload, with a database) leaves nothing,
+    /// `update` restores the config, `delete` refuses before any change
+    /// (`nginx -T`) or reports the missing check or reload. The running nginx survives.
+    /// The commands run at the same time, so their limits do not add up.
+    #[test]
+    #[ignore]
+    fn test_hanging_nginx_ends_at_the_limit_and_undoes_as_root() {
+        let _root = root_test_lock();
+        assert!(std::path::Path::new(REAL_NGINX).exists());
+        let checked = LifecycleCleanup::fresh("nginx-hang-t.e2sp.test");
+        let reloaded = LifecycleCleanup::fresh("nginx-hang-reload.e2sp.test");
+        let mut updated = LifecycleCleanup::fresh("nginx-hang-update.e2sp.test");
+        let mut dumped = LifecycleCleanup::fresh("nginx-hang-dump.e2sp.test");
+        let mut deleted = LifecycleCleanup::fresh("nginx-hang-delete.e2sp.test");
+        let mut unchecked = LifecycleCleanup::fresh("nginx-hang-check.e2sp.test");
+        updated.spawn(&["--no-wp", "--php", "8.3"]);
+        dumped.spawn(&["--no-wp"]);
+        deleted.spawn(&["--no-wp"]);
+        unchecked.spawn(&["--no-wp"]);
+        let updated_conf = file_bytes(&updated.site.conf());
+        let (dumped_conf, dumped_tree) = (
+            file_bytes(&dumped.site.conf()),
+            tree_listing(&dumped.site.root()),
+        );
+        let master = std::fs::read_to_string("/run/nginx.pid").unwrap();
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let args = ["spawn", checked.site.0, "--no-wp"];
+                let stderr = e2sp_with_hanging_nginx(&args, ("-t", 2));
+                assert!(stderr.contains("reverting changes"), "{stderr}");
+            });
+            scope.spawn(|| {
+                let args = ["spawn", reloaded.site.0];
+                let stderr = e2sp_with_hanging_nginx(&args, ("-s reload", 2));
+                assert!(stderr.contains("Failed to reload Nginx"), "{stderr}");
+                assert!(stderr.contains("reverting changes"), "{stderr}");
+            });
+            scope.spawn(|| {
+                let args = ["update", updated.site.0, "--php", "8.5"];
+                let stderr = e2sp_with_hanging_nginx(&args, ("-t", 2));
+                assert!(stderr.contains("after the PHP switch"), "{stderr}");
+            });
+            scope.spawn(|| {
+                let args = ["delete", dumped.site.0];
+                let stderr = e2sp_with_hanging_nginx(&args, ("-T", 1));
+                assert!(stderr.contains("cannot check whether"), "{stderr}");
+                assert!(stderr.contains("nothing was changed"), "{stderr}");
+            });
+            scope.spawn(|| {
+                let args = ["delete", unchecked.site.0];
+                let stderr = e2sp_with_hanging_nginx(&args, ("-t", 2));
+                assert!(stderr.contains("could not be checked"), "{stderr}");
+                assert!(!stderr.contains("is invalid"), "{stderr}");
+            });
+            scope.spawn(|| {
+                let args = ["delete", deleted.site.0];
+                let stderr = e2sp_with_hanging_nginx(&args, ("-s reload", 1));
+                assert!(stderr.contains("Failed to reload Nginx"), "{stderr}");
+            });
+        });
+
+        for gone in [&checked, &reloaded, &deleted, &unchecked] {
+            assert_eq!(gone.site.site_leftovers(), Vec::<String>::new());
+        }
+        assert_eq!(file_bytes(&updated.site.conf()), updated_conf);
+        assert_eq!(file_bytes(&dumped.site.conf()), dumped_conf);
+        assert_eq!(tree_listing(&dumped.site.root()), dumped_tree);
+        assert_eq!(std::fs::read_to_string("/run/nginx.pid").unwrap(), master);
+        assert!(!pid_dead(master.trim()), "the nginx master died");
+        assert_serves_static_index(updated.site.0);
+        assert_serves_static_index(dumped.site.0);
+        deleted.delete_site = false;
+        unchecked.delete_site = false;
+        updated.delete();
+        dumped.delete();
+    }
+
+    /// `delete` reads all of a large `nginx -T` (3 MiB of comments before the
+    /// line that uses the site's directory) and refuses one over 64 MiB
+    /// instead of trusting its readable part.
+    #[test]
+    #[ignore]
+    fn test_delete_reads_large_nginx_dumps_and_refuses_cut_ones_as_root() {
+        let _root = root_test_lock();
+        let mut life = LifecycleCleanup::fresh("nginx-dump.e2sp.test");
+        life.spawn(&["--no-wp"]);
+        // Outside `conf.d`, whose files `delete` also reads by itself.
+        let user = "/etc/nginx/sites-enabled/nginx-dump-user.e2sp.test";
+        assert!(std::fs::symlink_metadata(user).is_err(), "{user} exists");
+        let _user_guard = RemoveOnDrop(user.to_string());
+        let comments = |mib: usize| format!("#{}\n", "x".repeat(1022)).repeat(mib << 10);
+        let root = life.site.root();
+        let server = format!(
+            "server {{ listen 80; server_name nginx-dump-user.e2sp.test; root {root}; }}\n"
+        );
+
+        std::fs::write(user, comments(3) + &server).unwrap();
+        assert_delete_refused_dir_in_use(life.site.0, &root, user);
+
+        std::fs::write(user, comments(65)).unwrap();
+        let stderr = e2sp_refused(&["delete", life.site.0]);
+        assert!(
+            stderr.contains("nginx -T printed more than 64 MiB"),
+            "{stderr}"
+        );
+        assert_serves_static_index(life.site.0);
+
+        std::fs::remove_file(user).unwrap();
+        life.delete();
+        assert_eq!(life.site.site_leftovers(), Vec::<String>::new());
+    }
+
+    // ===== END nginx-limits =====
+
     // ===== BEGIN WordPress download mirror (follow-up): [wordpress] download_url =====
     // Container only (they write /etc/e2sp/config.toml, see
     // `support::e2e_image_or_skip`). Domains `mirror-*.e2sp.test`. Reuses the
