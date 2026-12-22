@@ -7,13 +7,13 @@
 //! download URL both come from that one
 //! [`LoadedConfig`](crate::utils::setup_config::LoadedConfig).
 //!
-//! The file drives what a root tool executes and may hold secrets (an admin
-//! password, option values such as license keys, a mirror URL), so it is
+//! The file drives what a root tool executes and may hold secrets (user
+//! passwords, option values such as license keys, a mirror URL), so it is
 //! trusted only when (D12):
 //! - it is opened once with `O_NOFOLLOW` (a symlink is refused), checked with
 //!   `fstat` on that fd and read from the same fd (no check/use race);
 //! - it is a regular file owned by root, not group/world-writable, and not
-//!   group/world-readable when any profile sets `admin_password` or a
+//!   group/world-readable when any profile sets a password or a
 //!   non-empty `options` table, or `download_url` is set (see
 //!   [`ConfigFile::has_secrets`](crate::utils::setup_config::ConfigFile::has_secrets));
 //! - its two parent directories (`/etc/e2sp`, `/etc`) are real directories
@@ -184,20 +184,16 @@ impl<'de> Visitor<'de> for ProfileVisitor {
 }
 
 impl ConfigFile {
-    /// Whether the file may hold a secret: a profile sets `admin_password`
-    /// or at least one custom option (values can be license keys), or
+    /// Whether the file may hold a secret: a profile does
+    /// ([`SetupProfile::has_secrets`]), or
     /// `download_url` is set (treated as sensitive: it may reveal internal
     /// hosts/paths; tokens are never allowed in it, see
     /// [`crate::utils::download_url`]).
-    /// The file must then be unreadable by group/others (D12). An empty
-    /// `options` table holds no value, so it does not count. Extend this for
+    /// The file must then be unreadable by group/others (D12). Extend this for
     /// every new field that may hold a secret (e.g. P7's plugin `source` URLs).
     pub fn has_secrets(&self) -> bool {
         self.wordpress.download_url.is_some()
-            || self
-                .profiles
-                .values()
-                .any(|profile| profile.admin_password.is_some() || !profile.options.is_empty())
+            || self.profiles.values().any(SetupProfile::has_secrets)
     }
 }
 
@@ -285,7 +281,7 @@ pub fn check_file_trust(
     check_regular_file(facts, owner_uid)?;
     if has_secrets && facts.mode & GROUP_WORLD_READ != 0 {
         return Err(format!(
-            "sets admin_password, custom options or download_url but is group/world-readable (mode {:04o}); use mode 0600",
+            "sets admin_password, non_admin_password, custom options or download_url but is group/world-readable (mode {:04o}); use mode 0600",
             facts.mode
         ));
     }
@@ -590,7 +586,7 @@ posts_per_page = 20
         );
         assert_eq!(
             reason(facts(FileKind::Regular, 0, 0o644), true),
-            "sets admin_password, custom options or download_url but is group/world-readable (mode 0644); use mode 0600"
+            "sets admin_password, non_admin_password, custom options or download_url but is group/world-readable (mode 0644); use mode 0600"
         );
     }
 
@@ -629,6 +625,8 @@ posts_per_page = 20
             ("[profiles.a]\n[profiles.a.options]\n", false),
             ("[profiles.a]\noptions = {}\n", false),
             ("[profiles.a]\nadmin_password = \"long-enough\"\n", true),
+            ("[profiles.a]\nnon_admin_password = \"long-enough\"\n", true),
+            ("[profiles.a]\nnon_admin_role = \"editor\"\n", false),
             ("[profiles.a.options]\nlicense_key = \"k\"\n", true),
             ("[profiles.a.options]\nflag = false\n", true),
             (

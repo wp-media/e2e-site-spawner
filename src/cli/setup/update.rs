@@ -24,16 +24,18 @@ use crate::constants::{NGINX_CONF_D_PATH, SITES_SSL_PATH};
 use crate::nginx::config::NginxConfig;
 use crate::nginx::https_block::HttpsBlock;
 use crate::utils::php::PhpVersion;
-use crate::utils::setup_profile::SetupProfile;
+use crate::utils::setup_profile::{NonAdminUser, SetupProfile};
 use crate::utils::wp_cli::{RunStep, WpCli};
 use crate::utils::wp_setup::{
-    Expectation, Scheme, SetupFailure, SetupStep, SiteUrl, SslOutcome, WpSetupError, is_installed,
-    plan_setup, run_setup, setup_scheme,
+    Expectation, NonAdminState, Scheme, SetupFailure, SetupStep, SiteUrl, SslOutcome, StepKind,
+    WpSetupError, is_installed, non_admin_state, plan_setup, run_setup, set_non_admin_role_step,
+    setup_scheme,
 };
 
 use super::{
-    PreparedSetup, SetupCommand, announce_setup, exit_with_lines, prepare_setup,
-    print_setup_summary, setup_failure_lines, setup_summary_lines, update_setup_command,
+    ADMIN_ROLE, PreparedSetup, SetupCommand, announce_setup, exit_with_lines, non_admin_lines,
+    password_text, prepare_setup, print_setup_summary, role_line, setup_failure_lines,
+    setup_summary_lines, update_setup_command,
 };
 
 /// File whose presence marks a WordPress site (created by `--wp`/`spawn`).
@@ -261,9 +263,10 @@ fn run_plan_tracking(
 ///
 /// The step failure; then, if `core install` (step 0) failed, how to re-run
 /// (nothing more when it found WordPress already installed, D11); otherwise
-/// the login summary (a generated password is shown here, its only chance:
-/// WordPress stays installed) and the commands that finish the remaining
-/// steps by hand.
+/// the logins that exist (a generated password is shown here, its only
+/// chance: WordPress stays installed), the commands that finish the remaining
+/// steps by hand, and what to do about a non-admin user that may exist
+/// ([`unconfirmed_user_lines`]).
 fn update_setup_failure_lines(
     error: &WpSetupError,
     failed: usize,
@@ -285,9 +288,54 @@ fn update_setup_failure_lines(
             update_setup_command(site_name, &[], &setup.profile_name)
         ));
     } else {
+        let user = setup.resolved.non_admin();
+        let state = non_admin_state(plan, failed);
         lines.extend(installed_login_lines(url, setup));
+        if let (Some(user), Some(NonAdminState::Created)) = (user, state) {
+            // Two users: say which is which, as the summary does.
+            lines.push(role_line(ADMIN_ROLE));
+            lines.extend(non_admin_lines(user, &setup.profile_name));
+        }
         lines.extend(manual_finish_lines(&setup.cli, plan, failed));
+        if let (Some(user), Some(NonAdminState::Unknown)) = (user, state) {
+            lines.extend(unconfirmed_user_lines(setup, user));
+        }
     }
+    lines
+}
+
+/// Lines about a non-admin user whose creation failed or was killed (pure):
+/// WordPress stores login and password first and the role after, so the user
+/// may exist, with this run's password and possibly no role. The printed
+/// `user create` then refuses the login, hence the separate command.
+///
+/// # Arguments
+///
+/// * `setup` - The setup that ran.
+/// * `user` - Its non-admin user.
+///
+/// # Returns
+///
+/// When the case applies, the user's password (its value only when it was
+/// generated), and the `user set-role` comment and command.
+fn unconfirmed_user_lines(setup: &PreparedSetup, user: &NonAdminUser) -> Vec<String> {
+    let login = user.login();
+    let password = password_text(
+        user.password(),
+        user.password_generated(),
+        &setup.profile_name,
+    );
+    let mut lines = vec![
+        format!(
+            "  If 'create user {login}' says the username is already registered, the failed step had already created it."
+        ),
+        "  It then has this password, and only its role is left to set:".to_string(),
+        format!("  Password: {password}"),
+    ];
+    lines.extend(manual_step_lines(
+        &setup.cli,
+        &set_non_admin_role_step(&setup.resolved, user),
+    ));
     lines
 }
 
@@ -319,8 +367,8 @@ fn installed_login_lines(url: &SiteUrl, setup: &PreparedSetup) -> Vec<String> {
 /// ([`WpCli::command_argv`]), shell-quoted, from cwd `/` (D14). A failed
 /// read-back step is listed from its paired write step, so the value is
 /// actually written. Secret stdin ([`SetupStep::stdin_secret`]) is never
-/// printed: such a step is shown reading `$VALUE`, which the operator sets
-/// to the profile's value; public values are piped in literally.
+/// printed: such a step is shown reading `$VALUE`, and its comment says what
+/// to set it to ([`secret_stdin_hint`]); public values are piped in literally.
 ///
 /// # Arguments
 ///
@@ -392,17 +440,51 @@ pub(in crate::cli) fn manual_step_lines(cli: &WpCli, step: &SetupStep) -> [Strin
                 shell_quote(value)
             ),
         ],
-        Some(_) => [
-            format!(
-                "    # {} (reads the value on stdin: set VALUE to the profile's value)",
-                step.cli.label
-            ),
-            format!("    cd / && printf '%s' \"$VALUE\" | sudo {command}"),
-        ],
+        Some(_) => {
+            let (hint, format) = secret_stdin_hint(step.kind);
+            [
+                format!("    # {} ({hint})", step.cli.label),
+                format!("    cd / && printf '{format}' \"$VALUE\" | sudo {command}"),
+            ]
+        }
         None => [
             format!("    # {}", step.cli.label),
             format!("    cd / && sudo {command}"),
         ],
+    }
+}
+
+/// How to feed a step's secret stdin by hand (pure).
+///
+/// A generated password of a user that was never created is worth nothing, so
+/// the operator picks a new one instead of being shown it.
+///
+/// # Arguments
+///
+/// * `kind` - The step's kind.
+///
+/// # Returns
+///
+/// What to set `VALUE` to, and the `printf` format that sends it (`--prompt`
+/// reads a line, `option update` everything).
+fn secret_stdin_hint(kind: StepKind) -> (&'static str, &'static str) {
+    match kind {
+        StepKind::Configure => (
+            "reads the value on stdin: set VALUE to the profile's value",
+            "%s",
+        ),
+        StepKind::CreateNonAdmin {
+            password_generated: false,
+        } => (
+            "reads the password on stdin: set VALUE to the profile's non_admin_password",
+            r"%s\n",
+        ),
+        StepKind::CreateNonAdmin {
+            password_generated: true,
+        } => (
+            "reads the password on stdin: set VALUE to a new password",
+            r"%s\n",
+        ),
     }
 }
 
@@ -1192,6 +1274,121 @@ mod tests {
             "{lines:?}"
         );
         assert!(lines.contains(&"  Password: from profile 'default'".to_string()));
+    }
+
+    /// Failure lines when the step labelled `label` fails in a setup of
+    /// `profile`, plus that setup.
+    fn lines_when_fails(profile: &SetupProfile, label: &str) -> (PreparedSetup, Vec<String>) {
+        let setup = prepared_with(resolve(profile, SITE).expect("resolves"));
+        let plan = plan_setup(&setup.resolved, &url());
+        let index = index_of(&plan, label);
+        let error = step_error(
+            &plan,
+            index,
+            SetupFailure::Command(failed(1, "Error: boom")),
+        );
+        let lines = update_setup_failure_lines(&error, index, &plan, &setup, &url(), SITE);
+        (setup, lines)
+    }
+
+    /// A profile whose plan ends with the custom option `x`.
+    fn profile_with_option() -> SetupProfile {
+        SetupProfile {
+            options: BTreeMap::from([("x".to_string(), OptionValue::Int(1))]),
+            ..SetupProfile::default()
+        }
+    }
+
+    /// The generated password of the setup's non-admin user.
+    fn non_admin_password(setup: &PreparedSetup) -> &str {
+        let user = setup.resolved.non_admin().expect("second user");
+        user.password().expose()
+    }
+
+    #[test]
+    fn failure_after_both_users_exist_lists_both_logins() {
+        let (setup, lines) = lines_when_fails(&profile_with_option(), "set option x");
+        assert_eq!(lines[1..=4], installed_login_lines(&url(), &setup)[..]);
+        let user = setup.resolved.non_admin().expect("second user");
+        assert_eq!(lines[5], "  Role:     administrator");
+        assert_eq!(lines[6..=9], non_admin_lines(user, "default")[..]);
+        let pw = non_admin_password(&setup);
+        assert_eq!(lines.iter().filter(|l| l.contains(pw)).count(), 1);
+        assert!(
+            lines.iter().all(|l| !l.contains("user create")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn failure_before_the_second_user_shows_only_how_to_create_it() {
+        let (setup, lines) = lines_when_fails(&profile_with_option(), "set permalink structure");
+        let all = lines.join("\n");
+        assert!(!all.contains(non_admin_password(&setup)), "never used");
+        assert!(!all.contains("already registered"), "{all}");
+        let comment = "    # create user non-admin (reads the password on stdin: set VALUE to a new password)";
+        let at = lines.iter().position(|l| l == comment).expect("comment");
+        let command = &lines[at + 1];
+        assert!(
+            command.starts_with(r#"    cd / && printf '%s\n' "$VALUE" | sudo "#),
+            "{command}"
+        );
+        assert!(
+            command.ends_with(
+                "user create non-admin non-admin@example.com --role=contributor --prompt=user_pass --user=test"
+            ),
+            "{command}"
+        );
+    }
+
+    #[test]
+    fn failed_user_step_covers_a_user_that_may_exist() {
+        let (setup, lines) = lines_when_fails(&profile_with_option(), "create user non-admin");
+        let pw = non_admin_password(&setup);
+        let tail = &lines[lines.len() - 5..];
+        assert!(
+            tail[0].contains("'create user non-admin' says the username is already registered"),
+            "{tail:?}"
+        );
+        assert_eq!(
+            tail[2],
+            format!("  Password: {pw}  (generated; shown only once, save it now)")
+        );
+        assert_eq!(tail[3], "    # set role of user non-admin");
+        assert!(
+            tail[4].ends_with("user set-role non-admin contributor --user=test"),
+            "{tail:?}"
+        );
+        assert_eq!(lines.iter().filter(|l| l.contains(pw)).count(), 1);
+        // It is not listed as an existing login, and is still to be created.
+        assert_eq!(lines.iter().filter(|l| l.contains("  User: ")).count(), 1);
+        assert!(lines.iter().any(|l| l.contains("user create non-admin")));
+    }
+
+    #[test]
+    fn manual_hint_names_the_profile_only_for_a_profile_password() {
+        let profile = SetupProfile {
+            non_admin_password: Some(Secret::new("Second-Pass-123".to_string())),
+            ..SetupProfile::default()
+        };
+        let (_, lines) = lines_when_fails(&profile, "create user non-admin");
+        let all = lines.join("\n");
+        assert!(
+            all.contains("set VALUE to the profile's non_admin_password)"),
+            "{all}"
+        );
+        assert!(all.contains("  Password: from profile 'default'"), "{all}");
+        assert!(!all.contains("Second-Pass-123"), "{all}");
+    }
+
+    #[test]
+    fn disabled_second_user_is_never_mentioned() {
+        let profile = SetupProfile {
+            non_admin: Some(false),
+            ..profile_with_option()
+        };
+        let (_, lines) = lines_when_fails(&profile, "set option x");
+        assert!(lines.iter().all(|l| !l.contains("non-admin")), "{lines:?}");
     }
 
     #[test]

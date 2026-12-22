@@ -263,7 +263,8 @@ pub const REMOVE_SSL_DIRECTORY: [SpawnSteps; 2] =
 ///    - With `setup`: runs `wp core install` and the profile's options as
 ///      `www-data` (URL `https://` iff `ssl`); a failure reverts the spawn
 ///    - Reloads Nginx service
-///    - With `setup`: prints the login URL, user and (if generated) password
+///    - With `setup`: prints the login URL and each user's login, role and (if generated)
+///      password
 ///
 /// # Rollback Behavior
 ///

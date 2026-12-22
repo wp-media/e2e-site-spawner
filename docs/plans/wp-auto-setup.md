@@ -1,11 +1,11 @@
 # Plan — Automatic WordPress setup (`--setup`) and plugin provisioning
 
-**Status (2026-12-11):** P0–P6.9, P8 and the [shipped follow-ups](#shipped-follow-ups) merged into `feat/wp-auto-setup`; P7 (plugins) waits for approval. Last E2E data point: GHA CI run on `48cd464`, 88/88 ignored tests green. Open items: [Follow-ups](#follow-ups), incl. the [QA-VM checklist](#qa-vm-checklist) and [approved items B–F](#approved-in-progress-go-given-2026-12-22).
+**Status (2026-12-11):** P0–P6.9, P8 and the [shipped follow-ups](#shipped-follow-ups) merged into `feat/wp-auto-setup`; P7 (plugins) waits for approval. Last E2E data point: GHA CI run on `48cd464`, 88/88 ignored tests green. Open items: [Follow-ups](#follow-ups), incl. the [QA-VM checklist](#qa-vm-checklist) and [approved items B, D, F](#approved-in-progress-go-given-2026-12-22).
 
 ## TLDR
 
 - Without `--setup`, `spawn` downloads WordPress, creates the DB and `wp-config.php`, then stops: someone must finish the install wizard by hand. **That stays the default.**
-- Opt-in flag `--setup` (on `spawn`, and on `update`) finishes the install with **WP-CLI**: admin user, title, URL, language, timezone, permalinks, search-engine visibility and arbitrary options. No wizard.
+- Opt-in flag `--setup` (on `spawn`, and on `update`) finishes the install with **WP-CLI**: admin and non-admin user, title, URL, language, timezone, permalinks, search-engine visibility and arbitrary options. No wizard.
 - Values come from a **profile**. A built-in `default` profile works with zero config. Optional root-owned `/etc/e2sp/config.toml` overrides it and adds named profiles (`--profile qa`).
 - WP-CLI runs as `www-data` (never as root), with the PHP CLI matching the site's PHP-FPM version. Secrets and option values go through STDIN, never argv.
 - Everything (WP-CLI, PHP `mysqli`, timezone, profile, site-name length) is checked **before** anything is created. A failed setup during `spawn` reverts the whole site (existing rollback). `update --setup` runs only after nginx changes were applied successfully, and refuses already-installed sites.
@@ -40,10 +40,11 @@
 | D9 | Built-in defaults: title `{site}`, user `test` (user choice), email `admin@{site}`, locale `en_US`, timezone `UTC`, permalinks `/%postname%/`, `blog_public = false`. | Sensible QA baseline: pretty permalinks work with the existing `try_files … /index.php?$args`, and QA sites must not be indexed. |
 | D10 | A setup failure in `spawn` → full revert (existing `revert_site_spawn`). Install writes only to the site dir + the DB, which rollback already removes. No `SpawnSteps` variant for setup. | Same transactional guarantee as every other spawn step. |
 | D11 | `update --setup` is allowed on any managed WP site that is **not yet installed** (`wp core is-installed` fails). It refuses installed sites. | Gives a recovery path (e.g. a site created before this feature). It never overwrites a configured site. |
-| D12 | Config file is opened once with `O_NOFOLLOW \| O_NONBLOCK` (symlinks refused, a FIFO cannot block), checked via `fstat` on that fd and read from the same fd (≤ 1 MiB, no TOCTOU). It must be a regular root-owned file, not group/world-writable; `/etc/e2sp` and `/etc` must be root-owned and not group/world-writable. If any profile sets `admin_password` or a non-empty `options` table (user decision: values may be license keys; an empty table does not count), or `[wordpress] download_url` is set (any value: treated as sensitive, it may reveal internal hosts/paths), it must not be group/world-readable (`mode & 0o044 == 0`). Any violation → exit 1 before any mutation. Loaded once per run (`load_config` → `LoadedConfig`: profile + download URL from one parse), only by runs that install WordPress or use `--setup`. | The file drives what a root tool executes (mirror URL; later: plugin URLs) and may hold secrets. |
+| D12 | Config file is opened once with `O_NOFOLLOW \| O_NONBLOCK` (symlinks refused, a FIFO cannot block), checked via `fstat` on that fd and read from the same fd (≤ 1 MiB, no TOCTOU). It must be a regular root-owned file, not group/world-writable; `/etc/e2sp` and `/etc` must be root-owned and not group/world-writable. If any profile sets `admin_password`, `non_admin_password` or a non-empty `options` table (user decision: values may be license keys; an empty table does not count), or `[wordpress] download_url` is set (any value: treated as sensitive, it may reveal internal hosts/paths), it must not be group/world-readable (`mode & 0o044 == 0`). Any violation → exit 1 before any mutation. Loaded once per run (`load_config` → `LoadedConfig`: profile + download URL from one parse), only by runs that install WordPress or use `--setup`. | The file drives what a root tool executes (mirror URL; later: plugin URLs) and may hold secrets. |
 | D13 | URL scheme: `spawn` → `https` iff `--ssl` (SSL is done before WP). `update` → `https` iff e2sp's HTTPS block was active in the pre-update config (`nginx::https_block`: marker present **and** the parsed block serves the site with e2sp's certificate; no probe) or the `--ssl` step returned `Ok`; marker present but block not recognised (commented out, edited, other certificate) → `http` plus a `⚠` with the reason; and `update --setup` runs **only after** `finish_update` has validated + reloaded nginx successfully (skipped, counted failed, otherwise). Pure fn `setup_scheme(had_https_before, ssl_outcome)`. | `finish_update` can restore the pre-update config (removing a fresh HTTPS block); setup must never store an `https` siteurl the live nginx does not serve. The marker text alone did: it survives in a commented-out block. |
 | D14 | WP-CLI runs with cwd `/`, `--path=<root>`, `WP_CLI_CONFIG_PATH=/dev/null`; HOME and cache are separate subdirs of `/var/cache/e2sp/wp-cli/`. | Site root is mode 777: any local user could plant a `wp-cli.yml` (`require:`) picked up from cwd. The site root also does not exist yet at spawn preflight. |
 | D15 | Every WP-CLI step **after** `core install` runs as the new admin (`--user=<admin_user>`), with `WP_CLI_FORCE_USER_LOGIN=1`. It is never used for `core install`, `is-installed` or preflight checks, because the user does not exist yet and WP-CLI fails with "invalid user". (User decision.) | Plugin activation hooks that check `current_user_can()` run fully; per-user state (onboarding, notices, authorship, audit logs) belongs to the QA login instead of user 0. With `FORCE_USER_LOGIN`, an all-digit login is never read as a user ID. No extra risk: WP-CLI already has full DB/file access. |
+| D16 | `--setup` also creates a second user (user decision): login `non-admin`, `non-admin@{site}`, role `contributor`, own password. Profile keys `non_admin` (bool, off switch) and `non_admin_{user,email,password,role}`; roles limited to WordPress' built-in ones without `administrator` (`NonAdminRole` cannot represent it). | QA needs a login without admin rights. Plugin roles do not exist yet when the user is created. |
 
 ## Stack
 
@@ -87,15 +88,19 @@ pub struct SetupProfile { /* Option<String> fields, admin_password: Option<Secre
 pub enum OptionValue { Str(String), Int(i64), Bool(bool) }                                 // Debug redacts values
 pub struct NamedProfile { pub name: String, pub profile: SetupProfile }
 pub struct ResolvedSetup { title, admin_user, admin_email, admin_password: Secret, password_generated: bool,
-                           locale, timezone, permalink_structure: Option<String>, blog_public: bool,
+                           non_admin: Option<NonAdminUser>, locale, timezone, permalink_structure: Option<String>, blog_public: bool,
                            options: BTreeMap<String, String> }   // private fields + accessors; only resolve() builds it
+pub struct NonAdminUser { login, email, role: NonAdminRole, password: Secret, password_generated: bool }
+pub enum NonAdminRole { Editor, Author, Contributor, Subscriber }
 pub struct Secret(String)                                       // Debug/Display print "***"; value via expose()
 pub struct SetupError { field: SetupField, reason: String }     // never the offending value
 // utils::wp_setup
 pub enum Scheme { Http, Https }   pub enum SslOutcome { NotRequested, Succeeded, Failed }
 pub struct SiteUrl { .. }         // SiteUrl::new(Scheme, site); Display "<scheme>://<site>"
 pub enum Expectation { Success, FreshInstall, Equals(String) } // stdout check after exit 0
-pub struct SetupStep { pub cli: WpCliStep, pub expect: Expectation, pub stdin_secret: bool } // stdin_secret: never print stdin
+pub struct SetupStep { pub cli: WpCliStep, pub expect: Expectation, pub kind: StepKind, pub stdin_secret: bool } // stdin_secret: never print stdin or stdout
+pub enum StepKind { Configure, CreateNonAdmin { password_generated: bool } }
+pub enum NonAdminState { Created, Unknown, NotCreated }        // non_admin_state(plan, failed), None if disabled
 pub struct WpSetupError { pub step: String, pub source: SetupFailure }
 pub enum SetupFailure { Command(WpCliError), AlreadyInstalled, Mismatch { expected: String, actual: String } }
 // utils::setup_config
@@ -127,16 +132,19 @@ Steps 2+ (including P7 plugin steps) get `--user=<admin_user>` (D15). Step 1 nev
 3. `option update timezone_string` (stdin = timezone), then `option get timezone_string` must equal it: WP silently keeps the old value for identifiers outside `timezone_identifiers_list(DateTimeZone::ALL_WITH_BC)` (exit 0), so the preflight also checks the timezone with the site's PHP CLI.
 4. If permalink set: `rewrite structure <structure>` (starts with `/`, never parsed as a flag).
 5. `option update blog_public` (stdin = `1`/`0`).
-6. For each custom option (sorted): `option update <name>` (stdin = value).
-7. (P7) plugins.
+6. Unless `non_admin = false`: `user create <login> <email> --role=<role> --prompt=user_pass` (stdin = password + `\n`). Before the options, which are the likeliest to fail. No read-back: WP-CLI exits non-zero for a taken login/email or unknown role.
+7. For each custom option (sorted): `option update <name>` (stdin = value).
+8. (P7) plugins.
 
 ### Validation (`resolve`, all errors collected)
 - profile name `^[a-z0-9][a-z0-9_-]{0,31}$`.
-- admin_user: 1–60 chars of `[A-Za-z0-9 _.@-]` (WP `sanitize_user` strict set), not starting with `-`, no leading/trailing or repeated spaces.
+- admin_user: 1–60 chars of `[A-Za-z0-9 _.@-]` (WP `sanitize_user` strict set), not starting with `-`, no leading/trailing or repeated spaces, and a non-empty slug (`has_nicename`: letters/digits/`_` within the first 50 chars, not a lone `0`; matches `wp_insert_user()` of WordPress 7.2 on 615 odd logins).
 - site name: `validate_db_name(create_db_name(site))` (≤ 61-char names) before any mutation.
-- admin_email (after rendering): ≤ 100 chars and WordPress' `is_email()` structure (≥ 6 bytes, local-part charset, ≥ 2 non-empty `[A-Za-z0-9-]` domain labels without edge hyphens).
+- admin_email (after rendering): ≤ 100 chars and WordPress' `is_email()` structure (≥ 6 bytes, local-part charset, ≥ 2 non-empty `[A-Za-z0-9-]` domain labels without edge hyphens). No `&`: the only accepted email character WordPress changes (stored as `&amp;`), and the reported address must be the stored one.
+- non_admin_user / non_admin_email / non_admin_password: same rules as the admin's; the email must not start with `-` (positional argument: WP-CLI would read a flag). Login and email must each differ from the admin's login **and** email, ignoring case (WordPress compares both that way and logs in by either). Skipped entirely with `non_admin = false`.
+- non_admin_role: `editor`, `author`, `contributor`, `subscriber`.
 - title: 1–200 chars, no control chars.
-- password (if given): 8–128 chars, no `\n`/`\r`, no leading/trailing PHP `trim()` chars (`wp_install()` trims before hashing).
+- passwords (if given): 8–128 chars, no `\n`/`\r`, no NUL (PHP cuts the password there), no leading/trailing PHP `trim()` chars (`wp_install()` trims before hashing).
 - locale `^[a-z]{2,3}(_[A-Z]{2})?(_[a-z0-9]+)?$`.
 - timezone: 1–64 chars of `[A-Za-z0-9/_+-]`; authoritative check against PHP's list in preflight.
 - permalink: `""` (keep WP's plain default, skip step 4) or starts with `/`, no whitespace/control chars, ≤ 200.
@@ -162,7 +170,7 @@ update --setup [--wp] [--ssl] [--php] [--profile P]:
   is_installed: exit 0 → installed; exit 1 without an `Error:` line → not installed; else Err (fail closed)
 ```
 - `--setup` conflicts with `spawn --no-wp` (exit 2); `--profile` requires `--setup` (exit 2).
-- `update --setup` never reverts: a failed `core install` → re-run hint; a later failed step → the site is installed, so the tool prints the login and the exact sandboxed `wp` commands (no secrets) for the remaining steps.
+- `update --setup` never reverts: a failed `core install` → re-run hint; a later failed step → the site is installed, so the tool prints the logins that exist and the exact sandboxed `wp` commands (no secrets) for the remaining steps.
 
 ---
 
@@ -316,13 +324,19 @@ Each one gets its own worktree, implementation, fresh audit, and merge.
   - A real-acme test mode is needed next to `fake_acme_or_skip`. The fake stays for the fail/hang tests.
   - Pebble and acme.sh are pinned with checksums.
   - Also answers whether a killed `--issue` leaves an HTTP-01 token in the webroot.
-- **E. Non-admin user:** `--setup` also creates a second WordPress user, `non-admin`, with a low-privilege role (default `contributor`). Its password is generated and shown once, like the admin's. The default admin username stays `test` for now.
 - **F. JSON output (`--json`) for automations and agents:** plan in [`json-output.md`](json-output.md), audited twice and approved for implementation (phases J0.1–J6). User requirement: with `--json`, the WordPress passwords **must** be in the document.
 - Not chosen:
   - SHA-1 check of the WordPress download.
   - Exact-name grants: `_` in a grant's DB name is a wildcard, so the shared `wordpress` user's grant on `wp_a_b` also matches `wpXaXb`. This was already the case before this work.
 
 ### Shipped follow-ups
+- **Non-admin user** (was item E; D16, setup step 6). Verified on WP-CLI 3.0.1 / WordPress 7.2:
+  - `--prompt` echoes the whole command, password included, on stdout; e2sp drops the stdout of every setup step.
+  - `user create` sends no email without `--send-email`.
+  - It slashes the password like `core install`, so `wp user check-password` needs `--escape-chars` for `'`, `"` and `\`; the login form just works.
+  - It stores login and password before the role. So when that step fails or is killed during `update`, the user counts as unconfirmed (`NonAdminState::Unknown`): the output adds its password and a `user set-role` command to the `user create` one.
+  - The manual-finish text asks for "a new password" when it was generated and the profile's `non_admin_password` otherwise.
+  - Compatibility: a profile with `admin_user = "non-admin"` or `admin_email = "non-admin@{site}"` is now refused until it sets `non_admin = false` or another second user.
 - **Site tree hardening** (`utils::safe_dir`): a symlink planted at `wp-content/uploads` made `update --wp`/`spawn` set an outside directory to `0777`; the recursive `chown` and the `wp-config-sample.php` read could be redirected the same way. See [Out of scope](#out-of-scope-noted), `0777`. Behaviour change: `update --wp` refuses a symlinked `wp-content` or `uploads`.
 - **`list` symlinks** (`f36219b`): a symlinked config (also dangling or to a directory) is listed as `not managed by e2sp (symlink)`, never followed or hidden.
 - **acme.sh outside `PATH`** (`a7d18ba`): `utils::acme_bin` (see [Risks](#risks--mitigations)); `delete` refuses up front (exit 1, nothing removed, `--force` never bypasses it) when the site has an acme.sh registration (`/root/.acme.sh/<site>[_ecc]/<site>.conf`) but no usable acme.sh; without one, an untrusted fallback only warns.

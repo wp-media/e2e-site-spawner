@@ -4442,6 +4442,382 @@ x67_license = "X67-LICENSE-VALUE-123"
 
     // ===== END update --ssl on an installed WordPress =====
 
+    // ===== BEGIN --setup: the non-admin user =====
+    // Uses the P6.7 / URL helpers (`x67_guard`, `x67_run`, `x67_ok`,
+    // `urls_wp`). Domains `nonadm-*.e2sp.test`; each spawn downloads
+    // wordpress.org. Tests that write the config file or wrap the WP-CLI phar
+    // need `E2SP_E2E=1`.
+
+    /// Values of the `Password:` lines in `output`, in order, up to the first
+    /// blank (generated passwords have none).
+    fn printed_passwords(output: &str) -> Vec<String> {
+        output
+            .lines()
+            .filter_map(|l| l.trim_start().strip_prefix("Password: "))
+            .filter_map(|rest| rest.split_whitespace().next())
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Whether the login form accepts `user`/`password` (302 to wp-admin;
+    /// a refused login answers 200 with the form).
+    fn can_log_in(site: &SslTestSite, user: &str, password: &str) -> bool {
+        let out = std::process::Command::new("curl")
+            .args(["-sS", "-o", "/dev/null", "-w", "%{http_code}"])
+            .args(["-H", &format!("Host: {}", site.0)])
+            .args(["--data-urlencode", &format!("log={user}")])
+            .args(["--data-urlencode", &format!("pwd={password}")])
+            .arg("http://127.0.0.1/wp-login.php")
+            .output()
+            .unwrap();
+        match String::from_utf8_lossy(&out.stdout).as_ref() {
+            "302" => true,
+            "200" => false,
+            other => panic!("wp-login.php answered {other}: {out:?}"),
+        }
+    }
+
+    /// Asserts `user` has exactly `role`, whether it may manage options, and
+    /// that `password` works (WP-CLI and login form) while a wrong one does not.
+    fn assert_wp_user(site: &SslTestSite, user: &str, role: &str, admin: bool, password: &str) {
+        assert_eq!(
+            urls_wp(site, &["user", "get", user, "--field=roles"]),
+            role,
+            "{user}"
+        );
+        let can = format!("--user={user}");
+        let manages = urls_wp(
+            site,
+            &[
+                "eval",
+                "var_export(current_user_can('manage_options'));",
+                &can,
+            ],
+        );
+        assert_eq!(manages, admin.to_string(), "{user}");
+        let check = wp_as_web_user(
+            &site.root(),
+            &["user", "check-password", user, password, "--escape-chars"],
+        );
+        assert!(check.status.success(), "password of {user} refused");
+        assert!(can_log_in(site, user, password), "{user} cannot log in");
+        assert!(!can_log_in(site, user, "wrong-password"), "{user}");
+    }
+
+    /// Logins of every user of the site, by ID.
+    fn wp_logins(site: &SslTestSite) -> Vec<String> {
+        urls_wp(
+            site,
+            &["user", "list", "--field=user_login", "--orderby=ID"],
+        )
+        .lines()
+        .map(str::to_string)
+        .collect()
+    }
+
+    /// What [`WpCliWrapper`] does with `wp user create`.
+    #[derive(Clone, Copy)]
+    enum CreateUser {
+        /// Runs it.
+        Run,
+        /// Fails without running it.
+        FailBefore,
+        /// Runs it, then reports a failure.
+        FailAfter,
+    }
+
+    /// Replaces the WP-CLI phar by a script that logs its argv and
+    /// environment, then runs the real one (see [`CreateUser`]). The phar is
+    /// put back on drop. Only in the e2e image.
+    struct WpCliWrapper {
+        /// Restores the phar over the script.
+        _phar: HiddenWpCli,
+        /// Holds the log.
+        dir: tempfile::TempDir,
+    }
+
+    impl WpCliWrapper {
+        /// Installs the script.
+        fn install(create: CreateUser) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let chmod = |path: &std::path::Path, mode| {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("log");
+            std::fs::write(&log, "").unwrap();
+            // www-data appends to it.
+            chmod(dir.path(), 0o755);
+            chmod(&log, 0o666);
+            let on_create = match create {
+                CreateUser::Run => "",
+                CreateUser::FailBefore => "fwrite(STDERR, \"Error: injected\\n\"); exit(1);",
+                CreateUser::FailAfter => {
+                    "proc_close(proc_open([PHP_BINARY, ...$real], [STDIN, STDOUT, STDERR], $p));\n\
+                     fwrite(STDERR, \"Error: injected\\n\"); exit(1);"
+                }
+            };
+            let script = format!(
+                "<?php\n\
+                 file_put_contents('{}', json_encode([$argv, getenv()], JSON_UNESCAPED_SLASHES) . \"\\n\", FILE_APPEND);\n\
+                 $real = ['{}', ...array_slice($argv, 1)];\n\
+                 if (in_array('user', $argv, true) && in_array('create', $argv, true)) {{ {on_create} }}\n\
+                 pcntl_exec(PHP_BINARY, $real);\n\
+                 exit(99);\n",
+                log.display(),
+                HiddenWpCli::PARKED,
+            );
+            let phar = HiddenWpCli::hide();
+            std::fs::write(WP_CLI_PHAR, script).unwrap();
+            chmod(std::path::Path::new(WP_CLI_PHAR), 0o755);
+            Self { _phar: phar, dir }
+        }
+
+        /// Every logged call, one JSON line (argv, environment) each.
+        fn log(&self) -> String {
+            std::fs::read_to_string(self.dir.path().join("log")).unwrap()
+        }
+    }
+
+    /// Runs, as printed, the command below the `# <label>` comment of
+    /// `stderr`, with `VALUE` set to `value`.
+    fn run_printed_command(stderr: &str, label: &str, value: &str) -> std::process::Output {
+        let comment = format!("    # {label}");
+        let command = stderr
+            .lines()
+            .skip_while(|l| !l.starts_with(&comment))
+            .nth(1)
+            .unwrap_or_else(|| panic!("no command for {label:?} in:\n{stderr}"));
+        std::process::Command::new("sh")
+            .args(["-c", command])
+            .env("VALUE", value)
+            .output()
+            .unwrap()
+    }
+
+    /// Profiles of the non-admin tests: custom values (with characters
+    /// WordPress escapes in the password), no second user, and one whose
+    /// logins collide.
+    const NON_ADMIN_TOML: &str = r#"[profiles.custom]
+non_admin_user = "Jane Doe"
+non_admin_email = "jane@{site}"
+non_admin_role = "editor"
+non_admin_password = "Jane's \"QA\" \\ pass 1"
+
+[profiles.off]
+non_admin = false
+
+[profiles.collision]
+admin_user = "Non-Admin"
+"#;
+
+    /// `non_admin_password` of the `custom` profile in [`NON_ADMIN_TOML`].
+    const NON_ADMIN_PASSWORD: &str = r#"Jane's "QA" \ pass 1"#;
+
+    /// `spawn --setup` creates `test` (administrator) and `non-admin`
+    /// (contributor) with different working passwords, each printed exactly
+    /// once and never in a WP-CLI argv or environment.
+    #[test]
+    #[ignore]
+    fn test_non_admin_spawn_creates_both_users_as_root() {
+        let _root = root_test_lock();
+        const TEST: &str = "test_non_admin_spawn_creates_both_users_as_root";
+        if !e2e_image_or_skip(TEST, "wraps the WP-CLI phar") {
+            return;
+        }
+        let mut cleanup = x67_guard("nonadm-spawn.e2sp.test");
+        let domain = cleanup.site.0;
+        let wrapper = WpCliWrapper::install(CreateUser::Run);
+        let (code, stdout, stderr) = x67_run(&mut cleanup, &["spawn", domain, "--setup"]);
+        let log = wrapper.log();
+        drop(wrapper);
+        assert_eq!(code, Some(0), "{stderr}");
+
+        let passwords = printed_passwords(&stdout);
+        assert_eq!(passwords.len(), 2, "{stdout}");
+        assert_ne!(passwords[0], passwords[1]);
+        assert!(log.contains(r#""user","create","non-admin""#), "{log}");
+        for password in &passwords {
+            assert_eq!(password.len(), 24);
+            assert_eq!(stdout.matches(password.as_str()).count(), 1);
+            assert!(!stderr.contains(password.as_str()), "{stderr}");
+            assert!(!log.contains(password.as_str()), "{log}");
+        }
+        assert!(stdout.contains("Role:     administrator"), "{stdout}");
+        assert!(stdout.contains("Role:     contributor"), "{stdout}");
+
+        assert_eq!(wp_logins(&cleanup.site), ["test", "non-admin"]);
+        let site = &cleanup.site;
+        assert_wp_user(site, "test", "administrator", true, &passwords[0]);
+        assert_wp_user(site, "non-admin", "contributor", false, &passwords[1]);
+        assert_eq!(
+            urls_wp(site, &["user", "get", "non-admin", "--field=user_email"]),
+            format!("non-admin@{domain}")
+        );
+    }
+
+    /// A profile sets every value of the second user or disables it, for
+    /// `spawn` and `update`; one whose logins collide is refused by both
+    /// before any change. Profile passwords are never printed.
+    #[test]
+    #[ignore]
+    fn test_non_admin_profiles_as_root() {
+        let _root = root_test_lock();
+        const TEST: &str = "test_non_admin_profiles_as_root";
+        if !e2e_image_or_skip(TEST, &format!("writes {E2SP_CONFIG_FILE}")) {
+            return;
+        }
+        let _config = ConfigFileGuard::install(NON_ADMIN_TOML);
+        let mut spawned = x67_guard("nonadm-custom.e2sp.test");
+        let mut updated = x67_guard("nonadm-off.e2sp.test");
+        let (spawn_site, update_site) = (spawned.site.0, updated.site.0);
+        let refusal = "  - non_admin_user: must differ from admin_user";
+
+        let colliding = ["--setup", "--profile", "collision"];
+        let args = [&["spawn", spawn_site][..], &colliding].concat();
+        let (code, _, stderr) = x67_run(&mut spawned, &args);
+        assert_eq!(code, Some(1), "{stderr}");
+        assert!(stderr.contains(refusal), "{stderr}");
+        assert!(stderr.ends_with("Nothing was created.\n"), "{stderr}");
+        assert_eq!(spawned.site.site_leftovers(), Vec::<String>::new());
+
+        let args = ["spawn", spawn_site, "--setup", "--profile", "custom"];
+        let stdout = x67_ok(&mut spawned, &args);
+        assert!(!stdout.contains(NON_ADMIN_PASSWORD), "printed a secret");
+        assert!(stdout.contains("User:     Jane Doe"), "{stdout}");
+        assert!(stdout.contains("Role:     editor"), "{stdout}");
+        assert!(
+            stdout.contains("Password: from profile 'custom'"),
+            "{stdout}"
+        );
+        assert_wp_user(
+            &spawned.site,
+            "Jane Doe",
+            "editor",
+            false,
+            NON_ADMIN_PASSWORD,
+        );
+        assert_eq!(
+            urls_wp(
+                &spawned.site,
+                &["user", "get", "Jane Doe", "--field=user_email"]
+            ),
+            format!("jane@{spawn_site}")
+        );
+
+        x67_ok(&mut updated, &["spawn", update_site, "--no-wp"]);
+        let args = [&["update", update_site, "--wp"][..], &colliding].concat();
+        let (code, _, stderr) = x67_run(&mut updated, &args);
+        assert_eq!(code, Some(1), "{stderr}");
+        assert!(stderr.contains(refusal), "{stderr}");
+        assert!(stderr.ends_with("Nothing was changed.\n"), "{stderr}");
+        assert!(!std::path::Path::new(&format!("{}/wp-config.php", updated.site.root())).exists());
+        assert!(!database_exists(&updated.site.db_name()));
+
+        let args = ["update", update_site, "--wp", "--setup", "--profile", "off"];
+        let stdout = x67_ok(&mut updated, &args);
+        assert_eq!(printed_passwords(&stdout).len(), 1, "{stdout}");
+        assert!(!stdout.contains("non-admin"), "{stdout}");
+        assert_eq!(wp_logins(&updated.site), ["test"]);
+    }
+
+    /// A failing `user create` reverts the whole spawn, whether or not
+    /// WordPress stored the user; no password is printed.
+    #[test]
+    #[ignore]
+    fn test_non_admin_failure_reverts_spawn_as_root() {
+        let _root = root_test_lock();
+        const TEST: &str = "test_non_admin_failure_reverts_spawn_as_root";
+        if !e2e_image_or_skip(TEST, "wraps the WP-CLI phar") {
+            return;
+        }
+        let mut cleanup = x67_guard("nonadm-fail.e2sp.test");
+        let domain = cleanup.site.0;
+        for create in [CreateUser::FailBefore, CreateUser::FailAfter] {
+            let _wrapper = WpCliWrapper::install(create);
+            let (code, stdout, stderr) = x67_run(&mut cleanup, &["spawn", domain, "--setup"]);
+            assert_eq!(code, Some(1), "{stdout}{stderr}");
+            assert!(
+                stderr.contains("✗ WordPress setup step 'create user non-admin' failed"),
+                "{stderr}"
+            );
+            assert!(stderr.contains("reverting changes"), "{stderr}");
+            // The echo of `--prompt` never reaches the user either.
+            for output in [&stdout, &stderr] {
+                assert!(!output.contains("Password"), "{output}");
+                assert!(!output.contains("user_pass"), "{output}");
+            }
+            assert_eq!(cleanup.site.site_leftovers(), Vec::<String>::new());
+        }
+    }
+
+    /// `update --wp --setup` creates both users. When `user create` fails, the
+    /// admin login is printed and the printed commands finish the job, both
+    /// when the user is missing and when WordPress had stored it without role.
+    #[test]
+    #[ignore]
+    fn test_non_admin_update_and_manual_finish_as_root() {
+        let _root = root_test_lock();
+        const TEST: &str = "test_non_admin_update_and_manual_finish_as_root";
+        if !e2e_image_or_skip(TEST, "wraps the WP-CLI phar") {
+            return;
+        }
+        let mut good = x67_guard("nonadm-update.e2sp.test");
+        let mut missing = x67_guard("nonadm-missing.e2sp.test");
+        let mut stored = x67_guard("nonadm-stored.e2sp.test");
+        for cleanup in [&mut good, &mut missing, &mut stored] {
+            let domain = cleanup.site.0;
+            x67_ok(cleanup, &["spawn", domain, "--no-wp"]);
+        }
+
+        let (stdout, _) = urls_update(&mut good, &["--wp", "--setup"], 0);
+        let passwords = printed_passwords(&stdout);
+        assert_eq!(passwords.len(), 2, "{stdout}");
+        assert_wp_user(&good.site, "test", "administrator", true, &passwords[0]);
+        assert_wp_user(&good.site, "non-admin", "contributor", false, &passwords[1]);
+
+        let wrapper = WpCliWrapper::install(CreateUser::FailBefore);
+        let (_, stderr) = urls_update(&mut missing, &["--wp", "--setup"], 1);
+        drop(wrapper);
+        let admin = &printed_passwords(&stderr)[0];
+        assert_wp_user(&missing.site, "test", "administrator", true, admin);
+        assert_eq!(wp_logins(&missing.site), ["test"]);
+        assert!(stderr.contains("set VALUE to a new password"), "{stderr}");
+        let made = run_printed_command(&stderr, "create user non-admin", "Chosen-pass-1");
+        assert!(made.status.success(), "{made:?}");
+        assert_wp_user(
+            &missing.site,
+            "non-admin",
+            "contributor",
+            false,
+            "Chosen-pass-1",
+        );
+
+        let wrapper = WpCliWrapper::install(CreateUser::FailAfter);
+        let (_, stderr) = urls_update(&mut stored, &["--wp", "--setup"], 1);
+        drop(wrapper);
+        // As if WP-CLI had been killed before it stored the role.
+        let strip = ["user", "remove-role", "non-admin", "contributor"];
+        urls_wp(&stored.site, &strip);
+        let again = run_printed_command(&stderr, "create user non-admin", "Chosen-pass-1");
+        assert!(!again.status.success(), "{again:?}");
+        let refused = String::from_utf8_lossy(&again.stderr).into_owned();
+        assert!(refused.contains("already registered"), "{refused}");
+        let role = run_printed_command(&stderr, "set role of user non-admin", "");
+        assert!(role.status.success(), "{role:?}");
+        let passwords = printed_passwords(&stderr);
+        assert_eq!(passwords.len(), 2, "{stderr}");
+        assert_wp_user(
+            &stored.site,
+            "non-admin",
+            "contributor",
+            false,
+            &passwords[1],
+        );
+    }
+
+    // ===== END --setup: the non-admin user =====
+
     // ===== Helper Functions =====
 
     /// Check if running as root (same logic as main.rs)

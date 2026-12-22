@@ -25,7 +25,9 @@ use colored::Colorize;
 
 use crate::constants::DEFAULT_SETUP_PROFILE;
 use crate::utils::php::PhpVersion;
-use crate::utils::setup_profile::{ResolvedSetup, SetupError, SetupProfile, resolve};
+use crate::utils::setup_profile::{
+    NonAdminUser, ResolvedSetup, Secret, SetupError, SetupProfile, resolve,
+};
 use crate::utils::wp_cli::{PhpCliChoice, RunStep, WpCli, WpCliError, ensure_wp_cli_state_dir};
 use crate::utils::wp_setup::{
     CORE_INSTALL_LABEL, SetupFailure, SiteUrl, SslOutcome, WpSetupError, plan_setup, run_setup,
@@ -34,6 +36,9 @@ use crate::utils::wp_setup::{
 
 /// Path appended to the site URL for the admin login.
 const ADMIN_PATH: &str = "/wp-admin";
+
+/// Role of the user `core install` creates.
+const ADMIN_ROLE: &str = "administrator";
 
 /// Last line of every `spawn` pre-mutation failure report.
 const NOTHING_CREATED: &str = "Nothing was created.";
@@ -568,7 +573,8 @@ fn names_php_runtime(text: &str) -> bool {
         })
 }
 
-/// Prints the login summary (the only place a generated password is shown).
+/// Prints the login summary of every user (the only place a generated
+/// password is shown).
 ///
 /// # Arguments
 ///
@@ -576,12 +582,71 @@ fn names_php_runtime(text: &str) -> bool {
 /// * `url` - Site URL it was installed with.
 pub fn print_setup_summary(setup: &PreparedSetup, url: &SiteUrl) {
     println!();
-    setup_summary_lines(url, &setup.resolved, &setup.profile_name)
+    full_summary_lines(url, &setup.resolved, &setup.profile_name)
         .iter()
         .for_each(|line| println!("{line}"));
 }
 
-/// Login summary lines (pure).
+/// Summary of a finished setup (pure): the admin login
+/// ([`setup_summary_lines`]) with its role, then the non-admin user, if any.
+///
+/// # Arguments
+///
+/// * `url`, `setup`, `profile_name` - See [`setup_summary_lines`].
+fn full_summary_lines(url: &SiteUrl, setup: &ResolvedSetup, profile_name: &str) -> Vec<String> {
+    let mut lines = setup_summary_lines(url, setup, profile_name);
+    lines.push(role_line(ADMIN_ROLE));
+    lines.extend(
+        setup
+            .non_admin()
+            .into_iter()
+            .flat_map(|user| non_admin_lines(user, profile_name)),
+    );
+    lines
+}
+
+/// The non-admin user's block of the summary (pure): a blank line, then
+/// login, password (its value only when generated) and role.
+///
+/// # Arguments
+///
+/// * `user` - The created user.
+/// * `profile_name` - Shown instead of a password the profile set.
+fn non_admin_lines(user: &NonAdminUser, profile_name: &str) -> Vec<String> {
+    let password = password_text(user.password(), user.password_generated(), profile_name);
+    vec![
+        String::new(),
+        format!("  User:     {}", user.login()),
+        format!("  Password: {password}"),
+        role_line(user.role().as_str()),
+    ]
+}
+
+/// The `Role:` line of a summary (pure).
+fn role_line(role: &str) -> String {
+    format!("  Role:     {role}")
+}
+
+/// How a summary shows a password (pure): the value when it was generated
+/// (it is stored nowhere else), otherwise only the profile that holds it.
+///
+/// # Arguments
+///
+/// * `password` - The user's password.
+/// * `generated` - It was generated, not taken from the profile.
+/// * `profile_name` - The profile the setup ran with.
+fn password_text(password: &Secret, generated: bool, profile_name: &str) -> String {
+    if generated {
+        format!(
+            "{}  (generated; shown only once, save it now)",
+            password.expose()
+        )
+    } else {
+        format!("from profile '{profile_name}'")
+    }
+}
+
+/// Admin login lines (pure).
 ///
 /// # Arguments
 ///
@@ -594,14 +659,11 @@ pub fn print_setup_summary(setup: &PreparedSetup, url: &SiteUrl) {
 /// Header, login URL, user and password lines. The password itself appears
 /// only when it was generated (it is not stored anywhere).
 fn setup_summary_lines(url: &SiteUrl, setup: &ResolvedSetup, profile_name: &str) -> Vec<String> {
-    let password = if setup.password_generated() {
-        format!(
-            "{}  (generated; shown only once, save it now)",
-            setup.admin_password().expose()
-        )
-    } else {
-        format!("from profile '{profile_name}'")
-    };
+    let password = password_text(
+        setup.admin_password(),
+        setup.password_generated(),
+        profile_name,
+    );
     vec![
         "✓ WordPress is installed and configured:".to_string(),
         format!("  Login:    {url}{ADMIN_PATH}"),
@@ -613,7 +675,6 @@ fn setup_summary_lines(url: &SiteUrl, setup: &ResolvedSetup, profile_name: &str)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::setup_profile::Secret;
     use crate::utils::wp_cli::WpCliStep;
     use std::cell::RefCell;
     use std::path::PathBuf;
@@ -675,6 +736,62 @@ mod tests {
         assert_eq!(lines[2], "  User:     qa");
         assert_eq!(lines[3], "  Password: from profile 'qa'");
         assert!(lines.iter().all(|l| !l.contains("Profile-Pass-123")));
+    }
+
+    #[test]
+    fn full_summary_lists_both_users_with_role_and_password_once() {
+        let setup = default_setup();
+        let user = setup.non_admin().expect("second user");
+        let (admin_pw, user_pw) = (setup.admin_password().expose(), user.password().expose());
+        let lines = full_summary_lines(&spawn_setup_url(SITE, false), &setup, "default");
+        let once = "(generated; shown only once, save it now)";
+        assert_eq!(
+            lines,
+            [
+                "✓ WordPress is installed and configured:",
+                "  Login:    http://example.com/wp-admin",
+                "  User:     test",
+                &format!("  Password: {admin_pw}  {once}"),
+                "  Role:     administrator",
+                "",
+                "  User:     non-admin",
+                &format!("  Password: {user_pw}  {once}"),
+                "  Role:     contributor",
+            ]
+        );
+    }
+
+    #[test]
+    fn full_summary_marks_each_password_source_on_its_own() {
+        let profile = SetupProfile {
+            non_admin_password: Some(Secret::new("Second-Pass-123".to_string())),
+            non_admin_role: Some("editor".to_string()),
+            ..SetupProfile::default()
+        };
+        let setup = resolve(&profile, SITE).expect("resolves");
+        let lines = full_summary_lines(&spawn_setup_url(SITE, false), &setup, "qa");
+        assert!(lines[3].contains("(generated;"), "{}", lines[3]);
+        assert_eq!(
+            lines[6..],
+            [
+                "  User:     non-admin",
+                "  Password: from profile 'qa'",
+                "  Role:     editor"
+            ]
+        );
+        assert!(lines.iter().all(|l| !l.contains("Second-Pass-123")));
+    }
+
+    #[test]
+    fn full_summary_without_a_second_user_ends_with_the_admin() {
+        let profile = SetupProfile {
+            non_admin: Some(false),
+            ..SetupProfile::default()
+        };
+        let setup = resolve(&profile, SITE).expect("resolves");
+        let lines = full_summary_lines(&spawn_setup_url(SITE, false), &setup, "qa");
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[4], "  Role:     administrator");
     }
 
     #[test]
