@@ -1,0 +1,2 @@
+✗ Cannot create site 'golden-long-long-long-long-long-long-long-long-long-name.e2sp.test': its database name 'wp_golden_long_long_long_long_long_long_long_long_long_name_e2sp_test' cannot be used: Invalid database name: Database name too long (max 64 characters)
+  Nothing was changed. The database is named wp_<site>, so the name of a WordPress site can have at most 61 characters: choose a shorter one (or use --no-wp: a static site has no database, but nginx may need a larger server_names_hash_bucket_size for so long a name).

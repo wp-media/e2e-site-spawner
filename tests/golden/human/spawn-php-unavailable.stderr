@@ -1,0 +1,1 @@
+✗ PHP-FPM 7.4 is not available (socket /var/run/php/php7.4-fpm.sock not found; is php7.4-fpm installed and running?). Installed: 8.1, 8.3, 8.5.

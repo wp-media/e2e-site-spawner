@@ -1,0 +1,5 @@
+<DATE> [notice] <PID>: signal process started
+✗ Nginx configuration validation failed after creating HTTPS config. 
+Nginx configuration validation failed:
+    | nginx: injected
+✗ Site creation failed, reverting changes...

@@ -1,0 +1,4 @@
+✗ Cannot create site 'golden-no.e2sp.test': its SSL directory '/etc/nginx/ssl/golden-no.e2sp.test' already exists.
+  Nothing was changed. It may hold certificates another Nginx config uses: look inside first.
+  If nobody needs it, remove only it and retry: sudo rm -r /etc/nginx/ssl/golden-no.e2sp.test
+  Careful: `e2sp delete golden-no.e2sp.test --force` can remove more than this: anything left under the name (site and SSL directory, database, acme.sh registration).

@@ -1,0 +1,5 @@
+<DATE> [notice] <PID>: signal process started
+⚠️  Warning: the default page was not created: Failed to write file: Cannot create file '/var/www/html/golden-steps.e2sp.test/index.html': '/var/www/html/golden-steps.e2sp.test' is a symbolic link; refusing to follow it, because others could have made it: '/var/www/html' must not be group/world-writable (mode 0777). Fix that with `sudo chown root:root /var/www/html` and `sudo chmod go-w /var/www/html`, or make the site root a real directory
+  The site works; add your own index file to '/var/www/html/golden-steps.e2sp.test'.
+✗ Failed to set site directory ownership: Failed to set permissions: Cannot set ownership below /var/www/html/golden-steps.e2sp.test: '/var/www/html/golden-steps.e2sp.test' is a symbolic link; refusing to follow it, because others could have made it: '/var/www/html' must not be group/world-writable (mode 0777). Fix that with `sudo chown root:root /var/www/html` and `sudo chmod go-w /var/www/html`, or make the site root a real directory
+✗ Site creation failed, reverting changes...

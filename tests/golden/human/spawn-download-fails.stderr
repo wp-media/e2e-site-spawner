@@ -1,0 +1,3 @@
+<DATE> [notice] <PID>: signal process started
+✗ Failed to install WordPress: Failed to write file: Command failed with status exit status: 7: curl: injected
+✗ Site creation failed, reverting changes...

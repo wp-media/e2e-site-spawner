@@ -1,0 +1,3 @@
+<DATE> [notice] <PID>: signal process started
+✗ Failed to update Nginx configuration file for HTTPS: Failed to write file: Cannot write to '/etc/nginx/conf.d/golden-ssl-append.e2sp.test.conf': File too large (os error 27)
+✗ Site creation failed, reverting changes...

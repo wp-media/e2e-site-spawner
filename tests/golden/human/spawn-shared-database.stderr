@@ -1,0 +1,2 @@
+✗ Cannot create site 'golden-no.e2sp.test': its database name 'wp_golden_no_e2sp_test' belongs to site 'golden.no.e2sp.test' ('.' and '-' both map to '_').
+  Nothing was changed; a site whose database name is free is needed.
