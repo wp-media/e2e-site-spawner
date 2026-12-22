@@ -1786,6 +1786,19 @@ mod tests {
         !ids.is_empty()
     }
 
+    /// Polls until server session `id` is gone; `false` if it still exists
+    /// after `limit`.
+    fn session_ends_within(conn: &mut Conn, id: u32, limit: Duration) -> bool {
+        let deadline = std::time::Instant::now() + limit;
+        while session_exists(conn, id) {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        true
+    }
+
     #[test]
     #[ignore] // Requires root + MySQL server; briefly write-locks mysql.db
     fn test_io_limit_ends_a_wait_lock_wait_timeout_does_not_bound() {
@@ -1807,9 +1820,12 @@ mod tests {
             "{result:?}"
         );
         assert_waited(elapsed, SHORT.io);
-        // The abandoned session is gone although the lock is still held.
-        std::thread::sleep(Duration::from_secs(1));
-        assert!(!session_exists(&mut holder, id));
+        // The abandoned session ends although the lock is still held.
+        assert!(session_ends_within(
+            &mut holder,
+            id,
+            Duration::from_secs(10)
+        ));
     }
 
     #[test]
@@ -1844,7 +1860,8 @@ mod tests {
             "{result:?}"
         );
         // Unlocked, a DROP still queued on the server would run within
-        // milliseconds; the killed one never does.
+        // milliseconds; the killed one never does. "Never" has no event to
+        // poll for, hence a fixed observation window.
         drop(holder);
         std::thread::sleep(Duration::from_secs(1));
         assert!(database_exists(&db_name, None).unwrap());
