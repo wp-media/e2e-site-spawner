@@ -115,7 +115,8 @@ impl fmt::Display for SiteUrl {
 ///
 /// # Returns
 ///
-/// `true` if it contains [`NGINX_HTTPS_CONFIG_MARKER`].
+/// `true` if it contains [`NGINX_HTTPS_CONFIG_MARKER`], also in a disabled
+/// block: use [`crate::nginx::https_block`] to know whether it is active.
 pub fn config_has_https(config: &str) -> bool {
     config.contains(NGINX_HTTPS_CONFIG_MARKER)
 }
@@ -123,7 +124,8 @@ pub fn config_has_https(config: &str) -> bool {
 /// Scheme WordPress must be installed with (D13, pure).
 ///
 /// `spawn` passes `had_https_before = false` (a new site); `update` passes
-/// [`config_has_https`] of the pre-update config. Callers must only run setup
+/// whether e2sp's HTTPS block was active in the pre-update config
+/// ([`crate::nginx::https_block`]). Callers must only run setup
 /// after nginx was validated and reloaded, so the returned scheme is served.
 ///
 /// # Arguments

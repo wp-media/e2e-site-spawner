@@ -1946,7 +1946,8 @@ pub fn update_site(
     let url_code = url_switch.finish(&nginx_config, UpdateRun::collect(&steps, &outcomes, apply));
     let setup_code = prepared.map_or(0, |prepared| {
         let referenced = ssl_dir_referenced(&nginx_config);
-        let after = AfterSteps::collect(&steps, &outcomes, apply, &pre_update_config, referenced);
+        let https_before = nginx_config.https_block_in(&pre_update_config);
+        let after = AfterSteps::collect(&steps, &outcomes, apply, https_before, referenced);
         setup_after_update(&nginx_config, prepared, after)
     });
     let exit_code = summary.final_exit_code(apply).max(setup_code).max(url_code);

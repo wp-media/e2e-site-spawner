@@ -282,7 +282,7 @@ Error codes and where they come from. "Rollback" = `rolled_back` or `partial`, b
 
 Not errors (`ok: true`): :874 nothing to delete, :1377 nothing to toggle, :1865 no update requested.
 
-Warning codes: `conf_dir_missing`, `config_skipped` (`list`), `php_cli_fallback` (`setup.rs:267`), `grant_not_revoked` (`db.rs:848`), `mysql_session_not_ended` (`db.rs:281`), `acme_unusable` (`ssl.rs:1070`), `ssl_ownership_failed` (:494, :3574), `index_not_created` (:557), `wordpress_url_kept`, `wordpress_multisite`, `wordpress_urls_unknown` (`update --ssl`). A failed acme.sh rollback is only in `rollback[]`.
+Warning codes: `conf_dir_missing`, `config_skipped` (`list`), `php_cli_fallback` (`setup.rs:267`), `grant_not_revoked` (`db.rs:848`), `mysql_session_not_ended` (`db.rs:281`), `acme_unusable` (`ssl.rs:1070`), `ssl_ownership_failed` (:494, :3574), `index_not_created` (:557), `wordpress_url_kept`, `wordpress_multisite`, `wordpress_urls_unknown` (`update --ssl`), `https_block_inactive` (`update --setup` installs with `http` although the config has e2sp's HTTPS block, `setup/update.rs`). A failed acme.sh rollback is only in `rollback[]`.
 
 Step codes: `nginx_config`, `site_directory`, `ssl_directory`, `acme_registration`, `database`, `nginx_reload`; `update`: `php`, `wordpress`, `ssl`, `wordpress_urls`, `setup`.
 

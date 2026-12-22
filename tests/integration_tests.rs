@@ -4407,6 +4407,39 @@ x67_license = "X67-LICENSE-VALUE-123"
         assert!(!stderr.contains("does not answer"), "{stderr}");
     }
 
+    /// `update --setup` with e2sp's HTTPS block commented out: WordPress is
+    /// installed with `http` URLs that work, and a warning says why and how to
+    /// get `https`; doing that works.
+    #[test]
+    #[ignore]
+    fn test_urls_setup_with_disabled_https_block_uses_http_as_root() {
+        let _root = root_test_lock();
+        const TEST: &str = "test_urls_setup_with_disabled_https_block_uses_http_as_root";
+        if !x67_may_run(TEST, false) {
+            return;
+        }
+        let mut cleanup = x67_guard("urls-setup-off.e2sp.test");
+        let domain = cleanup.site.0;
+        let (http, https) = (format!("http://{domain}"), format!("https://{domain}"));
+        x67_ok(&mut cleanup, &["spawn", domain, "--ssl"]);
+        let enabled = std::fs::read_to_string(cleanup.site.conf()).unwrap();
+        disable_https_block(&cleanup.site);
+
+        let (_, stderr) = urls_update(&mut cleanup, &["--setup"], 0);
+        assert!(
+            stderr.contains(&format!("⚠ WordPress will use {http}")),
+            "{stderr}"
+        );
+        assert_eq!(urls_of(&cleanup.site), (http.clone(), http));
+        let (_, login) = http_get(domain, "/wp-login.php");
+        assert!(login.contains("loginform"), "{login}");
+
+        std::fs::write(cleanup.site.conf(), enabled).unwrap();
+        reload_nginx_checked();
+        urls_update(&mut cleanup, &["--ssl"], 0);
+        assert_eq!(urls_of(&cleanup.site), (https.clone(), https));
+    }
+
     // ===== END update --ssl on an installed WordPress =====
 
     // ===== Helper Functions =====

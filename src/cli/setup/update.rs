@@ -15,17 +15,20 @@
 
 use std::path::Path;
 
+use colored::Colorize;
+
 use crate::cli::update_steps::{
     NginxApply, NginxChange, StepFailure, UpdateStep, UpdateStepOutcome,
 };
 use crate::constants::{NGINX_CONF_D_PATH, SITES_SSL_PATH};
 use crate::nginx::config::NginxConfig;
+use crate::nginx::https_block::HttpsBlock;
 use crate::utils::php::PhpVersion;
 use crate::utils::setup_profile::SetupProfile;
 use crate::utils::wp_cli::{RunStep, WpCli};
 use crate::utils::wp_setup::{
-    Expectation, Scheme, SetupFailure, SetupStep, SiteUrl, SslOutcome, WpSetupError,
-    config_has_https, is_installed, plan_setup, run_setup, setup_scheme,
+    Expectation, Scheme, SetupFailure, SetupStep, SiteUrl, SslOutcome, WpSetupError, is_installed,
+    plan_setup, run_setup, setup_scheme,
 };
 
 use super::{
@@ -426,8 +429,8 @@ pub(in crate::cli) struct AfterSteps {
     /// The final Nginx apply succeeded or was not needed
     /// ([`NginxApply::succeeded`]).
     nginx_applied: bool,
-    /// The pre-update config already served HTTPS.
-    had_https_before: bool,
+    /// e2sp's HTTPS block in the pre-update config.
+    https_before: HttpsBlock,
     /// Outcome of this update's `--ssl` step.
     ssl: SslOutcome,
     /// How to re-run when setup is skipped (see [`rerun_plan`]).
@@ -442,23 +445,46 @@ impl AfterSteps {
     /// * `steps` - The requested steps.
     /// * `outcomes` - Their outcomes, in the same order.
     /// * `apply` - Result of `cli::commands::finish_update`.
-    /// * `pre_update_config` - The site's Nginx config before any step ran.
+    /// * `https_before` - e2sp's HTTPS block before any step ran.
     /// * `ssl_dir_referenced` - From `cli::commands::ssl_dir_referenced`.
     pub(in crate::cli) fn collect(
         steps: &[UpdateStep],
         outcomes: &[UpdateStepOutcome],
         apply: NginxApply,
-        pre_update_config: &str,
+        https_before: HttpsBlock,
         ssl_dir_referenced: bool,
     ) -> Self {
         Self {
             any_step_failed: outcomes.iter().any(Result::is_err),
             nginx_applied: apply.succeeded(),
-            had_https_before: config_has_https(pre_update_config),
+            https_before,
             ssl: update_ssl_outcome(steps, outcomes),
             rerun: rerun_plan(steps, outcomes, apply, ssl_dir_referenced),
         }
     }
+}
+
+impl AfterSteps {
+    /// The scheme to install WordPress with (pure, D13): `https` only when the
+    /// HTTPS block was active or this update's `--ssl` succeeded.
+    fn scheme(&self) -> Scheme {
+        setup_scheme(matches!(self.https_before, HttpsBlock::Active(_)), self.ssl)
+    }
+}
+
+/// Why setup uses `http://` although the config holds e2sp's HTTPS block, and
+/// how to get `https` (pure).
+///
+/// # Arguments
+///
+/// * `nginx_config` - The site.
+fn http_fallback_warning(nginx_config: &NginxConfig) -> String {
+    let (site_name, ssl_dir) = (&nginx_config.site_name, nginx_config.ssl_dir());
+    format!(
+        "WordPress will use http://{site_name}: the site's HTTPS block is not recognised as active (commented out, edited, or its certificate is not {ssl_dir}/fullchain.pem).\n  \
+         For https: restore the block, reload Nginx, then run: sudo e2sp update {site_name} --ssl\n  \
+         If HTTPS works with another certificate: change both URLs in wp-admin > Settings > General."
+    )
 }
 
 /// Something the operator must do before the printed re-run command can
@@ -655,8 +681,11 @@ pub(in crate::cli) fn setup_after_update(
     }
     let ctx = UpdateSetupContext {
         setup: prepared,
-        scheme: setup_scheme(after.had_https_before, after.ssl),
+        scheme: after.scheme(),
     };
+    if after.https_before == HttpsBlock::Unrecognised && ctx.scheme == Scheme::Http {
+        eprintln!("{} {}", "⚠".yellow(), http_fallback_warning(nginx_config));
+    }
     i32::from(run_update_setup(nginx_config, &ctx).is_err())
 }
 
@@ -692,7 +721,7 @@ pub(in crate::cli) fn update_ssl_outcome(
 mod tests {
     use super::*;
     use crate::cli::update_steps::{ver, wp_step};
-    use crate::constants::{NGINX_HTTPS_CONFIG_MARKER, SITES_PATH};
+    use crate::constants::SITES_PATH;
     use crate::utils::setup_profile::{OptionValue, ResolvedSetup, Secret, resolve};
     use crate::utils::wp_cli::{PhpCliChoice, WpCliError, WpCliStep};
     use std::cell::RefCell;
@@ -1196,7 +1225,7 @@ mod tests {
             &[UpdateStep::Ssl],
             &[ok],
             NginxApply::Reloaded,
-            "server {}",
+            HttpsBlock::Missing,
             false,
         );
         assert_eq!(
@@ -1204,17 +1233,16 @@ mod tests {
             AfterSteps {
                 any_step_failed: false,
                 nginx_applied: true,
-                had_https_before: false,
+                https_before: HttpsBlock::Missing,
                 ssl: SslOutcome::Succeeded,
                 rerun: Rerun::default(),
             }
         );
-        let https = format!("{NGINX_HTTPS_CONFIG_MARKER}\nserver {{}}");
         let after = AfterSteps::collect(
             &[wp_step()],
             &[Err(StepFailure::ConfigIntact)],
             NginxApply::ReloadFailed,
-            &https,
+            HttpsBlock::Unrecognised,
             false,
         );
         assert_eq!(
@@ -1222,7 +1250,7 @@ mod tests {
             AfterSteps {
                 any_step_failed: true,
                 nginx_applied: false,
-                had_https_before: true,
+                https_before: HttpsBlock::Unrecognised,
                 ssl: SslOutcome::NotRequested,
                 rerun: Rerun {
                     prerequisites: vec![RerunPrerequisite::ReloadNginx],
@@ -1231,8 +1259,43 @@ mod tests {
                 },
             }
         );
-        let none = AfterSteps::collect(&[], &[], NginxApply::NotNeeded, "", false);
+        let none = AfterSteps::collect(&[], &[], NginxApply::NotNeeded, HttpsBlock::Missing, false);
         assert!(!none.any_step_failed && none.nginx_applied);
+    }
+
+    #[test]
+    fn test_scheme_is_https_only_for_an_active_block_or_new_ssl() {
+        let active = || HttpsBlock::Active(vec!["0.0.0.0:443".parse().expect("address")]);
+        let ssl = [UpdateStep::Ssl];
+        for (steps, outcomes, block, want) in [
+            (&ssl[..0], &[][..], active(), Scheme::Https),
+            (&[], &[], HttpsBlock::Unrecognised, Scheme::Http),
+            (&[], &[], HttpsBlock::Missing, Scheme::Http),
+            (&ssl, &[RAN_CHANGED], HttpsBlock::Missing, Scheme::Https),
+            (&ssl, &[FAILED_INTACT], HttpsBlock::Missing, Scheme::Http),
+        ] {
+            let after = AfterSteps::collect(steps, outcomes, NginxApply::Reloaded, block, false);
+            assert_eq!(after.scheme(), want, "{after:?}");
+        }
+    }
+
+    #[test]
+    fn test_http_fallback_warning_names_the_certificate_and_the_way_to_https() {
+        // Built without `--ssl`, like `update --setup` alone.
+        let config = NginxConfig::new(
+            "x.com".to_string(),
+            SITES_PATH.to_string(),
+            NGINX_CONF_D_PATH.to_string(),
+            false,
+        );
+        let text = http_fallback_warning(&config);
+        for part in [
+            "WordPress will use http://x.com:",
+            "/etc/nginx/ssl/x.com/fullchain.pem",
+            "sudo e2sp update x.com --ssl",
+        ] {
+            assert!(text.contains(part), "{text}");
+        }
     }
 
     /// Outcomes used by the `rerun_plan` tests.
@@ -1478,7 +1541,7 @@ mod tests {
             &[UpdateStep::Ssl],
             &[Ok(NginxChange::Changed)],
             NginxApply::Restored,
-            "server {}",
+            HttpsBlock::Missing,
             false,
         );
         assert_eq!(after.ssl, SslOutcome::Succeeded);
