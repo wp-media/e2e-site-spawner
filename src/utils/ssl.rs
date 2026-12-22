@@ -547,8 +547,9 @@ fn acme_run_label(args: &[&str]) -> String {
     }
 }
 
-/// Whether an `acme.sh --issue` output reports that the CA refused the domain
-/// validation (pure).
+/// Whether an `acme.sh --issue` output reports that the domain validation
+/// failed (pure): refused by the CA, or, with the same wording, its result
+/// could not be read (unknown status, failed poll).
 ///
 /// The wording depends on the release: `Verify error` up to 3.0.7 (e.g.
 /// `Invalid status, <d>:Verify error detail:…`), `Verification error` since

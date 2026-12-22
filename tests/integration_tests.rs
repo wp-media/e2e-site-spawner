@@ -6058,18 +6058,21 @@ admin_user = "Non-Admin"
                 .filter(|l| l.starts_with(&format!("{} ", port as u16)) && l.ends_with(" 400"))
                 .count()
         };
+        // The log also holds the requests of earlier runs in this container.
+        let before = refused(AcmeFault::OneBadNonce);
         let mut cleanup = x67_guard("pebble-nonce.e2sp.test");
         let (code, out) = pebble_faulty_spawn(&mut cleanup, AcmeFault::OneBadNonce);
         assert_eq!(code, Some(0), "{out}");
-        assert_eq!(refused(AcmeFault::OneBadNonce), 1);
+        assert_eq!(refused(AcmeFault::OneBadNonce) - before, 1);
         assert_renewable_registration(&cleanup.site);
 
+        let before = refused(AcmeFault::OnlyBadNonces);
         let mut cleanup = x67_guard("pebble-nonces.e2sp.test");
         let (code, out) = pebble_faulty_spawn(&mut cleanup, AcmeFault::OnlyBadNonces);
         assert_eq!(code, Some(1), "{out}");
         assert!(out.contains("Failed to issue SSL certificate"), "{out}");
         assert!(out.contains("Giving up sending to CA server"), "{out}");
-        assert_eq!(refused(AcmeFault::OnlyBadNonces), 20);
+        assert_eq!(refused(AcmeFault::OnlyBadNonces) - before, 20);
         assert_rolled_back(&cleanup.site);
     }
 
@@ -6152,40 +6155,46 @@ admin_user = "Non-Admin"
             })
     }
 
-    /// Names of the test functions in `source` that call one of the gates of
-    /// the Pebble leg.
-    fn pebble_gated_tests(source: &str) -> Vec<String> {
+    /// Names of the functions in `source` that call one of the gates of the
+    /// Pebble leg, however they use the result (a helper wrapping a gate is
+    /// reported by its own name). Comments and the gates themselves are skipped.
+    fn pebble_gated_tests(source: &str) -> std::collections::BTreeSet<String> {
+        // Matches both gates; split so that this line does not match itself.
+        let call = concat!("pebble_acme_or_", "skip(");
         let mut current = "";
-        let mut names = Vec::new();
+        let mut names = std::collections::BTreeSet::new();
         for line in source.lines().map(str::trim) {
             if let Some(name) = fn_signature_name(line) {
                 current = name;
-            }
-            let gated = [
-                "if !pebble_acme_or_skip(",
-                "if !fake_or_pebble_acme_or_skip(",
-            ]
-            .iter()
-            .any(|gate| line.starts_with(gate));
-            if gated {
-                names.push(current.to_string());
+            } else if line.contains(call)
+                && !line.starts_with("//")
+                && !current.ends_with(call.trim_end_matches('('))
+            {
+                names.insert(current.to_string());
             }
         }
         names
     }
 
     /// The Pebble leg runs exactly the tests in docker/common/pebble/tests.txt:
-    /// a gated test missing there would never run with the real acme.sh.
+    /// a gated test missing there, in any source file of the crate, would never
+    /// run with the real acme.sh.
     #[test]
     fn test_pebble_test_list_matches_the_gates() {
-        let mut gated = pebble_gated_tests(include_str!("integration_tests.rs"));
-        gated.extend(pebble_gated_tests(include_str!("../src/utils/ssl.rs")));
-        gated.sort();
-        let mut listed: Vec<&str> = include_str!("../docker/common/pebble/tests.txt")
-            .lines()
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let gated: std::collections::BTreeSet<String> = ["src", "tests"]
+            .iter()
+            .flat_map(|dir| walkdir::WalkDir::new(root.join(dir)))
+            .map(|entry| entry.unwrap().into_path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
+            .flat_map(|path| pebble_gated_tests(&std::fs::read_to_string(path).unwrap()))
             .collect();
-        listed.sort();
+        let listed: std::collections::BTreeSet<String> =
+            include_str!("../docker/common/pebble/tests.txt")
+                .lines()
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .map(str::to_string)
+                .collect();
         assert_eq!(gated, listed);
     }
 
@@ -6194,9 +6203,13 @@ admin_user = "Non-Admin"
         let gate = "acme_or_skip(\"x\")";
         let source = format!(
             "fn a() {{\n  if !pebble_{gate} {{\n}}\nfn b() {{\n  if !fake_{gate} {{\n}}\n\
-             fn c() {{\n  if !fake_or_pebble_{gate} {{\n}}\n"
+             fn c() {{\n  if !fake_or_pebble_{gate} {{\n}}\n\
+             fn d() {{\n  let run = x && pebble_{gate};\n}}\n\
+             fn e() {{\n  // pebble_{gate}\n}}\n\
+             fn fake_or_pebble_acme_or_skip(test: &str) {{\n  pebble_{gate}\n}}\n"
         );
-        assert_eq!(pebble_gated_tests(&source), ["a", "c"]);
+        let found: Vec<String> = pebble_gated_tests(&source).into_iter().collect();
+        assert_eq!(found, ["a", "c", "d"]);
     }
 
     // ===== END Pebble =====

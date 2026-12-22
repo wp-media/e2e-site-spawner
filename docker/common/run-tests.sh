@@ -121,6 +121,10 @@ check_acme() {
         log "acme.sh: not the e2e image, tests that request a certificate need the fake"
         return
     fi
+    if [ "${E2SP_E2E:-}" != 1 ]; then
+        log "ERROR: --acme $expected_acme runs only in the e2e image (E2SP_E2E=1)"
+        exit 1
+    fi
     if [ "${E2SP_E2E_ACME:-}" != "$expected_acme" ]; then
         log "ERROR: expected an image built with ACME=$expected_acme (--acme), but this one has '${E2SP_E2E_ACME:-}'"
         exit 1
@@ -192,7 +196,8 @@ selected() {
 
 # run_pebble_bins — run the tests named in $PEBBLE_TESTS, each found in exactly
 # one binary (else abort before any test: a renamed test must not vanish);
-# return 1 if any failed.
+# return 1 if any failed or was SKIPPED: every listed test can run here, so a
+# skip (which libtest reports as "ok") means a broken gate or environment.
 run_pebble_bins() {
     local bin name path failed=0 run=0
     local -A bin_of=() path_of=()
@@ -206,6 +211,8 @@ run_pebble_bins() {
     done
     local names=()
     mapfile -t names < <(grep -v -e '^#' -e '^$' "$PEBBLE_TESTS")
+    local output
+    output=$(mktemp)
     [ ${#names[@]} -gt 0 ] || { log "ERROR: no test in $PEBBLE_TESTS"; exit 1; }
     for name in "${names[@]}"; do
         [ -x "${bin_of[$name]:-}" ] \
@@ -219,8 +226,15 @@ run_pebble_bins() {
         [ ${#paths[@]} -gt 0 ] || continue
         run=$((run + ${#paths[@]}))
         log "running ${#paths[@]} acme.sh tests: $bin"
-        "$bin" --ignored --test-threads=1 --exact "${paths[@]}" || { failed=1; log "FAILED: $bin"; }
+        "$bin" --ignored --test-threads=1 --exact "${paths[@]}" 2>&1 | tee "$output" \
+            || { failed=1; log "FAILED: $bin"; }
+        # `print_skip`'s marker (tests/support/mod.rs).
+        if grep -qF 'SKIPPED (' "$output"; then
+            failed=1
+            log "FAILED: tests were SKIPPED: $bin"
+        fi
     done
+    rm -f "$output"
     [ "$run" -gt 0 ] || { log "ERROR: no test matches: ${extra[*]}"; exit 1; }
     return "$failed"
 }
