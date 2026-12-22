@@ -27,6 +27,12 @@ pub mod outcome;
 /// What a panic (a bug) prints, and how it ends the run.
 pub mod panic_guard;
 
+/// What a failed `spawn` leaves behind, and the commands that remove it (pure).
+pub mod recovery;
+
+/// `spawn`: checks, creation, and the one rollback.
+pub mod spawn;
+
 /// `spawn` preflight for an SSL directory or database that already exists.
 mod spawn_checks;
 

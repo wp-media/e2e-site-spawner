@@ -39,12 +39,11 @@ use crate::utils::setup_config::{ConfigError, LoadedConfig, load_config};
 use crate::utils::setup_profile::NamedProfile;
 use crate::utils::term::{err, out};
 use crate::utils::wp_cli::{ParentFault, WpCliError, check_phar};
-use cli::commands::{
-    activate_site, deactivate_site, delete_site, list_sites, spawn_site, update_site,
-};
+use cli::commands::{activate_site, deactivate_site, delete_site, list_sites, update_site};
 use cli::json_output::{StdoutGuard, asks_for_json};
 use cli::outcome::{CommandError, CommandOutput, ErrorCode, Outcome, SiteState, exit_code};
 use cli::panic_guard::{guarded, install_hook};
+use cli::spawn::spawn_site;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -188,12 +187,12 @@ fn with_document(command: Option<&str>, run: impl FnOnce() -> Outcome) -> ExitCo
 ///
 /// # Errors
 ///
-/// Why the command was refused or failed. Only `list` and the checks before
-/// `spawn` and `update` report that way so far; the rest ends the process itself.
+/// Why the command was refused or failed. Only `list`, `spawn` and the checks
+/// before `update` report that way so far; the rest ends the process itself.
 fn run_command(command: &str, args: &clap::ArgMatches) -> Outcome {
     require_elevated_privileges()?;
     match command {
-        "spawn" => run_spawn(args)?,
+        "spawn" => return run_spawn(args),
         "delete" => delete_site(site_name(args), args.get_flag("force")),
         "deactivate" => deactivate_site(site_name(args)),
         "activate" => activate_site(site_name(args)),
@@ -218,8 +217,8 @@ fn site_name(args: &clap::ArgMatches) -> &str {
 ///
 /// # Errors
 ///
-/// The first check that failed; nothing was changed.
-fn run_spawn(args: &clap::ArgMatches) -> Result<(), CommandError> {
+/// The first check that failed, or see [`spawn_site`].
+fn run_spawn(args: &clap::ArgMatches) -> Outcome {
     let ssl = args.get_flag("ssl");
     if ssl {
         require_acme_sh()?;
@@ -228,8 +227,7 @@ fn run_spawn(args: &clap::ArgMatches) -> Result<(), CommandError> {
     // Invariant: clap validated `--php` and supplies DEFAULT_PHP_VERSION when absent.
     let php = *args.get_one::<PhpVersion>("php").unwrap();
     let (wordpress, setup) = require_config_inputs(install_wp, requested_setup(args)?)?;
-    spawn_site(site_name(args), ssl, wordpress, php, setup);
-    Ok(())
+    spawn_site(site_name(args), ssl, wordpress, php, setup)
 }
 
 /// Checks what `update` needs besides root, then runs it.

@@ -144,7 +144,7 @@ fn state_after_panic(command: Option<&str>) -> SiteState {
 fn internal_error(state: SiteState) -> CommandError {
     let consequence = match state {
         SiteState::Unchanged => "Nothing was changed.",
-        SiteState::Partial => {
+        SiteState::RolledBack | SiteState::Partial => {
             "The command did not finish, and what it changed may still be there: check the site before you run e2sp for it again."
         }
     };

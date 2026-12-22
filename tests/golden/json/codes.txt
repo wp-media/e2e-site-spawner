@@ -31,3 +31,13 @@ error php_unavailable
 error nginx_config_failed
 error database_failed
 error delete_incomplete
+error nginx_reload_failed
+error ssl_failed
+error wordpress_download_failed
+error wordpress_setup_failed
+step nginx_config
+step site_directory
+step ssl_directory
+step acme_registration
+step database
+step nginx_reload

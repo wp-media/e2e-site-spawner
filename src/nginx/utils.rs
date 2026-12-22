@@ -867,7 +867,7 @@ pub fn list_site_config_entries(dir: &str) -> Result<Vec<SiteConfigEntry>, Strin
 /// # Integration with Other Functions
 ///
 /// This function works in conjunction with:
-/// - [`crate::cli::commands::spawn_site`]: Adds markers when creating configurations
+/// - [`crate::cli::spawn::spawn_site`]: Adds markers when creating configurations
 /// - [`crate::nginx::managed`]: Classifies a site's `.conf` /
 ///   `.conf.deactivated` with it, so [`crate::cli::commands::delete_site`],
 ///   [`crate::cli::commands::deactivate_site`],

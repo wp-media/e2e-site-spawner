@@ -531,7 +531,7 @@ fn secret_stdin_hint(kind: StepKind) -> (&'static str, &'static str) {
 /// Quotes `arg` for a POSIX shell (pure): unchanged when every character is
 /// alphanumeric or in [`SHELL_SAFE_PUNCTUATION`], otherwise single-quoted
 /// with embedded `'` written as `'\''`.
-fn shell_quote(arg: &str) -> String {
+pub(in crate::cli) fn shell_quote(arg: &str) -> String {
     let safe = !arg.is_empty()
         && arg
             .chars()

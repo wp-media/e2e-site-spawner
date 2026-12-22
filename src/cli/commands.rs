@@ -30,19 +30,16 @@ use crate::cli::outcome::{
     CommandError, CommandOutput, ErrorCode, Outcome, Report, SiteReport, SiteState, Warning,
     WarningCode,
 };
+use crate::cli::setup::PreparedSetup;
 use crate::cli::setup::update::{AfterSteps, prepare_update_setup, setup_after_update};
-use crate::cli::setup::{
-    PreparedSetup, SetupCommand, prepare_setup, print_setup_failure, print_setup_summary,
-    run_spawn_setup, spawn_setup_url,
-};
 use crate::cli::spawn_checks::check_spawn_obstacles;
 use crate::cli::update_steps::{
     NginxApply, NginxChange, StepFailure, UpdateStep, UpdateStepOutcome,
 };
 use crate::constants::{DB_CHARSET, DB_PASSWORD, DB_USER};
 use crate::constants::{
-    DB_HOST, HTML_DEFAULT_INDEX_FILE, NGINX_CONF_D_PATH, NGINX_CONF_PREFIX,
-    NGINX_HTTPS_CONFIG_MARKER, SITES_PATH, WEB_SERVER_GROUP, WEB_SERVER_USER,
+    DB_HOST, NGINX_CONF_D_PATH, NGINX_CONF_PREFIX, NGINX_HTTPS_CONFIG_MARKER, SITES_PATH,
+    WEB_SERVER_GROUP, WEB_SERVER_USER,
 };
 use crate::nginx::conf_scan::{
     DbDrop, NameConflict, case_variants, config_references_path, config_site_names,
@@ -61,9 +58,7 @@ use crate::nginx::{
     self, SiteConfigEntry, SiteConfigEntryKind, check_if_https_in_nginx_config_file,
     list_site_config_entries, read_regular_file_no_follow, reload_nginx,
 };
-use crate::nginx::{
-    append_to_nginx_file, create_nginx_file, ensure_regular_nginx_file, overwrite_nginx_file,
-};
+use crate::nginx::{append_to_nginx_file, ensure_regular_nginx_file, overwrite_nginx_file};
 use crate::utils::db;
 use crate::utils::download_url::DownloadUrl;
 use crate::utils::fs_atomic::rename_noreplace;
@@ -73,8 +68,7 @@ use crate::utils::leftovers::{
 use crate::utils::php::{self, PhpVersion};
 use crate::utils::setup_profile::NamedProfile;
 use crate::utils::sites::{
-    self, FileCreationError, check_if_site_exists, create_file_with_content_if_not_exists,
-    get_sudo_user, put_wordpress_in_site_directory, revert_site_spawn,
+    self, FileCreationError, get_sudo_user, put_wordpress_in_site_directory,
 };
 use crate::utils::ssl::{self, remove_site_from_acme};
 use crate::utils::term::{err, out, out_part};
@@ -210,403 +204,6 @@ pub const REMOVE_SITE_DIRECTORY: [SpawnSteps; 2] = [
 pub const REMOVE_SSL_DIRECTORY: [SpawnSteps; 2] =
     [SpawnSteps::CreateSSLDirectory, SpawnSteps::CreateSSL];
 
-/// Spawns a new site with the given configuration.
-///
-/// This function orchestrates the entire process of creating a new site,
-/// including:
-/// - Creating Nginx configuration files
-/// - Setting up site directories with proper permissions
-/// - Generating SSL certificates (if requested)
-/// - Installing WordPress (unless disabled)
-/// - Creating a MySQL database
-/// - Configuring WordPress with database credentials
-///
-/// The function tracks each completed step and automatically reverts
-/// all changes if any step fails, ensuring the system remains in a
-/// clean state.
-///
-/// # Arguments
-///
-/// * `site_name` - The name of the site to create. Must be a valid domain name.
-/// * `ssl` - If `true`, generates SSL certificates and configures HTTPS.
-/// * `wordpress` - `Some(url)` installs WordPress downloaded from `url`
-///   (wordpress.org or the configured mirror, validated by `main` before
-///   anything is created); `None` (`--no-wp`) creates a static site.
-/// * `php` - PHP-FPM version written into `fastcgi_pass`; its socket must exist.
-/// * `setup` - `Some(profile)` (`--setup`, loaded by `main` from the config
-///   file or the built-ins) also installs and configures WordPress through
-///   WP-CLI; `None` leaves the install wizard to the user.
-///   Never `Some` together with a `None` `wordpress` (clap enforces it).
-///
-/// # Process Flow
-///
-/// 1. **Validation Phase**
-///    - Validates Nginx configuration health
-///    - Validates site name format
-///    - Refuses a name whose site directory, `.conf` or `.conf.deactivated`
-///      already exists, or that clashes with another configured site
-///      (letter case, shared database name)
-///    - Preflights the chosen PHP-FPM socket (`php`); if it is missing,
-///      exits 1 listing the installed versions, before anything is written
-///    - Refuses an existing SSL directory (`ssl`) or database (`wordpress`),
-///      a site name too long for a database name, and a MySQL server that
-///      cannot be asked: whatever a rollback removes was made by this run
-///    - With `setup`: resolves the profile and runs the WP-CLI preflight
-///      (`wp cli version`, PHP `mysqli`, timezone) as `www-data`; before
-///      anything is created, exits 1 listing every profile error or the
-///      first failed check (only the shared WP-CLI state dir may be created)
-///    - Displays SSL warnings if applicable
-///
-/// 2. **Nginx Setup**
-///    - Creates HTTP configuration
-///    - Validates configuration syntax
-///
-/// 3. **Directory Creation**
-///    - Creates site root directory
-///    - Sets ownership to www-data:www-data
-///    - Creates SSL directory if needed
-///
-/// 4. **SSL Configuration** (if enabled)
-///    - Generates Let's Encrypt certificates
-///    - Updates Nginx config with HTTPS
-///
-/// 5. **WordPress Installation** (unless disabled)
-///    - Downloads and extracts WordPress
-///    - Creates MySQL database
-///    - Generates wp-config.php (debug logging on, `FS_METHOD` direct)
-///    - Creates the `wp-content/uploads` directory WordPress does not ship
-///
-/// 6. **Finalization**
-///    - Re-applies web server ownership to every file just written
-///    - With `setup`: runs `wp core install` and the profile's options as
-///      `www-data` (URL `https://` iff `ssl`); a failure reverts the spawn
-///    - Reloads Nginx service
-///    - With `setup`: prints the login URL and each user's login, role and (if generated)
-///      password. If that fails, a generated password is lost: prints how to
-///      set a new one and exits 1, keeping the site
-///
-/// # Rollback Behavior
-///
-/// If any step fails, the function:
-/// 1. Stops execution immediately
-/// 2. Reverts all completed steps in reverse order
-/// 3. Reloads Nginx if it had already loaded the site
-/// 4. Exits the process with status code 1
-///
-/// # Directory Structure Created
-///
-/// ```text
-/// /var/www/html/{site_name}/        # Site root
-/// ├── (WordPress files)              # If WordPress enabled
-/// │   └── wp-content/uploads/        # Created here, not shipped by WordPress
-/// └── index.html                     # If static site
-///
-/// /etc/nginx/conf.d/{site_name}.conf # Nginx config
-///
-/// /etc/nginx/ssl/{site_name}/        # If SSL enabled
-/// ├── privkey.pem                    # Private key
-/// └── fullchain.pem                  # Certificate chain
-/// ```
-///
-/// # Permissions
-///
-/// - Site directory: 777 (www-data:www-data ownership, applied recursively to
-///   every file once the last one is written)
-/// - `wp-content/uploads`: 777 (www-data:www-data ownership)
-/// - SSL directory: 750 (current_user:root ownership)
-/// - Configuration files: Created with default umask
-///
-/// # Panics
-///
-/// This function will exit the process with status code 1 if:
-/// - Nginx configuration validation fails
-/// - Site name validation fails
-/// - Any critical step in the site creation process fails
-///
-/// # Example
-///
-/// ```no_run
-/// // Create a WordPress site with SSL
-/// spawn_site("example.local", true, Some(DownloadUrl::default()), PhpVersion::default_version(), None);
-///
-/// // Create a static site without SSL or WordPress, served by PHP-FPM 8.3
-/// // (static sites still need a live PHP-FPM socket)
-/// let php = PhpVersion::parse("8.3").expect("8.3 is a valid PHP version");
-/// spawn_site("static.local", false, None, php, None);
-///
-/// // Create a fully installed WordPress site (no wizard)
-/// let setup = NamedProfile { name: "default".into(), profile: SetupProfile::default() };
-/// spawn_site("wp.local", false, Some(DownloadUrl::default()), php, Some(setup));
-/// ```
-///
-/// # See Also
-///
-/// * [`delete_site`] - To remove a created site
-/// * [`deactivate_site`] - To temporarily disable a site
-#[expect(clippy::exit, reason = "until J2.1 of docs/plans/json-output.md")]
-pub fn spawn_site(
-    site_name: &str,
-    ssl: bool,
-    wordpress: Option<DownloadUrl>,
-    php: PhpVersion,
-    setup: Option<NamedProfile>,
-) {
-    out!("Preparing to create site: {}", site_name);
-    out!();
-    // Phase 1: Pre-validation
-    or_exit(check_nginx_configuration("spawning a new site"));
-    or_exit(check_site_name(site_name));
-
-    // Initialize tracking for rollback
-    let mut steps_completed: Vec<SpawnSteps> = Vec::new();
-
-    // Create Nginx configuration object
-    let nginx_config = build_spawn_config(site_name, ssl, php);
-    if check_if_site_exists(&nginx_config) {
-        let line = format!("✗ Site '{site_name}' seems to already exist. Cannot continue.");
-        or_exit(Err(CommandError::refusal(ErrorCode::SiteExists, &[line])))
-    }
-    let configs = SiteConfigs::inspect(&nginx_config.nginx_config_file_path);
-    if let Some(lines) = deactivated_spawn_refusal(site_name, &configs) {
-        or_exit(Err(CommandError::refusal(
-            ErrorCode::SiteDeactivated,
-            &lines,
-        )))
-    }
-    or_exit(check_name_and_paths(&nginx_config));
-    let wp = wordpress.is_some();
-    or_exit(check_name_conflict(site_name, NewSiteAction::Spawn { wp }));
-    or_exit(check_fpm_available(nginx_config.php_version));
-    or_exit(check_spawn_obstacle(&nginx_config, wp));
-    let setup =
-        setup.map(|profile| or_exit(prepare_spawn_setup(&profile, site_name, &nginx_config)));
-
-    if ssl {
-        ssl::print_ssl_warning(site_name);
-    }
-
-    match &wordpress {
-        Some(url) => out!(
-            "WordPress will be installed on this site (downloaded from {}).",
-            url.host()
-        ),
-        None => out!("WordPress will not be installed on this site."),
-    }
-
-    // Phase 2: Create HTTP configuration
-    match create_nginx_file(
-        nginx_config.nginx_config_file_path.as_str(),
-        &nginx_config.generate_config(nginx::config::NginxProtocol::Http),
-    ) {
-        Ok(()) => {
-            out!("✓ Nginx configuration file for HTTP created successfully");
-            steps_completed.push(SpawnSteps::CreateNginxConfig);
-        }
-        Err(e) => {
-            err!(
-                "✗ Failed to create Nginx configuration file for HTTP: {}",
-                e
-            );
-            print_leftover_hint(&e);
-            process::exit(1);
-        }
-    }
-
-    // Phase 3: Create site directory
-    match sites::create_directory_if_not_exists(nginx_config.root.as_str(), Some(0o777)) {
-        Ok(()) => {
-            steps_completed.push(SpawnSteps::CreateSiteDirectory);
-            // Hand the directory to the web server up front so a static site is
-            // already writable; the tree is re-owned after every file is written.
-            if let Err(e) = sites::set_web_server_ownership(nginx_config.root.as_str()) {
-                err!("✗ Failed to set Sites directory ownership: {}", e);
-                revert_site_spawn(site_name, &steps_completed, &nginx_config);
-            }
-            out!("✓ Site directory created successfully");
-        }
-        Err(e) => {
-            err!("✗ Failed to create site directory: {}", e);
-            print_leftover_hint(&e);
-            revert_site_spawn(site_name, &steps_completed, &nginx_config);
-        }
-    }
-
-    // Validate Nginx config after HTTP setup
-    validate_nginx_configuration().unwrap_or_else(|e| {
-        err!(
-            "✗ Nginx configuration validation failed after creating HTTP config. \n{}",
-            e
-        );
-        revert_site_spawn(site_name, &steps_completed, &nginx_config);
-    });
-
-    // Nginx reload is needed for the site to be accessible at least by HTTP (Required for SSL generation)
-    reload_nginx().unwrap_or_else(|e| {
-        err!("✗ Failed to reload Nginx: {}", e);
-        revert_site_spawn(site_name, &steps_completed, &nginx_config);
-    });
-    steps_completed.push(SpawnSteps::NginxReloaded);
-
-    // Phase 4: SSL setup (if enabled)
-    if let Some(ssl_root) = &nginx_config.ssl_root {
-        out!("SSL will be enabled for this site.");
-
-        // Create SSL directory
-        match sites::create_directory_if_not_exists(ssl_root, Some(0o750)) {
-            Ok(()) => {
-                out!("✓ SSL directory created successfully");
-                steps_completed.push(SpawnSteps::CreateSSLDirectory);
-            }
-            Err(e) => {
-                err!("✗ Failed to create SSL directory: {}", e);
-                print_leftover_hint(&e);
-                revert_site_spawn(site_name, &steps_completed, &nginx_config);
-            }
-        }
-        match ssl::is_registered_with_acme(site_name) {
-            Ok(registered_before) => {
-                steps_completed.push(SpawnSteps::AcmeRegistration { registered_before })
-            }
-            Err(e) => {
-                err!("✗ SSL generation failed: {}", e);
-                revert_site_spawn(site_name, &steps_completed, &nginx_config);
-            }
-        }
-        match ssl::generate_ssl(&nginx_config) {
-            Ok(()) => {
-                out!("✓ SSL certificates generated and installed successfully");
-                steps_completed.push(SpawnSteps::CreateSSL);
-                let https_config =
-                    nginx_config.generate_config(nginx::config::NginxProtocol::Https);
-                match append_to_nginx_file(&nginx_config.nginx_config_file_path, &https_config) {
-                    Ok(()) => {
-                        out!("✓ Nginx configuration file updated for HTTPS successfully");
-                        steps_completed.push(SpawnSteps::CreateNginxConfigWithSSL);
-                    }
-                    Err(e) => {
-                        err!(
-                            "✗ Failed to update Nginx configuration file for HTTPS: {}",
-                            e
-                        );
-                        revert_site_spawn(site_name, &steps_completed, &nginx_config);
-                    }
-                }
-            }
-            Err(e) => {
-                err!("✗ SSL generation failed: {}", e);
-                revert_site_spawn(site_name, &steps_completed, &nginx_config);
-            }
-        }
-        validate_nginx_configuration().unwrap_or_else(|e| {
-            err!(
-                "✗ Nginx configuration validation failed after creating HTTPS config. \n{}",
-                e
-            );
-            revert_site_spawn(site_name, &steps_completed, &nginx_config);
-        });
-        // Change ownership of SSL directory to current user:root
-        let current_user = get_sudo_user();
-        sites::set_path_owner_recursive(Some(&current_user), Some("root"), ssl_root).unwrap_or(());
-    }
-    if let Some(url) = &wordpress {
-        out!("Installing WordPress on the site.");
-
-        // Download and extract WordPress
-        match sites::put_wordpress_in_site_directory(nginx_config.root.as_str(), url) {
-            Ok(()) => {
-                out!("✓ WordPress installed successfully in site directory");
-            }
-            Err(e) => {
-                err!("✗ Failed to install WordPress: {}", e);
-                revert_site_spawn(site_name, &steps_completed, &nginx_config);
-            }
-        }
-
-        // Create database for WordPress site
-        let db_name = db::create_db_name(site_name);
-        out!("Creating database '{}'...", db_name);
-        match db::create_wordpress_database(&db_name, false) {
-            Ok(db_name) => {
-                out!("✓ Database created successfully: {}", db_name);
-                steps_completed.push(SpawnSteps::CreateDatabase(db_name.clone()));
-            }
-            Err(e) => {
-                err!("✗ Failed to create database: {}", e);
-                revert_site_spawn(site_name, &steps_completed, &nginx_config);
-            }
-        }
-
-        // Create WordPress configuration file
-        match sites::create_wp_config_file(
-            &nginx_config.root,
-            &db_name,
-            DB_USER,
-            DB_PASSWORD,
-            DB_HOST,
-            DB_CHARSET,
-        ) {
-            Ok(()) => {
-                out!("✓ WordPress configuration file created successfully");
-                steps_completed.push(SpawnSteps::CreateWPConfigFile);
-            }
-            Err(e) => {
-                err!("✗ Failed to create wp-config.php file: {}", e);
-                revert_site_spawn(site_name, &steps_completed, &nginx_config);
-            }
-        }
-
-        // WordPress ships no uploads directory and cannot create one itself while
-        // the tree still belongs to root, so create it before handing the site over.
-        match sites::create_wp_uploads_directory(&nginx_config.root) {
-            Ok(()) => {
-                out!("✓ WordPress uploads directory created successfully");
-            }
-            Err(e) => {
-                err!("✗ Failed to create WordPress uploads directory: {}", e);
-                revert_site_spawn(site_name, &steps_completed, &nginx_config);
-            }
-        }
-    } else {
-        // Create default index.html for static site
-        let path = format!("{}/index.html", nginx_config.root);
-        if let Err(e) = create_file_with_content_if_not_exists(&path, HTML_DEFAULT_INDEX_FILE, None)
-        {
-            // Not worth a rollback: the site is served, it only has no page yet.
-            err!("⚠️  Warning: the default page was not created: {e}");
-            print_leftover_hint(&e);
-            err!(
-                "  The site works; add your own index file to '{}'.",
-                nginx_config.root
-            );
-        }
-    }
-
-    // Hand the finished tree to the web server. Everything above was written by
-    // root, and PHP-FPM must own it to write uploads, plugins, themes, and
-    // debug.log.
-    if let Err(e) = sites::set_web_server_ownership(&nginx_config.root) {
-        err!("✗ Failed to set site directory ownership: {}", e);
-        revert_site_spawn(site_name, &steps_completed, &nginx_config);
-    }
-    out!("✓ Site files ownership set to {}", WEB_SERVER_USER);
-
-    // Setup needs the DB, wp-config.php and www-data ownership, all done above.
-    let setup_url = setup
-        .as_ref()
-        .map(|prepared| run_spawn_setup_or_revert(prepared, ssl, &steps_completed, &nginx_config));
-
-    // Phase 6: Reload Nginx to apply changes
-    reload_nginx().unwrap_or_else(|e| {
-        err!("✗ Failed to reload Nginx: {}", e);
-        revert_site_spawn(site_name, &steps_completed, &nginx_config);
-    });
-    if let (Some(prepared), Some(url)) = (&setup, &setup_url)
-        && print_setup_summary(prepared, url).is_err()
-    {
-        process::exit(1); // No rollback: the site works.
-    }
-}
-
 /// The line telling the user to remove what a failed creation left behind.
 ///
 /// Only for paths no rollback removes afterwards: files inside the site
@@ -619,7 +216,7 @@ pub fn spawn_site(
 /// # Returns
 ///
 /// `None` unless `error` is a [`FileCreationError::Leftover`].
-fn leftover_hint(error: &FileCreationError) -> Option<String> {
+pub(super) fn leftover_hint(error: &FileCreationError) -> Option<String> {
     match error {
         FileCreationError::Leftover { path, .. } => {
             Some(format!("  Remove '{path}' by hand before retrying."))
@@ -633,65 +230,10 @@ fn leftover_hint(error: &FileCreationError) -> Option<String> {
 /// # Arguments
 ///
 /// * `error` - The creation error, already reported.
-fn print_leftover_hint(error: &FileCreationError) {
+pub(super) fn print_leftover_hint(error: &FileCreationError) {
     if let Some(hint) = leftover_hint(error) {
         err!("{hint}");
     }
-}
-
-/// `spawn --setup` preflight, before any mutation: resolves `profile` for
-/// the site and checks WP-CLI with
-/// the site's PHP version.
-///
-/// # Arguments
-///
-/// * `profile` - Raw setup profile and its name.
-/// * `site_name` - Validated site name.
-/// * `nginx_config` - The spawn's config (site root and PHP version).
-///
-/// # Errors
-///
-/// See [`crate::cli::setup::prepare_setup`].
-fn prepare_spawn_setup(
-    profile: &NamedProfile,
-    site_name: &str,
-    nginx_config: &nginx::config::NginxConfig,
-) -> Result<PreparedSetup, CommandError> {
-    prepare_setup(
-        &profile.profile,
-        &profile.name,
-        site_name,
-        Path::new(&nginx_config.root),
-        nginx_config.php_version,
-        SetupCommand::Spawn,
-    )
-}
-
-/// Runs the WordPress setup of a spawn; on failure prints the failed step
-/// and its cause, then reverts the whole spawn (which exits 1).
-///
-/// # Arguments
-///
-/// * `prepared` - From [`prepare_spawn_setup`].
-/// * `ssl` - Whether `--ssl` was used (it succeeded if we got here).
-/// * `steps` - Spawn steps completed so far, for the rollback.
-/// * `nginx_config` - The spawn's config, for the rollback.
-///
-/// # Returns
-///
-/// The URL WordPress was installed with.
-fn run_spawn_setup_or_revert(
-    prepared: &PreparedSetup,
-    ssl: bool,
-    steps: &[SpawnSteps],
-    nginx_config: &nginx::config::NginxConfig,
-) -> crate::utils::wp_setup::SiteUrl {
-    let url = spawn_setup_url(&nginx_config.site_name, ssl);
-    if let Err(e) = run_spawn_setup(prepared, &url) {
-        print_setup_failure(prepared, &e);
-        revert_site_spawn(&nginx_config.site_name, steps, nginx_config);
-    }
-    url
 }
 
 /// Stops acme.sh renewals for a site being deleted.
@@ -785,7 +327,10 @@ fn is_acme_not_registered_error(error: &str) -> bool {
 /// # Returns
 ///
 /// `None` when no deactivated config exists.
-fn deactivated_spawn_refusal(site_name: &str, configs: &SiteConfigs) -> Option<Vec<String>> {
+pub(super) fn deactivated_spawn_refusal(
+    site_name: &str,
+    configs: &SiteConfigs,
+) -> Option<Vec<String>> {
     let path = configs.path(ConfigRole::Deactivated);
     let hint = match configs.deactivated {
         ConfigFileState::Absent => return None,
@@ -807,7 +352,7 @@ fn deactivated_spawn_refusal(site_name: &str, configs: &SiteConfigs) -> Option<V
 
 /// What a name-conflict preflight protects ([`check_name_conflict`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NewSiteAction {
+pub(super) enum NewSiteAction {
     /// `spawn`; `wp` = it creates a database.
     Spawn {
         /// WordPress (and so a database) is installed.
@@ -842,7 +387,10 @@ impl NewSiteAction {
 /// # Errors
 ///
 /// `name_conflict`, or `filesystem_failed` if `conf.d` cannot be read; printed.
-fn check_name_conflict(site_name: &str, action: NewSiteAction) -> Result<(), CommandError> {
+pub(super) fn check_name_conflict(
+    site_name: &str,
+    action: NewSiteAction,
+) -> Result<(), CommandError> {
     let (check_case, needs_db) = match action {
         NewSiteAction::Spawn { wp } => (true, wp),
         NewSiteAction::AddWordPress => (false, true),
@@ -878,7 +426,7 @@ fn check_name_conflict(site_name: &str, action: NewSiteAction) -> Result<(), Com
 /// # Errors
 ///
 /// The obstacle with its code, printed.
-fn check_spawn_obstacle(
+pub(super) fn check_spawn_obstacle(
     nginx_config: &nginx::config::NginxConfig,
     wordpress: bool,
 ) -> Result<(), CommandError> {
@@ -1670,7 +1218,7 @@ fn toggle_site_config(site_name: &str, configs: &SiteConfigs, toggle: SiteToggle
 ///
 /// # See Also
 ///
-/// * [`spawn_site`] - To create a new site
+/// * [`crate::cli::spawn::spawn_site`] - To create a new site
 /// * [`deactivate_site`] - To temporarily disable without deletion
 #[expect(clippy::exit, reason = "until J4.2 of docs/plans/json-output.md")]
 pub fn delete_site(site_name: &str, force: bool) {
@@ -1939,7 +1487,7 @@ pub fn deactivate_site(site_name: &str) {
 /// # See Also
 ///
 /// * [`deactivate_site`] - To temporarily disable a site
-/// * [`spawn_site`] - To create a new site
+/// * [`crate::cli::spawn::spawn_site`] - To create a new site
 #[expect(clippy::exit, reason = "until J4.1 of docs/plans/json-output.md")]
 pub fn activate_site(site_name: &str) {
     out!("Attempting to activate site: {}", site_name);
@@ -2207,7 +1755,7 @@ fn check_existing_managed_site(
 /// # Errors
 ///
 /// `invalid_site_name`, printed.
-fn check_site_name(site_name: &str) -> Result<(), CommandError> {
+pub(super) fn check_site_name(site_name: &str) -> Result<(), CommandError> {
     if validate_site_name(site_name) {
         return Ok(());
     }
@@ -2224,7 +1772,7 @@ fn check_site_name(site_name: &str) -> Result<(), CommandError> {
 /// # Errors
 ///
 /// `nginx_invalid`, printed.
-fn check_nginx_configuration(action: &str) -> Result<(), CommandError> {
+pub(super) fn check_nginx_configuration(action: &str) -> Result<(), CommandError> {
     validate_nginx_configuration().map_err(|e| {
         let lines = [
             format!("✗ Nginx configuration validation failed before {action}."),
@@ -2245,7 +1793,9 @@ fn check_nginx_configuration(action: &str) -> Result<(), CommandError> {
 /// # Errors
 ///
 /// `invalid_site_name` or `filesystem_failed`, printed.
-fn check_name_and_paths(nginx_config: &nginx::config::NginxConfig) -> Result<(), CommandError> {
+pub(super) fn check_name_and_paths(
+    nginx_config: &nginx::config::NginxConfig,
+) -> Result<(), CommandError> {
     nginx_config.validate().map_err(|e| {
         let code = if validate_site_name(&nginx_config.site_name) {
             ErrorCode::FilesystemFailed
@@ -2463,7 +2013,7 @@ fn fpm_preflight_needed(
 /// Builds the [`nginx::config::NginxConfig`] for a site from `spawn`/`update` args.
 ///
 /// Pure (no I/O), so the `--php` wiring is unit-testable: the returned config
-/// is both what [`spawn_site`] / [`update_site`] preflight and what they render.
+/// is both what [`crate::cli::spawn::spawn_site`] / [`update_site`] preflight and what they render.
 ///
 /// # Arguments
 ///
@@ -2474,7 +2024,11 @@ fn fpm_preflight_needed(
 /// # Returns
 ///
 /// A config under [`SITES_PATH`] / [`NGINX_CONF_D_PATH`] targeting `php`.
-fn build_spawn_config(site_name: &str, ssl: bool, php: PhpVersion) -> nginx::config::NginxConfig {
+pub(super) fn build_spawn_config(
+    site_name: &str,
+    ssl: bool,
+    php: PhpVersion,
+) -> nginx::config::NginxConfig {
     nginx::config::NginxConfig::new(
         site_name.to_string(),
         SITES_PATH.to_string(),
@@ -2498,7 +2052,7 @@ fn build_spawn_config(site_name: &str, ssl: bool, php: PhpVersion) -> nginx::con
 /// # Errors
 ///
 /// `php_unavailable`, printed.
-fn check_fpm_available(version: PhpVersion) -> Result<(), CommandError> {
+pub(super) fn check_fpm_available(version: PhpVersion) -> Result<(), CommandError> {
     php::ensure_fpm_available(version)
         .map_err(|e| CommandError::refusal(ErrorCode::PhpUnavailable, &[format!("✗ {e}")]))
 }
@@ -3682,7 +3236,7 @@ pub fn list_sites() -> Outcome {
 /// * [`put_wordpress_in_site_directory`] - Core WordPress installation logic
 /// * [`crate::utils::db::create_wordpress_database`] - Database creation with retry logic
 /// * [`crate::utils::sites::create_wp_config_file`] - Configuration file generation
-/// * [`spawn_site`] - Creates new sites with WordPress from scratch
+/// * [`crate::cli::spawn::spawn_site`] - Creates new sites with WordPress from scratch
 fn update_with_wordpress(
     nginx_config: &nginx::config::NginxConfig,
     next: WpNextSteps,
