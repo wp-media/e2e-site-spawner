@@ -110,7 +110,7 @@ pub enum SpawnSteps {
     /// at `/var/www/html/{site_name}/`
     CreateSiteDirectory,
 
-    /// When Nginx first loaded the site.
+    /// When this spawn first made Nginx load the site.
     ///
     /// Recorded after the first successful reload: from then on, removing the
     /// config file is not enough, the rollback must reload Nginx again.

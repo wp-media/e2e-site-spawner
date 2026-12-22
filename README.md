@@ -380,7 +380,7 @@ installing anything and names it (`… is a symbolic link; refusing to follow it
 replace it with a real directory. The site root itself may be a symlink as long as
 `/var/www/html` is owned by root and not group/world-writable.
 
-Each provisioning phase validates nginx syntax via `nginx -t`; failures trigger an automatic rollback using the tracked step list defined in `SpawnSteps` (with `--ssl`, this includes unregistering the domain from acme.sh if the spawn registered it). If nginx had already loaded the site, the rollback ends with `nginx -t` and a reload, so the name is no longer served; if that is not possible (e.g. another config is broken), it says so and prints the command to run.
+Each provisioning phase validates nginx syntax via `nginx -t`; failures trigger an automatic rollback using the tracked step list defined in `SpawnSteps` (with `--ssl`, this includes unregistering the domain from acme.sh if the spawn registered it). If the spawn had already reloaded nginx, the rollback ends with `nginx -t` and a reload to stop serving the name; if one of the two fails (e.g. another config is broken), it says so and prints the command to run. Like after every reload, a problem the running nginx only finds while applying the config (e.g. a port already in use) shows up only in nginx's error log.
 
 ### wp-config.php defaults
 

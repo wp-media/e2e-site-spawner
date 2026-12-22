@@ -236,7 +236,11 @@ pub fn revert_site_spawn(
     if nginx_loaded_site(steps) {
         unload_site(
             &nginx_config.nginx_config_file_path,
-            nginx::config::validate_nginx_configuration,
+            || {
+                // Said first: a hanging nginx is silent for up to two minutes.
+                println!("Reverting: Reloading Nginx");
+                nginx::config::validate_nginx_configuration()
+            },
             nginx::reload_nginx_quietly,
         )
         .unwrap_or_else(|cause| eprintln!("{}", still_served_message(site_name, &cause)));
@@ -245,8 +249,12 @@ pub fn revert_site_spawn(
     process::exit(1);
 }
 
-/// Whether the spawn made Nginx load the site (pure). If not, the rollback
-/// has nothing to unload and runs no nginx command.
+/// Whether the spawn itself made Nginx load the site (pure). If not, the
+/// rollback runs no nginx command.
+///
+/// Not covered: someone else's reload (e.g. acme.sh's cron) in the short time
+/// between creating the config and the spawn's own first reload. If the spawn
+/// then fails, Nginx keeps the site until its next reload.
 ///
 /// # Arguments
 ///

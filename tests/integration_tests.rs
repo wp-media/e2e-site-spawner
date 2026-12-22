@@ -5842,12 +5842,20 @@ exec /usr/sbin/nginx "$@"
     /// Stands in for nginx: numbers its runs per command (`-t`, `-sreload`)
     /// and fails or hangs those listed in `$NGINX_PLAN` as
     /// `<command><run>:<fail|hang>`; every other run is the real nginx.
+    /// `served-fail` first waits until nginx serves `$NGINX_SITE`'s page (its
+    /// reloads are asynchronous), so the site is known to have been loaded.
     const PLANNED_NGINX: &str = r#"
 dir=$(dirname "$0")
 key=$(echo "$*" | tr -d ' ')
 echo run >> "$dir/$key"
 run="$key$(wc -l < "$dir/$key")"
 case " $NGINX_PLAN " in
+    *" $run:served-fail "*)
+        for _ in $(seq 50); do
+            curl -s -H "Host: $NGINX_SITE" http://127.0.0.1/ | grep -q 'Welcome to Your New Site!' && exit 1
+            sleep 0.1
+        done
+        echo 'SITE NEVER SERVED' >&2; exit 1 ;;
     *" $run:fail "*) echo "nginx: [alert] stub fails $run" >&2; exit 1 ;;
     *" $run:hang "*) sh -c 'echo $$ > "$1/hang.pid"; exec sleep 600' sh "$dir" ;;
 esac
@@ -5880,34 +5888,73 @@ exec /usr/sbin/nginx "$@""#;
         });
     }
 
-    /// `e2sp spawn <site> --no-wp` with [`PLANNED_NGINX`] following `plan`,
-    /// which must make it fail. Asserts exit 1, that the rollback finished and
-    /// left nothing, and that a hung nginx is dead.
-    ///
-    /// # Returns
-    ///
-    /// e2sp's stderr.
-    fn failed_spawn_with_nginx_plan(site: &SslTestSite, plan: &str) -> String {
-        let (dir, path) = urls_path_shim("nginx", PLANNED_NGINX);
-        let out = cmd!()
-            .args(["spawn", site.0, "--no-wp"])
-            .env("PATH", path)
-            .env("NGINX_PLAN", plan)
-            .output()
-            .unwrap();
-        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert_eq!(out.status.code(), Some(1), "{plan}: {stdout}{stderr}");
-        assert!(
-            stdout.contains("Site creation process reverted"),
-            "{plan}: {stdout}"
-        );
-        assert_eq!(site.site_leftovers(), Vec::<String>::new(), "{plan}");
-        if plan.contains(":hang") {
-            let sleep = std::fs::read_to_string(dir.path().join("hang.pid")).unwrap();
-            assert!(poll_for(5, || pid_dead(sleep.trim())), "{plan}: {sleep}");
+    /// A running `e2sp spawn <site> --no-wp` with [`PLANNED_NGINX`]. Its final
+    /// reload fails once nginx serves the site; `rollback` plans the rest.
+    struct PlannedSpawn {
+        site: SslTestSite,
+        rollback: &'static str,
+        /// Holds the stub and its files (`hang.pid`).
+        dir: tempfile::TempDir,
+        child: std::process::Child,
+    }
+
+    impl PlannedSpawn {
+        /// Starts the spawn of `site`.
+        fn start(site: &'static str, rollback: &'static str) -> Self {
+            let (dir, path) = urls_path_shim("nginx", PLANNED_NGINX);
+            let child = std::process::Command::new(env!("CARGO_BIN_EXE_e2sp"))
+                .args(["spawn", site, "--no-wp"])
+                .env("PATH", path)
+                .env("NGINX_SITE", site)
+                .env("NGINX_PLAN", format!("-sreload2:served-fail {rollback}"))
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            Self {
+                site: SslTestSite(site),
+                rollback,
+                dir,
+                child,
+            }
         }
-        stderr
+
+        /// Waits (up to 30 s) until the planned nginx call hangs. Returns
+        /// whether it does.
+        fn wait_until_hanging(&self) -> bool {
+            poll_for(30, || !self.hung_pid().is_empty())
+        }
+
+        /// Pid of the hung stub, empty if none hung (yet).
+        fn hung_pid(&self) -> String {
+            let pid = std::fs::read_to_string(self.dir.path().join("hang.pid"));
+            pid.unwrap_or_default().trim().to_string()
+        }
+
+        /// Waits for the end. Asserts exit 1, that the rollback announced its
+        /// reload, finished and left nothing, and that a hung nginx is dead.
+        ///
+        /// # Returns
+        ///
+        /// e2sp's stderr.
+        fn finish(self) -> String {
+            let (plan, pid) = (self.rollback, self.dir.path().join("hang.pid"));
+            let out = self.child.wait_with_output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert_eq!(out.status.code(), Some(1), "{plan}: {stdout}{stderr}");
+            assert!(!stderr.contains("SITE NEVER SERVED"), "{plan}: {stderr}");
+            assert!(
+                stdout.contains("\nReverting: Reloading Nginx\nSite creation process reverted"),
+                "{plan}: {stdout}"
+            );
+            assert_eq!(self.site.site_leftovers(), Vec::<String>::new(), "{plan}");
+            if plan.contains(":hang") {
+                let sleep = std::fs::read_to_string(pid).unwrap();
+                assert!(poll_for(5, || pid_dead(sleep.trim())), "{plan}: {sleep}");
+            }
+            stderr
+        }
     }
 
     /// `e2sp spawn <site> --ssl --no-wp` whose certificate request fails (fake
@@ -5969,7 +6016,7 @@ exec /usr/local/bin/acme.sh "$@""#
 
     /// After a `spawn --ssl` that fails once nginx serves the site (injected
     /// verification error), nginx no longer knows the name, and the rollback
-    /// prints nothing about its reload, not even nginx's own notice.
+    /// shows neither a warning nor nginx's own notice about the reload.
     #[test]
     #[ignore]
     fn test_unload_failed_ssl_spawn_is_no_longer_served_as_root() {
@@ -6013,50 +6060,46 @@ exec /usr/local/bin/acme.sh "$@""#
     }
 
     /// The spawn's final reload fails; then, in its rollback, nginx works,
-    /// fails or hangs (real 60 s limit; the spawns run at the same time). The
-    /// rollback always finishes and tells unless nginx was reloaded.
+    /// fails or hangs (real 60 s limit). The rollback always finishes, and
+    /// tells unless nginx was reloaded.
+    ///
+    /// No spawn removes its config while another one runs the real nginx:
+    /// nginx lists `conf.d/*.conf` before opening the files, so it would fail
+    /// on the missing one. Only the two hanging spawns overlap, and the second
+    /// starts once the first has nothing left to remove.
     #[test]
     #[ignore]
     fn test_unload_survives_a_failing_or_hanging_nginx_as_root() {
         let _root = root_test_lock();
         assert!(std::path::Path::new(REAL_NGINX).exists());
+        const OK: &str = "unload-ok.e2sp.test";
+        const FAIL: &str = "unload-fail.e2sp.test";
+        const HANG_CHECK: &str = "unload-hang-t.e2sp.test";
+        const HANG_RELOAD: &str = "unload-hang-reload.e2sp.test";
+        let _guards = [OK, FAIL, HANG_CHECK, HANG_RELOAD].map(LifecycleCleanup::fresh);
+
+        let stderr = PlannedSpawn::start(OK, "").finish();
+        assert!(!stderr.contains(STILL_SERVED), "{stderr}");
+        // Before any other reload: only its own rollback can have unloaded it.
+        assert_answers_like_unknown_host(OK);
+
         // `-t` runs: before, after the config, rollback. Reloads: first, final, rollback.
-        let cases = [
-            ("unload-ok.e2sp.test", "", None),
-            (
-                "unload-fail.e2sp.test",
-                "-sreload3:fail",
-                Some("Nginx reload failed with status: exit status: 1"),
-            ),
-            (
-                "unload-hang-t.e2sp.test",
-                "-t3:hang",
-                Some("nginx -t timed out after 60 s and was killed"),
-            ),
-            (
-                "unload-hang-reload.e2sp.test",
-                "-sreload3:hang",
-                Some("nginx -s reload timed out after 60 s and was killed"),
-            ),
-        ];
-        let guards = cases.map(|(site, ..)| LifecycleCleanup::fresh(site));
-        std::thread::scope(|scope| {
-            for (guard, (site, plan, cause)) in guards.iter().zip(cases) {
-                scope.spawn(move || {
-                    let plan = format!("-sreload2:fail {plan}");
-                    let stderr = failed_spawn_with_nginx_plan(&guard.site, &plan);
-                    match cause {
-                        None => assert!(!stderr.contains(STILL_SERVED), "{stderr}"),
-                        Some(cause) => {
-                            let line = still_served_line(&stderr, site);
-                            assert!(line.contains(cause), "{stderr}");
-                        }
-                    }
-                });
-            }
-        });
+        let stderr = PlannedSpawn::start(FAIL, "-sreload3:fail").finish();
+        let line = still_served_line(&stderr, FAIL);
+        assert!(line.contains("Nginx reload failed with status: exit status: 1"));
+
+        let check = PlannedSpawn::start(HANG_CHECK, "-t3:hang");
+        let hanging = check.wait_until_hanging();
+        let reload = PlannedSpawn::start(HANG_RELOAD, "-sreload3:hang");
+        let (check, reload) = (check.finish(), reload.finish());
+        assert!(hanging, "nginx -t did not hang within 30 s");
+        let line = still_served_line(&check, HANG_CHECK);
+        assert!(line.contains("nginx -t timed out after 60 s and was killed"));
+        let line = still_served_line(&reload, HANG_RELOAD);
+        assert!(line.contains("nginx -s reload timed out after 60 s and was killed"));
+
         reload_nginx_checked();
-        for (site, ..) in cases {
+        for site in [FAIL, HANG_CHECK, HANG_RELOAD] {
             assert_answers_like_unknown_host(site);
         }
     }

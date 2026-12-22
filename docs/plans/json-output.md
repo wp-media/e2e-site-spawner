@@ -388,9 +388,10 @@ Every phase: validation suite and Docker e2e green; from J0.5 on the golden file
 
 ### J0.3: nginx reload after a rollback ✅
 
-- **Shipped:** `SpawnSteps::NginxReloaded`, recorded after `spawn`'s first successful reload. With it, `revert_site_spawn` ends with `sites::unload_site`: `nginx -t`, then reload. Without it nginx never loaded the site and no nginx command runs. On success nothing new is printed, not even nginx's own notices (`reload_nginx_quietly`).
+- **Shipped:** `SpawnSteps::NginxReloaded`, recorded after `spawn`'s first successful reload. With it, `revert_site_spawn` ends with `sites::unload_site`: `nginx -t`, then reload. Without it no nginx command runs. The only new line on success is `Reverting: Reloading Nginx`, before the nginx calls: a hanging nginx is silent for up to 120 s. nginx's own notices are not shown (`reload_nginx_quietly`).
 - **After the loop, not right after the config removal:** a slow nginx (up to 2 × 60 s) or a Ctrl-C then cannot keep anything from being removed. Meanwhile the name answers 404. Missing certificate files do not matter: nginx reads them only when it loads a config.
 - If the config file is still there, `nginx -t` does not succeed or the reload fails: one line, `✗ Nginx may still serve site '…': <cause>, then run: sudo nginx -t && sudo systemctl reload nginx`. Nothing is reloaded in the first two cases; the rollback still finishes and exits 1.
+- **Not covered** (nothing is printed, the site stays loaded until the next reload): someone else reloads nginx between the config's creation and the spawn's own first reload, and the spawn then fails (J3 rules out another e2sp run, not acme.sh's cron); the running nginx rejects a config that passed `nginx -t` (e.g. a port in use; only its error log says so, as after every e2sp reload); Ctrl-C while the rollback's nginx call hangs.
 - **For J2.1:** `unload_site` returns the cause as `Err`. A config file that could not be removed fails both steps, `nginx_config` and `nginx_reload`.
 
 ### J0.4: `spawn` refuses leftovers up front ✅
@@ -501,7 +502,7 @@ No visible change.
 
 **Goal:** overlapping runs take turns. The kernel frees the lock when its owner ends, even after `kill -9`. The wait limit is only for a run that is alive but slow or stuck.
 
-Why a lock: `delete`, `update` and `spawn` of the **same** site can overlap and remove or rewrite files the other one uses, and nothing is known about parallel runs of the real acme.sh. Parallel spawns of **different** sites already work (36 static and 6 `--ssl --setup` in Docker), so "N spawns succeed" would test nothing.
+Why a lock: `delete`, `update` and `spawn` of the **same** site can overlap and remove or rewrite files the other one uses, and nothing is known about parallel runs of the real acme.sh. Parallel spawns of **different** sites that all succeed already work (36 static and 6 `--ssl --setup` in Docker), so "N spawns succeed" would test nothing. But removing a config can break another site's run: nginx expands `conf.d/*.conf` and then opens each file, so a rollback or `delete` in between makes the other run's `nginx -t` fail with `open() "…/<other site>.conf" failed (2: No such file or directory)`, and a healthy spawn is reverted (seen in 4 of 60 runs of four parallel failing spawns, J0.3).
 
 - `/run/e2sp.lock`, mode 0600. Open without truncating, then `File::try_lock()` every 500 ms until the limit. Only `WouldBlock` means "held"; any other error, or a file that cannot be opened, gives `lock_failed`.
 - `main` takes it for every command except `list`. **Before the lock:** only root, acme.sh, WP-CLI phar and config file (the checks in `main.rs`). **After it:** everything about the site, i.e. `check_spawn`, `prepare_setup`, `validate`, every existence, database and SSL check, and `update`'s config backup. That is today's structure; do not move a check out, or its answer can be stale once the lock is granted.
