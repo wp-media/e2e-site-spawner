@@ -24,4 +24,5 @@ toml = { version = "1.2.3", default-features = false, features = ["std", "serde"
 [dev-dependencies]
 assert_cmd = "2.0"
 predicates = "3.0"
+regex = "1.13.2"  # Masks in the golden tests (tests/support/golden.rs); already locked through predicates
 tempfile = "3.23.0"

@@ -1,6 +1,6 @@
 # Plan: machine-readable output (`--json`)
 
-**Status (2026-12-22):** audited, approved for implementation. Shipped: J0.1-J0.4. Line numbers refer to commit `453328e`; other work shifts them, so search by function name.
+**Status (2026-12-22):** audited, approved for implementation. Shipped: J0.1-J0.5. Line numbers refer to commit `453328e`; other work shifts them, so search by function name.
 
 ## TLDR
 
@@ -346,7 +346,7 @@ Rust 2024, MSRV 1.100. `serde` 1.0.230, `colored` 3 (present); `nix` 0.32 (prese
 | J0.2 ✅ | Time limits on nginx commands | none | J0.1, J0.4, E | S | Easy |
 | J0.3 ✅ | nginx reload after a rollback | J0.1, J0.2 | J0.4, E | S | Easy |
 | J0.4 ✅ | `spawn` refuses existing SSL directory or database up front | none | J0.1-J0.3, E | S | Easy |
-| J0.5 | Golden tests for human output | J0.1-J0.4 | none | M | Easy |
+| J0.5 ✅ | Golden tests for human output | J0.1-J0.4 | none | M | Easy |
 | J0.6 | Print macros that survive a closed pipe | J0.5 | **nothing** | S | Easy |
 | J1.1 | JSON core + `list --json` | J0.6 | E | M | Medium |
 | J1.2 | Hardening: panics, slow readers, untrusted text | J1.1 | J1.3, E | S | Medium |
@@ -401,15 +401,13 @@ Every phase: validation suite and Docker e2e green; from J0.5 on the golden file
 - The creating steps keep their own checks, for another process creating it in between; the rollback leaves such a directory or database alone (tested).
 - **For J2.1:** the site directory, config, SSL directory (`--ssl`) and database (WordPress) of a failed spawn can only come from that run, if `steps` records them. Exception, by design: an acme.sh registration that existed before is kept by the rollback and never listed in `recovery`. Codes: `DatabaseName` → `invalid_site_name`, `SslDirectory` → `leftovers_found`, `SslDirectoryUnknown` → `filesystem_failed`, `Database` → `database_exists`, `DatabaseUnknown` → `database_failed`; all `unchanged`.
 
-### J0.5: Golden tests for human output
+### J0.5: Golden tests for human output ✅
 
-- Store expected stdout and stderr separately in `tests/golden/human/<case>.{stdout,stderr}` and compare in full.
-- Non-root: not-root error, no arguments, unknown command, missing site name.
-- Root (`#[ignore]`, Docker): `spawn --no-wp`, `spawn --setup`, `spawn --ssl` with `E2SP_FAKE_ACME_FAIL=issue`, spawn of an existing name, `list`. J4 and J5 add their own commands first.
-- Replace varying parts with placeholders: program path, passwords, versions. In `list`, compare only this test's lines.
-- Follow the root-test rules in CLAUDE.md.
-
-**Done when:** changing one printed character makes a test fail.
+- **Shipped:** `tests/human_golden.rs` with `tests/support/golden.rs`; files in `tests/golden/human/<case>.{stdout,stderr}`, compared in full with the exit code. Masks, regenerating and limits: docker/README.md, "Golden output tests".
+- **Cases:** without root: no arguments, unknown command, missing site name, not root (also coloured). In Docker: `spawn --no-wp`, name taken, `update --php --wp --ssl --setup`, `deactivate`, `list` (also coloured; active, deactivated and hand-written site), `activate`, `delete`, `spawn --setup`, `spawn --setup` failing in a setup step (rollback with database), `spawn --ssl` refused by the CA (rollback with SSL), database exists (early refusal).
+- **Added to the spec:** the success path of every command, because J0.6 touches all prints before J4 and J5. `list` is compared as a whole: only the runner's fixture and the test's sites exist.
+- **For J0.6:** the goldens cover the common paths, not every message: most failure branches have no case, so also review the diff for changed text or a swapped stream.
+- **For J4, J5:** add cases for the failure paths of a command before restructuring it (`golden.check("<case>", <exit code>, …)`).
 
 ### J0.6: Print macros that survive a closed pipe
 

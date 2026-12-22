@@ -1,0 +1,11 @@
+
+[1;4mSite list:[0m
+
+  [97mgolden-life.e2sp.test[0m - [32mssl[0m, [34mwp[0m, [35mphp 8.3[0m - [33m(deactivated)[0m
+  [97mgolden-manual.e2sp.test[0m - [32m(active)[0m - [2mnot managed by e2sp[0m
+  [97mqa-fixture.e2sp.test[0m - [34mwp[0m, [35mphp 8.5[0m - [32m(active)[0m
+
+[1mSummary:[0m
+  Total sites: [97m3[0m ([32m2[0m active, [33m1[0m deactivated)
+  Managed by e2sp: [36m2[0m
+  Not managed by e2sp: [2m1[0m

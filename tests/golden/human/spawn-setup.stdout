@@ -1,0 +1,30 @@
+Preparing to create site: golden-setup.e2sp.test
+
+✓ WordPress setup preflight passed (WP-CLI <VERSION>)
+WordPress will be installed on this site (downloaded from wordpress.org).
+✓ Nginx configuration file for HTTP created successfully
+✓ Site directory created successfully
+Installing WordPress on the site.
+✓ WordPress installed successfully in site directory
+Creating database 'wp_golden_setup_e2sp_test'...
+✓ Database created successfully: wp_golden_setup_e2sp_test
+✓ WordPress configuration file created successfully
+✓ WordPress uploads directory created successfully
+✓ Site files ownership set to www-data
+Setting up WordPress with WP-CLI (profile 'default')...
+✓ install WordPress
+✓ set option timezone_string
+✓ verify option timezone_string
+✓ set permalink structure
+✓ set option blog_public
+✓ create user non-admin
+
+✓ WordPress is installed and configured:
+  Login:    http://golden-setup.e2sp.test/wp-admin
+  User:     test
+  Password: <PASSWORD>  (generated; shown only once, save it now)
+  Role:     administrator
+
+  User:     non-admin
+  Password: <PASSWORD>  (generated; shown only once, save it now)
+  Role:     contributor

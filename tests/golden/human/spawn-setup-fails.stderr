@@ -1,0 +1,5 @@
+<DATE> [notice] <PID>: signal process started
+✗ WordPress setup step 'install language zz_ZZ' failed: install language zz_ZZ failed (exit 1):
+    | Warning: Language 'zz_ZZ' not available.
+    | Error: Language not installed.
+✗ Site creation failed, reverting changes...

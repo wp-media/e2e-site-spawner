@@ -1,0 +1,28 @@
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+                    ⚠️  ELEVATED PRIVILEGES REQUIRED  ⚠️
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+This command requires administrative privileges to:
+
+  •  Create/modify files in system directories (/etc/nginx, /var/www)
+  •  Manage Nginx configuration and reload the service
+  •  Create MySQL/MariaDB databases and manage permissions
+  •  Set proper file ownership and permissions
+
+─────────────────────────────────────────────────────────────
+
+Please run this command with sudo: 
+
+  $ sudo <E2SP> spawn golden.e2sp.test --no-wp
+
+Or, if you're using the root user: 
+
+  $ <E2SP> spawn golden.e2sp.test --no-wp
+
+─────────────────────────────────────────────────────────────
+
+📚 Learn more:
+   • https://linux.die.net/man/8/sudo
+   • https://docs.nginx.com/nginx/admin-guide/
+

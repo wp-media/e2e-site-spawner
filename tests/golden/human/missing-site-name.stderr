@@ -1,0 +1,6 @@
+error: the following required arguments were not provided:
+  <SITE_NAME>
+
+Usage: e2sp spawn <SITE_NAME>
+
+For more information, try '--help'.
