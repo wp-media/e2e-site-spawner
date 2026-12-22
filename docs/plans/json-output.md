@@ -23,7 +23,7 @@ User decisions are marked **(user)** and are final.
 | D4 | **(user)** Passwords from `/etc/e2sp/config.toml` are too, marked `"password_source": "profile"`. | The calling tool does not read e2sp's config. Consequence, stated in the README: anyone who may run e2sp with sudo, and any log that stores the document, gets the password. |
 | D5 | **(user)** The document must be stable, clean, safe and secure to parse. | Enforced by the [contract tests](#contract-tests) from J1.1 on. |
 | D6 | **(user)** Overlapping runs: a real lock plus a bounded wait. | See [J3](#j3-host-lock). |
-| D7 | Users are an array. `--setup` also creates `non-admin` (contributor, own generated password): item E in `wp-auto-setup.md`, a separate change that lands before J2.2. | **(user)** wants the second user; an array takes more without a new version. |
+| D7 | Users are an array. `--setup` also creates `non-admin` (contributor, own generated password): shipped (D16 in `wp-auto-setup.md`). | **(user)** wants the second user; an array takes more without a new version. |
 | D8 | In JSON mode no password is written to stderr. Colours are off. | stderr usually ends up in logs. |
 | D9 | The DB password is not in the document; name, user and host are. | It is a constant already in `wp-config.php`. |
 | D10 | `serde_json`, not hand-written JSON. | Already in `Cargo.lock` (1.0.157, via `mysql`), so nothing new is downloaded. |
@@ -140,7 +140,7 @@ In the examples `e2sp_version` is illustrative and `details` is shortened.
 
 - `--no-wp`: `wordpress` is `null`. WordPress without `--setup`: `installed: false`, `profile: null`, `users: []`, and `login_url` still points to `/wp-admin` (the wizard).
 - `installed` and `created` are `true`, `false` or `null` (unknown). Consumers select a user by `role`, not by position.
-- The non-admin email follows whatever item E ships.
+- A profile can change the second user's login, email, role (`editor`, `author`, `contributor`, `subscriber`) and password, or disable it (`non_admin = false`): then `users` holds only the administrator.
 
 **Failure with rollback** (`spawn --ssl`, domain not verified):
 
@@ -366,7 +366,7 @@ At most three workers at a time. Overlaps with other work:
 | Work | Files it shares | Rule |
 |---|---|---|
 | **A** `update --ssl` URL switch (`ffcfd86`, in audit) | `commands.rs`, `setup.rs`, `setup/update.rs`, `args.rs` | Merge before J0.6. J5.x builds on `cli/https_urls.rs`: re-check the J5.2 table against what was merged. |
-| **E** non-admin user | `setup_profile.rs`, `wp_setup.rs`, `setup.rs`, `setup/update.rs` | Merge before J2.2, never while J0.6 is open. If it lands after J0.5, it updates the `--setup` golden files on purpose. It must track "password generated" **per user**, and its manual-finish text must not say "the profile's value" for a generated password. |
+| **E** non-admin user ✅ | `setup_profile.rs`, `wp_setup.rs`, `setup.rs`, `setup/update.rs` | Shipped: "password generated" is per user, and the manual-finish text depends on it. Merge while J0.6 is not open. If it lands after J0.5, it updates the `--setup` golden files on purpose. |
 | **C** MySQL 8 e2e (in progress) | `db.rs`, `tests/support/mod.rs`, `docker/` | Merge before J0.6. Tests here must not match server error texts. |
 | **D** real-ACME e2e | `docker/`, `tests/support/mod.rs` | No source conflict. SSL tests here use the fake through `fake_acme_or_skip`. |
 | **B** MySQL connect limit | `db.rs` | Not during J0.6. Until it lands, connecting to the MySQL socket is the one e2sp step without a limit. |
@@ -495,7 +495,7 @@ No visible change.
 ### J2.2: `spawn --json`
 
 1. Add `utils/diag.rs`: `warn(code, text)` prints as today and records; `record(code, text)` only records, for the failure ignored silently today (:494). `index_not_created` (:557) already prints its warning since J0.1: record it, with the path if the error is `Leftover`; `take()` drains. Thread-local, so parallel unit tests do not mix. The two MySQL warnings come from deep inside `run_bounded` and `drop_database`; returning them would change every signature in between.
-2. Build the report from `NginxConfig`, the database name and `PreparedSetup`, including every user from item E.
+2. Build the report from `NginxConfig`, the database name and `PreparedSetup`, including the second user (`ResolvedSetup::non_admin()`: login, email, role, password, `password_generated()`; `None` when disabled).
 3. Login summary: human mode only (Architecture rule 4), for **all** users.
 4. Add `json_arg()`, help text, the README section with an example, and the D4 consequence.
 
@@ -660,7 +660,8 @@ Entry `setup`. `installed` and `users`:
 - **Credentials are left out only when it is proven that this run's `core install` never started or did nothing.** Proof of "never started" is `NotFound`, `Insecure`, `InsecureParent` or `Io`. **`Spawn` is not proof:** it is also returned after the command ran, even after exit 0 ("writing stdin of…", `bounded_process.rs:652`). Match the variants without a wildcard, so a new one must be classified.
 - The state of a failed `setup` is `unchanged` if `core install` never started or did nothing, else `partial`.
 - Commands to finish by hand can need a secret on stdin, so they stay in `details`, not in `recovery`.
-- `installed_login_lines` (`setup/update.rs:304`) prints passwords to stderr: Architecture rule 4 applies, and the lines are not in `details` either.
+- The second user's `created` is `wp_setup::non_admin_state(plan, failed)`: `Created` → `true`, `Unknown` → `null`, `NotCreated` → `false`; after a failed `core install` it is `NotCreated`, as in the table.
+- `installed_login_lines`, `non_admin_lines` and `unconfirmed_user_lines` (`setup/update.rs`, `setup.rs`) print passwords to stderr: Architecture rule 4 applies, and their password lines are not in `details` either. `manual_finish_lines` never holds a password. For a second user not created, its command asks for "a new password"; in JSON mode the document already has one, so say to use that.
 - Remove the `conflicts_with` from J5.2.
 
 **Done when:** each row has a test, `Spawn` included, and a root e2e run matches the partial-setup example in fields, codes, statuses and state.

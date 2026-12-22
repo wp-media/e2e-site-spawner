@@ -589,7 +589,7 @@ pub const HTTPS_LIVE_TIMEOUT: Duration = Duration::from_secs(10);
 //
 // Used by `crate::utils::setup_profile::resolve` for every field a profile
 // leaves unset. `{site}` is rendered to the site name, and only in the title
-// and admin email templates.
+// and email templates.
 
 /// Name of the built-in setup profile used when `--profile` is not given.
 pub const DEFAULT_SETUP_PROFILE: &str = "default";
@@ -601,7 +601,7 @@ pub const DEFAULT_SETUP_PROFILE: &str = "default";
 /// [`crate::utils::setup_config::load_config`], which refuses it unless it
 /// and its two parent directories are root-owned and not
 /// group/world-writable (and the file not group/world-readable when it holds
-/// an `admin_password`, custom `options` or a `download_url`). Missing →
+/// a user password, custom `options` or a `download_url`). Missing →
 /// built-in `default` profile and [`LATEST_WORDPRESS_URL`].
 pub const E2SP_CONFIG_PATH: &str = "/etc/e2sp/config.toml";
 
@@ -613,6 +613,19 @@ pub const DEFAULT_SETUP_ADMIN_USER: &str = "test";
 
 /// Default administrator email template; `{site}` becomes the site name.
 pub const DEFAULT_SETUP_ADMIN_EMAIL: &str = "admin@{site}";
+
+/// Whether `--setup` creates the second, non-administrator user by default.
+pub const DEFAULT_SETUP_NON_ADMIN: bool = true;
+
+/// Default login of the non-administrator user.
+pub const DEFAULT_SETUP_NON_ADMIN_USER: &str = "non-admin";
+
+/// Default email template of the non-administrator user; `{site}` becomes the
+/// site name.
+pub const DEFAULT_SETUP_NON_ADMIN_EMAIL: &str = "non-admin@{site}";
+
+/// Default role of the non-administrator user.
+pub const DEFAULT_SETUP_NON_ADMIN_ROLE: &str = "contributor";
 
 /// Default WordPress locale (`en_US` is bundled, so no language pack is installed).
 pub const DEFAULT_SETUP_LOCALE: &str = "en_US";

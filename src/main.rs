@@ -403,7 +403,7 @@ fn config_error_lines(error: &ConfigError) -> Vec<String> {
     if matches!(error, ConfigError::Insecure(_)) {
         lines.push(format!(
             "  Expected: {E2SP_CONFIG_PATH} a regular file owned by root:root with mode 0600 \
-             (0644 is allowed only without admin_password, non-empty options or download_url); \
+             (0644 is allowed only without passwords, non-empty options or download_url); \
              /etc/e2sp and /etc owned by root, not group/world-writable."
         ));
     }

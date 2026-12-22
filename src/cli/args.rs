@@ -210,7 +210,7 @@ pub fn build_cli() -> Command {
                 .arg(
                     Arg::new("setup")
                         .long("setup")
-                        .help(format!("Install and configure WordPress with WP-CLI (admin user, title, permalinks, ...) so no setup wizard is needed; requires WP-CLI at {WP_CLI_PATH}"))
+                        .help(format!("Install and configure WordPress with WP-CLI (admin and non-admin user, title, permalinks, ...) so no setup wizard is needed; requires WP-CLI at {WP_CLI_PATH}"))
                         .action(clap::ArgAction::SetTrue)
                         .conflicts_with("no-wp"),
                 )
@@ -302,7 +302,7 @@ pub fn build_cli() -> Command {
                 .arg(
                     Arg::new("setup")
                         .long("setup")
-                        .help(format!("Install and configure WordPress with WP-CLI after the other steps (only if they and the final nginx validation and reload all succeeded); refused if the site has no wp-config.php (use --wp --setup) or is already installed; requires WP-CLI at {WP_CLI_PATH}"))
+                        .help(format!("Install and configure WordPress (including an admin and a non-admin user) with WP-CLI after the other steps (only if they and the final nginx validation and reload all succeeded); refused if the site has no wp-config.php (use --wp --setup) or is already installed; requires WP-CLI at {WP_CLI_PATH}"))
                         .action(clap::ArgAction::SetTrue),
                 )
                 // `update --setup` conflicts with nothing, so `requires`

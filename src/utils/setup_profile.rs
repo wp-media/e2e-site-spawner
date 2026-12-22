@@ -6,7 +6,7 @@
 //! A [`SetupProfile`](crate::utils::setup_profile::SetupProfile) is what a user configures (every field optional). It is
 //! turned into a [`ResolvedSetup`](crate::utils::setup_profile::ResolvedSetup) by [`resolve`](crate::utils::setup_profile::resolve), which fills unset fields
 //! from the built-in defaults (`DEFAULT_SETUP_*` in [`crate::constants`]),
-//! renders [`SITE_PLACEHOLDER`](crate::utils::setup_profile::SITE_PLACEHOLDER), generates a password when none is given and
+//! renders [`SITE_PLACEHOLDER`](crate::utils::setup_profile::SITE_PLACEHOLDER), generates a password per user when none is given and
 //! validates everything, collecting **all** errors so the user can fix them in
 //! one go. Validation exists to fail before anything is mutated; WordPress
 //! re-validates on its side.
@@ -24,36 +24,38 @@ use serde::{Deserialize, Deserializer};
 
 use crate::constants::{
     DEFAULT_SETUP_ADMIN_EMAIL, DEFAULT_SETUP_ADMIN_USER, DEFAULT_SETUP_BLOG_PUBLIC,
-    DEFAULT_SETUP_LOCALE, DEFAULT_SETUP_PERMALINK_STRUCTURE, DEFAULT_SETUP_TIMEZONE,
-    DEFAULT_SETUP_TITLE,
+    DEFAULT_SETUP_LOCALE, DEFAULT_SETUP_NON_ADMIN, DEFAULT_SETUP_NON_ADMIN_EMAIL,
+    DEFAULT_SETUP_NON_ADMIN_ROLE, DEFAULT_SETUP_NON_ADMIN_USER, DEFAULT_SETUP_PERMALINK_STRUCTURE,
+    DEFAULT_SETUP_TIMEZONE, DEFAULT_SETUP_TITLE,
 };
 use crate::utils::db::{create_db_name, validate_db_name};
 use crate::utils::toml_safe::{
     OUT_OF_RANGE_INTEGER, TomlKind, read_kind, refuse_non_tables, type_error,
 };
 
-/// Placeholder replaced by the site name in `title` and `admin_email`.
+/// Placeholder replaced by the site name in `title`, `admin_email` and
+/// `non_admin_email`.
 pub const SITE_PLACEHOLDER: &str = "{site}";
 
-/// Length of a generated admin password (alphanumeric, ~143 bits of entropy).
+/// Length of a generated user password (alphanumeric, ~143 bits of entropy).
 const GENERATED_PASSWORD_LEN: usize = 24;
 
 /// Maximum profile name length (`^[a-z0-9][a-z0-9_-]{0,31}$`).
 const PROFILE_NAME_MAX_LEN: usize = 32;
 
-/// Maximum admin login length (WordPress `user_login` is `varchar(60)`).
+/// Maximum login length (WordPress `user_login` is `varchar(60)`).
 const ADMIN_USER_MAX_LEN: usize = 60;
 
-/// Maximum rendered admin email length (WordPress `user_email` is `varchar(100)`).
+/// Maximum rendered email length (WordPress `user_email` is `varchar(100)`).
 const ADMIN_EMAIL_MAX_LEN: usize = 100;
 
 /// Maximum rendered title length.
 const TITLE_MAX_LEN: usize = 200;
 
-/// Minimum admin password length.
+/// Minimum user password length.
 const PASSWORD_MIN_LEN: usize = 8;
 
-/// Maximum admin password length.
+/// Maximum user password length.
 const PASSWORD_MAX_LEN: usize = 128;
 
 /// Maximum timezone length (syntax check only; PHP is authoritative).
@@ -117,14 +119,29 @@ impl fmt::Display for Secret {
 }
 
 impl<'de> Deserialize<'de> for Secret {
-    /// Accepts only a TOML string; a wrong type is reported by type name
-    /// only (see [`crate::utils::toml_safe`]).
+    /// Reads `admin_password` (see [`deserialize_secret`]).
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        match read_kind(deserializer)? {
-            TomlKind::Str(s) => Ok(Self(s)),
-            other => Err(type_error("admin_password: expected a string", &other)),
-        }
+        deserialize_secret(deserializer, "admin_password: expected a string")
     }
+}
+
+/// Accepts only a TOML string; a wrong type is reported as `expected` plus
+/// its type name, never its value (see [`crate::utils::toml_safe`]).
+fn deserialize_secret<'de, D: Deserializer<'de>>(
+    deserializer: D,
+    expected: &str,
+) -> Result<Secret, D::Error> {
+    match read_kind(deserializer)? {
+        TomlKind::Str(s) => Ok(Secret(s)),
+        other => Err(type_error(expected, &other)),
+    }
+}
+
+/// Deserializes `non_admin_password` (see [`deserialize_secret`]).
+fn deserialize_non_admin_password<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Secret>, D::Error> {
+    deserialize_secret(deserializer, "non_admin_password: expected a string").map(Some)
 }
 
 /// Deserializes an optional string field without quoting a wrong-typed value.
@@ -243,6 +260,22 @@ pub struct SetupProfile {
     pub admin_email: Option<String>,
     /// Admin password; generated when unset.
     pub admin_password: Option<Secret>,
+    /// Whether to create the second, non-administrator user. When `false`
+    /// the other `non_admin_*` fields are ignored.
+    #[serde(default, deserialize_with = "deserialize_opt_bool")]
+    pub non_admin: Option<bool>,
+    /// Login of the non-administrator user.
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
+    pub non_admin_user: Option<String>,
+    /// Email template of the non-administrator user (`{site}` allowed).
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
+    pub non_admin_email: Option<String>,
+    /// Password of the non-administrator user; generated when unset.
+    #[serde(default, deserialize_with = "deserialize_non_admin_password")]
+    pub non_admin_password: Option<Secret>,
+    /// Role of the non-administrator user (see [`NonAdminRole`]).
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
+    pub non_admin_role: Option<String>,
     /// WordPress locale, e.g. `de_DE_formal`.
     #[serde(default, deserialize_with = "deserialize_opt_string")]
     pub locale: Option<String>,
@@ -259,6 +292,16 @@ pub struct SetupProfile {
     /// a map rather than `Option<map>` because both mean the same thing.
     #[serde(default, deserialize_with = "deserialize_options")]
     pub options: BTreeMap<String, OptionValue>,
+}
+
+impl SetupProfile {
+    /// Whether the profile holds a secret: a password, or a custom option
+    /// (values can be license keys; an empty table holds none).
+    pub fn has_secrets(&self) -> bool {
+        self.admin_password.is_some()
+            || self.non_admin_password.is_some()
+            || !self.options.is_empty()
+    }
 }
 
 /// A [`SetupProfile`] together with the name it was selected by (shown in
@@ -325,6 +368,14 @@ pub enum SetupField {
     AdminEmail,
     /// `admin_password`.
     AdminPassword,
+    /// `non_admin_user`.
+    NonAdminUser,
+    /// `non_admin_email`.
+    NonAdminEmail,
+    /// `non_admin_password`.
+    NonAdminPassword,
+    /// `non_admin_role`.
+    NonAdminRole,
     /// `locale`.
     Locale,
     /// `timezone`.
@@ -346,6 +397,10 @@ impl fmt::Display for SetupField {
             Self::AdminUser => f.write_str("admin_user"),
             Self::AdminEmail => f.write_str("admin_email"),
             Self::AdminPassword => f.write_str("admin_password"),
+            Self::NonAdminUser => f.write_str("non_admin_user"),
+            Self::NonAdminEmail => f.write_str("non_admin_email"),
+            Self::NonAdminPassword => f.write_str("non_admin_password"),
+            Self::NonAdminRole => f.write_str("non_admin_role"),
             Self::Locale => f.write_str("locale"),
             Self::Timezone => f.write_str("timezone"),
             Self::PermalinkStructure => f.write_str("permalink_structure"),
@@ -390,10 +445,99 @@ impl fmt::Display for SetupError {
 
 impl std::error::Error for SetupError {}
 
+/// Role of the non-administrator user: WordPress' built-in roles except
+/// `administrator`, so a "non-admin" user can never be one. Roles added by
+/// plugins are not accepted: none is installed when the user is created.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NonAdminRole {
+    /// Publishes and manages everyone's posts.
+    Editor,
+    /// Publishes and manages their own posts.
+    Author,
+    /// Writes their own posts but cannot publish them.
+    Contributor,
+    /// Only reads and manages their own profile.
+    Subscriber,
+}
+
+impl NonAdminRole {
+    /// Every accepted role.
+    const ALL: [Self; 4] = [
+        Self::Editor,
+        Self::Author,
+        Self::Contributor,
+        Self::Subscriber,
+    ];
+
+    /// The role's WordPress name, also its spelling in a profile.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Editor => "editor",
+            Self::Author => "author",
+            Self::Contributor => "contributor",
+            Self::Subscriber => "subscriber",
+        }
+    }
+
+    /// Parses a profile's `non_admin_role` (exact, lowercase).
+    ///
+    /// # Errors
+    /// The accepted names, never the value.
+    fn parse(name: &str) -> Result<Self, String> {
+        Self::ALL
+            .into_iter()
+            .find(|role| role.as_str() == name)
+            .ok_or_else(|| "must be editor, author, contributor or subscriber".to_string())
+    }
+}
+
+/// The validated non-administrator user (built only by [`resolve`]). `Debug`
+/// redacts the password.
+#[derive(Debug, Clone)]
+pub struct NonAdminUser {
+    /// Login.
+    login: String,
+    /// Rendered email.
+    email: String,
+    /// Role.
+    role: NonAdminRole,
+    /// Password (from the profile or generated).
+    password: Secret,
+    /// `true` when the password was generated (it must be shown once).
+    password_generated: bool,
+}
+
+impl NonAdminUser {
+    /// Login.
+    pub fn login(&self) -> &str {
+        &self.login
+    }
+
+    /// Rendered email.
+    pub fn email(&self) -> &str {
+        &self.email
+    }
+
+    /// Role.
+    pub fn role(&self) -> NonAdminRole {
+        self.role
+    }
+
+    /// Password.
+    pub fn password(&self) -> &Secret {
+        &self.password
+    }
+
+    /// Whether the password was generated (and so must be printed once).
+    pub fn password_generated(&self) -> bool {
+        self.password_generated
+    }
+}
+
 /// A complete, validated setup, ready to be turned into WP-CLI steps.
 ///
 /// Only [`resolve`] builds it, so every instance satisfies the validation
-/// rules; fields are read through accessors. `Debug` redacts the password
+/// rules; fields are read through accessors. `Debug` redacts the passwords
 /// and the option values.
 #[derive(Clone)]
 pub struct ResolvedSetup {
@@ -407,6 +551,8 @@ pub struct ResolvedSetup {
     admin_password: Secret,
     /// `true` when the password was generated (it must be shown once).
     password_generated: bool,
+    /// The second user; `None` when the profile disables it.
+    non_admin: Option<NonAdminUser>,
     /// WordPress locale.
     locale: String,
     /// Timezone identifier.
@@ -420,7 +566,7 @@ pub struct ResolvedSetup {
 }
 
 impl fmt::Debug for ResolvedSetup {
-    /// Prints every field; the password and option values as `***`.
+    /// Prints every field; the passwords and option values as `***`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ResolvedSetup")
             .field("title", &self.title)
@@ -428,6 +574,7 @@ impl fmt::Debug for ResolvedSetup {
             .field("admin_email", &self.admin_email)
             .field("admin_password", &self.admin_password)
             .field("password_generated", &self.password_generated)
+            .field("non_admin", &self.non_admin)
             .field("locale", &self.locale)
             .field("timezone", &self.timezone)
             .field("permalink_structure", &self.permalink_structure)
@@ -458,9 +605,14 @@ impl ResolvedSetup {
         &self.admin_password
     }
 
-    /// Whether the password was generated (and so must be printed once).
+    /// Whether the admin password was generated (and so must be printed once).
     pub fn password_generated(&self) -> bool {
         self.password_generated
+    }
+
+    /// The non-administrator user, or `None` when the profile disables it.
+    pub fn non_admin(&self) -> Option<&NonAdminUser> {
+        self.non_admin.as_ref()
     }
 
     /// WordPress locale.
@@ -513,21 +665,23 @@ pub fn validate_profile_name(name: &str) -> Result<(), SetupError> {
 /// Resolves `profile` for `site` into a validated [`ResolvedSetup`].
 ///
 /// Fills unset fields from the built-in defaults, renders [`SITE_PLACEHOLDER`]
-/// in `title` and `admin_email` (anywhere else it is an error), checks that
-/// `site` yields a valid database name, and generates a password when the
-/// profile has none. `site` is expected to have passed
+/// in `title` and both emails (anywhere else it is an error), checks that
+/// `site` yields a valid database name, and generates a password for each
+/// user the profile has none for. `site` is expected to have passed
 /// [`crate::utils::validators::validate_site_name`] already.
 ///
 /// # Errors
-/// Every validation failure found (not just the first), in field order.
+/// Every validation failure found (not just the first): site, title, admin,
+/// locale, timezone, permalinks, then the non-admin user, then the options.
 pub fn resolve(profile: &SetupProfile, site: &str) -> Result<ResolvedSetup, Vec<SetupError>> {
     let filled = fill_defaults(profile, site);
     let mut errors = validate_filled(&filled, profile.admin_password.as_ref(), site);
+    let non_admin = resolve_non_admin(profile, &filled, site, &mut errors);
     let options = resolve_options(&profile.options, &mut errors);
     if !errors.is_empty() {
         return Err(errors);
     }
-    Ok(build(filled, profile, options))
+    Ok(build(filled, profile, non_admin, options))
 }
 
 /// Text fields after defaults are applied and `{site}` is rendered.
@@ -602,23 +756,102 @@ fn validate_filled(filled: &Filled<'_>, password: Option<&Secret>, site: &str) -
     errors
 }
 
+/// Resolves the non-administrator user: defaults, rendering, validation and
+/// the generated password.
+///
+/// # Returns
+/// `None` when `non_admin = false` (its other fields are then ignored) or the
+/// role is invalid. Failures are reported into `errors`; the returned user is
+/// valid only if none was added.
+fn resolve_non_admin(
+    profile: &SetupProfile,
+    admin: &Filled<'_>,
+    site: &str,
+    errors: &mut Vec<SetupError>,
+) -> Option<NonAdminUser> {
+    if !profile.non_admin.unwrap_or(DEFAULT_SETUP_NON_ADMIN) {
+        return None;
+    }
+    let login = field_or(&profile.non_admin_user, DEFAULT_SETUP_NON_ADMIN_USER);
+    let email = render(
+        field_or(&profile.non_admin_email, DEFAULT_SETUP_NON_ADMIN_EMAIL),
+        site,
+    );
+    let login_check = check_admin_user(login).and_then(|()| check_not_admin(login, admin));
+    collect(errors, SetupField::NonAdminUser, login_check);
+    let email_check = check_positional_email(&email).and_then(|()| check_not_admin(&email, admin));
+    collect(errors, SetupField::NonAdminEmail, email_check);
+    if let Some(password) = &profile.non_admin_password {
+        let check = check_password(password.expose());
+        collect(errors, SetupField::NonAdminPassword, check);
+    }
+    let role = NonAdminRole::parse(field_or(
+        &profile.non_admin_role,
+        DEFAULT_SETUP_NON_ADMIN_ROLE,
+    ))
+    .map_err(|reason| errors.push(SetupError::new(SetupField::NonAdminRole, reason)))
+    .ok()?;
+    let (password, password_generated) = password_or_generated(&profile.non_admin_password);
+    Some(NonAdminUser {
+        login: login.to_string(),
+        email,
+        role,
+        password,
+        password_generated,
+    })
+}
+
+/// Checks that a login or email of the non-admin user is neither the admin's
+/// login nor its email. WordPress compares both ignoring letter case, and
+/// accepts either one in the login form, so a login equal to the other user's
+/// email would be ambiguous.
+fn check_not_admin(value: &str, admin: &Filled<'_>) -> Result<(), String> {
+    let taken_by = if value.eq_ignore_ascii_case(admin.admin_user) {
+        "admin_user"
+    } else if value.eq_ignore_ascii_case(&admin.admin_email) {
+        "admin_email"
+    } else {
+        return Ok(());
+    };
+    Err(format!(
+        "must differ from {taken_by}, ignoring letter case (or set non_admin = false to create no second user)"
+    ))
+}
+
+/// [`check_admin_email`] for an address passed as a positional argument:
+/// WP-CLI reads one starting with `-` as a flag.
+fn check_positional_email(email: &str) -> Result<(), String> {
+    if email.starts_with('-') {
+        return Err("must not start with '-'".to_string());
+    }
+    check_admin_email(email)
+}
+
+/// The profile's password, or a generated one; the flag tells which
+/// (`true` = generated).
+fn password_or_generated(password: &Option<Secret>) -> (Secret, bool) {
+    match password {
+        Some(password) => (password.clone(), false),
+        None => (generate_password(), true),
+    }
+}
+
 /// Assembles the [`ResolvedSetup`] from validated parts, generating the
-/// password when the profile has none.
+/// admin password when the profile has none.
 fn build(
     filled: Filled<'_>,
     profile: &SetupProfile,
+    non_admin: Option<NonAdminUser>,
     options: BTreeMap<String, String>,
 ) -> ResolvedSetup {
-    let (admin_password, password_generated) = match &profile.admin_password {
-        Some(password) => (password.clone(), false),
-        None => (generate_password(), true),
-    };
+    let (admin_password, password_generated) = password_or_generated(&profile.admin_password);
     ResolvedSetup {
         title: filled.title,
         admin_user: filled.admin_user.to_string(),
         admin_email: filled.admin_email,
         admin_password,
         password_generated,
+        non_admin,
         locale: filled.locale.to_string(),
         timezone: filled.timezone.to_string(),
         permalink_structure: (!filled.permalink.is_empty()).then(|| filled.permalink.to_string()),
@@ -649,7 +882,7 @@ fn collect(errors: &mut Vec<SetupError>, field: SetupField, result: Result<(), S
 fn check_no_placeholder(value: &str) -> Result<(), String> {
     if value.contains(SITE_PLACEHOLDER) {
         return Err(format!(
-            "{SITE_PLACEHOLDER} is only supported in title and admin_email"
+            "{SITE_PLACEHOLDER} is only supported in title, admin_email and non_admin_email"
         ));
     }
     Ok(())
@@ -673,7 +906,7 @@ fn check_title(title: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Admin login: 1-60 characters of `[A-Za-z0-9 _.@-]` (WordPress' strict
+/// User login: 1-60 characters of `[A-Za-z0-9 _.@-]` (WordPress' strict
 /// `sanitize_user` set), not starting with `-`, and no leading, trailing or
 /// repeated spaces (WordPress would trim/collapse them, changing the login).
 fn check_admin_user(user: &str) -> Result<(), String> {
@@ -698,7 +931,7 @@ fn is_admin_user_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '.' | '@' | '-')
 }
 
-/// Rendered admin email: at most 100 characters (WordPress' `user_email`
+/// Rendered user email: at most 100 characters (WordPress' `user_email`
 /// column) and passing the structural rules of WordPress' `is_email()`
 /// (`wp-includes/formatting.php`), mirrored so a bad address fails before
 /// anything is mutated:
@@ -974,6 +1207,7 @@ mod tests {
             permalink_structure: Some(String::new()),
             blog_public: Some(true),
             options: BTreeMap::new(),
+            ..SetupProfile::default()
         };
         let r = ok(&profile);
         assert_eq!(r.title(), "QA example.com site");
@@ -1272,6 +1506,237 @@ mod tests {
             assert!(r.password_generated());
         }
         assert_ne!(a.admin_password().expose(), b.admin_password().expose());
+    }
+
+    // ===== Non-admin user =====
+
+    /// Resolves `profile` and returns its non-admin user.
+    fn non_admin(profile: &SetupProfile) -> NonAdminUser {
+        ok(profile).non_admin().expect("a second user").clone()
+    }
+
+    #[test]
+    fn non_admin_defaults_to_a_contributor_with_its_own_generated_password() {
+        let setup = ok(&SetupProfile::default());
+        let user = setup.non_admin().expect("created by default");
+        assert_eq!(user.login(), "non-admin");
+        assert_eq!(user.email(), "non-admin@example.com");
+        assert_eq!(user.role(), NonAdminRole::Contributor);
+        assert!(user.password_generated());
+        assert_eq!(user.password().expose().len(), GENERATED_PASSWORD_LEN);
+        assert_ne!(user.password().expose(), setup.admin_password().expose());
+    }
+
+    #[test]
+    fn non_admin_profile_values_override_defaults() {
+        let user = non_admin(&SetupProfile {
+            non_admin_user: Some("Jane Doe".into()),
+            non_admin_email: Some("jane+{site}@corp.test".into()),
+            non_admin_password: Some(Secret::new("hunter2hunter2".into())),
+            non_admin_role: Some("editor".into()),
+            ..SetupProfile::default()
+        });
+        assert_eq!(user.login(), "Jane Doe");
+        assert_eq!(user.email(), "jane+example.com@corp.test");
+        assert_eq!(user.role(), NonAdminRole::Editor);
+        assert_eq!(user.password().expose(), "hunter2hunter2");
+        assert!(!user.password_generated());
+    }
+
+    #[test]
+    fn password_source_is_tracked_per_user() {
+        let admin_only = ok(&with_password("from-profile"));
+        assert!(!admin_only.password_generated());
+        assert!(admin_only.non_admin().expect("user").password_generated());
+        let second_only = ok(&SetupProfile {
+            non_admin_password: Some(Secret::new("from-profile".into())),
+            ..SetupProfile::default()
+        });
+        assert!(second_only.password_generated());
+        assert!(!second_only.non_admin().expect("user").password_generated());
+    }
+
+    #[test]
+    fn disabled_non_admin_ignores_its_other_fields() {
+        let profile = SetupProfile {
+            // Would collide with the default second user.
+            admin_user: Some("non-admin".into()),
+            non_admin: Some(false),
+            non_admin_email: Some("nope".into()),
+            non_admin_role: Some("administrator".into()),
+            ..SetupProfile::default()
+        };
+        assert!(ok(&profile).non_admin().is_none());
+        let enabled = SetupProfile {
+            non_admin: Some(true),
+            ..SetupProfile::default()
+        };
+        assert!(ok(&enabled).non_admin().is_some());
+    }
+
+    #[test]
+    fn non_admin_must_differ_from_the_admin() {
+        let s = |v: &str| Some(v.to_string());
+        let base = SetupProfile::default;
+        let (user, email) = (SetupField::NonAdminUser, SetupField::NonAdminEmail);
+        let cases = [
+            // Set for the admin, colliding with the second user's defaults.
+            (
+                SetupProfile {
+                    admin_user: s("non-admin"),
+                    ..base()
+                },
+                user.clone(),
+                "admin_user",
+            ),
+            (
+                SetupProfile {
+                    admin_email: s("non-admin@{site}"),
+                    ..base()
+                },
+                email.clone(),
+                "admin_email",
+            ),
+            // The other way round, differing only in letter case.
+            (
+                SetupProfile {
+                    non_admin_user: s("TEST"),
+                    ..base()
+                },
+                user.clone(),
+                "admin_user",
+            ),
+            (
+                SetupProfile {
+                    non_admin_email: s("Admin@Example.COM"),
+                    ..base()
+                },
+                email.clone(),
+                "admin_email",
+            ),
+            // One user's login is the other's email (WordPress logs in by both).
+            (
+                SetupProfile {
+                    non_admin_user: s("admin@example.com"),
+                    ..base()
+                },
+                user,
+                "admin_email",
+            ),
+            (
+                SetupProfile {
+                    admin_user: s("non-admin@example.com"),
+                    ..base()
+                },
+                email,
+                "admin_user",
+            ),
+        ];
+        for (profile, field, taken_by) in cases {
+            let errors = resolve(&profile, SITE).expect_err("collision");
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert_eq!(errors[0].field, field);
+            let want = format!("must differ from {taken_by},");
+            assert!(errors[0].reason.starts_with(&want), "{errors:?}");
+            assert!(errors[0].reason.contains("non_admin = false"), "{errors:?}");
+        }
+    }
+
+    #[test]
+    fn non_admin_errors_are_all_collected_after_the_admin_ones() {
+        let profile = SetupProfile {
+            admin_user: Some("-bad".into()),
+            non_admin_user: Some("ad#min".into()),
+            non_admin_email: Some("nope".into()),
+            non_admin_password: Some(Secret::new("short".into())),
+            non_admin_role: Some("boss".into()),
+            ..SetupProfile::default()
+        };
+        assert_eq!(
+            failed_fields(&profile),
+            [
+                SetupField::AdminUser,
+                SetupField::NonAdminUser,
+                SetupField::NonAdminEmail,
+                SetupField::NonAdminPassword,
+                SetupField::NonAdminRole,
+            ]
+        );
+    }
+
+    #[test]
+    fn non_admin_email_follows_the_admin_rules_and_is_never_a_flag() {
+        assert!(check_positional_email("a-b@c.de").is_ok());
+        for bad in ["-a@b.co", "--path=/x@b.co", "nope", ""] {
+            assert!(check_positional_email(bad).is_err(), "{bad:?}");
+        }
+        // The longest site name still yields a valid default address.
+        let site = format!("{}.com", "a".repeat(57));
+        assert!(resolve(&SetupProfile::default(), &site).is_ok());
+    }
+
+    #[test]
+    fn non_admin_role_accepts_only_built_in_non_admin_roles() {
+        for role in NonAdminRole::ALL {
+            assert_eq!(NonAdminRole::parse(role.as_str()), Ok(role));
+        }
+        for bad in ["administrator", "Editor", "", " editor", "shop_manager"] {
+            let reason = NonAdminRole::parse(bad).expect_err(bad);
+            assert_eq!(reason, "must be editor, author, contributor or subscriber");
+        }
+    }
+
+    #[test]
+    fn non_admin_password_is_never_shown() {
+        const PW: &str = "Zq9-second-secret";
+        let profile = SetupProfile {
+            non_admin_password: Some(Secret::new(PW.into())),
+            ..SetupProfile::default()
+        };
+        assert!(!format!("{profile:?} {:?}", ok(&profile)).contains(PW));
+        let bad = SetupProfile {
+            non_admin_password: Some(Secret::new(format!("{PW}\n"))),
+            ..SetupProfile::default()
+        };
+        let errors = resolve(&bad, SITE).expect_err("line break");
+        assert_eq!(errors[0].field, SetupField::NonAdminPassword);
+        assert!(!format!("{errors:?} {}", errors[0]).contains("Zq9"));
+    }
+
+    #[test]
+    fn non_admin_fields_deserialize_and_reject_other_types_unquoted() {
+        let p = parse_profile(
+            r#"
+            non_admin = true
+            non_admin_user = "jane"
+            non_admin_email = "jane@{site}"
+            non_admin_password = "s3cret-pass"
+            non_admin_role = "author"
+            "#,
+        )
+        .expect("valid profile");
+        assert_eq!(p.non_admin, Some(true));
+        let user = non_admin(&p);
+        assert_eq!((user.login(), user.email()), ("jane", "jane@example.com"));
+        assert_eq!(user.role(), NonAdminRole::Author);
+        assert_eq!(user.password().expose(), "s3cret-pass");
+
+        for (toml, want) in [
+            ("non_admin = \"Zq9\"", "expected a boolean, got string"),
+            ("non_admin_user = [\"Zq9\"]", "expected a string, got array"),
+            (
+                "non_admin_email = { x = \"Zq9\" }",
+                "expected a string, got table",
+            ),
+            ("non_admin_role = 987", "expected a string, got integer"),
+            (
+                "non_admin_password = 987654",
+                "non_admin_password: expected a string, got integer",
+            ),
+        ] {
+            let err = parse_profile(toml).expect_err(toml);
+            assert_eq!(err.message(), want, "{toml}");
+        }
     }
 
     // ===== Secret =====
