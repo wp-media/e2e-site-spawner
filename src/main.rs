@@ -532,9 +532,9 @@ fn is_running_as_root() -> bool {
 ///
 /// # Dynamic Content
 ///
-/// The function reconstructs the original command line from `std::env::args()`
-/// and displays it with `sudo` prepended, making it easy for users to copy
-/// and run the correct command.
+/// The function reconstructs the original command line with
+/// [`display_command_line`] and displays it with `sudo` prepended, making it
+/// easy for users to copy and run the correct command.
 ///
 /// # Example Output
 ///
@@ -607,8 +607,7 @@ fn print_privilege_error() {
     println!();
 
     // Get the current command line arguments to show the exact command
-    let args: Vec<String> = std::env::args().collect();
-    let command = args.join(" ");
+    let command = display_command_line(std::env::args_os());
 
     println!(
         "  {} {}",
@@ -635,9 +634,40 @@ fn print_privilege_error() {
     println!();
 }
 
+/// Joins the program path and arguments with spaces, for display only.
+///
+/// Takes `OsString`s because `std::env::args()` panics on a non-UTF-8 value;
+/// invalid bytes are shown as `U+FFFD`.
+///
+/// # Arguments
+///
+/// * `args` - The command line, normally `std::env::args_os()`.
+fn display_command_line(args: impl IntoIterator<Item = std::ffi::OsString>) -> String {
+    args.into_iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_command_line_joins_args_and_replaces_invalid_utf8() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let args = [
+            OsString::from_vec(b"/opt/\xff/e2sp".to_vec()),
+            "list".into(),
+            "caf\u{e9}".into(),
+        ];
+        assert_eq!(
+            display_command_line(args),
+            "/opt/\u{fffd}/e2sp list caf\u{e9}"
+        );
+        assert_eq!(display_command_line([]), "");
+    }
 
     #[test]
     fn acme_sh_missing_lines_name_cause_and_fallback() {

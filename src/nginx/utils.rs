@@ -36,7 +36,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::constants::{NGINX_HTTP_CONFIG_MARKER, NGINX_HTTPS_CONFIG_MARKER};
-use crate::utils::sites;
+use crate::utils::fs_new;
 use crate::utils::sites::FileCreationError;
 
 /// Gets a validated file path for nginx configuration files.
@@ -176,8 +176,9 @@ fn get_validated_nginx_path(path: &str) -> Result<PathBuf, FileCreationError> {
 /// - The content is empty or whitespace only
 /// - The file already exists
 /// - The parent directory cannot be created
-/// - File write operations fail
-/// - Permission setting fails (Unix only)
+/// - The write or `chmod` fails; the new file is removed again, because a
+///   truncated config makes every later `nginx -t` fail
+///   ([`FileCreationError::Leftover`] if it cannot be removed)
 ///
 /// # Security Considerations
 ///
@@ -229,7 +230,7 @@ pub fn create_nginx_file(path: &str, content: &str) -> Result<(), FileCreationEr
     // Write the file - use create_new to ensure atomic creation
     use std::fs::OpenOptions;
 
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .write(true)
         .create_new(true)  // Fails if file exists (atomic check-and-create)
         .open(&file_path)
@@ -245,24 +246,8 @@ pub fn create_nginx_file(path: &str, content: &str) -> Result<(), FileCreationEr
             }
         })?;
 
-    file.write_all(content.as_bytes()).map_err(|e| {
-        FileCreationError::FileWriteFailed(format!("Cannot write to '{}': {}", path, e))
-    })?;
-
-    // Set appropriate permissions (644 - readable by all, writable by owner)
-    #[cfg(unix)]
-    {
-        let permissions = fs::Permissions::from_mode(0o644);
-        fs::set_permissions(&file_path, permissions).map_err(|e| {
-            sites::remove_file(path).unwrap_or(());
-            FileCreationError::PermissionSetFailed(format!(
-                "Cannot set permissions on '{}': {}",
-                path, e
-            ))
-        })?;
-    }
-
-    Ok(())
+    // 644: readable by all, writable by owner
+    fs_new::fill_new_file(&file, path, content, Some(0o644))
 }
 
 /// Appends content to an existing Nginx configuration file.
@@ -300,7 +285,8 @@ pub fn create_nginx_file(path: &str, content: &str) -> Result<(), FileCreationEr
 /// - The path validation fails (empty, traversal attempt, wrong extension)
 /// - The content is empty or whitespace only  
 /// - The file does not exist
-/// - File write operations fail
+/// - The write fails; the file is cut back to its original content first (see
+///   [`crate::utils::fs_new`])
 /// - The path is not within allowed nginx directories
 ///
 /// # Security
@@ -316,7 +302,7 @@ pub fn create_nginx_file(path: &str, content: &str) -> Result<(), FileCreationEr
 /// 1. Validates the input path and content
 /// 2. Opens the file in append mode (fails if file doesn't exist)
 /// 3. Prepends a newline to separate from existing content
-/// 4. Writes the new content atomically
+/// 4. Writes the new content; a failed write never leaves a partial block
 ///
 /// # Note
 ///
@@ -340,7 +326,7 @@ pub fn append_to_nginx_file(path: &str, content: &str) -> Result<(), FileCreatio
 
     // Open the file in append mode
     // This will fail if the file doesn't exist, which is the desired behavior
-    let mut file = fs::OpenOptions::new()
+    let file = fs::OpenOptions::new()
         .append(true)
         .open(&file_path)
         .map_err(|e| {
@@ -350,12 +336,7 @@ pub fn append_to_nginx_file(path: &str, content: &str) -> Result<(), FileCreatio
     // Prepend newline to ensure proper separation from existing content
     let content = format!("\n{}", content);
 
-    // Write the content to the file
-    file.write_all(content.as_bytes()).map_err(|e| {
-        FileCreationError::FileWriteFailed(format!("Cannot write to '{}': {}", path, e))
-    })?;
-
-    Ok(())
+    fs_new::append_or_restore(&file, path, |mut file| file.write_all(content.as_bytes()))
 }
 
 /// Atomically replaces the full contents of an **existing** Nginx config file.

@@ -1,6 +1,6 @@
 # Plan: machine-readable output (`--json`)
 
-**Status (2026-12-22):** audited, approved for implementation, nothing implemented. Line numbers refer to commit `453328e`; other work shifts them, so search by function name.
+**Status (2026-12-22):** audited, approved for implementation. Shipped: J0.1. Line numbers refer to commit `453328e`; other work shifts them, so search by function name.
 
 ## TLDR
 
@@ -342,7 +342,7 @@ Rust 2024, MSRV 1.100. `serde` 1.0.230, `colored` 3 (present); `nix` 0.32 (prese
 
 | Phase | Goal | Depends | Parallel with | Effort | Difficulty |
 |---|---|---|---|---|---|
-| J0.1 | No partial files; no crash on odd program paths | none | J0.2, J0.4, E | S | Easy |
+| J0.1 ✅ | No partial files; no crash on odd program paths | none | J0.2, J0.4, E | S | Easy |
 | J0.2 | Time limits on nginx commands | none | J0.1, J0.4, E | S | Easy |
 | J0.3 | nginx reload after a rollback | J0.1, J0.2 | J0.4, E | S | Easy |
 | J0.4 | `spawn` refuses existing SSL directory or database up front | none | J0.1-J0.3, E | S | Easy |
@@ -373,16 +373,11 @@ At most three workers at a time. Overlaps with other work:
 
 Every phase: validation suite and Docker e2e green; from J0.5 on the golden files stay unchanged unless the phase says otherwise; `args.rs` help, README and CLAUDE.md in sync.
 
-### J0.1: No partial files; no crash on odd program paths
+### J0.1: No partial files; no crash on odd program paths ✅
 
-- `create_nginx_file` (`nginx/utils.rs:248`): if writing fails after `create_new`, remove the file, as the `chmod` branch below it already does. A truncated file in `conf.d` makes every later e2sp command fail its first `nginx -t`, `delete --force` included.
-- `create_directory_if_not_exists` (`sites.rs:1171`): it checks `exists()` and then calls `create_dir_all`, which also succeeds on a directory someone else made in between. e2sp would record that directory as its own and delete it in a rollback. Create the parents with `create_dir_all`, then the leaf with `fs::create_dir`; `AlreadyExists` gives today's "Directory already exists" error. If `chmod` fails, remove the leaf (`fs::remove_dir`).
-- If one of these cleanups fails too, return a new variant `FileCreationError::Leftover { cause: Box<FileCreationError>, path: String }`. Text: the cause, then that `<path>` was left behind and must be removed by hand. J2.1 needs it.
-- `spawn_site` (:404): push `CreateSiteDirectory` right after the directory is created, before setting its owner, and drop the separate `remove_directory` at :410. Its error is ignored today, so the directory can stay.
-- `print_privilege_error` (`main.rs:610`): `std::env::args()` panics when the program path is not UTF-8 (reproduced: exit 101 mid-banner). Use `args_os()` with `to_string_lossy()`.
-
-**Tests:** make the write, the `chmod` and the cleanup fail through small injected closures; an existing leaf directory is refused and untouched; run the binary with a non-UTF-8 `arg0`.
-**Done when:** a failed write or `chmod` leaves nothing behind, or says exactly what.
+- **Shipped:** `utils::fs_new` (`fill_new_file`, `create_new_dir`, `append_or_restore`), used by `create_nginx_file`, `create_file_with_content_if_not_exists` (`wp-config.php`, `index.html`), `create_directory_if_not_exists` and `append_to_nginx_file`: a failed write or `chmod` removes the new file or directory, a failed append cuts the config back to its old length. `create_directory_if_not_exists` returns `Ok` only for a directory it created itself. `FileCreationError::Leftover { cause, path }` when the removal fails too. `spawn_site` records `CreateSiteDirectory` before `chown`, so the rollback removes the directory and reports a failure. `main::display_command_line` (`args_os`).
+- **Added to the spec:** the append, and `restore_nginx_config` skips the write if the config already has the old content (on a full disk the write fails and an intact config was reported as broken).
+- **For J2.1:** missing parent directories created on the way (e.g. `/etc/nginx/ssl`) stay after a failure. A `Leftover` `wp-config.php` lies inside the site directory, which the `spawn` rollback removes afterwards: check that the path still exists before listing it in `recovery`.
 
 ### J0.2: Time limits on nginx commands
 

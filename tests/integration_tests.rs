@@ -54,6 +54,27 @@ mod tests {
             .stdout(predicate::str::contains(env!("CARGO_PKG_VERSION")));
     }
 
+    /// The not-root banner repeats the command line; a program path that is
+    /// not UTF-8 must not crash it.
+    #[test]
+    fn test_privilege_banner_survives_a_non_utf8_program_path() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::process::CommandExt;
+        if is_running_as_root() {
+            return; // No banner as root.
+        }
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_e2sp"));
+        command.arg0(std::ffi::OsStr::from_bytes(b"/opt/\xff/e2sp"));
+        assert_cmd::Command::from_std(command)
+            .args(["delete", TEST_DOMAIN])
+            .assert()
+            .code(1)
+            .stdout(predicate::str::contains(format!(
+                "/opt/\u{fffd}/e2sp delete {TEST_DOMAIN}"
+            )))
+            .stdout(predicate::str::contains("Learn more"));
+    }
+
     // ===== Spawn Command Tests =====
 
     #[test]
@@ -317,6 +338,35 @@ mod tests {
             assert!(stderr.contains("PHP-FPM 8.3 is not available"), "{stderr}");
             assert!(!std::path::Path::new(&conf).exists());
         }
+    }
+
+    /// A config write that fails halfway for real (file size limit of 512
+    /// bytes, as on a full disk) leaves no truncated config: nginx stays valid
+    /// and the same spawn works afterwards.
+    #[test]
+    #[ignore]
+    fn test_spawn_failed_config_write_leaves_nothing_as_root() {
+        let _root = root_test_lock();
+        let mut life = LifecycleCleanup::fresh("root-partial-conf.e2sp.test");
+        // With SIGXFSZ ignored, a write past the limit fails with EFBIG.
+        let out = std::process::Command::new("sh")
+            .args(["-c", r#"trap '' XFSZ && ulimit -f 1 && exec "$@""#, "sh"])
+            .arg(env!("CARGO_BIN_EXE_e2sp"))
+            .args(["spawn", life.site.0, "--no-wp"])
+            .output()
+            .unwrap();
+        life.delete_site = out.status.success();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains(&format!("Cannot write to '{}'", life.site.conf())),
+            "{stderr}"
+        );
+        assert_eq!(life.site.site_leftovers(), Vec::<String>::new());
+        assert!(nginx_config_ok());
+
+        life.spawn(&["--no-wp"]);
+        life.delete();
     }
 
     // ===== update --php =====

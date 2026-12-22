@@ -22,7 +22,7 @@ use std::fs::OpenOptions;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process;
-use std::{fs, io, io::Write};
+use std::{fs, io};
 
 use crate::cli::commands::SpawnSteps;
 use crate::cli::commands::{REMOVE_NGINX_CONFIG, REMOVE_SITE_DIRECTORY, REMOVE_SSL_DIRECTORY};
@@ -34,7 +34,7 @@ use crate::nginx;
 use crate::utils::bounded_process::{self, Input, ProcError, timed_out_message};
 use crate::utils::db;
 use crate::utils::download_url::DownloadUrl;
-use crate::utils::sites;
+use crate::utils::fs_new;
 use crate::utils::ssl;
 use nix::unistd::{Gid, Group, Uid};
 use rand::Rng;
@@ -60,6 +60,13 @@ pub enum FileCreationError {
     PermissionSetFailed(String),
     /// Detected attempt at path traversal attack
     PathTraversal(String),
+    /// Creating something failed halfway and removing it again failed too
+    Leftover {
+        /// Why the creation failed
+        cause: Box<FileCreationError>,
+        /// The file or directory that is still there
+        path: String,
+    },
 }
 
 impl std::fmt::Display for FileCreationError {
@@ -77,6 +84,10 @@ impl std::fmt::Display for FileCreationError {
                 write!(f, "Failed to set permissions: {}", msg)
             }
             FileCreationError::PathTraversal(msg) => write!(f, "Path traversal detected: {}", msg),
+            FileCreationError::Leftover { cause, path } => write!(
+                f,
+                "{cause}. '{path}' was left behind and must be removed by hand"
+            ),
         }
     }
 }
@@ -1130,8 +1141,9 @@ fn create_salt_key() -> String {
 /// Creates a directory with specified permissions if it doesn't exist.
 ///
 /// This function creates a directory (including parent directories) and
-/// optionally sets Unix permissions. It fails if the directory already exists
-/// to prevent accidental overwrites.
+/// optionally sets Unix permissions. It fails if the path already exists, even
+/// if another process created it a moment before: `Ok` means this call created
+/// it, so a rollback may delete it (see [`crate::utils::fs_new`]).
 ///
 /// # Arguments
 ///
@@ -1164,36 +1176,16 @@ fn create_salt_key() -> String {
 /// # Errors
 ///
 /// Returns an error if:
-/// - Directory already exists
+/// - The path already exists (it is left untouched)
 /// - Parent directory doesn't exist and can't be created
 /// - Insufficient permissions to create directory
-/// - Permission setting fails (Unix only)
+/// - Permission setting fails; the directory is removed again
+///   ([`FileCreationError::Leftover`] if that fails too)
 pub fn create_directory_if_not_exists(
     dir_path: &str,
     permissions: Option<u32>,
 ) -> Result<(), FileCreationError> {
-    let path = Path::new(&dir_path);
-    if path.exists() {
-        return Err(FileCreationError::DirectoryCreationFailed(format!(
-            "Directory already exists: {}",
-            dir_path
-        )));
-    }
-
-    fs::create_dir_all(path).map_err(|e| {
-        FileCreationError::DirectoryCreationFailed(format!(
-            "Cannot create directory '{}': {}",
-            dir_path, e
-        ))
-    })?;
-
-    #[cfg(unix)]
-    {
-        if let Some(mode) = permissions {
-            set_path_permissions(path, mode)?;
-        }
-    }
-    Ok(())
+    fs_new::create_new_dir(dir_path, permissions)
 }
 
 /// Sets Unix permissions on an existing file or directory.
@@ -1264,8 +1256,8 @@ fn set_path_permissions(path: &Path, mode: u32) -> Result<(), FileCreationError>
 /// - File already exists
 /// - Parent directory doesn't exist
 /// - Insufficient permissions to create file
-/// - Write operation fails
-/// - Permission setting fails (Unix only)
+/// - The write or `chmod` fails; the new file is removed again
+///   ([`FileCreationError::Leftover`] if that fails too)
 pub fn create_file_with_content_if_not_exists(
     path: &str,
     content: &str,
@@ -1281,7 +1273,7 @@ pub fn create_file_with_content_if_not_exists(
     }
 
     // Write the file - use create_new to ensure atomic creation
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .write(true)
         .create_new(true) // Fails if file exists (atomic check-and-create)
         .open(file_path)
@@ -1293,23 +1285,7 @@ pub fn create_file_with_content_if_not_exists(
             }
         })?;
 
-    file.write_all(content.as_bytes()).map_err(|e| {
-        FileCreationError::FileWriteFailed(format!("Cannot write to '{}': {}", path, e))
-    })?;
-
-    // Set appropriate permissions (644 - readable by all, writable by owner)
-    #[cfg(unix)]
-    {
-        if let Some(mode) = permissions {
-            // Leave nothing behind: a file whose mode could not be set would be
-            // readable by more users than the caller asked for.
-            set_path_permissions(file_path, mode).inspect_err(|_| {
-                sites::remove_file(path).unwrap_or(());
-            })?;
-        }
-    }
-
-    Ok(())
+    fs_new::fill_new_file(&file, path, content, permissions)
 }
 
 /// Creates the WordPress media uploads directory.
@@ -1956,6 +1932,19 @@ mod tests {
     }
 
     // ===== File Creation Tests =====
+
+    #[test]
+    fn test_leftover_error_names_cause_and_path() {
+        let error = FileCreationError::Leftover {
+            cause: Box::new(FileCreationError::FileWriteFailed("disk full".to_string())),
+            path: "/etc/nginx/conf.d/x.com.conf".to_string(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "Failed to write file: disk full. '/etc/nginx/conf.d/x.com.conf' was left behind \
+             and must be removed by hand"
+        );
+    }
 
     #[test]
     fn test_create_file_with_content_if_not_exists() {
