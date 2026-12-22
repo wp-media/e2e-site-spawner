@@ -6,6 +6,8 @@
 //! serde treats a *missing* `Option` field as `None`; `deserialize_with` turns
 //! that off, so every `Option` field here needs it.
 
+#![allow(dead_code, reason = "each including test crate uses a subset")]
+
 use std::process::Output;
 
 use serde::Deserialize;
@@ -86,6 +88,63 @@ pub struct Site {
     pub php_version: Option<String>,
 }
 
+/// `result` of `spawn`.
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpawnResult {
+    pub site: String,
+    pub url: String,
+    pub docroot: String,
+    pub nginx_config: String,
+    pub php_version: String,
+    pub ssl: bool,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub wordpress: Option<Wordpress>,
+}
+
+/// `result.wordpress`.
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Wordpress {
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub installed: Option<bool>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub profile: Option<String>,
+    pub login_url: String,
+    pub database: Database,
+    pub users: Vec<User>,
+}
+
+/// `result.wordpress.database`.
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Database {
+    pub name: String,
+    pub user: String,
+    pub host: String,
+}
+
+/// One entry of `result.wordpress.users`.
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct User {
+    pub username: String,
+    pub email: String,
+    pub role: String,
+    pub password: String,
+    pub password_source: PasswordSource,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub created: Option<bool>,
+}
+
+/// `password_source`.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PasswordSource {
+    Generated,
+    Profile,
+}
+
 /// The document of a finished `--json` run.
 ///
 /// # Panics
@@ -95,7 +154,8 @@ pub struct Site {
 pub fn document<R: DeserializeOwned>(out: &Output) -> Document<R> {
     let stdout = std::str::from_utf8(&out.stdout).expect("UTF-8");
     let line = stdout.strip_suffix('\n').expect("a final newline");
-    assert!(!line.contains('\n'), "more than one line: {stdout}");
+    let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    assert!(!line.contains(breaks), "not one clean line: {stdout:?}");
     // Refuses text after the value and repeated fields.
     let document: Document<R> =
         serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {stdout}"));

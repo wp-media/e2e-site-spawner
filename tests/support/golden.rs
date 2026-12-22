@@ -1,5 +1,6 @@
 //! Golden files: the exact human output of e2sp, one file per stream
-//! (`tests/golden/human/<case>.{stdout,stderr}`), compared in full.
+//! (`tests/golden/human/<case>.{stdout,stderr}`), compared in full. The same for
+//! documents and logs of `spawn --json` (`tests/golden/json/spawn/`).
 //!
 //! - Values that differ between runs are masked ([`mask`]), each by a tight
 //!   pattern, so a changed length or character is still a difference.
@@ -44,18 +45,28 @@ static PASSWORD: LazyLock<Regex> =
 /// The WP-CLI version in the preflight line.
 static WP_CLI_VERSION: LazyLock<Regex> = LazyLock::new(|| regex(r"\(WP-CLI \d+\.\d+\.\d+\)"));
 
+/// A generated password in a `--json` document: 24 letters or digits.
+static JSON_PASSWORD: LazyLock<Regex> =
+    LazyLock::new(|| regex(r#"("password":")[A-Za-z0-9]{24}(","password_source":"generated")"#));
+
+/// The version of e2sp in a `--json` document.
+static JSON_VERSION: LazyLock<Regex> =
+    LazyLock::new(|| regex(r#"("e2sp_version":")\d+\.\d+\.\d+(")"#));
+
 /// Compiles one of the constant patterns above.
 fn regex(pattern: &str) -> Regex {
     Regex::new(pattern).expect("valid pattern")
 }
 
 /// Replaces what differs between runs or machines: the path `program`, the
-/// date and process id of nginx's messages, generated passwords and the WP-CLI
-/// version. Everything else stays.
+/// date and process id of nginx's messages, generated passwords and the
+/// versions of WP-CLI and, in a document, e2sp. Everything else stays.
 pub fn mask(text: &str, program: &str) -> String {
     let text = text.replace(program, PROGRAM_MASK);
     let text = NGINX_PREFIX.replace_all(&text, "<DATE> [$1] <PID>: ");
     let text = PASSWORD.replace_all(&text, format!("${{1}}{PASSWORD_MASK}${{2}}"));
+    let text = JSON_PASSWORD.replace_all(&text, format!("${{1}}{PASSWORD_MASK}${{2}}"));
+    let text = JSON_VERSION.replace_all(&text, "${1}<VERSION>${2}");
     let text = WP_CLI_VERSION.replace_all(&text, "(WP-CLI <VERSION>)");
     text.into_owned()
 }
@@ -335,6 +346,29 @@ mod tests {
         }
         let relabelled = format!("  Pass: {PASS}  (generated; shown only once)");
         assert_eq!(mask(&relabelled, "/p"), relabelled);
+    }
+
+    /// Only a generated password of the exact length, and only as `password`.
+    #[test]
+    fn mask_replaces_passwords_and_version_of_a_document() {
+        let user = |field: &str, password: &str, source: &str| {
+            format!(r#"{{"{field}":"{password}","password_source":"{source}"}}"#)
+        };
+        assert_eq!(
+            mask(&user("password", PASS, "generated"), "/p"),
+            user("password", "<PASSWORD>", "generated")
+        );
+        for other in [
+            user("password", PASS, "profile"),
+            user("password", &PASS[1..], "generated"),
+            user("email", PASS, "generated"),
+        ] {
+            assert_eq!(mask(&other, "/p"), other);
+        }
+        assert_eq!(
+            mask(r#"{"schema_version":1,"e2sp_version":"0.2.0"}"#, "/p"),
+            r#"{"schema_version":1,"e2sp_version":"<VERSION>"}"#
+        );
     }
 
     #[test]

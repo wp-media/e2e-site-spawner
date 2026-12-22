@@ -8,13 +8,16 @@ use std::path::Path;
 use crate::cli::commands::{
     NewSiteAction, SpawnSteps, build_spawn_config, check_fpm_available, check_name_and_paths,
     check_name_conflict, check_nginx_configuration, check_site_name, check_spawn_obstacle,
-    deactivated_spawn_refusal, leftover_hint, print_leftover_hint,
+    deactivated_spawn_refusal, leftover_hint,
 };
-use crate::cli::outcome::{CommandError, CommandOutput, ErrorCode, Outcome, SiteState};
+use crate::cli::outcome::{
+    CommandError, CommandOutput, DatabaseReport, ErrorCode, Outcome, Report, SiteState,
+    SpawnReport, WarningCode, WordpressReport,
+};
 use crate::cli::recovery::{Aftermath, Left, Rollback};
 use crate::cli::setup::{
-    PreparedSetup, SetupCommand, prepare_setup, print_setup_summary, run_spawn_setup,
-    setup_failure_text, spawn_setup_url,
+    PreparedSetup, SetupCommand, login_url, prepare_setup, print_setup_done, print_setup_summary,
+    run_spawn_setup, setup_failure_text, spawn_setup_url,
 };
 use crate::constants::{
     DB_CHARSET, DB_HOST, DB_PASSWORD, DB_USER, HTML_DEFAULT_INDEX_FILE, WEB_SERVER_USER,
@@ -26,6 +29,7 @@ use crate::nginx::managed::SiteConfigs;
 use crate::nginx::{ReloadError, append_to_nginx_file, create_nginx_file, reload_nginx};
 use crate::utils::acme_bin::{AcmeBinary, acme_binary};
 use crate::utils::db::{self, CreateFailure, DbError};
+use crate::utils::diag;
 use crate::utils::download_url::DownloadUrl;
 use crate::utils::php::PhpVersion;
 use crate::utils::setup_profile::NamedProfile;
@@ -105,9 +109,6 @@ use crate::utils::wp_setup::SiteUrl;
 ///    - With `setup`: runs `wp core install` and the profile's options as
 ///      `www-data` (URL `https://` iff `ssl`); a failure reverts the spawn
 ///    - Reloads Nginx service
-///    - With `setup`: prints the login URL and each user's login, role and (if generated)
-///      password. If that fails, a generated password is lost: prints how to
-///      set a new one and returns an error, keeping the site
 ///
 /// # Rollback Behavior
 ///
@@ -140,10 +141,14 @@ use crate::utils::wp_setup::SiteUrl;
 /// - SSL directory: 750 (current_user:root ownership)
 /// - Configuration files: Created with default umask
 ///
+/// # Returns
+///
+/// The site. Its login is not shown yet: call [`Spawned::report`].
+///
 /// # Errors
 ///
 /// Already printed: a refusal by [`check_spawn`] (nothing changed), or the
-/// failed step after the rollback, or a login that could not be shown.
+/// failed step after the rollback.
 ///
 /// # Example
 ///
@@ -171,20 +176,96 @@ pub fn spawn_site(
     wordpress: Option<DownloadUrl>,
     php: PhpVersion,
     setup: Option<NamedProfile>,
-) -> Outcome {
+) -> Result<Spawned, CommandError> {
     out!("Preparing to create site: {}", site_name);
     out!();
     let plan = check_spawn(site_name, ssl, wordpress, php, setup)?;
     announce(&plan);
-    let url = transact(
+    transact(
         &plan.config,
         |steps| provision(&plan, steps),
         |steps| revert_site_spawn(site_name, steps, &plan.config),
     )?;
-    if let (Some(setup), Some(url)) = (&plan.setup, &url) {
-        print_setup_summary(setup, url).map_err(|()| lost_login())?;
+    Ok(Spawned(plan))
+}
+
+/// The site [`spawn_site`] created: everything of the plan exists.
+#[must_use = "it holds the only copy of the generated passwords"]
+pub struct Spawned(SpawnPlan);
+
+impl Spawned {
+    /// Reports the site and hands over its logins. Nothing is reverted here.
+    ///
+    /// # Arguments
+    ///
+    /// * `json` - Put the passwords into the document and nowhere else.
+    ///   Otherwise print the login URL and each user's login, role and (if
+    ///   generated) password.
+    ///
+    /// # Errors
+    ///
+    /// Only without `json`: generated passwords could not be printed and are
+    /// lost. How to set new ones is printed.
+    pub fn report(&self, json: bool) -> Outcome {
+        match &self.0.setup {
+            Some(_) if json => print_setup_done(),
+            Some(setup) => {
+                print_setup_summary(setup, &site_url(&self.0.config)).map_err(|()| lost_login())?;
+            }
+            None => {}
+        }
+        Ok(CommandOutput {
+            result: Some(Report::Spawn(Box::new(self.result()))),
+            warnings: Vec::new(),
+            if_lost: self.lost_document_lines(),
+        })
     }
-    Ok(CommandOutput::default())
+
+    /// The document's `result`.
+    fn result(&self) -> SpawnReport {
+        let config = &self.0.config;
+        SpawnReport {
+            site: config.site_name.clone(),
+            url: site_url(config).to_string(),
+            docroot: config.root.clone(),
+            nginx_config: config.nginx_config_file_path.clone(),
+            php_version: config.php_version.to_string(),
+            ssl: config.ssl_root.is_some(),
+            wordpress: self.0.wordpress.as_ref().map(|_| self.wordpress()),
+        }
+    }
+
+    /// `result.wordpress` of a site that has WordPress.
+    fn wordpress(&self) -> WordpressReport {
+        let config = &self.0.config;
+        let setup = self.0.setup.as_ref();
+        WordpressReport {
+            installed: Some(setup.is_some()),
+            profile: setup.map(|setup| setup.profile_name().to_string()),
+            login_url: login_url(&site_url(config)),
+            database: DatabaseReport {
+                name: db::create_db_name(&config.site_name),
+                user: DB_USER,
+                host: DB_HOST,
+            },
+            users: setup.map(PreparedSetup::users).unwrap_or_default(),
+        }
+    }
+
+    /// What stderr says if the document cannot be written.
+    fn lost_document_lines(&self) -> Vec<String> {
+        let site_name = &self.0.config.site_name;
+        let created = format!("  Site '{site_name}' was created and works; nothing is reverted.");
+        let setup = self.0.setup.iter();
+        std::iter::once(created)
+            .chain(setup.flat_map(PreparedSetup::lost_document_lines))
+            .collect()
+    }
+}
+
+/// The address of the spawned site: `https` iff `--ssl`.
+fn site_url(config: &NginxConfig) -> SiteUrl {
+    spawn_setup_url(&config.site_name, config.ssl_root.is_some())
 }
 
 /// The error after a login summary that could not be written (the text is
@@ -420,17 +501,10 @@ fn transact<T>(
 /// * `plan` - What to create.
 /// * `steps` - Receives each completed step.
 ///
-/// # Returns
-///
-/// The URL WordPress was set up with; `None` without `--setup`.
-///
 /// # Errors
 ///
 /// The first step that failed, printed.
-fn provision(
-    plan: &SpawnPlan,
-    steps: &mut Vec<SpawnSteps>,
-) -> Result<Option<SiteUrl>, ProvisionError> {
+fn provision(plan: &SpawnPlan, steps: &mut Vec<SpawnSteps>) -> Result<(), ProvisionError> {
     let config = &plan.config;
     create_http_config(config, steps)?;
     create_site_directory(config, steps)?;
@@ -443,11 +517,10 @@ fn provision(
         None => create_default_page(config),
     }
     hand_over_files(config)?;
-    let setup = plan.setup.as_ref();
-    let url = setup.map(|setup| set_up_wordpress(setup, config));
-    let url = url.transpose()?;
-    reload_nginx().map_err(|e| reload_failed(&e))?;
-    Ok(url)
+    if let Some(setup) = &plan.setup {
+        set_up_wordpress(setup, config)?;
+    }
+    reload_nginx().map_err(|e| reload_failed(&e))
 }
 
 /// Creates the config file with the HTTP block.
@@ -594,10 +667,23 @@ fn enable_https(
     issue_certificate(config, steps)?;
     add_https_block(config, steps)?;
     check_changed_configuration("HTTPS")?;
-    // Not worth a rollback: nginx reads the files as root.
-    let owner = sites::get_sudo_user();
-    let _ = sites::set_path_owner_recursive(Some(&owner), Some("root"), ssl_root);
+    hand_over_ssl_directory(ssl_root);
     Ok(())
+}
+
+/// Gives the SSL directory to the user behind `sudo`. A failure is not worth a
+/// rollback, as nginx reads the files as root, and only the document tells it.
+fn hand_over_ssl_directory(ssl_root: &str) {
+    let owner = sites::get_sudo_user();
+    let changed = sites::set_path_owner_recursive(Some(&owner), Some("root"), ssl_root);
+    if let Err(e) = changed {
+        let text = format!("The owner of '{ssl_root}' was not changed: {e}");
+        diag::record(
+            WarningCode::SslOwnershipFailed,
+            Some(Path::new(ssl_root)),
+            &text,
+        );
+    }
 }
 
 /// Has acme.sh issue and install the certificate. The registration is recorded
@@ -776,13 +862,28 @@ fn create_default_page(config: &NginxConfig) {
     let created =
         sites::create_file_with_content_if_not_exists(&path, HTML_DEFAULT_INDEX_FILE, None);
     if let Err(e) = created {
-        err!("⚠️  Warning: the default page was not created: {e}");
-        print_leftover_hint(&e);
-        err!(
-            "  The site works; add your own index file to '{}'.",
-            config.root
-        );
+        warn_about_default_page(&e, &config.root);
     }
+}
+
+/// Warns that a static site has no page.
+///
+/// # Arguments
+///
+/// * `error` - Why it was not created.
+/// * `root` - The site directory.
+fn warn_about_default_page(error: &FileCreationError, root: &str) {
+    let failed = format!("⚠️  Warning: the default page was not created: {error}");
+    let advice = format!("  The site works; add your own index file to '{root}'.");
+    let lines: Vec<String> = [Some(failed), leftover_hint(error), Some(advice)]
+        .into_iter()
+        .flatten()
+        .collect();
+    let left = match error {
+        FileCreationError::Leftover { path, .. } => Some(Path::new(path)),
+        _ => None,
+    };
+    diag::warn(WarningCode::IndexNotCreated, left, &lines.join("\n"));
 }
 
 /// Hands the finished tree to the web server. Everything in it was written by
@@ -801,30 +902,20 @@ fn hand_over_files(config: &NginxConfig) -> Result<(), ProvisionError> {
     Ok(())
 }
 
-/// Runs the setup of `--setup`. Needs the database, `wp-config.php` and the
-/// web server's ownership.
+/// Runs the setup of `--setup` for the site's address ([`site_url`]). Needs the
+/// database, `wp-config.php` and the web server's ownership.
 ///
 /// # Arguments
 ///
 /// * `setup` - From [`prepare_spawn_setup`].
 /// * `config` - The spawn's config.
 ///
-/// # Returns
-///
-/// The URL WordPress was installed with: `https` iff `--ssl`.
-///
 /// # Errors
 ///
 /// `wordpress_setup_failed`.
-fn set_up_wordpress(
-    setup: &PreparedSetup,
-    config: &NginxConfig,
-) -> Result<SiteUrl, ProvisionError> {
-    let url = spawn_setup_url(&config.site_name, config.ssl_root.is_some());
-    match run_spawn_setup(setup, &url) {
-        Ok(()) => Ok(url),
-        Err(e) => Err(setup_failed(setup_failure_text(setup, &e))),
-    }
+fn set_up_wordpress(setup: &PreparedSetup, config: &NginxConfig) -> Result<(), ProvisionError> {
+    run_spawn_setup(setup, &site_url(config))
+        .map_err(|e| setup_failed(setup_failure_text(setup, &e)))
 }
 
 /// The error for a failed setup, told by `text`: `wordpress_setup_failed`.
@@ -959,6 +1050,113 @@ mod tests {
             rollback
         });
         assert_eq!(result.unwrap_err().state(), SiteState::Partial);
+    }
+
+    /// What [`Spawned::report`] says about a site of [`config`].
+    fn spawned(ssl: bool, wordpress: bool, setup: Option<PreparedSetup>) -> CommandOutput {
+        let paths = ["/var/www/html", "/etc/nginx/conf.d"].map(String::from);
+        let [sites, conf_d] = paths;
+        let plan = SpawnPlan {
+            config: NginxConfig::new("shop.example.com".into(), sites, conf_d, ssl),
+            wordpress: wordpress.then(DownloadUrl::default),
+            setup,
+        };
+        Spawned(plan).report(true).unwrap()
+    }
+
+    /// The document of a site, without what is the same for every command.
+    fn result(output: &CommandOutput) -> serde_json::Value {
+        serde_json::to_value(&output.result).unwrap()
+    }
+
+    #[test]
+    fn report_of_a_static_site() {
+        let output = spawned(false, false, None);
+        assert_eq!(
+            result(&output),
+            serde_json::json!({
+                "site": "shop.example.com",
+                "url": "http://shop.example.com",
+                "docroot": "/var/www/html/shop.example.com",
+                "nginx_config": "/etc/nginx/conf.d/shop.example.com.conf",
+                "php_version": "8.5",
+                "ssl": false,
+                "wordpress": null,
+            })
+        );
+        assert_eq!(output.if_lost.len(), 1, "{:?}", output.if_lost);
+        assert!(output.if_lost[0].contains("'shop.example.com' was created"));
+    }
+
+    #[test]
+    fn report_of_a_wordpress_that_still_needs_its_wizard() {
+        let output = spawned(true, true, None);
+        let result = result(&output);
+        assert_eq!(result["url"], "https://shop.example.com");
+        assert_eq!(result["ssl"], true);
+        assert_eq!(
+            result["wordpress"],
+            serde_json::json!({
+                "installed": false,
+                "profile": null,
+                "login_url": "https://shop.example.com/wp-admin",
+                "database": {
+                    "name": "wp_shop_example_com", "user": "wordpress", "host": "localhost",
+                },
+                "users": [],
+            })
+        );
+        assert_eq!(output.if_lost.len(), 1);
+    }
+
+    /// If the document is lost, the way to new passwords is told, but none of
+    /// the passwords.
+    #[test]
+    fn report_of_an_installed_wordpress_holds_the_logins() {
+        let output = spawned(false, true, Some(PreparedSetup::for_tests()));
+        let wordpress = &result(&output)["wordpress"];
+        assert_eq!(wordpress["installed"], true);
+        assert_eq!(wordpress["profile"], "default");
+        let users = wordpress["users"].as_array().unwrap();
+        assert_eq!(users.len(), 2);
+        let hints = output.if_lost.join("\n");
+        let debug = format!("{output:?}");
+        for (user, name) in users.iter().zip(["test", "non-admin"]) {
+            assert_eq!(user["username"], name);
+            assert!(hints.contains(&format!("set a new password for {name}")));
+            let password = user["password"].as_str().unwrap();
+            assert_eq!(password.len(), 24);
+            assert!(!hints.contains(password) && !debug.contains(password));
+        }
+    }
+
+    #[test]
+    fn a_missing_default_page_is_a_warning() {
+        let plain = FileCreationError::FileWriteFailed("full".into());
+        let leftover = FileCreationError::Leftover {
+            cause: Box::new(FileCreationError::FileWriteFailed("full".into())),
+            path: "/site/index.html".into(),
+            reason: "busy".into(),
+        };
+        warn_about_default_page(&plain, "/site");
+        warn_about_default_page(&leftover, "/site");
+        let warnings = serde_json::to_value(diag::take()).unwrap();
+        let message = |n: usize| warnings[n]["message"].as_str().unwrap();
+        assert_eq!(warnings[0]["code"], "index_not_created");
+        assert!(warnings[0]["path"].is_null());
+        assert!(message(0).starts_with("the default page was not created: "));
+        assert!(message(0).ends_with("full The site works; add your own index file to '/site'."));
+        assert_eq!(warnings[1]["path"], "/site/index.html");
+        assert!(message(1).contains(" Remove '/site/index.html' by hand"));
+    }
+
+    #[test]
+    fn an_ssl_directory_that_cannot_be_handed_over_is_a_warning() {
+        hand_over_ssl_directory("/nonexistent/ssl");
+        let warnings = serde_json::to_value(diag::take()).unwrap();
+        assert_eq!(warnings.as_array().unwrap().len(), 1);
+        assert_eq!(warnings[0]["code"], "ssl_ownership_failed");
+        assert_eq!(warnings[0]["path"], "/nonexistent/ssl");
     }
 
     /// The code and state of `step` when it fails after the config file was

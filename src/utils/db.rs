@@ -28,10 +28,12 @@
 //! assert_eq!(db_name, "wp_example_com");
 //! ```
 
+use crate::cli::outcome::WarningCode;
 use crate::constants::{
     DB_CHARSET, DB_COLLATION, DB_CONNECT_TIMEOUT, DB_HOST, DB_IO_TIMEOUT,
     DB_LOCK_WAIT_TIMEOUT_SECS, DB_ROOT_USER, DB_USER,
 };
+use crate::utils::diag;
 use crate::utils::term::{err, out};
 use mysql::prelude::*;
 use mysql::*;
@@ -268,7 +270,7 @@ fn with_hint(err: DbError, hint: TimeoutHint) -> DbError {
 
 /// Ends server session `id` (`KILL CONNECTION`, which also aborts a lock
 /// wait) from a new connection, so a statement e2sp gave up on cannot take
-/// effect later. Best effort: a failure is reported on stderr.
+/// effect later. Best effort: a failure is only a warning.
 ///
 /// # Arguments
 ///
@@ -283,10 +285,16 @@ fn kill_session(id: u32, limits: &DbLimits) {
         .map_err(|e| limits.classify(e))
     });
     if let Err(e) = killed {
-        err!(
-            "✗ Could not end the timed-out MySQL session {id}: {e}. Its statement may still take effect."
-        );
+        warn_session_not_ended(id, &e);
     }
+}
+
+/// Warns that server session `id` could not be ended because of `error`.
+fn warn_session_not_ended(id: u32, error: &DbError) {
+    let text = format!(
+        "✗ Could not end the timed-out MySQL session {id}: {error}. Its statement may still take effect."
+    );
+    diag::warn(WarningCode::MysqlSessionNotEnded, None, &text);
 }
 
 /// `KILL` of a session that already ended.
@@ -1039,10 +1047,11 @@ fn drop_database_with(db_name: &str, limits: &DbLimits) -> Result<DropOutcome, D
     };
     run_bounded(&mut conn, limits, hint, |c| c.exec_drop(&drop_query, ()))?;
     if let Err(e) = revoke_wordpress_grant(&mut conn, db_name, limits) {
-        err!(
+        let text = format!(
             "⚠ Database '{db_name}' was dropped, but revoking its grant failed ({e}). As MySQL root, run: {}",
             revoke_statement(db_name)
         );
+        diag::warn(WarningCode::GrantNotRevoked, None, &text);
         return Ok(DropOutcome::GrantLeft);
     }
     Ok(DropOutcome::Clean)
@@ -1750,6 +1759,16 @@ mod tests {
             with_hint(DbError::MySqlError("x".into()), hint),
             DbError::MySqlError(m) if m == "x"
         ));
+    }
+
+    #[test]
+    fn test_a_session_that_could_not_be_ended_is_a_warning() {
+        warn_session_not_ended(7, &DbError::ConnectionError("down".into()));
+        let warnings = serde_json::to_value(diag::take()).unwrap();
+        assert_eq!(warnings.as_array().unwrap().len(), 1);
+        assert_eq!(warnings[0]["code"], "mysql_session_not_ended");
+        let message = warnings[0]["message"].as_str().unwrap();
+        assert!(message.starts_with("Could not end the timed-out MySQL session 7: "));
     }
 
     #[test]
@@ -2584,6 +2603,9 @@ mod tests {
         let dropped = drop_database_with(&db_name, &SHORT);
         holder.query_drop("UNLOCK TABLES").unwrap();
         assert_eq!(dropped, Ok(DropOutcome::GrantLeft));
+        let warnings = serde_json::to_value(diag::take()).unwrap();
+        assert_eq!(warnings.as_array().unwrap().len(), 1, "{warnings}");
+        assert_eq!(warnings[0]["code"], "grant_not_revoked");
         assert!(!database_exists(&db_name, None).unwrap());
         assert!(wordpress_grant_exists(&db_name));
         assert_eq!(drop_database(&db_name), Ok(DropOutcome::Clean));

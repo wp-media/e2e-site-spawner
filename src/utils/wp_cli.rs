@@ -229,6 +229,22 @@ impl fmt::Display for WpCliError {
 
 impl std::error::Error for WpCliError {}
 
+impl WpCliError {
+    /// The same error with `secret` replaced by `***` in the captured stderr:
+    /// PHP of the site may have written it there. A changed form of it (e.g.
+    /// escaped or cut) is not recognized.
+    ///
+    /// # Arguments
+    ///
+    /// * `secret` - What the command read from stdin; not empty.
+    pub fn redacted(mut self, secret: &str) -> Self {
+        if let Self::Failed { stderr, .. } | Self::TimedOut { stderr, .. } = &mut self {
+            *stderr = stderr.replace(secret, "***");
+        }
+        self
+    }
+}
+
 /// Which PHP CLI binary runs WP-CLI (D6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PhpCliChoice {

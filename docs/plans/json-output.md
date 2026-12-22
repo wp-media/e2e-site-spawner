@@ -1,6 +1,6 @@
 # Plan: machine-readable output (`--json`)
 
-**Status (2026-12-22):** audited, approved for implementation. Shipped: J0.1-J0.6, J1.1-J1.3, J2.1. Line numbers refer to commit `453328e`; other work shifts them, so search by function name.
+**Status (2026-12-22):** audited, approved for implementation. Shipped: J0.1-J0.6, J1.1-J1.3, J2.1, J2.2. Line numbers refer to commit `453328e`; other work shifts them, so search by function name.
 
 ## TLDR
 
@@ -86,7 +86,7 @@ Every field listed in this contract is always present; "no value" is `null` or `
 
 - All free text (`message`, `details`, `messages`) goes through one type, `SafeText`: split on newlines, clean each line with the existing `utils::untrusted::clean_line` (removes whole ANSI escape sequences and control characters except tab, escapes bidi/invisible characters as `\u{…}`), trim each line and skip empty ones, cut each line at 4 KiB and the whole list at 64 KiB, ending with `[truncated]`. acme.sh, nginx and WP-CLI output is untrusted. Child output is captured up to 1 MiB per stream (`bounded_process::OUTPUT_LIMIT`), and error `Display` texts already quote it as `| ` lines, wrapped to 80 columns for the terminal (`clean_line` itself never wraps or cuts).
 - Passwords and other exact values are **never** cleaned or cut: a profile password may contain a tab.
-- A password appears only in a `password` field. stdout of any step with `SetupStep.stdin_secret` (admin and user passwords, but also custom options, which can be licence keys) is never shown anywhere: `--prompt` echoes the whole command with the password. e2sp drops it today; J2.2 adds a test.
+- A password appears only in a `password` field. stdout of any step with `SetupStep.stdin_secret` (admin and user passwords, but also custom options, which can be licence keys) is never shown anywhere: `--prompt` echoes the whole command with the password. e2sp drops it, and hides the secret in stderr.
 
 ### Situations
 
@@ -306,7 +306,7 @@ Written in J1.1, applied to **every** `--json` test, extended by each phase:
 2. **Strict structs** per result type with `deny_unknown_fields`. Trap: serde accepts a *missing* `Option` field. Add `#[serde(deserialize_with = "Option::deserialize")]` to each one; then a missing field fails (checked).
 3. **Append-only lists** of all error, warning and step codes in `tests/golden/json/codes.txt`: a test compares it with the source, so a code cannot change in one place only. A change in both passes: the review must refuse removed lines.
 4. **Outcomes per command:** success, no-op, refusal, not root, usage error, `/dev/full`, closed reader, signal.
-5. **Hostile child output** (J2.2): a fake acme.sh that prints ANSI codes, NUL, invalid UTF-8, JSON-looking text and several MB.
+5. **Hostile child output:** a fake acme.sh that prints ANSI codes, NUL, invalid UTF-8, JSON-looking text and several MB.
 6. **Passwords:** each one only in its `password` field, never in other fields or on stderr.
 
 ## Architecture
@@ -327,7 +327,7 @@ main() -> ExitCode
 | `src/cli/spawn.rs` | `check_spawn`, `provision`, `transact` (the one rollback) |
 | `src/cli/recovery.rs` (pure) | `state`, `recovery` and rollback report of a failed `spawn` |
 | `src/utils/term.rs` (J0.6) | `out!`, `out_part!`, `err!` macros |
-| `src/utils/diag.rs` (J2.2) | Thread-local warning recorder |
+| `src/utils/diag.rs` | Thread-local warning recorder |
 | `src/utils/host_lock.rs` (J3) | Host lock |
 
 Rules:
@@ -359,7 +359,7 @@ Rust 2024, MSRV 1.100. `serde` 1.0.230, `colored` 3 (present); `nix` 0.32 (prese
 | J1.2 ✅ | Hardening: panics, slow readers, untrusted text | J1.1 | J1.3, E | S | Medium |
 | J1.3 ✅ | Preflight checks return errors | J1.1 | J1.2 | S | Easy |
 | J2.1 ✅ | `spawn` returns errors, one rollback call | J1.3 | J1.2 | M | Hard |
-| J2.2 | **`spawn --json`** | J1.2, J2.1, **E** | none | M | Medium |
+| J2.2 ✅ | **`spawn --json`** | J1.2, J2.1, **E** | none | M | Medium |
 | J3 | Host lock and `--wait` | J2.2 | J4.1, J4.2 | M | Medium |
 | J4.1 | `activate`/`deactivate --json` | J2.2 | J3, J4.2 | S | Easy |
 | J4.2 | `delete --json` | J2.2 | J3, J4.1 | S | Medium |
@@ -428,7 +428,6 @@ Every phase: validation suite and Docker e2e green; from J0.5 on the golden file
 - **`StdoutGuard`:** descriptor 1 is never switched back, so text still buffered at exit goes to stderr. Checked: a child that inherits stdout writes to stderr and does not get the saved descriptor (close-on-exec); descriptors closed at start; SIGINT, SIGTERM, SIGHUP and SIGKILL leave stdout empty. If stdout cannot be reserved: reason on stderr, exit 1, nothing run.
 - **Added to the spec:** three warning codes with a `path` instead of the planned `config_skipped`, see [Results](#results); an active config is listed before a deactivated one of the same name (was directory order, in human mode too); `SafeText` exists already, without limits, because file names and the command line reach the document; a document that cannot be written already gives exit 1 and a line on stderr.
 - **Human `list` changed too:** a site whose `server` block is written `server{` or with the brace on another line is listed (`nginx::https_block::has_server_block`; when in doubt it says yes); a `conf.d` that exists but is no readable directory ends with exit 1 instead of "No Nginx configuration directory found" and 0.
-- **For J4 and J5:** an error has no `result` and no `warnings` yet; `Outcome` needs both for a failed `delete` or `update`.
 
 ### J1.2: Hardening ✅
 
@@ -439,7 +438,7 @@ Every phase: validation suite and Docker e2e green; from J0.5 on the golden file
 - **Lost login, human mode:** `print_setup_summary` flushes std's buffer, then writes the block straight to the descriptor (`term::write_stdout`), so a failed line cannot surface later. If that fails and a password was generated: exit 1, no rollback, and a note on stderr with one command per such user. A full non-blocking pipe counts as failed at once. When a later step of `update --setup` failed, the login goes to stderr and may be lost with it (exit 1 already). Not detectable: text the system took but nobody read, and `>&-` or `/dev/null`.
 - **Reset command:** the sandboxed argv e2sp itself uses (`manual_step_lines`), `wp user update <user> --skip-email --prompt=user_pass`. Without `--skip-email` WordPress mails the user (seen: `sendmail: not found`). An empty answer changes nothing; WP-CLI shows the new password, and the note says so (all checked, WP-CLI 3.0.1).
 - **`SafeText`:** 4 KiB per line and 64 KiB per text, mark included, cut between characters. `warnings` has no limit on the number of entries, and `path` is never cut: tools need them.
-- **For J2.2 and J5.3:** put `setup::password_reset_lines` into `CommandOutput::if_lost`: `StdoutGuard::finish` prints it when the document cannot be written. An `Err` outcome that holds passwords (J5.3) needs the same field.
+- **For J5.3:** `StdoutGuard::finish` prints `CommandOutput::if_lost` when the document cannot be written (`PreparedSetup::lost_document_lines`). An `Err` outcome that holds passwords needs the same field.
 - **Raw nginx output:** `reload_nginx` (`finish_reload`) passes nginx's stderr on unquoted, `reload_nginx_quietly` only for a failed reload. Only root-written configs influence it. If it is ever recorded as a warning, it must go through `SafeText`.
 
 ### J1.3: Preflight checks return errors ✅
@@ -477,38 +476,19 @@ Every phase: validation suite and Docker e2e green; from J0.5 on the golden file
 - **Lost login (decided):** an error without rollback, `wordpress_setup_failed`, `partial`, no recovery. It exists in human mode only, so code and state never reach a document.
 - **Not counted as left:** acme.sh keeps key and certificate files after `--remove` (reused by the next `spawn --ssl`); an acme.sh registration from before the run (its step is `ok`).
 - **Golden cases**, recorded before the change: one per refusal and per failing step, and `spawn-rollback-fails`, in which every rollback step fails.
-- **For J2.2:** the errors are complete; only `result`, `warnings` and `json_arg` are missing. The ignored owner change of the SSL directory is in `spawn::enable_https`, the default page in `create_default_page`.
 - **For J4 and J5:** the checks of `delete`, the toggles and `update` already have their codes; replace `or_exit` with `?`.
 
-### J2.2: `spawn --json`
+### J2.2: `spawn --json` ✅
 
-1. Add `utils/diag.rs`: `warn(code, text)` prints as today and records; `record(code, text)` only records, for the failure ignored silently today (:494). `index_not_created` (:557) already prints its warning since J0.1: record it, with the path if the error is `Leftover`; `take()` drains. Thread-local, so parallel unit tests do not mix. The two MySQL warnings come from deep inside `run_bounded` and `drop_database`; returning them would change every signature in between.
-2. Build the report from `NginxConfig`, the database name and `PreparedSetup`, including the second user (`ResolvedSetup::non_admin()`: login, email, role, password, `password_generated()`; `None` when disabled).
-3. Login summary: human mode only (Architecture rule 4), for **all** users.
-4. Add `json_arg()`, help text, the README section with an example, and the D4 consequence.
-
-**Tests:**
-- Golden JSON: static, WordPress, `--setup`, `--ssl --setup`, profile password (`password_source: "profile"`, value unchanged even with a tab).
-- One JSON case per preflight code `spawn` can return: `acme_unavailable`, `wp_cli_unavailable`, `config_invalid`, `profile_invalid`, `setup_preflight_failed` (J5.3 does the same for `update`, plus `not_wordpress` and `wordpress_already_installed`).
-- Root e2e: log in as **both** users with the returned passwords (`wp user check-password`).
-- Code and state of every failing step of `provision`, end to end. Unit tests in `cli::spawn` already pin the errors themselves, but not that a step returns the right one when nginx, acme.sh, curl or WP-CLI fails. So run these human golden cases with `--json` too. All `rolled_back`, nothing left, unless noted:
-
-  | Golden case | Code |
-  |---|---|
-  | `spawn-http-config-invalid`, `spawn-https-config-invalid` | `nginx_config_failed` |
-  | `spawn-first-reload-fails`, `spawn-final-reload-fails` | `nginx_reload_failed` |
-  | `spawn-ssl-fails`, `spawn-ssl-install-fails`, `spawn-registration-unknown` | `ssl_failed` |
-  | `spawn-download-fails` | `wordpress_download_failed` |
-  | `spawn-database-fails` | `database_failed` |
-  | `spawn-setup-fails` | `wordpress_setup_failed` |
-  | `spawn-config-fails` | `filesystem_failed`, `unchanged` |
-  | `spawn-rollback-fails` | `nginx_reload_failed`, `partial`, every rollback step failed |
-
-- `test_unload_after_a_first_reload_killed_at_its_limit_as_root` with `--json`: `nginx_reload_failed`, `rolled_back`, `nginx_reload` in `rollback`.
-- Name taken → `site_exists`. SIGINT during the fake's `hang` → empty stdout, killed by the signal.
-- Contract tests 5 and 6.
-
-**Done when:** real output matches the spawn examples in fields, codes and state.
+- **Shipped:** `utils::diag` (`warn` prints and records, `record` only records, `take` drains; one list per thread). `main::with_document` drains it once, after `panic_guard`, and `outcome::with_warnings` puts it in front of the command's own warnings, after a failure and a panic too. `spawn_site` returns `Spawned`; `Spawned::report(json)` prints the login or hands it over. `SpawnReport` … `UserReport` in `cli::outcome`. README "Use from scripts and agents", `spawn --help`.
+- **Added to the spec (decided):**
+  - The document escapes control characters from U+007F on, line separators (U+0085, U+2028, U+2029) and invisible or text-reversing characters as `\uXXXX`: some readers split lines there (Python's `splitlines`), terminals obey some. Parsed values are the same.
+  - A step's secret in WP-CLI's stderr becomes `***`, in human mode too (`WpCliError::redacted`): PHP of the site can write anything there. Only the exact value, from 8 characters on; an escaped or cut form is not recognized.
+  - A lost document always says that the site was created and stays; with generated passwords, the reset commands follow.
+  - The log says `Login: see the JSON result` where the login would be.
+  - New warning codes: `php_cli_fallback`, `grant_not_revoked`, `mysql_session_not_ended`, `ssl_ownership_failed`, `index_not_created`. `acme_unusable` comes from `delete` only: J4.2.
+- **Tests** (`tests/json_spawn.rs`): byte-for-byte documents and logs in `tests/golden/json/spawn/` (static, WordPress, `--setup`, `--ssl --setup`, odd profile passwords, warnings, name taken, one rollback, one `partial`); code, state and rollback steps of every refusal and failing step; both logins through WP-CLI and the login form; `recovery` run as given; SIGINT; hostile acme.sh output; lost documents. Passwords are searched for in the log, the arguments and environment of all processes, and the files of the host, also after failed setup steps that print them. Shared helpers: `tests/support/spawn_env.rs`.
+- **For J4 and J5:** an error carries `warnings` now, but no `result` and no `if_lost`. A failed `delete` or `update` needs them; clippy then wants the error boxed (`result_large_err`, 128 bytes).
 
 ### J3: Host lock
 
@@ -553,6 +533,7 @@ A reader of stdout or stderr that stays open but stops reading blocks e2sp while
 
 - **Open, waits for the user:** which resources `delete` may remove, see "What `delete` may remove" in [`wp-auto-setup.md`](wp-auto-setup.md#follow-ups). Settle it first: it decides which steps are skipped, and their text.
 - First add golden human files.
+- Record the warning `acme_unusable` (`ssl::is_registered_with_acme_if_installed`) with `diag::warn`, and add its code.
 - `report_delete_step` (:1038) also returns the step entry. Codes of failed steps: `site_directory`, `nginx_config`, `ssl_directory` → `filesystem_failed`; `acme_registration` → `ssl_failed`; `database` → `database_failed`. A grant that stays is only the warning `grant_not_revoked`, exit 0 as today.
 - Nothing to delete → `ok: true`, `existed: false`, `steps: []`.
 - Outcome after the removals (`steps` always filled, state always `partial`):
@@ -676,7 +657,7 @@ Entry `setup`. `installed` and `users`:
 ### J6: Wrap-up
 
 - One test runs every subcommand of `build_cli()` with `--json` as non-root and checks the document, so a new command without `--json` fails.
-- README "Use from scripts and agents": contract, codes, compatibility, and:
+- README "Use from scripts and agents" (exists since J2.2 for `spawn` and `list`): add the other commands. Its example and the rules:
 
 ```bash
 umask 077

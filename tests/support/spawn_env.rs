@@ -1,0 +1,395 @@
+//! What the root tests of `spawn` share (`human_golden.rs`, `json_spawn.rs`):
+//! runs of e2sp in a known environment, guards that remove what a test leaves,
+//! and ways to make each step fail offline.
+
+#![allow(dead_code, reason = "each including test crate uses a subset")]
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use crate::support::{db_client, write_executable};
+
+/// The e2sp binary under test.
+pub const E2SP: &str = env!("CARGO_BIN_EXE_e2sp");
+
+/// Where nginx loads the site configs from.
+pub const CONF_D: &str = "/etc/nginx/conf.d";
+
+/// The WP-CLI phar e2sp runs.
+pub const WP_CLI: &str = "/usr/local/bin/wp";
+
+/// Where [`FailingWpCli`] keeps the real phar meanwhile.
+pub const REAL_WP_CLI: &str = "/usr/local/bin/wp.golden-real";
+
+/// The config file e2sp reads.
+pub const CONFIG: &str = "/etc/e2sp/config.toml";
+
+/// Makes the fake acme.sh refuse the certificate.
+pub const ACME_REFUSES: (&str, &str) = ("E2SP_FAKE_ACME_FAIL", "issue");
+
+/// Runs `e2sp <args>` with only `PATH`, `HOME` and `env` set.
+pub fn e2sp_with(args: &[&str], env: &[(&str, &str)]) -> Output {
+    let kept = ["PATH", "HOME"].map(|name| (name, std::env::var_os(name).unwrap_or_default()));
+    let mut command = Command::new(E2SP);
+    command.args(args).env_clear().envs(kept);
+    command.envs(env.iter().copied()).output().unwrap()
+}
+
+/// Runs `e2sp <args>` without colours.
+pub fn e2sp(args: &[&str]) -> Output {
+    e2sp_with(args, &[])
+}
+
+/// Runs `e2sp <args>` with colours.
+pub fn e2sp_coloured(args: &[&str]) -> Output {
+    e2sp_with(args, &[("CLICOLOR_FORCE", "1")])
+}
+
+/// Runs `e2sp <args>` without colours through the command `wrapper`, which
+/// limits what e2sp may do, with `env` set as in [`e2sp_with`].
+pub fn e2sp_limited(wrapper: &[&str], args: &[&str], env: &[(&str, &str)]) -> Output {
+    let kept = ["PATH", "HOME"].map(|name| (name, std::env::var_os(name).unwrap_or_default()));
+    let mut command = Command::new(wrapper[0]);
+    command.args(&wrapper[1..]).arg(E2SP).args(args);
+    command.env_clear().envs(kept).envs(env.iter().copied());
+    command.output().unwrap()
+}
+
+/// Removes what one test leaves of its site, also after a panic.
+pub struct Site(pub &'static str);
+
+impl Site {
+    /// Guard for `name`. Panics if any path of it exists already.
+    pub fn fresh(name: &'static str) -> Self {
+        Self::assert_absent(name);
+        Self(name)
+    }
+
+    /// Panics if any path of the site `name` exists.
+    pub fn assert_absent(name: &str) {
+        let paths = [
+            format!("{CONF_D}/{name}.conf"),
+            format!("{CONF_D}/{name}.conf.deactivated"),
+            format!("/var/www/html/{name}"),
+            format!("/etc/nginx/ssl/{name}"),
+            Self::acme_dir(name),
+        ];
+        for path in paths {
+            assert!(!Path::new(&path).exists(), "{path} already exists");
+        }
+    }
+
+    /// acme.sh's directory for `name`; e2sp only unregisters the domain.
+    pub fn acme_dir(name: &str) -> String {
+        format!("/root/.acme.sh/{name}_ecc")
+    }
+}
+
+impl Drop for Site {
+    /// Deletes the site (exit 0 if it is already gone) and acme.sh's files.
+    fn drop(&mut self) {
+        let out = e2sp(&["delete", self.0, "--force"]);
+        if !out.status.success() {
+            eprintln!("cleanup of {} failed: {out:?}", self.0);
+        }
+        let _ = std::fs::remove_dir_all(Self::acme_dir(self.0));
+    }
+}
+
+/// A file one test creates; removed on drop.
+pub struct TestFile(pub PathBuf);
+
+impl TestFile {
+    /// Creates `path` (0600, with its directory). Panics if it exists.
+    pub fn create(path: impl Into<PathBuf>, content: &str) -> Self {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = path.into();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut options = std::fs::OpenOptions::new();
+        let mut file = options
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let guard = Self(path);
+        file.write_all(content.as_bytes()).unwrap();
+        guard
+    }
+}
+
+impl Drop for TestFile {
+    /// Removes the file, best effort.
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Drops its database when it goes out of scope.
+pub struct Database(pub &'static str);
+
+impl Database {
+    /// Creates the empty database `name`. Panics if it exists.
+    pub fn create(name: &'static str) -> Self {
+        assert!(Self::sql(&format!("CREATE DATABASE {name}")), "{name}");
+        Self(name)
+    }
+
+    /// Runs one statement as MySQL root; returns whether it succeeded.
+    pub fn sql(statement: &str) -> bool {
+        let status = db_client().args(["-e", statement]).status();
+        status.unwrap().success()
+    }
+}
+
+impl Drop for Database {
+    /// Drops the database, best effort.
+    fn drop(&mut self) {
+        Self::sql(&format!("DROP DATABASE {}", self.0));
+    }
+}
+
+/// Replaces the WP-CLI phar by a script that fails one command and passes
+/// everything else on to the real one: a failure whose message depends on
+/// neither WP-CLI nor the network. Restored on drop.
+pub struct FailingWpCli;
+
+impl FailingWpCli {
+    /// Installs the script; `command` (e.g. `["user", "create"]`) fails.
+    /// Panics if an earlier script was never restored.
+    pub fn install(command: [&str; 2]) -> Self {
+        assert!(!Path::new(REAL_WP_CLI).exists(), "{REAL_WP_CLI} exists");
+        let [group, action] = command;
+        let script = format!(
+            "<?php\n\
+             if (in_array('{group}', $argv, true) && in_array('{action}', $argv, true)) {{\n\
+             \x20   fwrite(STDERR, \"Error: injected\\n\");\n\
+             \x20   exit(1);\n\
+             }}\n\
+             pcntl_exec(PHP_BINARY, ['{REAL_WP_CLI}', ...array_slice($argv, 1)]);\n\
+             exit(99);\n"
+        );
+        std::fs::rename(WP_CLI, REAL_WP_CLI).unwrap();
+        let guard = Self;
+        write_executable(Path::new(WP_CLI), script.as_bytes(), 0o755);
+        guard
+    }
+}
+
+impl Drop for FailingWpCli {
+    /// Puts the real phar back over the script.
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::rename(REAL_WP_CLI, WP_CLI) {
+            eprintln!("cannot restore {WP_CLI}: {e}");
+        }
+    }
+}
+
+/// A file moved out of the way; moved back on drop.
+pub struct MovedAway(pub &'static str);
+
+impl MovedAway {
+    /// Hides `path`. Panics if an earlier one was never moved back.
+    pub fn hide(path: &'static str) -> Self {
+        let away = Self::away(path);
+        assert!(!Path::new(&away).exists(), "{away} exists");
+        std::fs::rename(path, away).unwrap();
+        Self(path)
+    }
+
+    /// Where `path` is meanwhile.
+    pub fn away(path: &str) -> String {
+        format!("{path}.golden-away")
+    }
+}
+
+impl Drop for MovedAway {
+    /// Moves the file back.
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::rename(Self::away(self.0), self.0) {
+            eprintln!("cannot restore {}: {e}", self.0);
+        }
+    }
+}
+
+/// Another mode for a path; the old one is restored on drop.
+pub struct TestMode(&'static str, std::fs::Permissions);
+
+impl TestMode {
+    /// Gives `path` the permission bits `mode`.
+    pub fn set(path: &'static str, mode: u32) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let guard = Self(path, std::fs::metadata(path).unwrap().permissions());
+        std::fs::set_permissions(path, PermissionsExt::from_mode(mode)).unwrap();
+        guard
+    }
+}
+
+impl Drop for TestMode {
+    /// Restores the mode, best effort (the path may be gone).
+    fn drop(&mut self) {
+        let _ = std::fs::set_permissions(self.0, self.1.clone());
+    }
+}
+
+/// Runs a command without root's right to ignore file permissions.
+pub const WITHOUT_DAC: [&str; 3] = [
+    "setpriv",
+    "--bounding-set=-dac_override,-dac_read_search",
+    "--inh-caps=-dac_override,-dac_read_search",
+];
+
+/// What nginx cannot open then, because it belongs to `www-data`.
+pub const NGINX_LOGS: [&str; 2] = ["/var/log/nginx/access.log", "/var/log/nginx/error.log"];
+
+/// Runs a command without the right to change owners.
+pub const WITHOUT_CHOWN: [&str; 3] = ["setpriv", "--bounding-set=-chown", "--inh-caps=-chown"];
+
+/// Runs a command that cannot write files of more than 512 bytes.
+pub const FILES_OF_512_BYTES: [&str; 4] =
+    ["sh", "-c", r#"trap '' XFSZ; ulimit -f 1; exec "$@""#, "sh"];
+
+/// [`FILES_OF_512_BYTES`] with 1536 bytes: room for the HTTP block only.
+pub const FILES_OF_1536_BYTES: [&str; 4] =
+    ["sh", "-c", r#"trap '' XFSZ; ulimit -f 3; exec "$@""#, "sh"];
+
+/// The MySQL server's socket.
+pub const DB_SOCKET: &str = "/var/run/mysqld/mysqld.sock";
+
+/// Shell command that makes every new MySQL connection fail in the same way on
+/// MariaDB and MySQL; [`DbSocket`] undoes it.
+pub const BREAK_DB: &str = "mv /var/run/mysqld/mysqld.sock /var/run/mysqld/mysqld.sock.golden-away \
+    && : > /var/run/mysqld/mysqld.sock";
+
+/// Puts the MySQL socket back on drop, if [`BREAK_DB`] ran. Declare it after
+/// the [`Site`], whose cleanup needs the server.
+pub struct DbSocket;
+
+impl Drop for DbSocket {
+    /// Restores the socket; nothing to do if it was never moved.
+    fn drop(&mut self) {
+        let away = MovedAway::away(DB_SOCKET);
+        if Path::new(&away).exists() {
+            std::fs::rename(away, DB_SOCKET).unwrap();
+        }
+    }
+}
+
+/// The empty directory of all SSL directories, removed (part of the image, it
+/// cannot be renamed); made again on drop.
+pub struct NoSslParent;
+
+impl NoSslParent {
+    /// Where it is.
+    pub const PATH: &str = "/etc/nginx/ssl";
+
+    /// Removes it. Panics if a site has files there.
+    pub fn remove() -> Self {
+        std::fs::remove_dir(Self::PATH).unwrap();
+        Self
+    }
+}
+
+impl Drop for NoSslParent {
+    /// Makes it again.
+    fn drop(&mut self) {
+        std::fs::create_dir(Self::PATH).unwrap();
+    }
+}
+
+/// Scripts that replace programs for one run.
+pub struct Stubs(pub tempfile::TempDir);
+
+impl Stubs {
+    /// No script yet.
+    pub fn new() -> Self {
+        Self(tempfile::tempdir().unwrap())
+    }
+
+    /// [`Stubs::new`] at a fixed path, for output that names a script.
+    pub fn at_fixed_path() -> Self {
+        let mut directory = tempfile::Builder::new();
+        let directory = directory.prefix("golden-stubs").rand_bytes(0).tempdir();
+        Self(directory.unwrap())
+    }
+
+    /// Adds the shell `script` as the program `name`. `$dir` is a directory for
+    /// its files.
+    pub fn with(self, name: &str, script: &str) -> Self {
+        let dir = self.0.path().display();
+        let script = format!("#!/bin/sh\ndir='{dir}'\n{script}\n");
+        write_executable(&self.0.path().join(name), script.as_bytes(), 0o755);
+        self
+    }
+
+    /// nginx that runs the shell command `action` instead of its `run`-th run
+    /// with the arguments `args`. If that succeeds, the real nginx runs as well.
+    pub fn nginx(args: &str, run: u32, action: &str) -> Self {
+        Self::new().with_nginx(args, run, action)
+    }
+
+    /// Adds the nginx of [`Stubs::nginx`].
+    pub fn with_nginx(self, args: &str, run: u32, action: &str) -> Self {
+        self.with(
+            "nginx",
+            &format!(
+                "if [ \"$*\" = '{args}' ]; then\n\
+                 echo run >> \"$dir/runs\"\n\
+                 if [ \"$(wc -l < \"$dir/runs\")\" -eq {run} ]; then {action} || exit 1; fi\n\
+                 fi\n\
+                 exec /usr/sbin/nginx \"$@\""
+            ),
+        )
+    }
+
+    /// curl that runs the shell command `before` and then delivers a tiny
+    /// "WordPress": `files` (paths; a trailing `/` makes a directory). The fake
+    /// acme.sh, which never uses `--output`, gets the real curl. Everybody may
+    /// write to the files, so that [`WITHOUT_DAC`] root can.
+    pub fn wordpress(self, files: &[&str], before: &str) -> Self {
+        let tree = self.0.path().join("tree/wordpress");
+        std::fs::create_dir_all(&tree).unwrap();
+        for file in files {
+            match file.strip_suffix('/') {
+                Some(directory) => std::fs::create_dir_all(tree.join(directory)).unwrap(),
+                None => std::fs::write(tree.join(file), "<?php\n").unwrap(),
+            }
+        }
+        self.with(
+            "curl",
+            &format!(
+                "case \" $* \" in *' --output '*) ;; *) exec /usr/bin/curl \"$@\" ;; esac\n\
+                 {before}\n\
+                 while [ \"$1\" != --output ]; do shift; done\n\
+                 exec tar -czf \"$2\" --mode=0777 -C \"$dir/tree\" wordpress"
+            ),
+        )
+    }
+
+    /// `PATH` that finds the scripts first.
+    pub fn path(&self) -> String {
+        let path = std::env::var("PATH").unwrap();
+        format!("{}:{path}", self.0.path().display())
+    }
+
+    /// Runs `e2sp <args>` with the scripts.
+    pub fn e2sp(&self, args: &[&str]) -> Output {
+        e2sp_with(args, &[("PATH", &self.path())])
+    }
+}
+
+/// Files of a "WordPress" that `spawn` accepts.
+pub const WORDPRESS_FILES: [&str; 3] = ["index.php", "wp-config-sample.php", "wp-content/"];
+
+/// nginx failing in a way its real version would not word.
+pub const NGINX_FAILS: &str = "{ echo 'nginx: injected' >&2; false; }";
+
+/// Panics if anything of `site` is left but what `acme.sh --remove` keeps.
+pub fn assert_unregistered(site: &Site) {
+    let acme = Site::acme_dir(site.0);
+    let conf = format!("{acme}/{}.conf", site.0);
+    assert!(!Path::new(&conf).exists(), "{conf} is still registered");
+    std::fs::remove_dir_all(acme).unwrap();
+    Site::assert_absent(site.0);
+}

@@ -15,6 +15,9 @@ pub mod bounded_process;
 /// Database helpers for creating/dropping MySQL databases and validating names.
 pub mod db;
 
+/// Records warnings for the `--json` document, from anywhere in the code.
+pub mod diag;
+
 /// Atomic no-overwrite renames (`renameat2(RENAME_NOREPLACE)`).
 pub mod fs_atomic;
 

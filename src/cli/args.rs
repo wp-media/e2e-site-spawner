@@ -92,6 +92,7 @@ const JSON_ARG: &str = "json";
 ///   - `--profile <NAME>`: setup profile from
 ///     [`crate::constants::E2SP_CONFIG_PATH`] (default `default`); requires
 ///     `--setup`; names are checked by [`parse_profile_name`] (exit 2)
+///   - `--json`: the result, logins included, as one JSON document
 ///
 /// #### `delete`
 /// Completely removes sites:
@@ -126,7 +127,7 @@ const JSON_ARG: &str = "json";
 /// #### `list`
 /// Shows every configured site with its status, SSL, WordPress, PHP version
 /// and whether e2sp manages it (symlinked configs: never, marked `(symlink)`).
-/// - **Options**: `--json` (machine-readable; so far only here)
+/// - **Options**: `--json` (machine-readable)
 ///
 /// # Examples
 ///
@@ -149,6 +150,9 @@ const JSON_ARG: &str = "json";
 ///
 /// # Same, with the `qa` profile from /etc/e2sp/config.toml
 /// e2sp spawn example.com --setup --profile qa
+///
+/// # Same for scripts: one JSON document with the logins on stdout
+/// e2sp spawn example.com --setup --json
 ///
 /// # Switch an existing site to PHP-FPM 8.5
 /// e2sp update example.com --php 8.5
@@ -195,7 +199,18 @@ pub fn build_cli() -> Command {
                     e2sp spawn example.e2e.rocketlabsqa.ovh --no-wp --ssl # Create a static site with SSL\n    \
                     e2sp spawn example.e2e.rocketlabsqa.ovh --php 8.3     # Create a WordPress site using PHP-FPM 8.3\n    \
                     e2sp spawn example.e2e.rocketlabsqa.ovh --setup       # Create a fully installed WordPress site (no wizard)\n    \
-                    e2sp spawn example.e2e.rocketlabsqa.ovh --setup --profile qa # Same, with the 'qa' profile from the config file")
+                    e2sp spawn example.e2e.rocketlabsqa.ovh --setup --profile qa # Same, with the 'qa' profile from the config file\n    \
+                    e2sp spawn example.e2e.rocketlabsqa.ovh --setup --json >result.json 2>e2sp.log # For scripts\n\n\
+                    JSON OUTPUT (--json):\n    \
+                    stdout holds exactly one line, a JSON document. Everything else goes to stderr, as a log without passwords.\n    \
+                    The document holds the password of every WordPress user created by --setup, also the ones set in the config\n    \
+                    file: store it with mode 0600 and keep it out of CI logs.\n    \
+                    ok            true exactly when the exit code is 0 (1: refused or failed, 2: usage error)\n    \
+                    result        the site: url, docroot, nginx_config, php_version, ssl, wordpress (login_url, database, users); null on failure\n    \
+                    error.code    why it failed, e.g. site_exists\n    \
+                    error.state   unchanged | rolled_back | partial (then run the commands in error.recovery at once, as root, in order)\n    \
+                    Empty stdout  outcome unknown (killed), or the document could not be written (exit 1, see stderr)\n    \
+                    Full reference: README, \"Use from scripts and agents\"")
                 .arg(
                     site_name_arg("The name of the site to create"),
                 )
@@ -231,7 +246,8 @@ pub fn build_cli() -> Command {
                         .value_name("VERSION")
                         .value_parser(PhpVersion::parse_cli)
                         .default_value(DEFAULT_PHP_VERSION),
-                ),
+                )
+                .arg(json_arg().help("Print the result, WordPress logins with passwords included, as one JSON document on stdout; all other output goes to stderr, without passwords (see below)")),
         )
         .subcommand(
             Command::new("delete")
@@ -795,7 +811,22 @@ mod tests {
     }
 
     #[test]
-    fn test_json_flag_only_on_list() {
+    fn test_spawn_accepts_json_with_every_other_flag() {
+        let args = "spawn x.com --json --ssl --setup --profile qa --php 8.3";
+        for (args, expected) in [
+            (args, true),
+            ("spawn x.com --no-wp --json", true),
+            ("spawn x.com --setup", false),
+        ] {
+            let args: Vec<&str> = args.split(' ').collect();
+            let matches = parse(&args).expect("valid");
+            let spawn = matches.subcommand_matches("spawn").expect("spawn");
+            assert_eq!(json_requested(spawn), expected, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn test_json_flag_only_where_supported() {
         let requested = |args: &[&str]| {
             let matches = parse(args).expect("valid");
             json_requested(matches.subcommand().expect("subcommand").1)

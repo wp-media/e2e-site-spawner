@@ -41,3 +41,8 @@ step ssl_directory
 step acme_registration
 step database
 step nginx_reload
+warning php_cli_fallback
+warning grant_not_revoked
+warning mysql_session_not_ended
+warning ssl_ownership_failed
+warning index_not_created
