@@ -380,13 +380,13 @@ conflicting value inherited from the sample:
   cargo test
   ```
 
-- Root-only tests (nginx, MySQL, acme.sh, WP-CLI) are `#[ignore]`d. Run them in the Docker e2e stack (below), or only on a disposable QA VM: build as your user, then run the test binaries as root with the same runner the container uses (needs `jq` here and the `mariadb` or `mysql` client; the runner spawns, exports and deletes the WordPress fixture `qa-fixture.e2sp.test` the `qa_*` tests need):
+- Root-only tests (nginx, MySQL, acme.sh, WP-CLI) are `#[ignore]`d. Run them in the Docker e2e stack (below), or only on a disposable QA VM: build as your user, then run the test binaries as root with the same runner the container uses (needs `jq` here and the `mariadb` or `mysql` client; the runner spawns, exports and deletes the WordPress fixture `qa-fixture.e2sp.test` the `qa_*` tests need; pass `--db mysql` on a MySQL host):
 
   ```bash
   target=$(cargo metadata --no-deps --format-version 1 | jq -r .target_directory)
   bins=$(cargo test --no-run --locked --message-format=json \
     | jq -r 'select(.reason=="compiler-artifact" and .profile.test) | .executable')
-  sudo docker/common/run-tests.sh --e2sp "$target/debug/e2sp" $bins
+  sudo docker/common/run-tests.sh --db mariadb --e2sp "$target/debug/e2sp" $bins
   ```
 
   Without the runner (`sudo <bin> --ignored --test-threads=1` per binary), the `qa_*` tests print `SKIPPED` (no `E2SP_TEST_SITE`/`E2SP_TEST_SITE_ROOT`; `sudo` drops them anyway); add `--skip qa_` to leave them out explicitly.

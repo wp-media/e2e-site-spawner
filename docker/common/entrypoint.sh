@@ -15,7 +15,6 @@ set -eu
 
 LIB_DIR=/usr/local/lib/e2sp-e2e
 TIMEOUT="${E2SP_E2E_TIMEOUT:-30}"
-DB_SOCKET=/run/mysqld/mysqld.sock
 LOG_DIR=/var/log/e2sp-e2e
 
 # log MSG... — progress line on stderr (stdout belongs to the command).
@@ -46,23 +45,49 @@ wait_for_socket() {
     done
 }
 
-# start_db — start the image's database server as `mysql`, wait for its
-# socket, then apply the idempotent DB bootstrap (e2sp's `wordpress` user, plus
-# the server's own db-init-*.sql, if any). Logs the server's version, so a run's
-# output proves which database it used.
+# db_die MSG — abort like die, after showing the end of the database log (with
+# `docker run --rm` the log file is gone with the container).
+db_die() {
+    log "last lines of $db_log:"
+    tail -n 20 "$db_log" >&2 || true
+    die "$1 (log: $db_log)"
+}
+
+# db_client ARG... — the server's client as MySQL root over the Unix socket.
+db_client() { "$client" --protocol=socket --connect-timeout=5 -uroot "$@"; }
+
+# wait_for_db PID — poll until a client can log in and query; fail after
+# $TIMEOUT s, or at once if the server process PID has exited. The socket file
+# alone proves nothing: the server creates it before it accepts logins.
+wait_for_db() {
+    deadline=$(($(date +%s) + TIMEOUT))
+    until db_error=$(db_client -e 'SELECT 1' 2>&1 >/dev/null); do
+        kill -0 "$1" 2>/dev/null || db_die "$daemon exited during startup"
+        [ "$(date +%s)" -lt "$deadline" ] \
+            || db_die "$daemon accepts no client within ${TIMEOUT}s: $db_error"
+        sleep 0.1
+    done
+}
+
+# start_db — start the image's database server as `mysql`, wait until it
+# answers, then apply its idempotent bootstrap files, all of which must exist.
+# Files of a previous run (`docker stop` + `start`) are removed first: a stale
+# socket or lock file must not count as, or block, the new server.
 start_db() {
     case "${E2SP_E2E_DB:-}" in
-        mariadb) daemon=mariadbd client=mariadb ;;
-        mysql) daemon=mysqld client=mysql ;;
+        mariadb) daemon=mariadbd client=mariadb init_files=db-init.sql ;;
+        mysql) daemon=mysqld client=mysql init_files="db-init.sql db-init-mysql.sql" ;;
         *) die "E2SP_E2E_DB must be 'mariadb' or 'mysql', got '${E2SP_E2E_DB:-}'" ;;
     esac
     db_log="$LOG_DIR/$E2SP_E2E_DB.log"
     install -d -o mysql -g mysql -m 0755 /run/mysqld
+    rm -f /run/mysqld/*
     "$daemon" --user=mysql >"$db_log" 2>&1 &
-    wait_for_socket "$DB_SOCKET" "$daemon (log: $db_log)" "$!"
-    cat "$LIB_DIR"/db-init*.sql | "$client" --protocol=socket -uroot || die "DB bootstrap failed"
-    db_version=$("$client" --protocol=socket -uroot -N -e 'SELECT VERSION()') \
-        || die "cannot query $daemon"
+    wait_for_db "$!"
+    for sql in $init_files; do
+        db_client <"$LIB_DIR/$sql" || db_die "DB bootstrap failed: $sql"
+    done
+    db_version=$(db_client -N -e 'SELECT VERSION()') || db_die "cannot query $daemon"
     log "$E2SP_E2E_DB $db_version ready"
 }
 

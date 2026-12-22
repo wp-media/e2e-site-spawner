@@ -101,6 +101,9 @@ jobs:
         timeout-minutes: 30
         env:
           VARIANT: ${{ matrix.variant }}
+          # The runner fails unless the server in the image really is this one
+          # (a lost build arg would silently give MariaDB).
+          DB: ${{ matrix.db }}
           # e2sp's WordPress-download error, emitted only for a failed curl run
           # (`utils::sites::download_error`: "Command failed with status exit
           # status: N:"), which already retried up to 3 times. N here is a network or
@@ -124,7 +127,7 @@ jobs:
           run_attempt() {
             docker run --name "$1" -e E2SP_E2E_TIMEOUT=60 \
               -v "$PWD:$PWD" -w "$PWD" "e2sp-e2e:$VARIANT" \
-              e2sp-e2e-run-tests --e2sp "$PWD/target/debug/e2sp" "${bins[@]}" 2>&1 \
+              e2sp-e2e-run-tests --db "$DB" --e2sp "$PWD/target/debug/e2sp" "${bins[@]}" 2>&1 \
               | tee "$RUNNER_TEMP/$1.out"
           }
           run_attempt e2sp-e2e && exit 0

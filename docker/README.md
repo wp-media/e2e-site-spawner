@@ -4,7 +4,7 @@ Throwaway all-in-one container laid out like a QA LNMP host (Debian trixie-slim:
 
 | Path | Role |
 | --- | --- |
-| `common/entrypoint.sh` | Runs under `tini` (PID 1: reaps daemons, forwards signals). Starts the image's database server (+ every `db-init*.sql`; logs its version), every `php-fpmX.Y`, then the flavour's `start-web`; waits for sockets; `exec "$@"`. |
+| `common/entrypoint.sh` | Runs under `tini` (PID 1: reaps daemons, forwards signals). Starts the image's database server (+ its bootstrap SQL; logs its version), every `php-fpmX.Y`, then the flavour's `start-web`; waits until each is ready; `exec "$@"`. `docker stop` + `start` works. |
 | `common/db-init.sql` | Creates the `wordpress` DB user e2sp grants to (it never creates it). |
 | `common/mysql/` | MySQL variant only: `my.cnf` (server defaults, Debian socket path, `auth_socket` plugin) and `db-init.sql` (passwordless `root` over the socket). |
 | `common/run-tests.sh` | `e2sp-e2e-run-tests` (`--help`): spawns a WordPress fixture for the `qa_*` tests (aborts the run if that fails), runs each test binary with `--ignored --test-threads=1`, deletes the fixture. |
@@ -19,7 +19,7 @@ From the repo root (needs Docker with BuildKit and `jq`):
 ```bash
 # 1. Image (~130 MB compressed). Context is the repo root; .dockerignore sends only docker/.
 docker build -f docker/nginx/Dockerfile -t e2sp-e2e:nginx .
-#    MySQL instead of MariaDB (use this tag in step 3):
+#    MySQL instead of MariaDB (in step 3 use this tag and `--db mysql`):
 #    docker build -f docker/nginx/Dockerfile --build-arg DB=mysql -t e2sp-e2e:nginx-mysql .
 
 # 2. Test binaries, built on the host (also builds <target>/debug/e2sp).
@@ -31,7 +31,7 @@ bins=$(cargo test --no-run --locked --message-format=json \
 # 3. Run them as root in the container. Mount the repo and the target dir at
 #    the SAME paths: integration tests embed the e2sp path at compile time.
 docker run --rm -v "$PWD:$PWD" -v "$target:$target" -w "$PWD" e2sp-e2e:nginx \
-  e2sp-e2e-run-tests --e2sp "$target/debug/e2sp" $bins
+  e2sp-e2e-run-tests --db mariadb --e2sp "$target/debug/e2sp" $bins
 ```
 
 - Filter tests: append `-- <name filter>` (passed to every binary), e.g. `-- qa_`.
@@ -47,9 +47,9 @@ docker run --rm -v "$PWD:$PWD" -v "$target:$target" -w "$PWD" e2sp-e2e:nginx \
 Build arg `DB` selects the `db-<DB>` Dockerfile stage; all else is shared, and the full suite passes on both.
 
 - `mariadb` (default): Debian's 11.8.
-- `mysql`: 8.4 (the 8.x LTS line; Oracle premier support until April 2029), copied from the official `mysql` image pinned by digest: Debian has no MySQL, Oracle's apt repo is amd64-only. `root` uses `auth_socket`, `wordpress` the server's default `caching_sha2_password`.
+- `mysql`: 8.4 (the 8.x LTS line; Oracle premier support until April 2029), copied from the official `mysql` image pinned by digest: Debian has no MySQL, Oracle's apt repo is amd64-only. `root` uses `auth_socket`, `wordpress` the server's default `caching_sha2_password`. CI covers 8.4 only; the `utils::db` root tests were also run once by hand against 8.0.46 (Ubuntu 24.04's version) and passed.
 
-The tests and the runner use the `mariadb` client, else `mysql`. Measured differences that matter to `src/utils/db.rs` (11.8.9 / 8.4.13; `lock_wait_timeout` = e2sp's session limit):
+The runner's required `--db` names the server a run is meant for and is compared with what the server reports, so an image with the wrong one fails. The tests and the runner use the `mariadb` client, else `mysql`. Measured differences that matter to `src/utils/db.rs` (11.8.9 / 8.4.13; `lock_wait_timeout` = e2sp's session limit):
 
 | Case | MariaDB | MySQL |
 | --- | --- | --- |
