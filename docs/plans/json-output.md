@@ -381,7 +381,7 @@ Every phase: validation suite and Docker e2e green; from J0.5 on the golden file
 
 ### J0.2: Time limits on nginx commands ✅
 
-- **Shipped:** `nginx::command::run_nginx`, used by every nginx call (`-t`, `-T`, `-s reload`): `NGINX_TIMEOUT` = 60 s, and at most `NGINX_OUTPUT_LIMIT` = 64 MiB per output stream (`bounded_process::run_with_output_limit`). A cut `nginx -T` is refused by `complete_dump`, so `delete` changes nothing. `reload_nginx` passes nginx's output on. The `openssl x509` check before `--install-cert` has the same limit; a timeout counts as "not expiring".
+- **Shipped:** `nginx::command::run_nginx`, used by every nginx call (`-t`, `-T`, `-s reload`): `NGINX_TIMEOUT` = 60 s, and at most `NGINX_OUTPUT_LIMIT` = 64 MiB per output stream (`bounded_process::run_with_output_limit`). A cut `nginx -T` is refused by `complete_dump`, so `delete` changes nothing. `reload_nginx` passes nginx's output on. The `openssl x509` expiry check has the same limit; if it cannot answer (`CertificateExpiry::Unknown`), `--install-cert` treats the certificate as valid, and the live HTTPS check refuses to confirm HTTPS (`HttpsProblem::ExpiryUnknown`).
 - A timeout takes each caller's normal failure path, and no undo runs nginx (a root test hangs each kind of call). Its message shows nginx's stderr, never the stdout of `-T`: that is the whole configuration.
 - **Why 60 s (measured, nginx 1.26):** `-t`, `-T` and reload take about 0.2 s with 300 HTTPS sites, under 2 s with 3000. An unresolvable upstream name makes nginx fail by itself after 10 s; a dead first DNS server costs 5 s per name.
 - **For J0.3:** `-s reload` loads the configuration first and signals the master last, so after a timeout normally nothing was reloaded.
@@ -449,6 +449,7 @@ After a rolled-back spawn, nginx keeps the removed site loaded until its next re
 - **Slow readers:** if stdout is a non-blocking pipe, `write_all` stops with `WouldBlock` and cuts the document. Write in a loop: retry on `Interrupted`, `poll` for `POLLOUT` on `WouldBlock` (checked: 300,000 bytes arrive complete).
 - **Write failure:** exit 1; stderr says the result was lost. If it held a password, name the reset command (`wp user update <user> --prompt=user_pass`), never the password.
 - **Untrusted text:** `SafeText` as described in [Text and passwords](#text-and-passwords), on top of `utils::untrusted::clean_line` (character level, already tested; do not write a second one). Use the type for the fields, so nobody can forget it.
+- **Raw nginx output:** `reload_nginx` (`finish_reload`) passes nginx's stderr on unquoted, as before J0.2. Only root-written configs influence it. If it is ever recorded as a warning, it must go through `SafeText`.
 
 **Tests:** `guarded(|| panic!())`; the non-blocking pipe case; `SafeText` with colour and title sequences, a lone ESC, NUL, DEL, C1, tab, indented and empty lines, long lines and long lists.
 

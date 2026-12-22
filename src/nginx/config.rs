@@ -44,7 +44,9 @@ use crate::nginx::https_block::{HttpsBlock, https_block};
 use crate::utils::bounded_process::is_truncated;
 use crate::utils::php::PhpVersion;
 use crate::utils::untrusted::quoted_block;
+use std::fmt;
 use std::path::Path;
+use std::process::Output;
 
 /// Represents the protocol type for Nginx configuration.
 ///
@@ -493,6 +495,27 @@ impl NginxConfig {
     }
 }
 
+/// Why [`validate_nginx_configuration`] did not succeed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigCheckError {
+    /// nginx refused the configuration (its output).
+    Invalid(String),
+    /// nginx could not start or finish in time (cause): nothing is known
+    /// about the configuration.
+    NotChecked(String),
+}
+
+impl fmt::Display for ConfigCheckError {
+    /// The message alone; it says which case it is.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(message) | Self::NotChecked(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for ConfigCheckError {}
+
 /// Validates the current system-wide Nginx configuration.
 ///
 /// Executes `nginx -t` to verify that the entire Nginx configuration
@@ -501,7 +524,8 @@ impl NginxConfig {
 /// # Returns
 ///
 /// * `Ok(())` - If the Nginx configuration is valid
-/// * `Err(String)` - If the configuration is invalid, containing the nginx error output
+/// * `Err(ConfigCheckError)` - If the configuration is invalid (with nginx's
+///   error output) or could not be checked
 ///
 /// # Command Execution
 ///
@@ -553,9 +577,17 @@ impl NginxConfig {
 /// - After generating new site configurations
 /// - Before removing site configurations
 /// - As part of CI/CD deployment pipelines
-pub fn validate_nginx_configuration() -> Result<(), String> {
-    let output = run_nginx(&["-t"])?;
+pub fn validate_nginx_configuration() -> Result<(), ConfigCheckError> {
+    check_result(run_nginx(&["-t"]))
+}
 
+/// Interprets a finished or failed `nginx -t` run (pure).
+///
+/// # Errors
+///
+/// See [`ConfigCheckError`].
+fn check_result(run: Result<Output, String>) -> Result<(), ConfigCheckError> {
+    let output = run.map_err(ConfigCheckError::NotChecked)?;
     if output.status.success() {
         Ok(())
     } else {
@@ -563,10 +595,10 @@ pub fn validate_nginx_configuration() -> Result<(), String> {
         let stderr = String::from_utf8_lossy(&output.stderr);
 
         // Format a concise error message
-        Err(format!(
+        Err(ConfigCheckError::Invalid(format!(
             "Nginx configuration validation failed:{}",
             quoted_block(&stderr)
-        ))
+        )))
     }
 }
 
@@ -1167,6 +1199,24 @@ mod dump_tests {
         assert_eq!(
             error,
             "nginx -T printed more than 64 MiB, too much to check"
+        );
+    }
+
+    #[test]
+    fn check_result_tells_an_invalid_config_from_an_unfinished_check() {
+        let run = |script, limits| check_result(run_within(stub(script), &["-t"], limits));
+        assert_eq!(run("exit 0", AMPLE), Ok(()));
+        let Err(ConfigCheckError::Invalid(message)) = run("echo '[emerg] x' >&2; exit 1", AMPLE)
+        else {
+            panic!("not reported as invalid");
+        };
+        assert!(message.contains("[emerg] x"), "{message}");
+        let short = (std::time::Duration::from_millis(300), AMPLE.1);
+        assert_eq!(
+            run("sleep 30", short),
+            Err(ConfigCheckError::NotChecked(
+                "nginx -t timed out after 300 ms and was killed".to_string()
+            ))
         );
     }
 

@@ -96,7 +96,7 @@ No public DNS or Let's Encrypt here, so `acme.sh` is emulated. It accepts exactl
 
 `test_p69_*_as_root` (block `P6.9`; domains `p69-*.e2sp.test`, need `openssl`): `delete` (± `--force`) refused while another config loads the site's SSL dir (managed site; a `<site>-custom.conf` for a name without e2sp config; a `sites-enabled` file, an `include`d snippet, a path relative to `/etc/nginx`, `./ssl/…`, `//` and `/./` spellings), `nginx -t` still passing; a legacy case variant gives no hint for an already deactivated site; `delete --force` removes a dangling site-root symlink; a static namesake never keeps a WP site's DB (the static site's delete keeps it); a managed `.conf.deactivated` blocks `spawn`.
 
-`test_hanging_nginx_ends_at_the_limit_and_undoes_as_root` (a stub on `PATH` hangs one nginx call of five parallel commands; takes the real 60 s limit) and `test_delete_reads_large_nginx_dumps_and_refuses_cut_ones_as_root` (3 MiB and 65 MiB `nginx -T`) use `nginx-*.e2sp.test` domains.
+`test_hanging_nginx_ends_at_the_limit_and_undoes_as_root` (a stub on `PATH` hangs one nginx call of six parallel commands; takes the real 60 s limit) and `test_delete_reads_large_nginx_dumps_and_refuses_cut_ones_as_root` (3 MiB and 65 MiB `nginx -T`) use `nginx-*.e2sp.test` domains.
 
 ## Download mirror tests
 

@@ -528,8 +528,9 @@ pub const ENV_BIN: &str = "/usr/bin/env";
 pub const WP_CLI_STATE_DIR: &str = "/var/cache/e2sp/wp-cli";
 
 /// Wall-clock limit of one nginx command (`-t`, `-T`, `-s reload`; see
-/// `nginx::command`) and of the `openssl` certificate check before an
-/// `acme.sh --install-cert`.
+/// `nginx::command`) and of the `openssl` check whether a certificate has
+/// expired ([`crate::utils::ssl::certificate_expiry`]: before an
+/// `acme.sh --install-cert` and in the live HTTPS check).
 ///
 /// All are local and take well under a second, even with hundreds of sites.
 /// But nginx resolves upstream names while loading its configuration (the

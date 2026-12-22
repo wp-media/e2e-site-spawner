@@ -5341,7 +5341,7 @@ exec /usr/sbin/nginx "$@"
     /// its normal failure path still works: `spawn` (`nginx -t` after the
     /// config was written; the final reload, with a database) leaves nothing,
     /// `update` restores the config, `delete` refuses before any change
-    /// (`nginx -T`) or reports the missing reload. The running nginx survives.
+    /// (`nginx -T`) or reports the missing check or reload. The running nginx survives.
     /// The commands run at the same time, so their limits do not add up.
     #[test]
     #[ignore]
@@ -5353,9 +5353,11 @@ exec /usr/sbin/nginx "$@"
         let mut updated = LifecycleCleanup::fresh("nginx-hang-update.e2sp.test");
         let mut dumped = LifecycleCleanup::fresh("nginx-hang-dump.e2sp.test");
         let mut deleted = LifecycleCleanup::fresh("nginx-hang-delete.e2sp.test");
+        let mut unchecked = LifecycleCleanup::fresh("nginx-hang-check.e2sp.test");
         updated.spawn(&["--no-wp", "--php", "8.3"]);
         dumped.spawn(&["--no-wp"]);
         deleted.spawn(&["--no-wp"]);
+        unchecked.spawn(&["--no-wp"]);
         let updated_conf = file_bytes(&updated.site.conf());
         let (dumped_conf, dumped_tree) = (
             file_bytes(&dumped.site.conf()),
@@ -5383,7 +5385,14 @@ exec /usr/sbin/nginx "$@"
             scope.spawn(|| {
                 let args = ["delete", dumped.site.0];
                 let stderr = e2sp_with_hanging_nginx(&args, ("-T", 1));
+                assert!(stderr.contains("cannot check whether"), "{stderr}");
                 assert!(stderr.contains("nothing was changed"), "{stderr}");
+            });
+            scope.spawn(|| {
+                let args = ["delete", unchecked.site.0];
+                let stderr = e2sp_with_hanging_nginx(&args, ("-t", 2));
+                assert!(stderr.contains("could not be checked"), "{stderr}");
+                assert!(!stderr.contains("is invalid"), "{stderr}");
             });
             scope.spawn(|| {
                 let args = ["delete", deleted.site.0];
@@ -5392,7 +5401,7 @@ exec /usr/sbin/nginx "$@"
             });
         });
 
-        for gone in [&checked, &reloaded, &deleted] {
+        for gone in [&checked, &reloaded, &deleted, &unchecked] {
             assert_eq!(gone.site.site_leftovers(), Vec::<String>::new());
         }
         assert_eq!(file_bytes(&updated.site.conf()), updated_conf);
@@ -5403,6 +5412,7 @@ exec /usr/sbin/nginx "$@"
         assert_serves_static_index(updated.site.0);
         assert_serves_static_index(dumped.site.0);
         deleted.delete_site = false;
+        unchecked.delete_site = false;
         updated.delete();
         dumped.delete();
     }

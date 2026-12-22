@@ -917,7 +917,18 @@ fn find_acme_cert_dir(config_home: &Path, site_name: &str) -> Option<PathBuf> {
     None
 }
 
-/// Reports whether a certificate expires within the given look-ahead window.
+/// Whether a certificate expires within a look-ahead window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CertificateExpiry {
+    /// It expires within the window, or openssl could not parse it.
+    Expiring,
+    /// It is valid for longer.
+    Valid,
+    /// openssl could not start or did not finish in time (cause).
+    Unknown(String),
+}
+
+/// Checks whether a certificate expires within the given look-ahead window.
 ///
 /// Delegates to `openssl x509 -checkend`, which reads the leaf certificate of a
 /// full-chain file and exits non-zero when it is expired, about to expire, or
@@ -930,13 +941,9 @@ fn find_acme_cert_dir(config_home: &Path, site_name: &str) -> Option<PathBuf> {
 ///
 /// # Returns
 ///
-/// * `true` - The certificate expires within the window, or openssl could not
-///   parse it (an unusable certificate must not be installed either)
-/// * `false` - The certificate is valid for longer, or openssl is unavailable
-///   or did not finish within [`NGINX_TIMEOUT`] (it is killed then).
-///   Treating an undeterminable certificate as valid keeps the tool from forcing
-///   a needless re-issue; the install step still verifies what it copies.
-pub fn is_certificate_expiring(cert_path: &Path, within_secs: u64) -> bool {
+/// The [`CertificateExpiry`]; [`CertificateExpiry::Unknown`] also when openssl
+/// was killed after [`NGINX_TIMEOUT`].
+pub fn certificate_expiry(cert_path: &Path, within_secs: u64) -> CertificateExpiry {
     let mut openssl = Command::new("openssl");
     openssl
         .args([
@@ -947,14 +954,32 @@ pub fn is_certificate_expiring(cert_path: &Path, within_secs: u64) -> bool {
             "-in",
         ])
         .arg(cert_path);
-    check_reports_expiring(openssl, NGINX_TIMEOUT)
+    run_expiry_check(openssl, NGINX_TIMEOUT)
 }
 
-/// Whether the expiry check `openssl` (see [`is_certificate_expiring`])
-/// finished within `limit` with a non-zero exit status.
-fn check_reports_expiring(openssl: Command, limit: Duration) -> bool {
-    bounded_process::run("openssl x509", openssl, Input::Null, limit)
-        .is_ok_and(|output| !output.status.success())
+/// Runs the prepared `openssl x509 -checkend` (see [`certificate_expiry`])
+/// within `limit` and interprets its exit status.
+fn run_expiry_check(openssl: Command, limit: Duration) -> CertificateExpiry {
+    match bounded_process::run("openssl x509", openssl, Input::Null, limit) {
+        Ok(output) if output.status.success() => CertificateExpiry::Valid,
+        Ok(_) => CertificateExpiry::Expiring,
+        Err(error) => CertificateExpiry::Unknown(error.to_string()),
+    }
+}
+
+/// Whether a certificate acme.sh holds must be replaced instead of installed:
+/// [`certificate_expiry`] is [`CertificateExpiry::Expiring`].
+///
+/// An unknown expiry counts as valid: that avoids a needless re-issue, and
+/// the install step still verifies what it copies. Code that promises a valid
+/// certificate must use [`certificate_expiry`] instead.
+///
+/// # Arguments
+///
+/// * `cert_path` - Path to a PEM certificate or full chain
+/// * `within_secs` - Look-ahead window in seconds
+fn is_certificate_expiring(cert_path: &Path, within_secs: u64) -> bool {
+    certificate_expiry(cert_path, within_secs) == CertificateExpiry::Expiring
 }
 
 /// Builds the error reported when an acme.sh run failed before producing a
@@ -2447,17 +2472,24 @@ mod tests {
     }
 
     #[test]
-    fn test_check_reports_expiring_only_for_a_finished_failed_check() {
+    fn test_run_expiry_check_tells_unknown_from_valid() {
         let ample = Duration::from_secs(10);
-        assert!(check_reports_expiring(fake_acme("exit 1"), ample));
-        assert!(!check_reports_expiring(fake_acme("exit 0"), ample));
-        assert!(!check_reports_expiring(
-            Command::new("/nonexistent/e2sp-openssl"),
-            ample
-        ));
-        // Killed at the limit: unknown, so not "expiring".
+        let check = |script| run_expiry_check(fake_acme(script), ample);
+        assert_eq!(check("exit 1"), CertificateExpiry::Expiring);
+        assert_eq!(check("exit 0"), CertificateExpiry::Valid);
+        assert_eq!(
+            run_expiry_check(Command::new("/nonexistent/e2sp-openssl"), ample),
+            CertificateExpiry::Unknown(
+                "cannot start /nonexistent/e2sp-openssl: not found".to_string()
+            )
+        );
         let hung = fake_acme("sleep 30; exit 1");
-        assert!(!check_reports_expiring(hung, Duration::from_millis(300)));
+        assert_eq!(
+            run_expiry_check(hung, Duration::from_millis(300)),
+            CertificateExpiry::Unknown(
+                "openssl x509 timed out after 300 ms and was killed".to_string()
+            )
+        );
     }
 
     #[test]
