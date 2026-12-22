@@ -3707,6 +3707,174 @@ x67_license = "X67-LICENSE-VALUE-123"
 
     // ===== END P6.7 =====
 
+    // ===== BEGIN output nobody reads (J0.6) =====
+    // Domains `pipe-*.e2sp.test`.
+
+    /// A pipe without a reader: every write fails with `EPIPE`.
+    fn closed_pipe() -> std::process::Stdio {
+        let (_reader, writer) = std::io::pipe().unwrap();
+        writer.into()
+    }
+
+    /// A full disk: every write fails with `ENOSPC`.
+    fn full_disk() -> std::process::Stdio {
+        let file = std::fs::File::options().write(true).open("/dev/full");
+        file.unwrap().into()
+    }
+
+    /// Runs `e2sp <args>` with the given streams; output that goes elsewhere
+    /// is empty in the result. The fake acme.sh refuses every certificate.
+    fn e2sp_into(
+        args: &[&str],
+        stdout: impl Into<std::process::Stdio>,
+        stderr: impl Into<std::process::Stdio>,
+    ) -> std::process::Output {
+        std::process::Command::new(env!("CARGO_BIN_EXE_e2sp"))
+            .args(args)
+            .env(FAKE_ACME_FAIL_ENV, "issue")
+            .stdout(stdout)
+            .stderr(stderr)
+            .spawn()
+            .and_then(std::process::Child::wait_with_output)
+            .unwrap()
+    }
+
+    /// Runs `e2sp <args> | head -1`: the reader of stdout leaves after the
+    /// first line. Returns that line, and the output with the whole stderr.
+    fn e2sp_into_head(args: &[&str]) -> (String, std::process::Output) {
+        use std::io::BufRead;
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_e2sp"))
+            .args(args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        let mut reader = std::io::BufReader::new(child.stdout.take().unwrap());
+        reader.read_line(&mut line).unwrap();
+        drop(reader);
+        (line, child.wait_with_output().unwrap())
+    }
+
+    /// Text that cannot be written changes no exit code and causes no message
+    /// on the other stream: e2sp's own text (`list` without root), clap's
+    /// help, version and usage error.
+    #[test]
+    fn test_unwritable_output_keeps_the_exit_code() {
+        if is_running_as_root() {
+            return; // `list` works then: see the root test below.
+        }
+        let runs = [("list", 1), ("--help", 0), ("--version", 0), ("bogus", 2)];
+        for (arg, code) in runs {
+            for (name, sink) in [
+                ("closed pipe", closed_pipe as fn() -> std::process::Stdio),
+                ("full disk", full_disk),
+            ] {
+                let both = e2sp_into(&[arg], sink(), sink());
+                assert_eq!(both.status.code(), Some(code), "{arg}, both: {name}");
+
+                let out = e2sp_into(&[arg], sink(), std::process::Stdio::piped());
+                assert_eq!(out.status.code(), Some(code), "{arg}, stdout: {name}");
+                assert_eq!(out.stderr.is_empty(), code != 2, "{arg}, {name}: {out:?}");
+            }
+            let closed = std::process::Command::new("sh")
+                .args(["-c", r#"exec "$@" >&- 2>&-"#, "sh"])
+                .args([env!("CARGO_BIN_EXE_e2sp"), arg])
+                .status()
+                .unwrap();
+            assert_eq!(closed.code(), Some(code), "{arg}, closed descriptors");
+        }
+    }
+
+    /// Every step of `spawn`, `list` and `delete` runs, and exits 0, although
+    /// neither stream can be written from the start.
+    #[test]
+    #[ignore]
+    fn test_unwritable_output_completes_every_command_as_root() {
+        let _root = root_test_lock();
+        for (domain, sink) in [
+            (
+                "pipe-closed.e2sp.test",
+                closed_pipe as fn() -> std::process::Stdio,
+            ),
+            ("pipe-full.e2sp.test", full_disk),
+        ] {
+            let mut life = LifecycleCleanup::fresh(domain);
+            let spawned = e2sp_into(&["spawn", domain, "--no-wp"], sink(), sink());
+            // Armed also after a crash, which leaves a half-created site.
+            life.delete_site = true;
+            assert_eq!(spawned.status.code(), Some(0), "spawn {domain}");
+            assert_serves_static_index(domain);
+
+            let listed = e2sp_into(&["list"], sink(), sink());
+            assert_eq!(listed.status.code(), Some(0), "list, {domain}");
+
+            let deleted = e2sp_into(&["delete", domain], sink(), sink());
+            assert_eq!(deleted.status.code(), Some(0), "delete {domain}");
+            assert_eq!(life.site.site_leftovers(), Vec::<String>::new());
+            life.delete_site = false;
+        }
+    }
+
+    /// A spawn whose certificate is refused is rolled back completely when
+    /// nobody reads stderr, where the failure is reported, or either stream.
+    #[test]
+    #[ignore]
+    fn test_unwritable_output_spawn_failure_rolls_back_as_root() {
+        let _root = root_test_lock();
+        if !fake_acme_or_skip("test_unwritable_output_spawn_failure_rolls_back_as_root") {
+            return;
+        }
+        for (domain, stdout) in [
+            ("pipe-stderr.e2sp.test", std::process::Stdio::piped()),
+            ("pipe-both.e2sp.test", closed_pipe()),
+        ] {
+            let mut cleanup = x67_guard(domain);
+            let args = ["spawn", domain, "--no-wp", "--ssl"];
+            let out = e2sp_into(&args, stdout, closed_pipe());
+            // Whatever a crash left; disarmed once everything is gone.
+            cleanup.delete_site = true;
+            assert_eq!(out.status.code(), Some(1), "{domain}: {out:?}");
+            assert_rolled_back(&cleanup.site);
+            assert_static_index_not_served(domain);
+            cleanup.delete_site = false;
+        }
+    }
+
+    /// `e2sp spawn … | head -1` with a setup step that fails after everything
+    /// (certificate, database, WordPress) was created: rolled back completely,
+    /// and stderr still tells the whole story. Downloads wordpress.org.
+    #[test]
+    #[ignore]
+    fn test_reader_leaving_midway_never_stops_the_rollback_as_root() {
+        let _root = root_test_lock();
+        let test = "test_reader_leaving_midway_never_stops_the_rollback_as_root";
+        if !x67_may_run(test, true) {
+            return;
+        }
+        let mut cleanup = x67_guard("pipe-head.e2sp.test");
+        let db = cleanup.site.db_name();
+        let _config = ConfigFileGuard::install(X67_PROFILE_TOML);
+        let mut args = vec!["spawn", cleanup.site.0, "--ssl"];
+        args.extend(["--setup", "--profile", "x67badlocale"]);
+
+        let (line, out) = e2sp_into_head(&args);
+        cleanup.delete_site = true;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(line.ends_with('\n'), "{line:?}");
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains("'install language zz_ZZ' failed"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("reverting changes"), "{stderr}");
+        assert_rolled_back(&cleanup.site);
+        assert!(!wordpress_grant_exists(&db));
+        cleanup.delete_site = false;
+    }
+
+    // ===== END output nobody reads =====
+
     // ===== BEGIN update --ssl on an installed WordPress (http -> https URLs) =====
     // Uses the P6.7 helpers (`x67_guard`, `x67_run`, `x67_ok`, `x67_option`).
     // Needs the fake acme.sh; tests that change host-global files also need

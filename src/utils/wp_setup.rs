@@ -29,6 +29,7 @@ use crate::constants::{
 };
 use crate::utils::bounded_process::is_truncated;
 use crate::utils::setup_profile::{NonAdminUser, ResolvedSetup};
+use crate::utils::term::out;
 use crate::utils::untrusted::inline;
 use crate::utils::wp_cli::{RunStep, WpCliError, WpCliStep};
 
@@ -561,7 +562,7 @@ fn run_step(runner: &impl RunStep, step: &SetupStep) -> Result<(), WpSetupError>
 pub fn run_setup(runner: &impl RunStep, steps: &[SetupStep]) -> Result<(), WpSetupError> {
     for step in steps {
         run_step(runner, step)?;
-        println!("{} {}", "✓".green(), step.cli.label);
+        out!("{} {}", "✓".green(), step.cli.label);
     }
     Ok(())
 }
