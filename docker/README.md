@@ -75,7 +75,7 @@ The runner's required `--db` names the server a run is meant for and is compared
 | `GRANT`/`REVOKE`, `mysql.db` locked by `LOCK TABLES … WRITE` | waits on; the client I/O limit ends it | 1205 at `lock_wait_timeout` |
 | `GRANT`, open transaction holding row locks on `mysql.db` | not blocked | 1205 at `lock_wait_timeout` (metadata lock, not InnoDB's 50 s) |
 | `FLUSH PRIVILEGES`, `mysql.db` locked by `LOCK TABLES … WRITE` | waits on; client I/O limit | same |
-| `KILL CONNECTION` of a waiting session; of an ended one | ends at once, statement never applied; 1094 | same |
+| `KILL CONNECTION` of a waiting session; of an ended one | ends at once, statement never applied (but may be, if the lock is released at the same moment: seen on MariaDB); 1094 | same |
 | `DROP DATABASE`, then `REVOKE` | grant row stays until the `REVOKE`, which removes only the exact name's row; without one: 1141 | same, also with `partial_revokes=ON` |
 
 ## Offline SSL (fake `acme.sh`)
@@ -140,7 +140,7 @@ Not covered: public DNS, Let's Encrypt's own limits and wording, IPv6 validation
 
 `test_hanging_nginx_ends_at_the_limit_and_undoes_as_root` (a stub on `PATH` hangs one nginx call of six parallel commands; takes the real 60 s limit) and `test_delete_reads_large_nginx_dumps_and_refuses_cut_ones_as_root` (3 MiB and 65 MiB `nginx -T`) use `nginx-*.e2sp.test` domains.
 
-`test_unload_*_as_root` (domains `unload-*.e2sp.test`; the first two need the fake acme.sh): after a reverted `spawn`, nginx answers the name like an unknown host. If another config broke meanwhile, or nginx fails or hangs (real 60 s limit) in the rollback, everything is still removed and one line names the cause and the command to run.
+`test_unload_*_as_root` (domains `unload-*.e2sp.test`; the first two need the fake acme.sh): after a reverted `spawn`, nginx answers the name like an unknown host. Also after a first reload that reaches nginx but is killed at the real 60 s limit. If another config broke meanwhile, or nginx fails or hangs (same limit) in the rollback, everything is still removed and one line names the cause and the command to run.
 
 `test_restored_php_switch_*_as_root` (`restored-php.e2sp.test`, fake acme.sh required): another config breaks right after acme.sh's reload during `update --php --ssl`; the config file is restored, nginx still runs the new PHP version, the output says so, and the printed reload fixes it.
 
@@ -186,7 +186,7 @@ Not covered: public DNS, Let's Encrypt's own limits and wording, IPv6 validation
 
 ## Golden output tests
 
-`golden_*_as_root` (`tests/human_golden.rs`; domains `golden-*.e2sp.test`, `E2SP_E2E=1` only, the SSL ones need the fake acme.sh) compare e2sp's whole stdout and stderr, and its exit code, with `tests/golden/human/<case>.{stdout,stderr}`; the cases without root run in plain `cargo test`. Masked: the e2sp path, generated passwords (exactly 24 letters or digits), date and pid of nginx's messages, the WP-CLI version. Not checked: how the two streams interleave. The files also hold nginx's and the fake acme.sh's own messages, so an update of those can change them. `golden_spawn_{refusals,steps_fail,ssl_steps_fail,wordpress_steps_fail,rollback_fails}` make each check and step of `spawn` fail once, offline: scripts on `PATH` replace nginx, acme.sh and curl (which delivers a tiny archive), `setpriv` and `ulimit` take rights and file size away, and the MySQL socket is replaced by a file. A failing WP-CLI command is injected by a script in place of the phar, and the `preflight` cases also write `/etc/e2sp/config.toml` and hide or chmod programs for a moment, so apart from the wordpress.org download nothing depends on a live service.
+`golden_*_as_root` (`tests/human_golden.rs`; domains `golden-*.e2sp.test`, `E2SP_E2E=1` only, the SSL ones need the fake acme.sh) compare e2sp's whole stdout and stderr, and its exit code, with `tests/golden/human/<case>.{stdout,stderr}`; the cases without root run in plain `cargo test`. Masked: the e2sp path, generated passwords (exactly 24 letters or digits), date and pid of nginx's messages, the WP-CLI version. Not checked: how the two streams interleave. The files also hold nginx's and the fake acme.sh's own messages, so an update of those can change them. `golden_spawn_{refusals,unreadable_directories,steps_fail,ssl_steps_fail,wordpress_steps_fail,rollback_fails}` make each check and step of `spawn` fail once, offline: scripts on `PATH` replace nginx, acme.sh and curl (which delivers a tiny archive), `setpriv` and `ulimit` take rights and file size away, and the MySQL socket is replaced by a file. A failing WP-CLI command is injected by a script in place of the phar, and the `preflight` cases also write `/etc/e2sp/config.toml` and hide or chmod programs for a moment, so apart from the wordpress.org download nothing depends on a live service.
 
 Regenerate after an intended change of the output, then review `git diff`. These runs always end as failed, and a case that is no longer used must be deleted by hand:
 

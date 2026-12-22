@@ -113,7 +113,7 @@ Design and decisions of `--setup`: `docs/plans/wp-auto-setup.md`.
   action in a `Vec<SpawnSteps>` and returns its first error with `?`; it never
   rolls back. Only `transact` calls `utils::sites::revert_site_spawn`, at most
   once, after an error or a panic. That undoes steps in reverse (LIFO), groups
-  related steps to avoid redundant cleanup, reloads Nginx if it had loaded the
+  related steps to avoid redundant cleanup, reloads Nginx if it may have loaded the
   site (`NginxReloaded`) and reports each step. A step that can leave something
   it did not record must say so (`ProvisionError::leaving`): the error's `state`
   is `rolled_back` only if that is proven (`cli::recovery`).
@@ -323,8 +323,8 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 1105 unit + 63 integration + 32 golden + 26 JSON + 29 e2e-shard
-pass; 174 are `#[ignore]`d (42 unit + 115 integration + 14 golden + 3 JSON: root / Nginx / MySQL / WP-CLI /
+**zero warnings**. `cargo test --locked`: 1114 unit + 63 integration + 32 golden + 26 JSON + 29 e2e-shard
+pass; 177 are `#[ignore]`d (43 unit + 116 integration + 15 golden + 3 JSON: root / Nginx / MySQL / WP-CLI /
 network / acme.sh), all green in the Docker e2e stack on both databases (the 10
 `test_pebble_*` ones in its Pebble leg, skipped elsewhere).
 **Keep it green — do not introduce new fmt/clippy violations, test failures, or

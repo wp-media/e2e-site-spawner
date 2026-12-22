@@ -390,18 +390,18 @@ Every phase: validation suite and Docker e2e green; from J0.5 on the golden file
 - **Shipped:** `nginx::command::run_nginx`, used by every nginx call (`-t`, `-T`, `-s reload`): `NGINX_TIMEOUT` = 60 s, and at most `NGINX_OUTPUT_LIMIT` = 64 MiB per output stream (`bounded_process::run_with_output_limit`). A cut `nginx -T` is refused by `complete_dump`, so `delete` changes nothing. `reload_nginx` passes nginx's output on. The `openssl x509` expiry check has the same limit; if it cannot answer (`CertificateExpiry::Unknown`), `--install-cert` treats the certificate as valid, and the live HTTPS check refuses to confirm HTTPS (`HttpsProblem::ExpiryUnknown`).
 - A timeout takes each caller's normal failure path, and no undo needs nginx (a root test hangs each kind of call). Its message shows nginx's stderr, never the stdout of `-T`: that is the whole configuration.
 - **Why 60 s (measured, nginx 1.26):** `-t`, `-T` and reload take about 0.2 s with 300 HTTPS sites, under 2 s with 3000. An unresolvable upstream name makes nginx fail by itself after 10 s; a dead first DNS server costs 5 s per name.
-- `-s reload` loads the configuration first and signals the master last, so after a timeout normally nothing was reloaded.
+- `-s reload` loads the configuration first and signals the master last, so after a timeout normally nothing was reloaded. Not certain, so `reload_nginx` returns a typed `ReloadError::TimedOut` (J2.1).
 
 ### J0.3: nginx reload after a rollback ✅
 
-- **Shipped:** `SpawnSteps::NginxReloaded`, recorded after `spawn`'s first successful reload. With it, `revert_site_spawn` ends with `sites::unload_site`: `nginx -t`, then reload. Without it no nginx command runs. The only new line on success is `Reverting: Reloading Nginx`, before the nginx calls: a hanging nginx is silent for up to 120 s. nginx's own notices are not shown (`reload_nginx_quietly`).
+- **Shipped:** `SpawnSteps::NginxReloaded`, recorded after `spawn`'s first reload, if that succeeded or was killed at its time limit (the latter since J2.1). With it, `revert_site_spawn` ends with `sites::unload_site`: `nginx -t`, then reload. Without it no nginx command runs. The only new line of a rollback that works is `Reverting: Reloading Nginx`, before the nginx calls: a hanging nginx is silent for up to 120 s. nginx's own notices are not shown (`reload_nginx_quietly`).
 - **After the loop, not right after the config removal:** a slow nginx (up to 2 × 60 s) or a Ctrl-C then cannot keep anything from being removed. Meanwhile the name answers 404. Missing certificate files do not matter: nginx reads them only when it loads a config.
 - If the config file is still there, `nginx -t` does not succeed or the reload fails: one line, `✗ Nginx may still serve site '…': <cause>, then run: sudo nginx -t && sudo systemctl reload nginx`. Nothing is reloaded in the first two cases; the rollback still finishes and exits 1.
 - **Not covered** (nothing is printed, the site stays loaded until the next reload): someone else reloads nginx between the config's creation and the spawn's own first reload, and the spawn then fails (J3 rules out another e2sp run, not acme.sh's cron); the running nginx rejects a config that passed `nginx -t` (e.g. a port in use; only its error log says so, as after every e2sp reload); Ctrl-C while the rollback's nginx call hangs.
 
 ### J0.4: `spawn` refuses leftovers up front ✅
 
-- **Shipped:** `cli::spawn_checks` (`check_spawn_obstacles` → `SpawnObstacle`, `refusal`), called by `commands::exit_on_spawn_obstacle` after the name and PHP-FPM checks and before `prepare_spawn_setup`. First hit wins: database name too long (WordPress), anything at the SSL path (`--ssl`, `symlink_metadata`), database exists or MySQL cannot be asked (WordPress, one query). A path that cannot be checked is refused too.
+- **Shipped:** `cli::spawn_checks` (`check_spawn_obstacles` → `SpawnObstacle`, `refusal`), called by `commands::check_spawn_obstacle` after the name and PHP-FPM checks and before `prepare_spawn_setup`. First hit wins: database name too long (WordPress), anything at the SSL path (`--ssl`, `symlink_metadata`), database exists or MySQL cannot be asked (WordPress, one query). A path that cannot be checked is refused too.
 - **Audit fixes:** `utils::wp_config_scan` looks for the existing database in `/var/www/html/*/wp-config.php`; a hit or an unreadable file is listed instead of a `DROP` command. `check_if_site_exists` uses `symlink_metadata` (a dangling symlink at the site directory path is refused early). `delete` treats a derived database name that is too long as "no database".
 - The creating steps keep their own checks, for another process creating it in between; the rollback leaves such a directory or database alone (tested).
 
@@ -454,7 +454,10 @@ Every phase: validation suite and Docker e2e green; from J0.5 on the golden file
 ### J2.1: `spawn` returns errors, one rollback call ✅
 
 - **Shipped:** `cli::spawn`: `check_spawn` (every check, changes nothing), `provision` (creates and records, never rolls back), `transact` (calls `revert_site_spawn` at most once, after an error or a panic, and not without a completed step). A panic in the rollback goes on to `panic_guard`: no second rollback. `revert_site_spawn` returns a `Rollback` report; order, grouping and reload logic are as before. `refuse()` and the `exit_on_*` / `exit_unless_*` helpers are `check_*` functions with codes; `update`, `delete` and the toggles call them through `or_exit`.
-- **Only visible change:** a panic after the first step is rolled back; before, everything stayed.
+- **Visible changes:**
+  - A panic after the first step is rolled back; before, everything stayed.
+  - If the first nginx reload is killed at its time limit, the rollback reloads nginx (one more line, `Reverting: Reloading Nginx`): nginx may have got the signal at the last moment and would go on serving the site. If nginx still hangs, that takes up to 2 minutes more and the state is `partial`.
+  - A connection lost during `CREATE DATABASE` gets the hint a timeout has (`delete <site> --force`), also in `update --wp`: the database may exist (seen on MariaDB).
 - **`state`** (`cli::recovery`, pure) is `partial` if any of these holds, else `rolled_back`, or `unchanged` without a completed step:
   - `provision` panicked, or a rollback step failed;
   - a new file or directory could not be removed again (`FileCreationError::Leftover`), unless the rollback then removed the directory around it; likewise the private download directory in `/tmp` (`DownloadLeft`);
@@ -465,7 +468,7 @@ Every phase: validation suite and Docker e2e green; from J0.5 on the golden file
 |---|---|
 | `database` | ``mysql -e 'DROP DATABASE IF EXISTS `wp_…`'``, then the next row: the grant outlives the database |
 | Grant of a dropped database | `mysql -e '…'`: revokes only if there is a grant. A plain `REVOKE` fails without one, which would stop a script before the reload |
-| Database after an unanswered `CREATE` | none: nothing proves that it is this run's (invariant above); `details` names the way out |
+| Database after an unanswered `CREATE` | none: nothing proves that it is this run's (invariant above); `message` names the way out, after a timeout and a lost connection |
 | `acme_registration` | `<resolved acme.sh path> --remove -d <site>` |
 | `site_directory`, `ssl_directory`, download directory | `rm -r <path>` |
 | `nginx_config` | `rm /etc/nginx/conf.d/<site>.conf` |
@@ -473,7 +476,6 @@ Every phase: validation suite and Docker e2e green; from J0.5 on the golden file
 
 - **Lost login (decided):** an error without rollback, `wordpress_setup_failed`, `partial`, no recovery. It exists in human mode only, so code and state never reach a document.
 - **Not counted as left:** acme.sh keeps key and certificate files after `--remove` (reused by the next `spawn --ssl`); an acme.sh registration from before the run (its step is `ok`).
-- **Known gap:** if the *first* nginx reload is killed at its time limit, e2sp treats it as not done (J0.3) and may say `rolled_back` although nginx got the signal at the last moment.
 - **Golden cases**, recorded before the change: one per refusal and per failing step, and `spawn-rollback-fails`, in which every rollback step fails.
 - **For J2.2:** the errors are complete; only `result`, `warnings` and `json_arg` are missing. The ignored owner change of the SSL directory is in `spawn::enable_https`, the default page in `create_default_page`.
 - **For J4 and J5:** the checks of `delete`, the toggles and `update` already have their codes; replace `or_exit` with `?`.
@@ -489,7 +491,21 @@ Every phase: validation suite and Docker e2e green; from J0.5 on the golden file
 - Golden JSON: static, WordPress, `--setup`, `--ssl --setup`, profile password (`password_source: "profile"`, value unchanged even with a tab).
 - One JSON case per preflight code `spawn` can return: `acme_unavailable`, `wp_cli_unavailable`, `config_invalid`, `profile_invalid`, `setup_preflight_failed` (J5.3 does the same for `update`, plus `not_wordpress` and `wordpress_already_installed`).
 - Root e2e: log in as **both** users with the returned passwords (`wp user check-password`).
-- Failed SSL (`issue`, `install`) and failed setup → `rolled_back`, nothing left. Name taken → `site_exists`. SIGINT during the fake's `hang` → empty stdout, killed by the signal.
+- Code and state of every failing step of `provision`, end to end. Unit tests in `cli::spawn` already pin the errors themselves, but not that a step returns the right one when nginx, acme.sh, curl or WP-CLI fails. So run these human golden cases with `--json` too. All `rolled_back`, nothing left, unless noted:
+
+  | Golden case | Code |
+  |---|---|
+  | `spawn-http-config-invalid`, `spawn-https-config-invalid` | `nginx_config_failed` |
+  | `spawn-first-reload-fails`, `spawn-final-reload-fails` | `nginx_reload_failed` |
+  | `spawn-ssl-fails`, `spawn-ssl-install-fails`, `spawn-registration-unknown` | `ssl_failed` |
+  | `spawn-download-fails` | `wordpress_download_failed` |
+  | `spawn-database-fails` | `database_failed` |
+  | `spawn-setup-fails` | `wordpress_setup_failed` |
+  | `spawn-config-fails` | `filesystem_failed`, `unchanged` |
+  | `spawn-rollback-fails` | `nginx_reload_failed`, `partial`, every rollback step failed |
+
+- `test_unload_after_a_first_reload_killed_at_its_limit_as_root` with `--json`: `nginx_reload_failed`, `rolled_back`, `nginx_reload` in `rollback`.
+- Name taken → `site_exists`. SIGINT during the fake's `hang` → empty stdout, killed by the signal.
 - Contract tests 5 and 6.
 
 **Done when:** real output matches the spawn examples in fields, codes and state.

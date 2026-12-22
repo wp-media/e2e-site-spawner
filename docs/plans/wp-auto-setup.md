@@ -194,7 +194,7 @@ Effort: xs < 1h · s ≈ half day · m ≈ 1 day. Difficulty: low / med / high. 
 - **Pending:** (a) manual browser login with such a password ([QA-VM checklist](#qa-vm-checklist) 1).
 
 ### P3 — `spawn --setup` ✅ `b83a774`
-- **Shipped:** `--setup` (conflicts with `--no-wp`); `main::require_wp_cli` (prints the phar install commands, never runs them); `cli::setup` (`prepare_setup` + `PreflightChecks` seam, `run_spawn_setup`, `print_setup_failure` with the `php<X.Y>-cli/-mysql` hint, `print_setup_summary`); README.
+- **Shipped:** `--setup` (conflicts with `--no-wp`); `main::require_wp_cli` (prints the phar install commands, never runs them); `cli::setup` (`prepare_setup` + `PreflightChecks` seam, `run_spawn_setup`, `setup_failure_text` with the `php<X.Y>-cli/-mysql` hint, `print_setup_summary`); README.
 - **Result:** container `test_spawn_setup_as_root` (installed, `blog_public` 0, permalink, password printed once).
 - **Pending:** QA-VM checklist 2.
 
