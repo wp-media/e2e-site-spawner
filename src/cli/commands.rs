@@ -30,6 +30,7 @@ use crate::cli::setup::{
     PreparedSetup, SetupCommand, prepare_setup, print_setup_failure, print_setup_summary,
     run_spawn_setup, spawn_setup_url,
 };
+use crate::cli::spawn_checks::check_spawn_obstacles;
 use crate::cli::update_steps::{
     NginxApply, NginxChange, StepFailure, UpdateStep, UpdateStepOutcome,
 };
@@ -71,6 +72,7 @@ use crate::utils::sites::{
 };
 use crate::utils::ssl::{self, remove_site_from_acme};
 use crate::utils::validators::validate_site_name;
+use crate::utils::wp_config_scan::wp_configs_naming_db;
 use colored::*;
 use std::path::Path;
 use std::{fs, process};
@@ -233,6 +235,9 @@ pub const REMOVE_SSL_DIRECTORY: [SpawnSteps; 2] =
 ///      (letter case, shared database name)
 ///    - Preflights the chosen PHP-FPM socket (`php`); if it is missing,
 ///      exits 1 listing the installed versions, before anything is written
+///    - Refuses an existing SSL directory (`ssl`) or database (`wordpress`),
+///      a site name too long for a database name, and a MySQL server that
+///      cannot be asked: whatever a rollback removes was made by this run
 ///    - With `setup`: resolves the profile and runs the WP-CLI preflight
 ///      (`wp cli version`, PHP `mysqli`, timezone) as `www-data`; before
 ///      anything is created, exits 1 listing every profile error or the
@@ -372,6 +377,7 @@ pub fn spawn_site(
         },
     );
     exit_unless_fpm_available(nginx_config.php_version);
+    exit_on_spawn_obstacle(&nginx_config, wordpress.is_some());
     let setup = setup.map(|profile| prepare_spawn_setup(&profile, site_name, &nginx_config));
 
     if ssl {
@@ -840,6 +846,32 @@ fn exit_on_name_conflict(site_name: &str, action: NewSiteAction) {
     }
 }
 
+/// Exits `1` before any change when the SSL directory or database this spawn
+/// would create already exists, or that cannot be checked
+/// ([`check_spawn_obstacles`]).
+///
+/// Runs after [`exit_on_name_conflict`], which names the other site if the
+/// database belongs to one.
+///
+/// # Arguments
+///
+/// * `nginx_config` - The spawn's config (`ssl_root` is set only with `--ssl`).
+/// * `wordpress` - WordPress is installed, so a database is created.
+fn exit_on_spawn_obstacle(nginx_config: &nginx::config::NginxConfig, wordpress: bool) {
+    let site_name = &nginx_config.site_name;
+    let ssl_root = nginx_config.ssl_root.as_deref();
+    let found = check_spawn_obstacles(
+        site_name,
+        ssl_root,
+        wordpress,
+        |name| db::database_exists(name, None),
+        |name| wp_configs_naming_db(SITES_PATH, name),
+    );
+    if let Err(obstacle) = found {
+        refuse(&obstacle.refusal(site_name));
+    }
+}
+
 /// Message for [`exit_on_name_conflict`].
 ///
 /// # Arguments
@@ -1172,7 +1204,8 @@ fn remove_ssl_dir_step(ssl_root: Option<&str>) -> Result<StepDone, String> {
 /// `delete`'s database step: drops `db_name` unless another configured site
 /// that may use a database (not a proven static site, see
 /// [`site_may_use_db`]) maps to the same name ([`db_drop_decision`]) or that
-/// cannot be checked.
+/// cannot be checked. A name no database can have (a static site with a very
+/// long name) means there is none.
 ///
 /// # Arguments
 ///
@@ -1184,6 +1217,11 @@ fn drop_database_step(
     db_name: &str,
     configured: &Result<Vec<String>, String>,
 ) -> Result<StepDone, String> {
+    if let Err(e) = db::validate_db_name(db_name) {
+        return Ok(StepDone::Skipped(format!(
+            "No database to drop: '{db_name}' cannot exist ({e})."
+        )));
+    }
     match db_drop_decision(site_name, configured, site_may_use_db) {
         DbDrop::Drop => db::drop_database(db_name)
             .map(|()| StepDone::Removed)
@@ -4969,6 +5007,21 @@ mod tests {
             err,
             "Database 'wp_solo_x' not dropped: cannot check which sites use it: denied"
         );
+    }
+
+    /// A static site whose name is too long for a database can be deleted,
+    /// without asking the server or `conf.d`.
+    #[test]
+    fn test_drop_database_step_skips_an_impossible_name() {
+        let site = "a".repeat(62);
+        let db_name = db::create_db_name(&site);
+        for configured in [Ok(vec![site.clone()]), Err("denied".to_string())] {
+            let done = drop_database_step(&site, &db_name, &configured);
+            assert!(
+                matches!(&done, Ok(StepDone::Skipped(why)) if why.contains("cannot exist")),
+                "{done:?}"
+            );
+        }
     }
 
     #[test]

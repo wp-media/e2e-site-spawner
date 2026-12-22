@@ -314,6 +314,18 @@ Tests the **whole tool** in a throwaway all-in-one container laid out like a QA 
 ## Follow-ups
 - Run the QA-VM checklist below.
 - arm64 E2E leg; Apache flavour (needs e2sp Apache support first): **deferred** (user decision: arm64 not needed soon).
+- **What `delete` may remove: open, high impact, waits for the user.** Reproduced in Docker, older than the J0.4 work: `delete` of a managed site removes what merely carries its name.
+  - After `spawn <site> --no-wp`, plain `delete` drops an earlier, foreign `wp_<site>` and unregisters an earlier acme.sh registration; after a spawn without `--ssl` it removes an earlier `/etc/nginx/ssl/<site>` (unless another config uses it).
+  - Recommended rule (auditor; not implemented or tested): remove only on evidence gathered before anything is removed.
+
+    | Resource | Remove when | Otherwise |
+    |---|---|---|
+    | Database | `wp-config.php` exists in the site root (`symlink_metadata`; not parsed) | keep an existing `wp_<site>` |
+    | SSL directory, acme.sh registration | the site's own active or deactivated config references `/etc/nginx/ssl/<site>` | keep both |
+
+    A missing site root or a failed check also keeps. Kept → step skipped with a notice naming `e2sp delete <site> --force`, exit 0.
+  - Do not negate `is_static_managed_site`: it is `false` on any doubt, which would mean "drop".
+  - Cost: an interrupted spawn, or certificates kept by a restored update, need the extra `--force` run.
 
 ### Approved, in progress (go given 2026-12-22)
 Each one gets its own worktree, implementation, fresh audit, and merge.
