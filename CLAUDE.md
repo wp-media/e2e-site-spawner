@@ -66,6 +66,7 @@ src/
     ├── db.rs                # MySQL create/drop/exists (DbError), bounded sessions (lock-wait + I/O limits), db-name derivation
     ├── download_url.rs      # DownloadUrl: wordpress.org or [wordpress] mirror, strict https validation
     ├── fs_atomic.rs         # rename_noreplace (atomic, never overwrites)
+    ├── fs_new.rs            # create/fill files and dirs, append: a failed step is undone (else FileCreationError::Leftover)
     ├── leftovers.rs         # leftovers of a name without e2sp config (delete --force)
     ├── php.rs               # PhpVersion, PHP-FPM socket helpers
     ├── setup_config.rs      # /etc/e2sp/config.toml (loaded once): trust checks, parsing, profiles, download_url
@@ -269,8 +270,8 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 876 unit + 48 integration pass; 100
-are `#[ignore]`d (32 unit + 68 integration: root / Nginx / MySQL / WP-CLI /
+**zero warnings**. `cargo test --locked`: 903 unit + 49 integration pass; 104
+are `#[ignore]`d (32 unit + 72 integration: root / Nginx / MySQL / WP-CLI /
 network / acme.sh), all green in the Docker e2e stack. **Keep it green — do
 not introduce new fmt/clippy violations, test failures, or rustdoc warnings.**
 
