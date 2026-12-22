@@ -24,6 +24,9 @@ pub mod fs_new;
 /// Leftovers of a site name without an e2sp config (`delete` guard).
 pub mod leftovers;
 
+/// Handle-based file operations in a site's world-writable tree (no symlinks).
+pub mod safe_dir;
+
 /// Filesystem helpers for site directories, file creation, and revert logic.
 pub mod sites;
 

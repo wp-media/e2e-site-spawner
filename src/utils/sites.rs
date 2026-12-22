@@ -18,7 +18,6 @@
 //! - Rollback mechanism for failed operations
 //! - File and directory permission management
 
-use std::fs::OpenOptions;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process;
@@ -35,6 +34,7 @@ use crate::utils::bounded_process::{self, Input, ProcError, timed_out_message};
 use crate::utils::db;
 use crate::utils::download_url::DownloadUrl;
 use crate::utils::fs_new;
+use crate::utils::safe_dir::{SafeDir, chown_tree};
 use crate::utils::ssl;
 use nix::unistd::{Gid, Group, Uid};
 use rand::Rng;
@@ -338,6 +338,10 @@ pub(crate) const WORDPRESS_DOWNLOAD_LIMITS: DownloadLimits = DownloadLimits {
     max_redirects: 5,
     protocols: "=https",
 };
+
+/// Largest `wp-config-sample.php` read into memory (WordPress ships about
+/// 3 KiB); the site root is world-writable, so its size is not trusted.
+const MAX_WP_CONFIG_SAMPLE_BYTES: u64 = 1024 * 1024;
 
 /// File name of the archive inside the private download directory.
 const WORDPRESS_ARCHIVE_NAME: &str = "wordpress.tar.gz";
@@ -831,7 +835,8 @@ pub fn put_wordpress_in_site_directory(
 /// # Errors
 ///
 /// Returns an error if:
-/// - wp-config-sample.php doesn't exist or isn't readable
+/// - wp-config-sample.php doesn't exist, isn't readable, or was replaced by
+///   something root must not read (see [`crate::utils::safe_dir`])
 /// - wp-config.php already exists
 /// - File write operations fail
 pub fn create_wp_config_file(
@@ -842,10 +847,11 @@ pub fn create_wp_config_file(
     db_host: &str,
     db_charset: &str,
 ) -> Result<(), FileCreationError> {
-    let wp_config_sample_path = format!("{}/wp-config-sample.php", site_path);
-    let wp_config_sample_content = fs::read_to_string(&wp_config_sample_path).map_err(|e| {
-        FileCreationError::FileWriteFailed(format!("Cannot read wp-config-sample.php: {}", e))
-    })?;
+    let wp_config_sample_content = SafeDir::open(Path::new(site_path))
+        .and_then(|site| site.read_text_file("wp-config-sample.php", MAX_WP_CONFIG_SAMPLE_BYTES))
+        .map_err(|e| {
+            FileCreationError::FileWriteFailed(format!("Cannot read wp-config-sample.php: {}", e))
+        })?;
     let wp_config_content = generate_wp_config_content_from_sample(
         db_name,
         db_user,
@@ -1192,7 +1198,8 @@ pub fn create_directory_if_not_exists(
     fs_new::create_new_dir(dir_path, permissions)
 }
 
-/// Sets Unix permissions on an existing file or directory.
+/// Sets Unix permissions on an existing file or directory (test fixtures only:
+/// it follows symlinks).
 ///
 /// # Arguments
 ///
@@ -1204,6 +1211,7 @@ pub fn create_directory_if_not_exists(
 /// * `Ok(())` if the mode was applied
 /// * `Err(FileCreationError::PermissionSetFailed)` if the path is missing or
 ///   the current user may not change its mode
+#[cfg(test)]
 fn set_path_permissions(path: &Path, mode: u32) -> Result<(), FileCreationError> {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|e| {
         FileCreationError::PermissionSetFailed(format!(
@@ -1233,8 +1241,9 @@ fn set_path_permissions(path: &Path, mode: u32) -> Result<(), FileCreationError>
 ///
 /// # Atomic Creation
 ///
-/// Uses `create_new` flag to ensure atomic check-and-create operation,
-/// preventing TOCTOU (time-of-check-time-of-use) vulnerabilities.
+/// Uses `create_new` relative to the directory's handle, so the check and the
+/// creation are one step and no planted symlink is followed (see
+/// [`crate::utils::safe_dir`]).
 ///
 /// # Examples
 ///
@@ -1267,29 +1276,32 @@ pub fn create_file_with_content_if_not_exists(
     content: &str,
     permissions: Option<u32>,
 ) -> Result<(), FileCreationError> {
-    let file_path = Path::new(&path);
-    // Check if file already exists - FAIL if it does
-    if file_path.exists() {
-        return Err(FileCreationError::FileWriteFailed(format!(
-            "File already exists: {}.",
-            path
-        )));
-    }
-
-    // Write the file - use create_new to ensure atomic creation
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true) // Fails if file exists (atomic check-and-create)
-        .open(file_path)
-        .map_err(|e| {
-            if e.kind() == io::ErrorKind::AlreadyExists {
-                FileCreationError::FileWriteFailed(format!("File already exists: {}.", path))
-            } else {
-                FileCreationError::FileWriteFailed(format!("Cannot create file '{}': {}", path, e))
-            }
-        })?;
+    let file = open_new_file(Path::new(path)).map_err(|e| {
+        FileCreationError::FileWriteFailed(match e.kind() {
+            io::ErrorKind::AlreadyExists => format!("File already exists: {}.", path),
+            _ => format!("Cannot create file '{}': {}", path, e),
+        })
+    })?;
 
     fs_new::fill_new_file(&file, path, content, permissions)
+}
+
+/// Creates `path`, which must not exist, inside its directory's handle (see
+/// [`crate::utils::safe_dir`]).
+///
+/// # Arguments
+///
+/// * `path` - The file; its directory must not be `/`
+///
+/// # Errors
+///
+/// `AlreadyExists` if anything is at `path`, `InvalidInput` without a
+/// directory or name, or the error of opening either.
+fn open_new_file(path: &Path) -> io::Result<fs::File> {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    SafeDir::open(dir)?.create_file(name)
 }
 
 /// Creates the WordPress media uploads directory.
@@ -1301,8 +1313,10 @@ pub fn create_file_with_content_if_not_exists(
 /// instead, before the site is handed over.
 ///
 /// The operation is idempotent: an existing directory only has its mode
-/// re-applied. Ownership is *not* set here; the caller applies it to the whole
-/// tree with [`set_web_server_ownership`] once every file is in place.
+/// re-applied. A symlink at `wp-content` or `uploads` is refused, never followed
+/// (see [`crate::utils::safe_dir`]). Ownership is *not* set here; the caller
+/// applies it to the whole tree with [`set_web_server_ownership`] once every
+/// file is in place.
 ///
 /// # Arguments
 ///
@@ -1321,18 +1335,40 @@ pub fn create_file_with_content_if_not_exists(
 /// // → /var/www/html/example.com/wp-content/uploads (0777)
 /// ```
 pub fn create_wp_uploads_directory(site_path: &str) -> Result<(), FileCreationError> {
-    let uploads_path = format!(
-        "{}/{}",
-        site_path.trim_end_matches('/'),
+    let not_created = |e: io::Error| FileCreationError::DirectoryCreationFailed(e.to_string());
+    let site = SafeDir::open_or_create(Path::new(site_path)).map_err(not_created)?;
+    WP_UPLOADS_RELATIVE_PATH
+        .split('/')
+        .try_fold(site, |dir, name| dir.subdir_or_create(name))
+        .map_err(not_created)?
+        .set_mode(WP_UPLOADS_PERMISSIONS)
+        .map_err(|e| FileCreationError::PermissionSetFailed(e.to_string()))
+}
+
+/// Checks, before anything is installed, that [`create_wp_uploads_directory`]
+/// would not meet a symlink or a non-directory. It checks again itself: the
+/// tree can change in between.
+///
+/// # Arguments
+///
+/// * `site_path` - Root directory of the site
+///
+/// # Errors
+///
+/// [`FileCreationError::DirectoryCreationFailed`] naming the first component
+/// of `wp-content/uploads` that exists but cannot be used.
+pub fn check_wp_uploads_path(site_path: &str) -> Result<(), FileCreationError> {
+    let opened = SafeDir::open(Path::new(site_path)).and_then(|site| {
         WP_UPLOADS_RELATIVE_PATH
-    );
-    let path = Path::new(&uploads_path);
-
-    if path.is_dir() {
-        return set_path_permissions(path, WP_UPLOADS_PERMISSIONS);
+            .split('/')
+            .try_fold(site, |dir, name| dir.subdir(name))
+    });
+    match opened {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            Err(FileCreationError::DirectoryCreationFailed(e.to_string()))
+        }
+        _ => Ok(()),
     }
-
-    create_directory_if_not_exists(&uploads_path, Some(WP_UPLOADS_PERMISSIONS))
 }
 
 /// Changes the ownership of a file or directory at the given path.
@@ -1511,14 +1547,14 @@ fn chown_path(path: &Path, uid: Option<Uid>, gid: Option<Gid>) -> Result<(), Fil
 /// - Sensitive files have restricted ownership
 /// - Group ownership aligns with collaboration needs
 /// # Symlinks
-/// `root` itself is always chowned, following it if it is a symlink, since the
-/// caller named that path explicitly. Symlinks *below* `root` are skipped:
-/// `chown` resolves them, so chowning one would silently change the ownership of
-/// its target — a file outside the tree the caller asked about. Skipping keeps
-/// the blast radius inside `root` and matches what `chown -R` does by default.
+/// `root` may be a symlink only where nobody but root can create one (see
+/// [`crate::utils::safe_dir`]). Entries *below* `root` that reach outside the
+/// tree, i.e. symlinks and hard-linked files, are skipped, so their target
+/// keeps its owner; swapping one in during the walk does not change that.
 ///
 /// # Implementation Details
-/// Utilizes `walkdir::WalkDir` for efficient recursive traversal of directories.
+/// Walks and changes owners through directory handles
+/// (`safe_dir::chown_tree`), never by path.
 /// The user and group are looked up once up front rather than per entry — a
 /// WordPress tree holds thousands of files, and each lookup queries the system
 /// user database.
@@ -1530,18 +1566,12 @@ pub fn set_path_owner_recursive(
     let uid = resolve_uid(user_name)?;
     let gid = resolve_gid(group_name)?;
 
-    chown_path(Path::new(path), uid, gid)?;
-
-    for entry in walkdir::WalkDir::new(path).min_depth(1) {
-        let entry = entry.map_err(|e| {
-            FileCreationError::PermissionSetFailed(format!("Walk error at {}: {}", path, e))
-        })?;
-        if entry.path_is_symlink() {
-            continue;
-        }
-        chown_path(entry.path(), uid, gid)?;
-    }
-    Ok(())
+    chown_tree(Path::new(path), uid, gid).map_err(|e| {
+        FileCreationError::PermissionSetFailed(format!(
+            "Cannot set ownership below {}: {}",
+            path, e
+        ))
+    })
 }
 
 /// Hands a path and everything below it to the web server user and group.
@@ -1566,7 +1596,7 @@ pub fn set_path_owner_recursive(
 ///
 /// # Symlinks
 ///
-/// Symlinked entries inside the tree are left untouched — see
+/// Symlinked and hard-linked entries inside the tree are left untouched — see
 /// [`set_path_owner_recursive`]. A plugin symlinked into `wp-content/plugins`
 /// from a developer checkout therefore keeps its original ownership instead of
 /// having the checkout handed to the web server.
@@ -2720,6 +2750,94 @@ require_once ABSPATH . 'wp-settings.php';
         // site lives in the command layer, so this only documents the behaviour.
         assert!(create_wp_uploads_directory(missing.to_str().unwrap()).is_ok());
         assert!(missing.join(WP_UPLOADS_RELATIVE_PATH).is_dir());
+    }
+
+    /// `wp-content` or `uploads` planted as a link: refused by the preflight
+    /// and by the creation, and the directory behind it keeps its mode.
+    #[test]
+    fn test_wp_uploads_directory_never_follows_a_symlink() {
+        for relative in ["wp-content", WP_UPLOADS_RELATIVE_PATH] {
+            let temp_dir = TempDir::new().unwrap();
+            let site = temp_dir.path().join("site");
+            let outside = temp_dir.path().join("outside");
+            fs::create_dir_all(&outside).unwrap();
+            set_path_permissions(&outside, 0o755).unwrap();
+            let link = site.join(relative);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+            let site = site.to_str().unwrap();
+            for result in [
+                check_wp_uploads_path(site),
+                create_wp_uploads_directory(site),
+            ] {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    format!(
+                        "Failed to create directory: '{}' is a symbolic link; refusing to follow it",
+                        link.display()
+                    )
+                );
+            }
+            let mode = fs::metadata(&outside).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+            assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn test_check_wp_uploads_path_accepts_missing_and_real_directories() {
+        let temp_dir = TempDir::new().unwrap();
+        let site = temp_dir.path().to_str().unwrap();
+        check_wp_uploads_path(site).unwrap();
+        assert!(!temp_dir.path().join("wp-content").exists());
+        fs::create_dir(temp_dir.path().join("wp-content")).unwrap();
+        check_wp_uploads_path(site).unwrap();
+        create_wp_uploads_directory(site).unwrap();
+        check_wp_uploads_path(site).unwrap();
+        fs::remove_dir(temp_dir.path().join(WP_UPLOADS_RELATIVE_PATH)).unwrap();
+        fs::write(temp_dir.path().join(WP_UPLOADS_RELATIVE_PATH), "").unwrap();
+        check_wp_uploads_path(site).unwrap_err();
+    }
+
+    /// A planted `wp-config-sample.php` must not get a root-only file copied
+    /// into the world-readable `wp-config.php`, nor block e2sp on a FIFO.
+    #[test]
+    fn test_create_wp_config_file_refuses_a_planted_sample() {
+        let temp_dir = TempDir::new().unwrap();
+        let private = temp_dir.path().join("private");
+        fs::write(&private, "private").unwrap();
+        for (kind, why) in [
+            ("symlink", "is a symbolic link"),
+            ("hard link", "has more than one hard link"),
+            ("fifo", "is not a regular file"),
+        ] {
+            let site = temp_dir.path().join(kind);
+            fs::create_dir(&site).unwrap();
+            let sample = site.join("wp-config-sample.php");
+            match kind {
+                "symlink" => std::os::unix::fs::symlink(&private, &sample).unwrap(),
+                "hard link" => fs::hard_link(&private, &sample).unwrap(),
+                _ => nix::unistd::mkfifo(&sample, nix::sys::stat::Mode::S_IRWXU).unwrap(),
+            }
+            let site_path = site.to_str().unwrap();
+            let error = create_wp_config_file(site_path, "db", "user", "pw", "localhost", "utf8")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("Cannot read wp-config-sample.php") && error.contains(why),
+                "{kind}: {error}"
+            );
+            assert!(!site.join("wp-config.php").exists(), "{kind}");
+        }
+    }
+
+    #[test]
+    fn test_open_new_file_needs_a_directory_and_a_name() {
+        for path in ["/", ""] {
+            let error = open_new_file(Path::new(path)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{path:?}");
+        }
     }
 
     // ===== Web Server Ownership Tests =====

@@ -33,9 +33,9 @@
 //! without root.
 
 use std::fmt;
-use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
+use std::fs::{self, DirBuilder, Permissions};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
@@ -48,6 +48,7 @@ use crate::constants::{
 };
 use crate::utils::bounded_process::{self, Input, ProcError, exit_code, timed_out_message};
 use crate::utils::php::PhpVersion;
+use crate::utils::safe_dir::open_dir_nofollow;
 use crate::utils::trust::{
     FileFacts, FileKind, ROOT_UID, UntrustedDir, check_dir_trust, check_regular_file,
     first_untrusted_parent, trusted_parents,
@@ -930,18 +931,6 @@ impl StateOwners {
     fn root_gid(&self) -> u32 {
         if self.root_uid == 0 { 0 } else { self.web_gid }
     }
-}
-
-/// Opens `path` as a directory without following a final symlink.
-///
-/// # Errors
-///
-/// The `open(2)` error (`ELOOP` for a symlink, `ENOTDIR` for a non-directory).
-fn open_dir_nofollow(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-        .open(path)
 }
 
 #[cfg(test)]
