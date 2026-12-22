@@ -3198,7 +3198,7 @@ fn update_with_wordpress(
 
     if let Err(e) = sites::check_wp_uploads_path(&nginx_config.root) {
         eprintln!("✗ Cannot install WordPress: {}", e);
-        eprintln!("  WordPress was not installed. Remove or replace that path, then retry.");
+        eprintln!("  WordPress was not installed. Correct the path named above, then retry.");
         return Err(());
     }
 

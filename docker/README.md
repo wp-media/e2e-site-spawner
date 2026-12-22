@@ -102,7 +102,7 @@ No public DNS or Let's Encrypt here, so `acme.sh` is emulated. It accepts exactl
 
 ## Site tree hardening tests
 
-`test_tree_*_as_root` (domains `tree-*.e2sp.test`): links into a throwaway root-owned directory. `update --wp` refuses a symlinked `wp-content`/`uploads` before installing; one planted during a `spawn`'s download fails and reverts it; symlinked and hard-linked files keep their owner; a site root symlinked by the admin still works, and `delete` removes only the link.
+`test_tree_*_as_root` (domains `tree-*.e2sp.test`): links into a throwaway root-owned directory. `update --wp` refuses a symlinked `wp-content`/`uploads` before installing; one planted during a `spawn`'s download fails and reverts it; symlinked and hard-linked files keep their owner; a site root symlinked by the admin still works, and `delete` removes only the link; with `/var/www/html` writable by others that link is refused, naming the directory and the fix (`E2SP_E2E=1` only).
 
 ## Setup + SSL tests
 

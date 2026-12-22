@@ -5512,20 +5512,74 @@ x67_license = "X67-LICENSE-VALUE-123"
         use std::os::unix::fs::MetadataExt;
         let mut life = LifecycleCleanup::fresh("tree-chown.e2sp.test");
         life.spawn(&["--no-wp"]);
-        let outside = Outside::new();
+        // Separate targets: a hard link already protects its file from being
+        // handed over, which would hide a followed symlink to it.
+        let (hard, outside) = (Outside::new(), Outside::new());
         let root = life.site.root();
-        std::fs::hard_link(outside.file(), format!("{root}/hard")).unwrap();
+        std::fs::hard_link(hard.file(), format!("{root}/hard")).unwrap();
         plant_link_as_web_user(&format!("{root}/soft"), &outside.file());
+        plant_link_as_web_user(&format!("{root}/soft-dir"), &outside.dir());
         std::fs::write(format!("{root}/plain"), "by root").unwrap();
 
         e2sp_ok(&["update", life.site.0, "--wp"]);
+        hard.assert_untouched();
         outside.assert_untouched();
         for handed_over in ["plain", "wp-config.php", "wp-content/uploads"] {
             let meta = std::fs::metadata(format!("{root}/{handed_over}")).unwrap();
             assert_ne!(meta.uid(), 0, "{handed_over} still belongs to root");
         }
         life.delete();
+        hard.assert_untouched();
         outside.assert_untouched();
+    }
+
+    /// Where others can write to `/var/www/html`, even the admin's site-root
+    /// link is refused; the message names that directory and the fix, and
+    /// applying it makes the update work.
+    #[test]
+    #[ignore]
+    fn test_tree_site_root_link_refusal_names_the_parent_as_root() {
+        let _root = root_test_lock();
+        use std::os::unix::fs::PermissionsExt;
+        let test = "test_tree_site_root_link_refusal_names_the_parent_as_root";
+        if !e2e_image_or_skip(test, "changes the mode of /var/www/html") {
+            return;
+        }
+        /// Restores the mode of the sites directory on drop.
+        struct SitesMode;
+        impl SitesMode {
+            /// Sets the mode.
+            fn set(mode: u32) {
+                let mode = std::fs::Permissions::from_mode(mode);
+                std::fs::set_permissions("/var/www/html", mode).unwrap();
+            }
+        }
+        impl Drop for SitesMode {
+            fn drop(&mut self) {
+                Self::set(0o755);
+            }
+        }
+        let mut life = LifecycleCleanup::fresh("tree-parent.e2sp.test");
+        life.spawn(&["--no-wp"]);
+        let elsewhere = tempfile::TempDir::new().unwrap();
+        std::fs::set_permissions(elsewhere.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let real = elsewhere.path().join("site");
+        std::fs::rename(life.site.root(), &real).unwrap();
+        std::os::unix::fs::symlink(&real, life.site.root()).unwrap();
+
+        let restore = SitesMode;
+        SitesMode::set(0o777);
+        let stderr = e2sp_refused(&["update", life.site.0, "--wp"]);
+        for part in [
+            "'/var/www/html' must not be group/world-writable (mode 0777)",
+            "sudo chmod go-w /var/www/html",
+        ] {
+            assert!(stderr.contains(part), "{stderr}");
+        }
+        assert!(!real.join("wp-includes").exists());
+        drop(restore);
+        e2sp_ok(&["update", life.site.0, "--wp"]);
+        life.delete();
     }
 
     /// An admin's own link at the site root (`/var/www/html` is root-owned, so

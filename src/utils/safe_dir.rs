@@ -14,9 +14,14 @@
 //!
 //! **Hard links** cannot be told apart from the original by opening them, so
 //! files with more than one link are neither read nor handed over. A user who
-//! can drop the extra link between the open and the check defeats that; it
-//! takes `fs.protected_hardlinks=0` (systemd sets `1`) to link a file they do
-//! not own in the first place.
+//! drops the extra link between the open and the check defeats that. With
+//! `fs.protected_hardlinks=1` (systemd's default) this gains nothing: users can
+//! then only link files they own or may already read and write. With `0` they
+//! can link any file on the same filesystem.
+//!
+//! **Known limit:** the walk in `chown_tree` keeps one descriptor open per
+//! directory level (its safety depends on that), so a tree nested deeper than
+//! the open-file limit (usually 1024) fails with "Too many open files".
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, Metadata};
@@ -32,6 +37,7 @@ use walkdir::cursor::{Cursor, Dir};
 use walkdir::os::unix::{MetadataExt as _, OpenOptionsExt as _};
 
 use crate::utils::trust::{FileFacts, FileKind, ROOT_UID, check_dir_trust};
+use crate::utils::untrusted::inline;
 
 /// An open directory and the path it was opened by (for messages only).
 ///
@@ -50,8 +56,31 @@ struct Location {
     parent: SafeDir,
     /// Its name.
     name: OsString,
-    /// Whether it may be a symlink (see the module's trust boundary).
-    follow: bool,
+    /// Whether it may be a symlink.
+    links: Links,
+}
+
+/// What to do when the entry to open is a symlink.
+#[derive(Debug, PartialEq, Eq)]
+enum Links {
+    /// Follow it: only root can have made it (see the module's trust boundary).
+    Follow,
+    /// Refuse it: it is inside a site, where anyone can make one.
+    Refuse,
+    /// Refuse a site root because its parent directory breaks the trust rule
+    /// given here, so others could have made the link.
+    RefuseUntrustedParent(String),
+}
+
+impl Location {
+    /// Opens the entry as a directory.
+    ///
+    /// # Errors
+    ///
+    /// See [`SafeDir::open_child`].
+    fn open(&self) -> io::Result<SafeDir> {
+        self.parent.open_child(&self.name, &self.links)
+    }
 }
 
 impl SafeDir {
@@ -81,7 +110,7 @@ impl SafeDir {
     pub(crate) fn open_or_create(path: &Path) -> io::Result<Self> {
         let at = locate(path, ROOT_UID)?;
         at.parent.create_dir_if_missing(&at.name)?;
-        at.parent.open_child(&at.name, at.follow)
+        at.open()
     }
 
     /// [`Self::open`] with an injectable trusted owner.
@@ -95,8 +124,7 @@ impl SafeDir {
     ///
     /// See [`Self::open`].
     fn open_trusting(path: &Path, trusted_uid: u32) -> io::Result<Self> {
-        let at = locate(path, trusted_uid)?;
-        at.parent.open_child(&at.name, at.follow)
+        locate(path, trusted_uid)?.open()
     }
 
     /// Opens the subdirectory `name`, never through a symlink.
@@ -109,7 +137,7 @@ impl SafeDir {
     ///
     /// It is missing (`NotFound`), a symlink, or not a directory.
     pub(crate) fn subdir(&self, name: &str) -> io::Result<Self> {
-        self.open_child(OsStr::new(name), false)
+        self.open_child(OsStr::new(name), &Links::Refuse)
     }
 
     /// [`Self::subdir`], creating it first (umask default mode) if missing.
@@ -212,15 +240,15 @@ impl SafeDir {
     /// # Arguments
     ///
     /// * `name` - A single file name.
-    /// * `follow` - Whether it may be a symlink.
+    /// * `links` - What to do if it is a symlink.
     ///
     /// # Errors
     ///
     /// The `openat(2)` error; a refused symlink is named as such.
-    fn open_child(&self, name: &OsStr, follow: bool) -> io::Result<Self> {
+    fn open_child(&self, name: &OsStr, links: &Links) -> io::Result<Self> {
         let mut options = OpenOptions::new();
         options.read(true);
-        if !follow {
+        if *links != Links::Follow {
             options.custom_flags(libc::O_NOFOLLOW);
         }
         match self.dir.open_dir_with(name, &options) {
@@ -228,8 +256,7 @@ impl SafeDir {
                 dir,
                 path: self.path.join(name),
             }),
-            Err(e) if follow => Err(name_path(&self.path.join(name), e)),
-            Err(e) => Err(self.explain_refusal(name, e)),
+            Err(e) => Err(self.explain_refusal(name, links, e)),
         }
     }
 
@@ -244,7 +271,8 @@ impl SafeDir {
     ///
     /// The `openat(2)` error; a refused symlink is named as such.
     fn open_nofollow(&self, name: &OsStr, flags: i32) -> io::Result<File> {
-        open_entry(&self.dir, name, flags).map_err(|e| self.explain_refusal(name, e))
+        open_entry(&self.dir, name, flags)
+            .map_err(|e| self.explain_refusal(name, &Links::Refuse, e))
     }
 
     /// Names the path in an `O_NOFOLLOW` open error and says so if a symlink
@@ -253,20 +281,32 @@ impl SafeDir {
     /// # Arguments
     ///
     /// * `name` - The entry that could not be opened.
+    /// * `links` - The policy it was opened with.
     /// * `error` - Why.
-    fn explain_refusal(&self, name: &OsStr, error: io::Error) -> io::Error {
+    fn explain_refusal(&self, name: &OsStr, links: &Links, error: io::Error) -> io::Error {
         let path = self.path.join(name);
         let is_link = self
             .dir
             .symlink_metadata(name)
             .is_ok_and(|meta| meta.file_type().is_symlink());
-        if is_link {
-            return io::Error::other(format!(
-                "'{}' is a symbolic link; refusing to follow it",
-                path.display()
-            ));
+        if !is_link || *links == Links::Follow {
+            return name_path(&path, error);
         }
-        name_path(&path, error)
+        let refusal = format!(
+            "'{}' is a symbolic link; refusing to follow it",
+            path.display()
+        );
+        io::Error::other(match links {
+            Links::RefuseUntrustedParent(rule) => {
+                let parent = self.path.display();
+                format!(
+                    "{refusal}, because others could have made it: '{parent}' {rule}. \
+                     Fix that with `sudo chown root:root {parent}` and `sudo chmod go-w {parent}`, \
+                     or make the site root a real directory"
+                )
+            }
+            _ => refusal,
+        })
     }
 }
 
@@ -287,7 +327,8 @@ fn open_entry(dir: &Dir, name: &OsStr, flags: i32) -> io::Result<File> {
     dir.open_file_with(name, &options)
 }
 
-/// Prefixes `error` with the path it is about, keeping its kind.
+/// Prefixes `error` with the path it is about, keeping its kind. Names inside
+/// a site are untrusted, so the path is shown cleaned and cut if very long.
 ///
 /// # Arguments
 ///
@@ -295,7 +336,10 @@ fn open_entry(dir: &Dir, name: &OsStr, flags: i32) -> io::Result<File> {
 /// * `error` - What went wrong with it.
 fn name_path(path: &Path, error: impl Into<io::Error>) -> io::Error {
     let error = error.into();
-    io::Error::new(error.kind(), format!("'{}': {error}", path.display()))
+    io::Error::new(
+        error.kind(),
+        format!("'{}': {error}", inline(&path.to_string_lossy())),
+    )
 }
 
 /// Opens the parent of `path` and decides whether `path` may be a symlink.
@@ -331,7 +375,10 @@ fn locate(path: &Path, trusted_uid: u32) -> io::Result<Location> {
             path: parent_path.to_path_buf(),
         },
         name: name.to_os_string(),
-        follow: check_dir_trust(&facts, trusted_uid).is_ok(),
+        links: match check_dir_trust(&facts, trusted_uid) {
+            Ok(()) => Links::Follow,
+            Err(rule) => Links::RefuseUntrustedParent(rule),
+        },
     })
 }
 
@@ -351,27 +398,48 @@ fn locate(path: &Path, trusted_uid: u32) -> io::Result<Location> {
 /// The first directory that cannot be opened or entry that cannot be changed.
 pub(crate) fn chown_tree(path: &Path, uid: Option<Uid>, gid: Option<Gid>) -> io::Result<()> {
     let at = locate(path, ROOT_UID)?;
-    let root = at.parent.open_child(&at.name, at.follow)?;
+    let root = at.open()?;
     fchown(&root.dir, uid, gid).map_err(|e| name_path(path, e))?;
 
+    let base = at.parent.path;
     // `max_open` must stay unlimited (the default): with a limit the walk
     // reopens directories by path, which follows planted links.
     let mut entries = Cursor::builder()
         .min_depth(1)
-        .follow_root_links(at.follow)
+        .follow_root_links(at.links == Links::Follow)
         .build_at(at.parent.dir, at.name);
     while let Some(entry) = entries.next() {
         let entry = match entry {
             Err(e) if vanished(&e) => continue,
-            entry => entry?,
+            Err(e) => return Err(walk_error(&base, e)),
+            Ok(entry) => entry,
         };
         let name = entry.dir_entry().file_name();
         let parent = entry
             .parent()
             .ok_or_else(|| io::Error::other("directory walk lost its parent handle"))?;
-        chown_entry(parent, name, uid, gid).map_err(|e| name_path(entry.dir_entry().path(), e))?;
+        chown_entry(parent, name, uid, gid)
+            .map_err(|e| name_path(&base.join(entry.dir_entry().path()), e))?;
     }
     Ok(())
+}
+
+/// The error for a failed walk step: its path and the OS error, which
+/// walkdir's own message leaves out.
+///
+/// # Arguments
+///
+/// * `base` - The directory the walk's paths are relative to.
+/// * `error` - From the walk.
+fn walk_error(base: &Path, error: walkdir::Error) -> io::Error {
+    let path = error
+        .path()
+        .map_or_else(|| base.to_path_buf(), |path| base.join(path));
+    // Without an OS error it is a symlink loop; only followed links make one.
+    let cause = error
+        .into_io_error()
+        .unwrap_or_else(|| io::Error::other("symbolic link loop"));
+    name_path(&path, cause)
 }
 
 /// Whether a walk error only says that an entry below the root is gone.
@@ -463,6 +531,8 @@ mod tests {
             fs::create_dir(fixture.outside()).unwrap();
             fs::write(fixture.outside().join("private"), "private").unwrap();
             set_mode(&fixture.outside(), 0o755);
+            // As e2sp makes it; also keeps it untrusted when root runs the tests.
+            set_mode(&fixture.site(), 0o777);
             fixture
         }
 
@@ -513,15 +583,18 @@ mod tests {
         nix::unistd::geteuid().as_raw()
     }
 
-    /// Asserts `result` refused `link` as a symlink, naming it.
-    fn assert_link_refused<T: std::fmt::Debug>(result: io::Result<T>, link: &Path) {
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            format!(
-                "'{}' is a symbolic link; refusing to follow it",
-                link.display()
-            )
+    /// Asserts `result` refused `link` as a symlink, naming it, and returns
+    /// the rest of the message.
+    fn assert_link_refused<T: std::fmt::Debug>(result: io::Result<T>, link: &Path) -> String {
+        let error = result.unwrap_err().to_string();
+        let refusal = format!(
+            "'{}' is a symbolic link; refusing to follow it",
+            link.display()
         );
+        match error.strip_prefix(&refusal) {
+            Some(rest) => rest.to_string(),
+            None => panic!("not refused as a link: {error}"),
+        }
     }
 
     #[test]
@@ -532,10 +605,15 @@ mod tests {
         set_mode(fixture.tmp.path(), 0o755);
         SafeDir::open_trusting(&link, own_uid()).unwrap();
         // Same parent, but owned by someone else than the trusted user.
-        assert_link_refused(SafeDir::open_trusting(&link, own_uid() + 1), &link);
+        let why = assert_link_refused(SafeDir::open_trusting(&link, own_uid() + 1), &link);
+        let parent = fixture.tmp.path().display();
+        let rule = format!("'{parent}' must be owned by uid {}", own_uid() + 1);
+        let remedy = format!("`sudo chown root:root {parent}` and `sudo chmod go-w {parent}`");
+        assert!(why.contains(&rule) && why.contains(&remedy), "{why}");
         for writable in [0o775, 0o757, 0o1777] {
             set_mode(fixture.tmp.path(), writable);
-            assert_link_refused(SafeDir::open_trusting(&link, own_uid()), &link);
+            let why = assert_link_refused(SafeDir::open_trusting(&link, own_uid()), &link);
+            assert!(why.contains("must not be group/world-writable"), "{why}");
         }
     }
 
@@ -575,7 +653,8 @@ mod tests {
         let site = fixture.open_site();
         let link = fixture.site().join("link");
         symlink(fixture.outside(), &link).unwrap();
-        assert_link_refused(site.subdir("link"), &link);
+        // Inside a site nobody's ownership is to blame: only the link is named.
+        assert_eq!(assert_link_refused(site.subdir("link"), &link), "");
         assert_link_refused(site.subdir_or_create("link"), &link);
 
         fs::write(fixture.site().join("file"), "").unwrap();
@@ -667,6 +746,47 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
+    /// The link to its own parent is a loop, and thus an error, only for a walk
+    /// that follows links. The two deep branches need more open directories
+    /// than any `max_open` limit below their depth allows: the second one
+    /// would then have lost its parent handle, which is an error too.
+    #[test]
+    fn chown_tree_never_follows_links_nor_closes_parents() {
+        let fixture = Fixture::new();
+        let site = fixture.site();
+        symlink(".", site.join("loop")).unwrap();
+        for branch in ["one", "two"] {
+            fs::create_dir_all(site.join(branch).join("d/".repeat(40))).unwrap();
+        }
+        chown_tree(&site, None, None).unwrap();
+    }
+
+    /// The OS error and a readable path, whatever was planted in the tree.
+    #[test]
+    fn walk_errors_name_the_cause_and_a_short_clean_path() {
+        let fixture = Fixture::new();
+        let deep = "d/".repeat(500);
+        let dir = fixture.site().join("a\nb");
+        fs::create_dir(&dir).unwrap();
+        let mut entries = Cursor::builder().min_depth(1).build(fixture.site());
+        assert!(entries.next().unwrap().is_ok());
+        fs::remove_dir(&dir).unwrap();
+        let error = walk_error(Path::new("/base"), entries.next().unwrap().unwrap_err());
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        let error = error.to_string();
+        assert!(
+            error.contains("/site/a b': ") && error.contains("os error 2"),
+            "{error}"
+        );
+
+        let denied = io::Error::from_raw_os_error(libc::EMFILE);
+        let error = name_path(Path::new(&deep), denied).to_string();
+        assert!(
+            error.len() < 500 && error.contains("Too many open files"),
+            "{error}"
+        );
+    }
+
     #[test]
     fn chown_tree_passes_links_and_special_files() {
         let fixture = Fixture::new();
@@ -681,8 +801,6 @@ mod tests {
     #[test]
     fn chown_tree_refuses_a_planted_root_link_and_a_missing_root() {
         let fixture = Fixture::new();
-        // World-writable, so not trusted whoever runs the tests.
-        set_mode(&fixture.site(), 0o777);
         let link = fixture.site().join("link");
         symlink(fixture.outside(), &link).unwrap();
         assert_link_refused(chown_tree(&link, None, None), &link);
@@ -695,17 +813,23 @@ mod tests {
     #[test]
     fn chown_entry_skips_links_and_vanished_entries() {
         let fixture = Fixture::new();
+        // Not the hard-linked file: its link count alone would protect it.
         let private = fixture.outside().join("private");
         symlink(&private, fixture.site().join("link")).unwrap();
-        fs::hard_link(&private, fixture.site().join("hard")).unwrap();
+        symlink(fixture.outside(), fixture.site().join("dir-link")).unwrap();
+        let linked = fixture.tmp.path().join("linked");
+        fs::write(&linked, "").unwrap();
+        fs::hard_link(&linked, fixture.site().join("hard")).unwrap();
         fs::write(fixture.site().join("plain"), "").unwrap();
         let site = fixture.open_site();
         let other = Some(Uid::from_raw(own_uid() + 1));
         let chown = |name: &str| chown_entry(&site.dir, OsStr::new(name), other, None);
-        for skipped in ["link", "hard", "missing"] {
+        for skipped in ["link", "dir-link", "hard", "missing"] {
             chown(skipped).unwrap();
         }
-        assert_eq!(fs::metadata(&private).unwrap().uid(), own_uid());
+        for kept in [&private, &fixture.outside(), &linked] {
+            assert_eq!(fs::metadata(kept).unwrap().uid(), own_uid());
+        }
         assert_eq!(chown("plain").is_ok(), own_uid() == ROOT_UID);
     }
 
