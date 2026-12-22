@@ -52,6 +52,7 @@ use crate::utils::trust::{
     FileFacts, FileKind, ROOT_UID, UntrustedDir, check_dir_trust, check_regular_file,
     first_untrusted_parent, trusted_parents,
 };
+use crate::utils::untrusted::{inline, quoted};
 
 /// `PATH` given to the sandboxed process (no root-specific entries).
 const SANDBOX_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
@@ -193,7 +194,8 @@ pub enum WpCliError {
 }
 
 impl fmt::Display for WpCliError {
-    /// One-line, user-facing description (stderr is included verbatim, trimmed).
+    /// User-facing description. The site's own PHP can write stderr and
+    /// stdout, so both are shown through [`crate::utils::untrusted`].
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotFound(msg) => write!(f, "not found: {msg}"),
@@ -206,19 +208,19 @@ impl fmt::Display for WpCliError {
                 label,
                 status: -1,
                 stderr,
-            } => write!(f, "{label} was killed by a signal: {}", stderr.trim()),
+            } => write!(f, "{label} was killed by a signal:{}", quoted(stderr)),
             Self::Failed {
                 label,
                 status,
                 stderr,
-            } => write!(f, "{label} failed (exit {status}): {}", stderr.trim()),
+            } => write!(f, "{label} failed (exit {status}):{}", quoted(stderr)),
             Self::TimedOut {
                 label,
                 after,
                 stderr,
             } => f.write_str(&timed_out_message(label, *after, stderr)),
             Self::Unexpected { label, output } => {
-                write!(f, "{label} returned unexpected output: {output}")
+                write!(f, "{label} returned unexpected output: {}", inline(output))
             }
         }
     }
