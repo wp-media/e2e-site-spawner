@@ -1,5 +1,5 @@
-//! `spawn`: checks everything first ([`check_spawn`]), then creates the site
-//! ([`provision`]). [`transact`] is the only place that rolls back, and does so
+//! `spawn`: checks everything first (`check_spawn`), then creates the site
+//! (`provision`). `transact` is the only place that rolls back, and does so
 //! at most once.
 
 use std::panic::{self, AssertUnwindSafe};

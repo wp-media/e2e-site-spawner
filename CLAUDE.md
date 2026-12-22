@@ -50,7 +50,9 @@ src/
 │   ├── json_output.rs       # --json I/O: StdoutGuard (stdout only for the document, all else to stderr; also completes on a non-blocking pipe), argv scan
 │   ├── outcome.rs           # what commands return (CommandOutput / CommandError, stable codes) and the --json document (pure)
 │   ├── panic_guard.rs       # panic hook (hides run-time text) and guarded(): a panic becomes `internal_error`, exit 1
-│   ├── commands.rs          # spawn / delete / deactivate / activate / update / list
+│   ├── commands.rs          # delete / deactivate / activate / update / list, SpawnSteps, checks shared with spawn
+│   ├── spawn.rs             # spawn: check_spawn (changes nothing), provision (never rolls back), transact (the one rollback)
+│   ├── recovery.rs          # what a failed spawn leaves: `state`, `recovery` commands, rollback report (pure)
 │   ├── https_urls.rs        # update --ssl beyond the certificate: already-on-https no-op, WordPress URLs to https, resume, messages
 │   ├── spawn_checks.rs      # spawn preflight: existing SSL dir / database, DB name length (nothing changed)
 │   ├── setup.rs             # --setup preflight, spawn setup run, summary, failure hints
@@ -107,11 +109,14 @@ Design and decisions of `--setup`: `docs/plans/wp-auto-setup.md`.
 
 ### Key patterns to preserve
 
-- **Transactional rollback.** `spawn` records each completed action in a
-  `Vec<SpawnSteps>` (see `cli/commands.rs`). On any failure it calls
-  `utils::sites::revert_site_spawn`, which undoes steps in reverse (LIFO),
-  groups related steps to avoid redundant cleanup, reloads Nginx if it had
-  loaded the site (`NginxReloaded`), then `process::exit(1)`.
+- **Transactional rollback.** `cli::spawn::provision` records each completed
+  action in a `Vec<SpawnSteps>` and returns its first error with `?`; it never
+  rolls back. Only `transact` calls `utils::sites::revert_site_spawn`, at most
+  once, after an error or a panic. That undoes steps in reverse (LIFO), groups
+  related steps to avoid redundant cleanup, reloads Nginx if it had loaded the
+  site (`NginxReloaded`) and reports each step. A step that can leave something
+  it did not record must say so (`ProvisionError::leaving`): the error's `state`
+  is `rolled_back` only if that is proven (`cli::recovery`).
   New multi-step, state-mutating operations should follow the same
   track-then-revert approach.
 - **Validate Nginx around every change.** Call `validate_nginx_configuration()`
@@ -184,9 +189,8 @@ The codebase uses a deliberate two-layer strategy — follow it:
   error boundary. Report a clear, user-facing message using the existing
   `✓`/`✗` + `colored` style and return it (`CommandError::report`); only `main`
   ends the process. Not converted yet: functions with
-  `#[expect(clippy::exit)]`, which call `process::exit(1)` or, for a
-  partially-completed spawn, `revert_site_spawn`; add no new ones (they unwrap a
-  converted helper with `cli::or_exit`). Panics must never reach
+  `#[expect(clippy::exit)]`, which call `process::exit(1)`; add no new ones (they
+  unwrap a converted helper with `cli::or_exit`). Panics must never reach
   the user.
 - **Existing `unwrap`/`panic!` are intentional invariants** — preserve their
   intent, don't cargo-cult more: clap guarantees a required positional arg is
@@ -319,8 +323,8 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 1069 unit + 63 integration + 32 golden + 26 JSON + 29 e2e-shard
-pass; 163 are `#[ignore]`d (37 unit + 114 integration + 9 golden + 3 JSON: root / Nginx / MySQL / WP-CLI /
+**zero warnings**. `cargo test --locked`: 1105 unit + 63 integration + 32 golden + 26 JSON + 29 e2e-shard
+pass; 174 are `#[ignore]`d (42 unit + 115 integration + 14 golden + 3 JSON: root / Nginx / MySQL / WP-CLI /
 network / acme.sh), all green in the Docker e2e stack on both databases (the 10
 `test_pebble_*` ones in its Pebble leg, skipped elsewhere).
 **Keep it green — do not introduce new fmt/clippy violations, test failures, or

@@ -7,6 +7,7 @@
 //! # Command Overview
 //!
 //! - **spawn**: Creates new sites with optional WordPress and SSL
+//!   ([`crate::cli::spawn`]; its steps and shared checks are here)
 //! - **delete**: Completely removes sites and all resources
 //! - **deactivate**: Temporarily disables site access
 //! - **activate**: Re-enables deactivated sites
