@@ -1,0 +1,24 @@
+Preparing to update site: golden-ssl-update.e2sp.test
+✓ Site 'golden-ssl-update.e2sp.test' already uses PHP 8.3; nothing to change
+Attempting to enable SSL for this site...
+✓ SSL directory created successfully
+
+[94m🔐[0m Generating SSL certificate for '[97mgolden-ssl-update.e2sp.test[0m'
+[90m────────────────────────────────────────────────────────────[0m
+  [96m1.[0m Requesting certificate from Let's Encrypt...
+  [93mℹ️[0m Incomplete or unregistered certificate from a previous attempt found, re-issuing
+  [92m✓[0m Certificate issued successfully
+  [96m2.[0m Installing certificate to nginx directories...
+[90m────────────────────────────────────────────────────────────[0m
+[92m🎉[0m SSL certificate generated and installed successfully!
+
+[94m📋[0m Certificate details:
+  • Domain: [97mgolden-ssl-update.e2sp.test[0m
+  • Private key: [97m/etc/nginx/ssl/golden-ssl-update.e2sp.test/privkey.pem[0m
+  • Certificate: [97m/etc/nginx/ssl/golden-ssl-update.e2sp.test/fullchain.pem[0m
+  • Auto-renewal: [92mEnabled via acme.sh cron[0m
+✓ SSL certificates generated and installed successfully
+✓ Nginx configuration file updated for HTTPS successfully
+✓ SSL successfully enabled for site 'golden-ssl-update.e2sp.test'
+✓ Nginx reloaded successfully
+✓ Site 'golden-ssl-update.e2sp.test' updated successfully

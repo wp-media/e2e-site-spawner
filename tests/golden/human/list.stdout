@@ -1,0 +1,11 @@
+
+Site list:
+
+  golden-life.e2sp.test - ssl, wp, php 8.3 - (deactivated)
+  golden-manual.e2sp.test - (active) - not managed by e2sp
+  qa-fixture.e2sp.test - wp, php 8.5 - (active)
+
+Summary:
+  Total sites: 3 (2 active, 1 deactivated)
+  Managed by e2sp: 2
+  Not managed by e2sp: 1

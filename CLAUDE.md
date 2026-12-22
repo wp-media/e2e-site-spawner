@@ -87,7 +87,11 @@ src/
     └── wp_setup.rs          # setup plan incl. non-admin user (pure) + fail-fast executor, is_installed
 tests/
 ├── integration_tests.rs     # CLI tests + #[ignore] root e2e tests
-└── support/mod.rs           # root-test safety gates, shared with unit tests (crate::test_support)
+├── human_golden.rs          # full human output vs golden/human/<case>.{stdout,stderr} (+ #[ignore] root cases)
+├── golden/human/            # golden files; regenerate, never edit by hand (docker/README.md)
+└── support/
+    ├── mod.rs               # root-test safety gates, shared with unit tests (crate::test_support)
+    └── golden.rs            # golden-file compare, masks, diff, E2SP_UPDATE_GOLDEN
 docker/                      # Docker e2e stack (see docker/README.md)
 ```
 
@@ -240,6 +244,10 @@ All new code MUST be tested and MUST NOT break existing passing tests.
 - **Unit tests** live inline in `#[cfg(test)] mod tests` next to the code they
   cover. **Integration/CLI tests** live in `tests/integration_tests.rs` and
   drive the built `e2sp` binary via `assert_cmd` + `predicates`.
+- **Golden tests** (`tests/human_golden.rs`) compare the human output byte for
+  byte, so a changed message fails them. Only if the change is intended,
+  regenerate ([`docker/README.md`](docker/README.md#golden-output-tests)) and
+  name the changed files in the commit message.
 - Tests that require **root**, a live **Nginx**/**MySQL**, **network** (the
   WordPress download), **WP-CLI** or **acme.sh** are marked `#[ignore]`. Preserve
   this convention: pure logic must be unit-testable without root or system
@@ -258,7 +266,7 @@ All new code MUST be tested and MUST NOT break existing passing tests.
   when you touch `utils::db`).
 - **Root-test rules** (`tests/support/mod.rs`): every root test starts with
   `let _root = root_test_lock();` (a meta-test enforces it for
-  `tests/integration_tests.rs`), uses dedicated names (`*.e2sp.test` sites
+  `tests/integration_tests.rs` and `tests/human_golden.rs`), uses dedicated names (`*.e2sp.test` sites
   checked absent first, unique `wp_test_*` DBs) and cleans up via drop
   guards. Tests that make e2sp `--issue` must call
   `fake_acme_or_skip` (real acme.sh → `SKIPPED`), `fake_or_pebble_acme_or_skip`
@@ -289,8 +297,8 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 1019 unit + 60 integration pass; 146
-are `#[ignore]`d (37 unit + 109 integration: root / Nginx / MySQL / WP-CLI /
+**zero warnings**. `cargo test --locked`: 1019 unit + 61 integration + 31 golden pass; 152
+are `#[ignore]`d (37 unit + 109 integration + 6 golden: root / Nginx / MySQL / WP-CLI /
 network / acme.sh), all green in the Docker e2e stack on both databases (the 10
 `test_pebble_*` ones in its Pebble leg, skipped elsewhere).
 **Keep it green — do not introduce new fmt/clippy violations, test failures, or

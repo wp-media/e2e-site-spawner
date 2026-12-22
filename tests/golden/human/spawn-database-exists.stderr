@@ -1,0 +1,4 @@
+✗ Cannot create site 'golden-db.e2sp.test': its database 'wp_golden_db_e2sp_test' already exists.
+  Nothing was changed. No /var/www/html/<site>/wp-config.php was found naming it, but that does not prove it is unused: look inside first, or choose another site name.
+  If nobody needs it, back it up, drop only it as MySQL root and retry: DROP DATABASE `wp_golden_db_e2sp_test`;
+  Careful: `e2sp delete golden-db.e2sp.test --force` can remove more than this: anything left under the name (site and SSL directory, database, acme.sh registration).

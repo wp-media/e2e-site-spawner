@@ -1,0 +1,5 @@
+error: unrecognized subcommand 'frobnicate'
+
+Usage: e2sp [COMMAND]
+
+For more information, try '--help'.

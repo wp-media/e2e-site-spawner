@@ -38,7 +38,7 @@ docker run --rm -v "$PWD:$PWD" -v "$target:$target" -w "$PWD" e2sp-e2e:nginx \
 ```
 
 - Filter tests: append `-- <name filter>` (passed to every binary; with `--acme pebble` it selects from `tests.txt`), e.g. `-- qa_`.
-- Threads: the runner passes `--test-threads=1` (readable output). Every root test also holds a per-binary lock (`tests/support/mod.rs`; `test_every_ignored_test_takes_the_root_lock` enforces it for `tests/integration_tests.rs`), so running a binary with more threads is safe too.
+- Threads: the runner passes `--test-threads=1` (readable output). Every root test also holds a per-binary lock (`tests/support/mod.rs`; `test_every_ignored_test_takes_the_root_lock` and `test_every_ignored_golden_test_takes_the_root_lock` enforce it for `tests/integration_tests.rs` and `tests/human_golden.rs`), so running a binary with more threads is safe too.
 - Explore interactively: `docker run --rm -it -v "$PWD:$PWD" -w "$PWD" e2sp-e2e:nginx` (then e.g. `target/debug/e2sp spawn a.test`, `curl -H 'Host: a.test' http://127.0.0.1`).
 - PHP versions: `--build-arg PHP_VERSIONS="…"` (default `8.1 8.3 8.5`). Keep all three for the test suite: `test_spawn_with_php_as_root` uses 8.3, `test_update_php_as_root` switches 8.1 → 8.5, and the `qa_*` tests use the default 8.5. Without 8.1 or 8.3 the two `--php` tests still pass, but only through their "not available" branch.
 - Needs internet: the fixture and every WordPress spawn download `wordpress.org/latest.tar.gz` (the `test_mirror_*` tests a pinned `wordpress.org/wordpress-<ver>.tar.gz`, set through `[wordpress] download_url`).
@@ -156,6 +156,17 @@ Not covered: public DNS, Let's Encrypt's own limits and wording, IPv6 validation
 ## WordPress https URL tests
 
 `test_urls_*_as_root` (domains `urls-*.e2sp.test`, fake acme.sh required): `update --ssl` on an installed WordPress switches `siteurl`/`home`, is a no-op when nothing is left and finishes a partial switch without a new certificate; other host, custom port, `WP_HOME` (literal and built from the request), multisite and a site that does not load are only warned about; a not-installed WordPress is unaffected; a vetoed write exits 1, keeps SSL and prints a command that works as printed; an option overridden by a plugin does not block the other; look-alike commands and 8 MiB printed by the site are quoted and cut; a commented-out HTTPS block never switches, and `update --setup` then installs with `http` and a warning. With `E2SP_E2E=1` only: an expired certificate refuses the first-time, resumed and no-op `--ssl`; a missing `openssl` is named as such; WP-CLI moved away (SSL succeeds with a warning), a failed final reload and an occupied port 443 (URLs wait for the re-run), the no-op with custom `listen` addresses (IPv6 when available), `--php` and `--wp --setup`.
+
+## Golden output tests
+
+`golden_*_as_root` (`tests/human_golden.rs`; domains `golden-*.e2sp.test`, `E2SP_E2E=1` only, the SSL ones need the fake acme.sh) compare e2sp's whole stdout and stderr, and its exit code, with `tests/golden/human/<case>.{stdout,stderr}`; the cases without root run in plain `cargo test`. Masked: the e2sp path, generated passwords (exactly 24 letters or digits), date and pid of nginx's messages, the WP-CLI version. Not checked: how the two streams interleave. The files also hold nginx's and the fake acme.sh's own messages, so an update of those can change them. A failing setup step is injected by a script in place of the WP-CLI phar, so apart from the wordpress.org download nothing depends on a live service.
+
+Regenerate after an intended change of the output, then review `git diff`. These runs always end as failed, and a case that is no longer used must be deleted by hand:
+
+```bash
+E2SP_UPDATE_GOLDEN=1 cargo test --test human_golden  # as a normal user: cases without root
+# Steps 1-3 above, with `-e E2SP_UPDATE_GOLDEN=1` for `docker run` and `-- golden_` at the end
+```
 
 ## CI
 

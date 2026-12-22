@@ -351,6 +351,7 @@ dependencies = [
  "nix",
  "predicates",
  "rand",
+ "regex",
  "serde",
  "tempfile",
  "toml",

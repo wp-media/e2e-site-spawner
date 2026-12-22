@@ -1,0 +1,31 @@
+Preparing to create site: golden-ssl.e2sp.test
+
+
+⚠️  SSL CONFIGURATION WARNING ⚠️
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+For SSL installation to succeed:
+• The domain 'golden-ssl.e2sp.test' MUST already be pointing to this server
+• DNS propagation must be complete
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+WordPress will not be installed on this site.
+✓ Nginx configuration file for HTTP created successfully
+✓ Site directory created successfully
+SSL will be enabled for this site.
+✓ SSL directory created successfully
+
+🔐 Generating SSL certificate for 'golden-ssl.e2sp.test'
+────────────────────────────────────────────────────────────
+  1. Requesting certificate from Let's Encrypt...
+  ✓ Certificate issued successfully
+  2. Installing certificate to nginx directories...
+────────────────────────────────────────────────────────────
+🎉 SSL certificate generated and installed successfully!
+
+📋 Certificate details:
+  • Domain: golden-ssl.e2sp.test
+  • Private key: /etc/nginx/ssl/golden-ssl.e2sp.test/privkey.pem
+  • Certificate: /etc/nginx/ssl/golden-ssl.e2sp.test/fullchain.pem
+  • Auto-renewal: Enabled via acme.sh cron
+✓ SSL certificates generated and installed successfully
+✓ Nginx configuration file updated for HTTPS successfully
+✓ Site files ownership set to www-data
