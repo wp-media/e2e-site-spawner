@@ -10,6 +10,10 @@ pub mod config;
 /// variants of legacy sites).
 pub mod conf_scan;
 
+/// Whether e2sp's HTTPS block in a site config is active (parsed, not
+/// searched).
+pub mod https_block;
+
 /// Managed-marker guard deciding what lifecycle commands may do to a site's
 /// config files.
 pub mod managed;

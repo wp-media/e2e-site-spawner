@@ -18,6 +18,10 @@ pub mod commands;
 /// [`setup::update`].
 mod update_steps;
 
+/// `update --ssl` on an installed WordPress: switches its URLs to `https://`
+/// once HTTPS is live.
+mod https_urls;
+
 /// `--setup` glue: profile resolution, WP-CLI preflight, setup run and
 /// login summary.
 pub mod setup;

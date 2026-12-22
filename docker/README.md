@@ -1,15 +1,16 @@
 # Docker e2e stack
 
-Throwaway all-in-one container laid out like a QA LNMP host (Debian trixie-slim: nginx, PHP-FPM 8.1/8.3/8.5 from sury, MariaDB, WP-CLI at `/usr/local/bin/wp`, `runuser`). It runs e2sp's root-only `#[ignore]` tests safely: everything they mutate dies with the container. **Test use only** — fixed credentials, no hardening.
+Throwaway all-in-one container laid out like a QA LNMP host (Debian trixie-slim: nginx, PHP-FPM 8.1/8.3/8.5 from sury, MariaDB or MySQL 8.4 LTS, WP-CLI at `/usr/local/bin/wp`, `runuser`). It runs e2sp's root-only `#[ignore]` tests safely: everything they mutate dies with the container. **Test use only** — fixed credentials, no hardening.
 
 | Path | Role |
 | --- | --- |
-| `common/entrypoint.sh` | Runs under `tini` (PID 1: reaps daemons, forwards signals). Starts MariaDB (+ `db-init.sql`), every `php-fpmX.Y`, then the flavour's `start-web`; waits for sockets; `exec "$@"`. |
+| `common/entrypoint.sh` | Runs under `tini` (PID 1: reaps daemons, forwards signals). Starts the image's database server (+ its bootstrap SQL; logs its version), every `php-fpmX.Y`, then the flavour's `start-web`; waits until each is ready; `exec "$@"`. `docker stop` + `start` works. |
 | `common/db-init.sql` | Creates the `wordpress` DB user e2sp grants to (it never creates it). |
+| `common/mysql/` | MySQL variant only: `my.cnf` (server defaults, Debian socket path, `auth_socket` plugin) and `db-init.sql` (passwordless `root` over the socket). |
 | `common/run-tests.sh` | `e2sp-e2e-run-tests` (`--help`): spawns a WordPress fixture for the `qa_*` tests (aborts the run if that fails), runs each test binary with `--ignored --test-threads=1`, deletes the fixture. |
 | `common/fake-acme.sh` | Installed as `/usr/local/bin/acme.sh`: offline acme.sh for the SSL tests (details below). |
 | `common/shims/{sudo,systemctl}` | Only for the reloadcmd e2sp gives acme.sh (`sudo systemctl reload nginx && chown …`): `sudo` runs its argv as root (no options), `systemctl` supports only `reload nginx` (→ `nginx -s reload`). Anything else exits 1. Neither exists in the image otherwise. |
-| `nginx/` | `Dockerfile` + `start-web.sh` → image `e2sp-e2e:nginx`. A future `apache/` flavour provides the same two files. |
+| `nginx/` | `Dockerfile` + `start-web.sh` → image `e2sp-e2e:nginx` (MariaDB) or, with `--build-arg DB=mysql`, `e2sp-e2e:nginx-mysql` ([Databases](#databases)). A future `apache/` flavour provides the same two files. |
 
 ## Run locally
 
@@ -18,6 +19,8 @@ From the repo root (needs Docker with BuildKit and `jq`):
 ```bash
 # 1. Image (~130 MB compressed). Context is the repo root; .dockerignore sends only docker/.
 docker build -f docker/nginx/Dockerfile -t e2sp-e2e:nginx .
+#    MySQL instead of MariaDB (in step 3 use this tag and `--db mysql`):
+#    docker build -f docker/nginx/Dockerfile --build-arg DB=mysql -t e2sp-e2e:nginx-mysql .
 
 # 2. Test binaries, built on the host (also builds <target>/debug/e2sp).
 #    `target` honours CARGO_TARGET_DIR / build.target-dir.
@@ -28,7 +31,7 @@ bins=$(cargo test --no-run --locked --message-format=json \
 # 3. Run them as root in the container. Mount the repo and the target dir at
 #    the SAME paths: integration tests embed the e2sp path at compile time.
 docker run --rm -v "$PWD:$PWD" -v "$target:$target" -w "$PWD" e2sp-e2e:nginx \
-  e2sp-e2e-run-tests --e2sp "$target/debug/e2sp" $bins
+  e2sp-e2e-run-tests --db mariadb --e2sp "$target/debug/e2sp" $bins
 ```
 
 - Filter tests: append `-- <name filter>` (passed to every binary), e.g. `-- qa_`.
@@ -37,7 +40,25 @@ docker run --rm -v "$PWD:$PWD" -v "$target:$target" -w "$PWD" e2sp-e2e:nginx \
 - PHP versions: `--build-arg PHP_VERSIONS="…"` (default `8.1 8.3 8.5`). Keep all three for the test suite: `test_spawn_with_php_as_root` uses 8.3, `test_update_php_as_root` switches 8.1 → 8.5, and the `qa_*` tests use the default 8.5. Without 8.1 or 8.3 the two `--php` tests still pass, but only through their "not available" branch.
 - Needs internet: the fixture and every WordPress spawn download `wordpress.org/latest.tar.gz` (the `test_mirror_*` tests a pinned `wordpress.org/wordpress-<ver>.tar.gz`, set through `[wordpress] download_url`).
 - Binaries must not need a glibc newer than trixie's (2.41). If they do (`GLIBC_2.4x not found`), build them in `rust:<ver>-slim-trixie` (`<ver>` ≥ 1.100, the MSRV) with the same mount path.
-- Service logs: MariaDB `/var/log/e2sp-e2e/mariadb.log`, nginx `/var/log/nginx/`, PHP-FPM `/var/log/phpX.Y-fpm.log`. Startup timeout per service: `-e E2SP_E2E_TIMEOUT=60` (seconds, default 30).
+- Service logs: database `/var/log/e2sp-e2e/{mariadb,mysql}.log`, nginx `/var/log/nginx/`, PHP-FPM `/var/log/phpX.Y-fpm.log`. Startup timeout per service: `-e E2SP_E2E_TIMEOUT=60` (seconds, default 30).
+
+## Databases
+
+Build arg `DB` selects the `db-<DB>` Dockerfile stage; all else is shared, and the full suite passes on both.
+
+- `mariadb` (default): Debian's 11.8.
+- `mysql`: 8.4 (the 8.x LTS line; Oracle premier support until April 2029), copied from the official `mysql` image pinned by digest: Debian has no MySQL, Oracle's apt repo is amd64-only. `root` uses `auth_socket`, `wordpress` the server's default `caching_sha2_password`. CI covers 8.4 only; the `utils::db` root tests were also run once by hand against 8.0.46 (Ubuntu 24.04's version) and passed.
+
+The runner's required `--db` names the server a run is meant for and is compared with what the server reports, so an image with the wrong one fails. The tests and the runner use the `mariadb` client, else `mysql`. Measured differences that matter to `src/utils/db.rs` (11.8.9 / 8.4.13; `lock_wait_timeout` = e2sp's session limit):
+
+| Case | MariaDB | MySQL |
+| --- | --- | --- |
+| `CREATE`/`DROP DATABASE` blocked by a metadata lock | 1205 at `lock_wait_timeout` | same |
+| `GRANT`/`REVOKE`, `mysql.db` locked by `LOCK TABLES … WRITE` | waits on; the client I/O limit ends it | 1205 at `lock_wait_timeout` |
+| `GRANT`, open transaction holding row locks on `mysql.db` | not blocked | 1205 at `lock_wait_timeout` (metadata lock, not InnoDB's 50 s) |
+| `FLUSH PRIVILEGES`, `mysql.db` locked by `LOCK TABLES … WRITE` | waits on; client I/O limit | same |
+| `KILL CONNECTION` of a waiting session; of an ended one | ends at once, statement never applied; 1094 | same |
+| `DROP DATABASE`, then `REVOKE` | grant row stays until the `REVOKE`, which removes only the exact name's row; without one: 1141 | same, also with `partial_revokes=ON` |
 
 ## Offline SSL (fake `acme.sh`)
 
@@ -49,7 +70,7 @@ No public DNS or Let's Encrypt here, so `acme.sh` is emulated. It accepts exactl
 - `--install-cert` saves the install keys (`Le_Real*Path`, base64 `Le_ReloadCmd`), copies key (0600) + fullchain, then runs the reloadcmd in the cert dir (via the shims).
 - `E2SP_FAKE_ACME_LOG=<file>`: append each invocation's argv to the file (tests use it to prove e2sp did not `--issue`).
 - Failure injection: `E2SP_FAKE_ACME_FAIL=issue` (verify error after the conf is saved, no cert), `install` (files copied, then reload error) or `hang` (`--issue` saves the conf, then runs a foreground `sleep 600` whose pid it writes to `<d>_ecc/hang.pid`, like acme.sh's `curl`: drives `test_acme_issue_timeout_kills_and_rolls_back_as_root` and `test_sigint_during_acme_issue_kills_its_group_as_root`). Other values → exit 1 for every command except `--version`.
-- `acme.sh --version` prints the marker `e2sp-fake-acme`. Every test that makes e2sp request a certificate (`--issue`: the `test_ssl_*_as_root` tests on `ssl-*.e2sp.test`, `test_ssl_requires_acme_sh_as_root`, the `test_x67_*_as_root` tests, `test_acme_fallback_outside_path_spawn_and_delete_as_root` and `test_delete_fails_closed_without_usable_acme_as_root` (these two also install `/root/.acme.sh/acme.sh`, so they need `E2SP_E2E=1` too), and the `ssl.rs` unit tests that call `generate_ssl`) is `#[ignore]`d and runs only when it is present; otherwise each prints `SKIPPED (<test>): acme.sh is not the e2sp fake` on stderr and passes, so a QA VM with the real acme.sh never requests certificates. Root tests that only `delete` (lifecycle, guard, `root-*` tests) are not gated: `delete` asks acme.sh about (and at most `--remove`s) the test's own `*.e2sp.test` name, whose acme.sh state the test verified absent first. The image sets `E2SP_E2E=1` (only the exact value `1` counts): there a missing or broken fake makes the gated tests fail instead of skip. Rollback tests assert e2sp's artefacts are gone and the domain was unregistered (`<d>.conf.removed`); a failed `update --ssl` keeps a registration that predates it. Real issuance is still checked on the QA VM.
+- `acme.sh --version` prints the marker `e2sp-fake-acme`. Every test that makes e2sp request a certificate (`--issue`: the `test_ssl_*_as_root` tests on `ssl-*.e2sp.test`, `test_ssl_requires_acme_sh_as_root`, the `test_x67_*_as_root` and `test_urls_*_as_root` tests, `test_acme_fallback_outside_path_spawn_and_delete_as_root` and `test_delete_fails_closed_without_usable_acme_as_root` (these two also install `/root/.acme.sh/acme.sh`, so they need `E2SP_E2E=1` too), and the `ssl.rs` unit tests that call `generate_ssl`) is `#[ignore]`d and runs only when it is present; otherwise each prints `SKIPPED (<test>): acme.sh is not the e2sp fake` on stderr and passes, so a QA VM with the real acme.sh never requests certificates. Root tests that only `delete` (lifecycle, guard, `root-*` tests) are not gated: `delete` asks acme.sh about (and at most `--remove`s) the test's own `*.e2sp.test` name, whose acme.sh state the test verified absent first. The image sets `E2SP_E2E=1` (only the exact value `1` counts): there a missing or broken fake makes the gated tests fail instead of skip. Rollback tests assert e2sp's artefacts are gone and the domain was unregistered (`<d>.conf.removed`); a failed `update --ssl` keeps a registration that predates it. Real issuance is still checked on the QA VM.
 
 ## Lifecycle tests
 
@@ -87,6 +108,10 @@ No public DNS or Let's Encrypt here, so `acme.sh` is emulated. It accepts exactl
 
 `test_x67_*_as_root` (block `P6.7`; domains `x67-*.e2sp.test`, fake acme.sh required; the two that write `/etc/e2sp/config.toml` also need `E2SP_E2E=1`): `spawn --setup --ssl`, `update --ssl --setup` and `update --wp --ssl --setup` install with an `https` site URL; the `update --setup` re-run hint drops flags whose feature exists and works as printed; `update --wp --setup` on an installed site is refused before any change; after a (simulated) restore the kept certificates block `--ssl` until removed as the message says; a failed setup (invalid locale) reverts the spawn with and without `--ssl` (acme.sh unregistered). Profile secrets never appear in the output.
 
+## WordPress https URL tests
+
+`test_urls_*_as_root` (domains `urls-*.e2sp.test`, fake acme.sh required): `update --ssl` on an installed WordPress switches `siteurl`/`home`, is a no-op when nothing is left and finishes a partial switch without a new certificate; other host, custom port, `WP_HOME` (literal and built from the request), multisite and a site that does not load are only warned about; a not-installed WordPress is unaffected; a vetoed write exits 1, keeps SSL and prints a command that works as printed; an option overridden by a plugin does not block the other; look-alike commands and 8 MiB printed by the site are quoted and cut; a commented-out HTTPS block never switches, and `update --setup` then installs with `http` and a warning. With `E2SP_E2E=1` only: an expired certificate refuses the first-time, resumed and no-op `--ssl`; a missing `openssl` is named as such; WP-CLI moved away (SSL succeeds with a warning), a failed final reload and an occupied port 443 (URLs wait for the re-run), the no-op with custom `listen` addresses (IPv6 when available), `--php` and `--wp --setup`.
+
 ## CI
 
-The reusable `.github/workflows/e2e.yml` (job `E2E (nginx)`) runs the steps above on `ubuntu-24.04` (x64). `ci.yml` calls it (`e2e / E2E (nginx)`) for every push/PR on `develop`, the weekly schedule and manual dispatch, as part of the `CI` gate (`develop` has no branch protection, so it does not block merges); `release-cli.yml` calls it before publishing a release. Differences from the local commands: the image is built with buildx, cached in the GHA cache (scope `e2e-<server>`) and never pushed; the container runs without `--rm`, so on failure its `/var/log` can be copied out and uploaded as artifact `e2e-logs-<server>` (7 days, one directory plus console output per attempt; also uploaded when a retry passed); if the run fails and its output holds e2sp's wordpress.org download error with a curl network exit code (`Command failed with status exit status: <6|7|18|22|28|35|52|56|92>:`, i.e. after e2sp's own curl retries), the whole run is retried once in a fresh container (`e2sp-e2e-retry`, logged as a warning) and that retry must pass. Any other failure fails at once. New flavours join through its `matrix.server`.
+The reusable `.github/workflows/e2e.yml` (jobs `E2E (nginx)` = MariaDB and `E2E (nginx-mysql)`, in parallel, both the full suite) runs the steps above on `ubuntu-24.04` (x64). `ci.yml` calls it (`e2e / E2E (…)`) for every push/PR on `develop`, the weekly schedule and manual dispatch, as part of the `CI` gate (`develop` has no branch protection, so it does not block merges); `release-cli.yml` calls it before publishing a release. Differences from the local commands: the image is built with buildx, cached in the GHA cache (scope `e2e-<variant>`) and never pushed; the container runs without `--rm`, so on failure its `/var/log` can be copied out and uploaded as artifact `e2e-logs-<variant>` (7 days, one directory plus console output per attempt; also uploaded when a retry passed); if the run fails and its output holds e2sp's wordpress.org download error with a curl network exit code (`Command failed with status exit status: <6|7|18|22|28|35|52|56|92>:`, i.e. after e2sp's own curl retries), the whole run is retried once in a fresh container (`e2sp-e2e-retry`, logged as a warning) and that retry must pass. Any other failure fails at once. New variants join through its `matrix.include`.

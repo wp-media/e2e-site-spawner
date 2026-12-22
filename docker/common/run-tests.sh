@@ -12,16 +12,27 @@ readonly SITES_ROOT="/var/www/html"
 readonly CONF_D="/etc/nginx/conf.d"
 
 e2sp=""
+expected_db=""
 bins=()
 extra=()
 
 # log MSG... — progress line on stderr.
 log() { printf '[e2sp-e2e] %s\n' "$*" >&2; }
 
+# db_client ARG... — run the server's command-line client (`mariadb`, else
+# `mysql`) as MySQL root over the Unix socket. Same choice as the tests'
+# `db_client` (tests/support/mod.rs).
+db_client() {
+    if command -v mariadb >/dev/null; then mariadb "$@"; else mysql "$@"; fi
+}
+
 # usage — print the usage text on stdout.
 usage() {
     cat <<EOF
-Usage: e2sp-e2e-run-tests --e2sp PATH TEST_BIN... [-- LIBTEST_ARG...]
+Usage: e2sp-e2e-run-tests --db SERVER --e2sp PATH TEST_BIN... [-- LIBTEST_ARG...]
+  --db SERVER   the database server this run is meant for: mariadb or mysql
+                (incl. MySQL derivatives). If the running server is another
+                one, the run aborts (exit 1) before any test.
   --e2sp PATH   e2sp binary used to spawn/delete the WordPress fixture site
   TEST_BIN      libtest executables from 'cargo test --no-run'
   LIBTEST_ARG   extra args for every binary (e.g. a test-name filter)
@@ -48,18 +59,38 @@ parse_args() {
     while [ $# -gt 0 ]; do
         case "$1" in
             -h|--help) usage; exit 0 ;;
+            --db) [ $# -ge 2 ] || usage_error "--db needs a server"; expected_db="$2"; shift 2 ;;
             --e2sp) [ $# -ge 2 ] || usage_error "--e2sp needs a path"; e2sp="$2"; shift 2 ;;
             --) shift; extra=("$@"); break ;;
             -*) usage_error "unknown option $1" ;;
             *) bins+=("$1"); shift ;;
         esac
     done
+    case "$expected_db" in
+        mariadb|mysql) ;;
+        *) usage_error "--db must be 'mariadb' or 'mysql', got '$expected_db'" ;;
+    esac
     [ -n "$e2sp" ] || usage_error "--e2sp is required"
     [ -x "$e2sp" ] || usage_error "not executable: $e2sp"
     [ ${#bins[@]} -gt 0 ] || usage_error "no test binaries given"
     for bin in "${bins[@]}"; do
         [ -x "$bin" ] || usage_error "not executable: $bin"
     done
+}
+
+# check_db — abort unless the running server is $expected_db, judged by what
+# the server itself reports. The tests accept either server's behaviour, so an
+# image with the wrong one would otherwise pass unnoticed.
+check_db() {
+    local reported actual=mysql
+    reported=$(db_client -N -e "SELECT CONCAT(VERSION(), ' (', @@version_comment, ')')") \
+        || { log "ERROR: cannot query the database server"; exit 1; }
+    [[ "${reported,,}" != *mariadb* ]] || actual=mariadb
+    if [ "$actual" != "$expected_db" ]; then
+        log "ERROR: expected a $expected_db server (--db), but it reports: $reported"
+        exit 1
+    fi
+    log "database server: $reported"
 }
 
 # delete_fixture — best-effort removal of the fixture site (EXIT trap).
@@ -77,7 +108,7 @@ fixture_leftover() {
         "$CONF_D/$FIXTURE_SITE.conf.deactivated"; do
         [ -e "$path" ] && { echo "$path"; return 0; }
     done
-    db=$(mariadb -N -e "SELECT 1 FROM information_schema.schemata WHERE schema_name = '$FIXTURE_DB'") \
+    db=$(db_client -N -e "SELECT 1 FROM information_schema.schemata WHERE schema_name = '$FIXTURE_DB'") \
         || return 2
     [ -n "$db" ] && { echo "database $FIXTURE_DB"; return 0; }
     return 1
@@ -92,7 +123,7 @@ spawn_fixture() {
     leftover=$(fixture_leftover) || rc=$?
     case "$rc" in
         0) log "ERROR: fixture leftover found ($leftover); run: e2sp delete $FIXTURE_SITE (add --force when no config is left)"; exit 1 ;;
-        2) log "ERROR: cannot query MariaDB for a leftover fixture DB"; exit 1 ;;
+        2) log "ERROR: cannot query the database server for a leftover fixture DB"; exit 1 ;;
     esac
     log "spawning WordPress fixture $FIXTURE_SITE (downloads wordpress.org)"
     "$e2sp" spawn "$FIXTURE_SITE" >/dev/null || { log "ERROR: fixture spawn failed"; exit 1; }
@@ -102,8 +133,8 @@ spawn_fixture() {
 }
 
 # run_bins — run every test binary's ignored tests serially (readable
-# output; they share nginx, MariaDB and acme.sh, and also serialize on a
-# per-binary lock); return 1 if any failed.
+# output; they share nginx, the database server and acme.sh, and also serialize
+# on a per-binary lock); return 1 if any failed.
 run_bins() {
     local failed=0
     for bin in "${bins[@]}"; do
@@ -115,5 +146,6 @@ run_bins() {
 
 parse_args "$@"
 [ "$(id -u)" -eq 0 ] || { log "ERROR: must run as root"; exit 1; }
+check_db
 spawn_fixture
 run_bins

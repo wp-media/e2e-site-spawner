@@ -48,12 +48,14 @@ src/
 ├── cli/
 │   ├── args.rs              # CLI definition (subcommands, flags, help, styling)
 │   ├── commands.rs          # spawn / delete / deactivate / activate / update / list
+│   ├── https_urls.rs        # update --ssl beyond the certificate: already-on-https no-op, WordPress URLs to https, resume, messages
 │   ├── setup.rs             # --setup preflight, spawn setup run, summary, failure hints
 │   ├── setup/update.rs      # update --setup: context, guards, re-run plan, manual-finish commands
 │   └── update_steps.rs      # update sub-steps + outcomes (pure data shared by commands and setup/update)
 ├── nginx/
 │   ├── config.rs            # NginxConfig, NginxProtocol, config generation & `nginx -t`
 │   ├── conf_scan.rs         # cross-site checks: shared DB names, letter-case variants, `nginx -T` dump / path references
+│   ├── https_block.rs       # is e2sp's HTTPS block active in a site config? (tokenizer, pure)
 │   ├── managed.rs           # managed-marker state + rename/delete/update decisions (fail closed)
 │   ├── php_fpm.rs           # detect/rewrite a config's PHP-FPM version
 │   └── utils.rs             # create/append config files, reload, managed-marker checks
@@ -72,10 +74,13 @@ src/
     ├── setup_profile.rs     # setup profile model, defaults, validation (pure)
     ├── sites.rs             # filesystem ops, WordPress install, wp-config, rollback
     ├── ssl.rs               # acme.sh issuance/install/removal (bounded), registration rollback/restore
+    ├── tls_probe.rs         # does the running Nginx serve the site's certificate? (openssl s_client)
     ├── toml_safe.rs         # type-only serde visitors: config values never echoed in errors
     ├── trust.rs             # root-trust rules (owner, no g/w-write, real dirs): config + acme.sh
+    ├── untrusted.rs         # site/child output made safe to print (clean_line, quoted `    | ` blocks)
     ├── validators.rs        # RFC-1035 domain (site-name) validation
     ├── wp_cli.rs            # sandboxed WP-CLI runner (as www-data, env -i, cwd /, per-step timeout)
+    ├── wp_urls.rs           # siteurl/home http → https: read (wp eval), decide (pure), WP-CLI writes
     └── wp_setup.rs          # setup plan (pure) + fail-fast executor, is_installed
 tests/
 ├── integration_tests.rs     # CLI tests + #[ignore] root e2e tests
@@ -182,7 +187,9 @@ The codebase uses a deliberate two-layer strategy — follow it:
   `fs::remove_dir_all` is fine, it is handle-based),
   input validation → `utils::validators` (download URL → `utils::download_url`), WP-CLI → `utils::wp_cli`, setup
   profiles/plan → `utils::{setup_profile,setup_config,wp_setup}` (CLI glue in
-  `cli::setup`), `update` step types → `cli::update_steps` (no imports from
+  `cli::setup`), siteurl/home → https → `utils::wp_urls` (CLI glue in
+  `cli::https_urls`; HTTPS live → `nginx::https_block` + `utils::tls_probe`), any printed site/child
+  output → `utils::untrusted`, `update` step types → `cli::update_steps` (no imports from
   `cli::commands`), shared config → `constants`.
 
 ### Documentation Standards
@@ -235,10 +242,12 @@ All new code MUST be tested and MUST NOT break existing passing tests.
 - Prefer `tempfile::TempDir` for filesystem tests; never write test artifacts
   into real system paths.
 - **Docker e2e stack** ([`docker/README.md`](docker/README.md)): throwaway
-  nginx + PHP-FPM 8.1/8.3/8.5 + MariaDB + WP-CLI container that runs every
-  `#[ignore]` test as root (`e2sp-e2e-run-tests`, `--test-threads=1`); required
-  CI job `e2e / E2E (nginx)` (`.github/workflows/e2e.yml`: in the `CI` gate, and run
-  before every release). Use it for root tests by default.
+  nginx + PHP-FPM 8.1/8.3/8.5 + MariaDB (or MySQL 8.4) + WP-CLI container that
+  runs every `#[ignore]` test as root (`e2sp-e2e-run-tests`, `--test-threads=1`); required
+  CI jobs `e2e / E2E (nginx)` (MariaDB) and `e2e / E2E (nginx-mysql)`
+  (`.github/workflows/e2e.yml`: in the `CI` gate, and run before every release).
+  Use it for root tests by default; they must pass on both databases (run both
+  when you touch `utils::db`).
 - **Root-test rules** (`tests/support/mod.rs`): every root test starts with
   `let _root = root_test_lock();` (a meta-test enforces it for
   `tests/integration_tests.rs`), uses dedicated names (`*.e2sp.test` sites
@@ -267,10 +276,11 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 860 unit + 49 integration pass; 96
-are `#[ignore]`d (32 unit + 64 integration: root / Nginx / MySQL / WP-CLI /
-network / acme.sh), all green in the Docker e2e stack. **Keep it green — do
-not introduce new fmt/clippy violations, test failures, or rustdoc warnings.**
+**zero warnings**. `cargo test --locked`: 914 unit + 50 integration pass; 111
+are `#[ignore]`d (35 unit + 76 integration: root / Nginx / MySQL / WP-CLI /
+network / acme.sh), all green in the Docker e2e stack on both databases.
+**Keep it green — do not introduce new fmt/clippy violations, test failures, or
+rustdoc warnings.**
 
 Notes for keeping docs warning-free:
 

@@ -448,8 +448,9 @@ pub const DB_COLLATION: &str = "utf8mb4_general_ci";
 /// last a day (MariaDB default) or a year (MySQL). On expiry the server
 /// answers error 1205 ([`crate::utils::db::DbError::LockWaitTimeout`]) and
 /// the statement changes nothing. 60 s outlasts any brief lock of a QA site
-/// yet fails a stuck one while the operator still waits. MariaDB opens the
-/// grant tables without this limit (`GRANT` keeps waiting), so
+/// yet fails a stuck one while the operator still waits. Both servers open the
+/// locked grant tables without this limit in some statements (both:
+/// `FLUSH PRIVILEGES`; MariaDB also `GRANT`/`REVOKE`), which then keep waiting:
 /// [`DB_IO_TIMEOUT`] is the backstop there.
 pub const DB_LOCK_WAIT_TIMEOUT_SECS: u32 = 60;
 
@@ -575,6 +576,14 @@ pub const ACME_ISSUE_TIMEOUT: Duration = Duration::from_secs(900);
 /// second or so normally; this only stops a hang, e.g. in a rollback that
 /// would otherwise never finish.
 pub const ACME_LOCAL_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Wall-clock limit of one local TLS handshake (see
+/// [`crate::utils::tls_probe`]); milliseconds normally.
+pub const TLS_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long to wait for a reloaded Nginx to serve HTTPS: a reload is
+/// asynchronous, but takes well under a second even with many sites.
+pub const HTTPS_LIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 // ===== WordPress setup profile defaults (`--setup`, built-in `default` profile) =====
 //

@@ -113,7 +113,8 @@ const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "\n", env!("CARGO_PKG_A
 /// Modifies an existing managed site:
 /// - **Required**: Site name to update
 /// - **Options**: `--wp` (install WordPress), `--ssl` (add HTTPS, keeping the
-///   site's PHP version), `--php <VERSION>` (switch PHP-FPM version; no default),
+///   site's PHP version, and switch an installed WordPress to https URLs),
+///   `--php <VERSION>` (switch PHP-FPM version; no default),
 ///   `--setup` (finish a not-yet-installed WordPress via WP-CLI, after the
 ///   other steps and only if they and the nginx apply succeeded; counts as an
 ///   update on its own), `--profile <NAME>` (setup
@@ -266,7 +267,7 @@ pub fn build_cli() -> Command {
         .subcommand(
             Command::new("update")
                 .about("Modifies an existing site's configuration")
-                .long_about("Updates an existing site: switches its PHP-FPM version, adds WordPress and/or adds SSL. Steps run in that order; --ssl keeps the site's PHP version (or the --php target). --setup then installs WordPress via WP-CLI, only if every other step and the final nginx validation and reload succeeded")
+                .long_about("Updates an existing site: switches its PHP-FPM version, adds WordPress and/or adds SSL. Steps run in that order; --ssl keeps the site's PHP version (or the --php target). --ssl also switches an already installed WordPress (siteurl/home) to https via WP-CLI once HTTPS is live. --setup then installs WordPress via WP-CLI, only if every other step and the final nginx validation and reload succeeded")
                 .after_help("EXAMPLES:\n    \
                     e2sp update example.e2e.rocketlabsqa.ovh --wp       # Add WordPress to a static site\n    \
                     e2sp update example.e2e.rocketlabsqa.ovh --ssl      # Add SSL certificate to HTTP-only site\n    \
@@ -288,7 +289,7 @@ pub fn build_cli() -> Command {
                 .arg(
                     Arg::new("ssl")
                         .long("ssl")
-                        .help("Add SSL certificate to an HTTP-only site (the HTTPS block keeps the site's PHP version; refused if it cannot be detected, unless --php is given)")
+                        .help("Add SSL certificate to an HTTP-only site (the HTTPS block keeps the site's PHP version; refused if it cannot be detected, unless --php is given). On an installed WordPress, then switches siteurl/home from http:// to https:// with WP-CLI (without a usable WP-CLI: only a warning; re-run --ssl to finish). Nothing to do on a site that already serves HTTPS (exit 0); refused if its HTTPS block is disabled or not live (an expired certificate counts as not live)")
                         .action(clap::ArgAction::SetTrue),
                 )
                 .arg(

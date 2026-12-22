@@ -36,6 +36,7 @@ use crate::utils::download_url::DownloadUrl;
 use crate::utils::fs_new;
 use crate::utils::safe_dir::{SafeDir, chown_tree};
 use crate::utils::ssl;
+use crate::utils::untrusted::quoted;
 use nix::unistd::{Gid, Group, Uid};
 use rand::Rng;
 use std::env;
@@ -641,7 +642,7 @@ fn download_error(error: ToolError) -> FileCreationError {
     FileCreationError::FileWriteFailed(match error {
         ToolError::Spawn(e) => format!("Failed to execute curl: {e}"),
         ToolError::Exit { status, stderr } => {
-            format!("Command failed with status {status}: {stderr}")
+            format!("Command failed with status {status}:{}", quoted(&stderr))
         }
         ToolError::TimedOut { after, stderr } => {
             timed_out_message("Downloading WordPress (curl)", after, &stderr)
@@ -654,7 +655,10 @@ fn extract_error(error: ToolError) -> FileCreationError {
     FileCreationError::FileWriteFailed(match error {
         ToolError::Spawn(e) => format!("Failed to execute tar: {e}"),
         ToolError::Exit { status, stderr } => {
-            format!("Extracting the WordPress archive failed with status {status}: {stderr}")
+            format!(
+                "Extracting the WordPress archive failed with status {status}:{}",
+                quoted(&stderr)
+            )
         }
         ToolError::TimedOut { after, stderr } => {
             timed_out_message("Extracting the WordPress archive", after, &stderr)
