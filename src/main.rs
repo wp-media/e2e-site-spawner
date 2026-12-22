@@ -45,7 +45,7 @@ use cli::commands::{
 use cli::json_output::{StdoutGuard, asks_for_json};
 use cli::outcome::{CommandError, CommandOutput, ErrorCode, Outcome, SiteState, exit_code};
 use std::path::Path;
-use std::process::{self, ExitCode};
+use std::process::ExitCode;
 
 /// Main entry point for the e2e-site-spawner application.
 ///
@@ -162,16 +162,16 @@ fn with_document(command: Option<&str>, run: impl FnOnce() -> Outcome) -> ExitCo
 ///
 /// # Errors
 ///
-/// Why the command was refused or failed. Only `list` reports that way so far;
-/// the others end the process themselves.
+/// Why the command was refused or failed. Only `list` and the checks before
+/// `spawn` and `update` report that way so far; the rest ends the process itself.
 fn run_command(command: &str, args: &clap::ArgMatches) -> Outcome {
     require_elevated_privileges()?;
     match command {
-        "spawn" => run_spawn(args),
+        "spawn" => run_spawn(args)?,
         "delete" => delete_site(site_name(args), args.get_flag("force")),
         "deactivate" => deactivate_site(site_name(args)),
         "activate" => activate_site(site_name(args)),
-        "update" => run_update(args),
+        "update" => run_update(args)?,
         "list" => return list_sites(),
         _ => {} // clap accepts no other name.
     }
@@ -189,16 +189,21 @@ fn site_name(args: &clap::ArgMatches) -> &str {
 /// # Arguments
 ///
 /// * `args` - The matches of `spawn`.
-fn run_spawn(args: &clap::ArgMatches) {
+///
+/// # Errors
+///
+/// The first check that failed; nothing was changed.
+fn run_spawn(args: &clap::ArgMatches) -> Result<(), CommandError> {
     let ssl = args.get_flag("ssl");
     if ssl {
-        require_acme_sh();
+        require_acme_sh()?;
     }
     let install_wp = !args.get_flag("no-wp");
     // Invariant: clap validated `--php` and supplies DEFAULT_PHP_VERSION when absent.
     let php = *args.get_one::<PhpVersion>("php").unwrap();
-    let (wordpress, setup) = require_config_inputs(install_wp, requested_setup(args));
+    let (wordpress, setup) = require_config_inputs(install_wp, requested_setup(args)?)?;
     spawn_site(site_name(args), ssl, wordpress, php, setup);
+    Ok(())
 }
 
 /// Checks what `update` needs besides root, then runs it.
@@ -206,14 +211,19 @@ fn run_spawn(args: &clap::ArgMatches) {
 /// # Arguments
 ///
 /// * `args` - The matches of `update`.
-fn run_update(args: &clap::ArgMatches) {
+///
+/// # Errors
+///
+/// The first check that failed; nothing was changed.
+fn run_update(args: &clap::ArgMatches) -> Result<(), CommandError> {
     let ssl = args.get_flag("ssl");
     if ssl {
-        require_acme_sh();
+        require_acme_sh()?;
     }
     let php = args.get_one::<PhpVersion>("php").copied();
-    let (wordpress, setup) = require_config_inputs(args.get_flag("wp"), requested_setup(args));
+    let (wordpress, setup) = require_config_inputs(args.get_flag("wp"), requested_setup(args)?)?;
     update_site(site_name(args), wordpress, ssl, php, setup);
+    Ok(())
 }
 
 /// Checks if the program is running with elevated privileges (root or sudo).
@@ -272,24 +282,19 @@ fn require_elevated_privileges() -> Result<(), CommandError> {
 /// actionable instead of surfacing deep inside
 /// [`crate::utils::ssl::generate_ssl`].
 ///
-/// # Behavior
+/// # Errors
 ///
-/// Returns if `acme.sh --version` succeeds; otherwise prints the cause and
-/// installation guidance to stderr, then exits with code 1.
+/// `acme_unavailable` unless `acme.sh --version` succeeds, after printing the
+/// cause and installation guidance to stderr.
 ///
 /// # Used By
 ///
 /// Both `spawn --ssl` and `update --ssl`, so the prerequisite is enforced
 /// consistently for every command that can request a certificate.
-#[expect(clippy::exit, reason = "until J1.3 of docs/plans/json-output.md")]
-fn require_acme_sh() {
-    let Err(reason) = check_acme_sh() else {
-        return;
-    };
-    acme_sh_missing_lines(&reason)
-        .iter()
-        .for_each(|line| err!("{line}"));
-    process::exit(1);
+fn require_acme_sh() -> Result<(), CommandError> {
+    check_acme_sh().map_err(|reason| {
+        CommandError::refusal(ErrorCode::AcmeUnavailable, &acme_sh_missing_lines(&reason))
+    })
 }
 
 /// Runs the resolved `acme.sh --version` (see [`utils::acme_bin::acme_command`])
@@ -339,19 +344,13 @@ fn acme_sh_missing_lines(reason: &str) -> Vec<String> {
 /// installs it (D1). Called after the privilege gate, so non-root users get
 /// the privilege message first.
 ///
-/// # Behavior
+/// # Errors
 ///
-/// Returns if the phar passes; otherwise prints the reason and the official
-/// install commands, then exits with code 1.
-#[expect(clippy::exit, reason = "until J1.3 of docs/plans/json-output.md")]
-fn require_wp_cli() {
-    let Err(e) = check_phar(Path::new(WP_CLI_PATH)) else {
-        return;
-    };
-    wp_cli_missing_lines(&e)
-        .iter()
-        .for_each(|line| err!("{line}"));
-    process::exit(1);
+/// `wp_cli_unavailable`, after printing the reason and how to fix it
+/// ([`wp_cli_missing_lines`]).
+fn require_wp_cli() -> Result<(), CommandError> {
+    check_phar(Path::new(WP_CLI_PATH))
+        .map_err(|e| CommandError::refusal(ErrorCode::WpCliUnavailable, &wp_cli_missing_lines(&e)))
 }
 
 /// Error report for a missing/unsafe WP-CLI phar (pure).
@@ -438,13 +437,17 @@ fn selected_profile_name(matches: &clap::ArgMatches) -> &str {
         .map_or(DEFAULT_SETUP_PROFILE, String::as_str)
 }
 
-/// The `--setup` profile name when `--setup` was given, after checking
-/// WP-CLI (exits 1 if it is missing or unsafe, see [`require_wp_cli`]).
-fn requested_setup(matches: &clap::ArgMatches) -> Option<&str> {
-    matches.get_flag("setup").then(|| {
-        require_wp_cli();
-        selected_profile_name(matches)
-    })
+/// The `--setup` profile name when `--setup` was given, after checking WP-CLI.
+///
+/// # Errors
+///
+/// See [`require_wp_cli`]; never without `--setup`.
+fn requested_setup(matches: &clap::ArgMatches) -> Result<Option<&str>, CommandError> {
+    if !matches.get_flag("setup") {
+        return Ok(None);
+    }
+    require_wp_cli()?;
+    Ok(Some(selected_profile_name(matches)))
 }
 
 /// Loads [`E2SP_CONFIG_PATH`] once, only when the run installs WordPress
@@ -453,35 +456,35 @@ fn requested_setup(matches: &clap::ArgMatches) -> Option<&str> {
 /// # Returns
 ///
 /// The archive URL (`Some` iff `install_wp`: the configured mirror or
-/// wordpress.org) and the named setup profile (`Some` iff `setup`). Exits 1
-/// (see [`require_config`], [`require_setup_profile`]) when either fails.
+/// wordpress.org) and the named setup profile (`Some` iff `setup`).
+///
+/// # Errors
+///
+/// See [`require_config`] and [`require_setup_profile`].
 fn require_config_inputs(
     install_wp: bool,
     setup: Option<&str>,
-) -> (Option<DownloadUrl>, Option<NamedProfile>) {
+) -> Result<(Option<DownloadUrl>, Option<NamedProfile>), CommandError> {
     if !install_wp && setup.is_none() {
-        return (None, None);
+        return Ok((None, None));
     }
-    let config = require_config();
+    let config = require_config()?;
     let wordpress = install_wp.then(|| config.download_url());
-    let profile = setup.map(|name| require_setup_profile(config, name));
-    (wordpress, profile)
+    let profile = setup
+        .map(|name| require_setup_profile(config, name))
+        .transpose()?;
+    Ok((wordpress, profile))
 }
 
 /// Loads and trusts [`E2SP_CONFIG_PATH`] (missing → defaults).
 ///
-/// # Behavior
+/// # Errors
 ///
-/// On any [`ConfigError`] prints [`config_error_lines`] (never a value from
-/// the file), then exits with code 1.
-#[expect(clippy::exit, reason = "until J1.3 of docs/plans/json-output.md")]
-fn require_config() -> LoadedConfig {
-    load_config(Path::new(E2SP_CONFIG_PATH)).unwrap_or_else(|e| {
-        config_error_lines(&e)
-            .iter()
-            .for_each(|line| err!("{line}"));
-        process::exit(1);
-    })
+/// `config_invalid` for any [`ConfigError`], after printing
+/// [`config_error_lines`] (never a value from the file).
+fn require_config() -> Result<LoadedConfig, CommandError> {
+    load_config(Path::new(E2SP_CONFIG_PATH))
+        .map_err(|e| CommandError::refusal(ErrorCode::ConfigInvalid, &config_error_lines(&e)))
 }
 
 /// Error report for a config file that cannot be used (pure).
@@ -514,24 +517,21 @@ fn config_error_lines(error: &ConfigError) -> Vec<String> {
 /// Selects setup profile `name` from the loaded `config` (built-ins for
 /// `default` when the file is missing), before anything is mutated.
 ///
-/// # Behavior
+/// # Errors
 ///
-/// Returns the named profile; on a [`ConfigError`] prints the reason
-/// (never a value from the file), then exits with code 1.
-#[expect(clippy::exit, reason = "until J1.3 of docs/plans/json-output.md")]
-fn require_setup_profile(config: LoadedConfig, name: &str) -> NamedProfile {
-    match config.into_profile(name) {
-        Ok(profile) => NamedProfile {
-            name: name.to_string(),
-            profile,
-        },
-        Err(e) => {
-            setup_profile_error_lines(name, &e)
-                .iter()
-                .for_each(|line| err!("{line}"));
-            process::exit(1);
-        }
-    }
+/// `profile_invalid` for a [`ConfigError`], after printing the reason (never a
+/// value from the file).
+fn require_setup_profile(config: LoadedConfig, name: &str) -> Result<NamedProfile, CommandError> {
+    let profile = config.into_profile(name).map_err(|e| {
+        CommandError::refusal(
+            ErrorCode::ProfileInvalid,
+            &setup_profile_error_lines(name, &e),
+        )
+    })?;
+    Ok(NamedProfile {
+        name: name.to_string(),
+        profile,
+    })
 }
 
 /// Error report for a setup profile that could not be loaded (pure).
@@ -886,6 +886,32 @@ mod tests {
                 "✗ Cannot load setup profile 'qa' from {E2SP_CONFIG_PATH}: {error}"
             )]
         );
+    }
+
+    #[test]
+    fn require_setup_profile_returns_the_profile_or_profile_invalid() {
+        let named = require_setup_profile(LoadedConfig::default(), DEFAULT_SETUP_PROFILE);
+        assert_eq!(named.expect("built in").name, DEFAULT_SETUP_PROFILE);
+
+        let error = ConfigError::NoConfigFile { name: "qa".into() };
+        let expected = CommandError::refusal(
+            ErrorCode::ProfileInvalid,
+            &setup_profile_error_lines("qa", &error),
+        );
+        let refused = require_setup_profile(LoadedConfig::default(), "qa");
+        assert_eq!(refused.expect_err("no config file"), expected);
+    }
+
+    /// Without the flags neither WP-CLI nor the config file is looked at.
+    #[test]
+    fn nothing_is_required_without_its_flag() {
+        let matches = cli::args::build_cli()
+            .try_get_matches_from(["e2sp", "spawn", "a.test", "--no-wp"])
+            .expect("parses");
+        let (_, args) = matches.subcommand().expect("spawn");
+        assert_eq!(requested_setup(args), Ok(None));
+        let inputs = require_config_inputs(false, None).expect("nothing to load");
+        assert!(inputs.0.is_none() && inputs.1.is_none());
     }
 
     #[test]

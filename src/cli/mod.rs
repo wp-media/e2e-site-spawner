@@ -3,6 +3,10 @@
 //! This module glues together argument parsing and command dispatching,
 //! exposing the submodules that implement those responsibilities.
 
+use std::process;
+
+use outcome::{CommandError, exit_code};
+
 /// Argument parsing utilities.
 ///
 /// Provides the structures and helpers for defining CLI arguments,
@@ -34,3 +38,24 @@ mod https_urls;
 /// `--setup` glue: profile resolution, WP-CLI preflight, setup run and
 /// login summary.
 pub mod setup;
+
+/// The value of `result`, or the end of the process with the error's exit code
+/// (its text is already printed).
+///
+/// A shim for commands that do not return errors yet; J5.1 of
+/// `docs/plans/json-output.md` removes it.
+#[expect(clippy::exit, reason = "until J5.1 of docs/plans/json-output.md")]
+fn or_exit<T>(result: Result<T, CommandError>) -> T {
+    result.unwrap_or_else(|error| process::exit(exit_code(&Err(error)).into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The error case ends the process: the golden tests check its exit code.
+    #[test]
+    fn or_exit_returns_the_value() {
+        assert_eq!(or_exit(Ok(7)), 7);
+    }
+}

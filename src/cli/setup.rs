@@ -7,11 +7,11 @@
 //! prints the login summary
 //! ([`print_setup_summary`](crate::cli::setup::print_setup_summary)).
 //!
-//! This is the CLI error boundary: preflight failures are reported and the
-//! process exits 1. Step failures are returned so the caller can roll back.
+//! This is the CLI error boundary: preflight failures are printed and returned
+//! as a [`CommandError`], before anything is changed. Step failures are returned
+//! so the caller can roll back.
 //! Checks run through small traits ([`RunStep`](crate::utils::wp_cli::RunStep), `PreflightChecks`) and
-//! messages are built by pure functions, so everything except the final
-//! `process::exit` is unit-testable.
+//! messages are built by pure functions, so everything is unit-testable.
 //!
 //! [`update`](crate::cli::setup::update) holds the `update --setup` flow.
 
@@ -19,10 +19,10 @@ pub mod update;
 
 use std::fmt;
 use std::path::Path;
-use std::process;
 
 use colored::Colorize;
 
+use crate::cli::outcome::{CommandError, ErrorCode};
 use crate::constants::DEFAULT_SETUP_PROFILE;
 use crate::utils::php::PhpVersion;
 use crate::utils::setup_profile::{
@@ -242,9 +242,7 @@ fn php_packages_hint(php: PhpVersion) -> String {
     )
 }
 
-/// Resolves `profile` for the site and runs the WP-CLI preflight. On failure
-/// prints every profile error (all are collected) or the first failed
-/// preflight check (checks stop at the first failure), then exits 1. Mutates
+/// Resolves `profile` for the site and runs the WP-CLI preflight. Mutates
 /// nothing but the shared WP-CLI state dir (intentionally outside spawn
 /// rollback).
 ///
@@ -260,6 +258,10 @@ fn php_packages_hint(php: PhpVersion) -> String {
 /// # Returns
 ///
 /// The [`PreparedSetup`] to pass to [`run_spawn_setup`].
+///
+/// # Errors
+///
+/// The [`SetupRefusal`] as a [`CommandError`], already printed.
 pub fn prepare_setup(
     profile: &SetupProfile,
     profile_name: &str,
@@ -267,23 +269,30 @@ pub fn prepare_setup(
     site_root: &Path,
     php: PhpVersion,
     command: SetupCommand,
-) -> PreparedSetup {
+) -> Result<PreparedSetup, CommandError> {
     let cli = WpCli::for_site(site_root, php);
     if let Some(warning) = php_fallback_warning(cli.php_choice(), php) {
         err!("{} {warning}", "⚠".yellow());
     }
-    match resolve_and_check(profile, profile_name, site_name, &cli, php, command) {
-        Ok((resolved, version)) => {
-            out!("✓ WordPress setup preflight passed ({version})");
-            PreparedSetup {
-                resolved,
-                cli,
-                profile_name: profile_name.to_string(),
-                php,
-            }
-        }
-        Err(lines) => exit_with_lines(&lines),
-    }
+    let (resolved, version) =
+        resolve_and_check(profile, profile_name, site_name, &cli, php, command)
+            .map_err(|refusal| CommandError::refusal(refusal.code, &refusal.lines))?;
+    out!("✓ WordPress setup preflight passed ({version})");
+    Ok(PreparedSetup {
+        resolved,
+        cli,
+        profile_name: profile_name.to_string(),
+        php,
+    })
+}
+
+/// Why [`prepare_setup`] refuses.
+#[derive(Debug)]
+struct SetupRefusal {
+    /// [`ErrorCode::ProfileInvalid`] or [`ErrorCode::SetupPreflightFailed`].
+    code: ErrorCode,
+    /// The complete message.
+    lines: Vec<String>,
 }
 
 /// Resolves the profile, then runs the preflight (no checks run when the
@@ -301,8 +310,9 @@ pub fn prepare_setup(
 ///
 /// # Errors
 ///
-/// The lines to print: every profile error, or the failed check with its
-/// hint; both end with [`SetupCommand`]'s closing line.
+/// `profile_invalid` with every profile error (all are collected), or
+/// `setup_preflight_failed` with the first failed check and its hint; the lines
+/// of both end with [`SetupCommand`]'s closing line.
 fn resolve_and_check(
     profile: &SetupProfile,
     profile_name: &str,
@@ -310,27 +320,16 @@ fn resolve_and_check(
     checks: &impl PreflightChecks,
     php: PhpVersion,
     command: SetupCommand,
-) -> Result<(ResolvedSetup, String), Vec<String>> {
-    let resolved = resolve(profile, site_name)
-        .map_err(|errors| resolve_error_lines(profile_name, &errors, command))?;
-    let version = preflight(checks, resolved.timezone())
-        .map_err(|e| preflight_failure_lines(&e, php, command))?;
+) -> Result<(ResolvedSetup, String), SetupRefusal> {
+    let resolved = resolve(profile, site_name).map_err(|errors| SetupRefusal {
+        code: ErrorCode::ProfileInvalid,
+        lines: resolve_error_lines(profile_name, &errors, command),
+    })?;
+    let version = preflight(checks, resolved.timezone()).map_err(|e| SetupRefusal {
+        code: ErrorCode::SetupPreflightFailed,
+        lines: preflight_failure_lines(&e, php, command),
+    })?;
     Ok((resolved, version))
-}
-
-/// Prints `lines` to stderr and exits 1 (CLI error boundary).
-///
-/// # Arguments
-///
-/// * `lines` - Complete failure report, already formatted.
-///
-/// # Returns
-///
-/// Never returns: the process exits with status 1.
-#[expect(clippy::exit, reason = "until J1.3 of docs/plans/json-output.md")]
-fn exit_with_lines(lines: &[String]) -> ! {
-    lines.iter().for_each(|line| err!("{line}"));
-    process::exit(1);
 }
 
 /// Lines reporting a failed preflight check (pure).
@@ -1045,8 +1044,10 @@ mod tests {
             admin_user: Some("-bad".to_string()),
             ..SetupProfile::default()
         };
-        let lines = resolve_and_check(&profile, "qa", SITE, &mock, v("8.5"), SetupCommand::Spawn)
+        let refusal = resolve_and_check(&profile, "qa", SITE, &mock, v("8.5"), SetupCommand::Spawn)
             .expect_err("invalid");
+        assert_eq!(refusal.code, ErrorCode::ProfileInvalid);
+        let lines = refusal.lines;
         assert_eq!(lines[0], "✗ Setup profile 'qa' is invalid for this site:");
         assert_eq!(lines.last().map(String::as_str), Some(NOTHING_CREATED));
         assert!(mock.calls().is_empty());
@@ -1058,7 +1059,7 @@ mod tests {
             php: Err(failed("mysqli missing")),
             ..MockChecks::passing()
         };
-        let lines = resolve_and_check(
+        let refusal = resolve_and_check(
             &SetupProfile::default(),
             "default",
             SITE,
@@ -1067,6 +1068,8 @@ mod tests {
             SetupCommand::Update,
         )
         .expect_err("preflight fails");
+        assert_eq!(refusal.code, ErrorCode::SetupPreflightFailed);
+        let lines = refusal.lines;
         assert!(lines[0].contains("mysqli missing"), "{lines:?}");
         assert!(lines[1].contains("php8.3-cli php8.3-mysql"), "{lines:?}");
         assert_eq!(lines[2], NOTHING_CHANGED);

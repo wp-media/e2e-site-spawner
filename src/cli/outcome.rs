@@ -51,6 +51,20 @@ codes! {
         Usage = "usage",
         /// Not started as root.
         NotRoot = "not_root",
+        /// No acme.sh that root can use.
+        AcmeUnavailable = "acme_unavailable",
+        /// WP-CLI is missing or not safe to run.
+        WpCliUnavailable = "wp_cli_unavailable",
+        /// The config file cannot be used.
+        ConfigInvalid = "config_invalid",
+        /// The setup profile does not exist or does not fit the site.
+        ProfileInvalid = "profile_invalid",
+        /// A check that `--setup` needs failed or could not run.
+        SetupPreflightFailed = "setup_preflight_failed",
+        /// `update --setup` on a site without WordPress.
+        NotWordpress = "not_wordpress",
+        /// `update --setup` on a site whose WordPress is installed.
+        WordpressAlreadyInstalled = "wordpress_already_installed",
         /// A file or directory cannot be read, created or changed.
         FilesystemFailed = "filesystem_failed",
     }
@@ -220,6 +234,16 @@ impl CommandError {
         err!("{text}");
         Self::new(code, state, text)
     }
+
+    /// [`Self::report`] of a refusal before anything was changed.
+    ///
+    /// # Arguments
+    ///
+    /// * `code` - Stable code.
+    /// * `lines` - The complete message, one line of output each.
+    pub fn refusal(code: ErrorCode, lines: &[String]) -> Self {
+        Self::report(code, SiteState::Unchanged, &lines.join("\n"))
+    }
 }
 
 /// How a command ended.
@@ -381,6 +405,17 @@ mod tests {
             assert_eq!(error.message.0, message, "{text:?}");
             assert_eq!(texts(&error.details), details, "{text:?}");
         }
+    }
+
+    #[test]
+    fn refusal_is_unchanged_and_keeps_every_line() {
+        let lines = ["✗ a", "", "  b", "c\n    | d"].map(String::from);
+        let error = CommandError::refusal(ErrorCode::ConfigInvalid, &lines);
+        assert_eq!(error.code, ErrorCode::ConfigInvalid);
+        assert_eq!(error.state, SiteState::Unchanged);
+        assert_eq!(error.message.0, "a");
+        assert_eq!(texts(&error.details), ["b", "c", "| d"]);
+        assert!(error.recovery.is_empty() && error.rollback.is_none());
     }
 
     #[test]

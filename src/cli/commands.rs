@@ -25,6 +25,7 @@
 //! system instability.
 
 use crate::cli::https_urls::{UpdateRun, UrlSwitch};
+use crate::cli::or_exit;
 use crate::cli::outcome::{
     CommandError, CommandOutput, ErrorCode, Outcome, Report, SiteReport, SiteState, Warning,
     WarningCode,
@@ -392,7 +393,8 @@ pub fn spawn_site(
     );
     exit_unless_fpm_available(nginx_config.php_version);
     exit_on_spawn_obstacle(&nginx_config, wordpress.is_some());
-    let setup = setup.map(|profile| prepare_spawn_setup(&profile, site_name, &nginx_config));
+    let setup =
+        setup.map(|profile| or_exit(prepare_spawn_setup(&profile, site_name, &nginx_config)));
 
     if ssl {
         ssl::print_ssl_warning(site_name);
@@ -652,19 +654,22 @@ fn print_leftover_hint(error: &FileCreationError) {
 
 /// `spawn --setup` preflight, before any mutation: resolves `profile` for
 /// the site and checks WP-CLI with
-/// the site's PHP version. Exits 1 on failure (see
-/// [`crate::cli::setup::prepare_setup`]).
+/// the site's PHP version.
 ///
 /// # Arguments
 ///
 /// * `profile` - Raw setup profile and its name.
 /// * `site_name` - Validated site name.
 /// * `nginx_config` - The spawn's config (site root and PHP version).
+///
+/// # Errors
+///
+/// See [`crate::cli::setup::prepare_setup`].
 fn prepare_spawn_setup(
     profile: &NamedProfile,
     site_name: &str,
     nginx_config: &nginx::config::NginxConfig,
-) -> PreparedSetup {
+) -> Result<PreparedSetup, CommandError> {
     prepare_setup(
         &profile.profile,
         &profile.name,

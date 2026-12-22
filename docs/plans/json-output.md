@@ -1,6 +1,6 @@
 # Plan: machine-readable output (`--json`)
 
-**Status (2026-12-22):** audited, approved for implementation. Shipped: J0.1-J0.6, J1.1. Line numbers refer to commit `453328e`; other work shifts them, so search by function name.
+**Status (2026-12-22):** audited, approved for implementation. Shipped: J0.1-J0.6, J1.1, J1.3. Line numbers refer to commit `453328e`; other work shifts them, so search by function name.
 
 ## TLDR
 
@@ -354,7 +354,7 @@ Rust 2024, MSRV 1.100. `serde` 1.0.230, `colored` 3 (present); `nix` 0.32 (prese
 | J0.6 ✅ | Print macros that survive a closed pipe | J0.5 | **nothing** | S | Easy |
 | J1.1 ✅ | JSON core + `list --json` | J0.6 | E | M | Medium |
 | J1.2 | Hardening: panics, slow readers, untrusted text | J1.1 | J1.3, E | S | Medium |
-| J1.3 | Preflight checks return errors | J1.1 | J1.2 | S | Easy |
+| J1.3 ✅ | Preflight checks return errors | J1.1 | J1.2 | S | Easy |
 | J2.1 | `spawn` returns errors, one rollback call | J1.3 | J1.2 | M | Hard |
 | J2.2 | **`spawn --json`** | J1.2, J2.1, **E** | none | M | Medium |
 | J3 | Host lock and `--wait` | J2.2 | J4.1, J4.2 | M | Medium |
@@ -443,13 +443,13 @@ Every phase: validation suite and Docker e2e green; from J0.5 on the golden file
 
 **Tests:** `guarded(|| panic!())`; the non-blocking pipe case; lost login, root e2e: `spawn --setup` and `update --setup` with stdout on `/dev/full`, with a reader that closes after the first line, and with a nearly full non-blocking pipe whose reader is alive but reads only 20 s later (today all three `spawn` cases exit 0 without a word): exit 1, site kept, the note on stderr, no password there, the printed command works; with profile passwords only: exit 0, no note; `SafeText` with colour and title sequences, a lone ESC, NUL, DEL, C1, tab, indented and empty lines, long lines and long lists.
 
-### J1.3: Preflight checks return errors
+### J1.3: Preflight checks return errors ✅
 
-- `main.rs`: `require_acme_sh`, `require_wp_cli`, `require_config` and `require_setup_profile` return `Result`.
-- `setup.rs`: `prepare_setup` returns `Result`. `resolve_and_check` returns bare text lines for two different causes: give it an error type so `profile_invalid` and `setup_preflight_failed` can be told apart.
-- `prepare_update_setup` uses `or_exit` until J5.1. Keep the order of the checks.
-
-**Done when:** `main.rs` and `setup.rs` have no `process::exit` except the shim.
+- **Shipped:** `main.rs`: `require_acme_sh`, `require_wp_cli`, `require_config`, `require_setup_profile` and their callers `run_spawn` / `run_update` return `Result<_, CommandError>`. `setup.rs`: `prepare_setup` too; `resolve_and_check` fails with `SetupRefusal { code, lines }`. `CommandError::refusal(code, &lines)` prints a refusal and returns it as `unchanged`; use it for every check before the first change.
+- **`cli::or_exit`** ends the process for callers that cannot return errors yet: `spawn_site` (until J2.1) and `prepare_update_setup` (until J5.1).
+- **Codes:** `acme_unavailable`, `wp_cli_unavailable`, `config_invalid`, `profile_invalid`, `setup_preflight_failed`, `not_wordpress`, `wordpress_already_installed`. The last two come from `inspect_setup_target`; `check_setup_target`, the second check, still drops the code: J5.3 needs it.
+- **Golden cases**, recorded before the change: `preflight-*` (everything broken, repaired one by one, so the order is pinned; `spawn` and `update` alike) and `{spawn,update}-setup-*` for a refused setup.
+- **Known:** the text of an unknown timezone names the profile's value, in human mode as before, so it will be in `error.message`. No other refusal shows a value from the config file.
 
 ### J2.1: `spawn` returns errors, one rollback call
 
