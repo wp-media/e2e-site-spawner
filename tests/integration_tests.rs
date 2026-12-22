@@ -54,6 +54,27 @@ mod tests {
             .stdout(predicate::str::contains(env!("CARGO_PKG_VERSION")));
     }
 
+    /// The not-root banner repeats the command line; a program path that is
+    /// not UTF-8 must not crash it.
+    #[test]
+    fn test_privilege_banner_survives_a_non_utf8_program_path() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::process::CommandExt;
+        if is_running_as_root() {
+            return; // No banner as root.
+        }
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_e2sp"));
+        command.arg0(std::ffi::OsStr::from_bytes(b"/opt/\xff/e2sp"));
+        assert_cmd::Command::from_std(command)
+            .args(["delete", TEST_DOMAIN])
+            .assert()
+            .code(1)
+            .stdout(predicate::str::contains(format!(
+                "/opt/\u{fffd}/e2sp delete {TEST_DOMAIN}"
+            )))
+            .stdout(predicate::str::contains("Learn more"));
+    }
+
     // ===== Spawn Command Tests =====
 
     #[test]
@@ -317,6 +338,88 @@ mod tests {
             assert!(stderr.contains("PHP-FPM 8.3 is not available"), "{stderr}");
             assert!(!std::path::Path::new(&conf).exists());
         }
+    }
+
+    /// Runs e2sp with a file size limit of `blocks` × 512 bytes, so a write
+    /// stops halfway for real, as on a full disk (with SIGXFSZ ignored it fails
+    /// with `EFBIG`).
+    fn e2sp_with_file_limit(blocks: u32, args: &[&str]) -> std::process::Output {
+        std::process::Command::new("sh")
+            .args([
+                "-c",
+                r#"trap '' XFSZ && ulimit -f "$1" && shift && exec "$@""#,
+            ])
+            .args(["sh", &blocks.to_string(), env!("CARGO_BIN_EXE_e2sp")])
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    /// A config write that fails halfway for real (file size limit of 512
+    /// bytes, as on a full disk) leaves no truncated config: nginx stays valid
+    /// and the same spawn works afterwards.
+    #[test]
+    #[ignore]
+    fn test_spawn_failed_config_write_leaves_nothing_as_root() {
+        let _root = root_test_lock();
+        let mut life = LifecycleCleanup::fresh("root-partial-conf.e2sp.test");
+        let out = e2sp_with_file_limit(1, &["spawn", life.site.0, "--no-wp"]);
+        life.delete_site = out.status.success();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains(&format!("Cannot write to '{}'", life.site.conf())),
+            "{stderr}"
+        );
+        assert_eq!(life.site.site_leftovers(), Vec::<String>::new());
+        assert!(nginx_config_ok());
+
+        life.spawn(&["--no-wp"]);
+        life.delete();
+    }
+
+    /// The 4 KiB limit lets the config through but not the 13 KB default page:
+    /// the site is kept (exit 0) with a warning and without a partial page.
+    #[test]
+    #[ignore]
+    fn test_spawn_failed_index_write_warns_and_keeps_the_site_as_root() {
+        let _root = root_test_lock();
+        let mut life = LifecycleCleanup::fresh("root-no-index.e2sp.test");
+        let out = e2sp_with_file_limit(8, &["spawn", life.site.0, "--no-wp"]);
+        life.delete_site = out.status.success();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("Warning: the default page was not created")
+                && stderr.contains(&format!("{}/index.html", life.site.root())),
+            "{stderr}"
+        );
+        assert_eq!(std::fs::read_dir(life.site.root()).unwrap().count(), 0);
+        assert!(std::path::Path::new(&life.site.conf()).exists());
+        life.delete();
+    }
+
+    /// Without `CAP_CHOWN` root cannot hand the new site directory over: the
+    /// rollback must remove that directory too.
+    #[test]
+    #[ignore]
+    fn test_spawn_failed_chown_removes_the_site_directory_as_root() {
+        let _root = root_test_lock();
+        let mut life = LifecycleCleanup::fresh("root-no-chown.e2sp.test");
+        let out = std::process::Command::new("setpriv")
+            .args(["--bounding-set=-chown", "--inh-caps=-chown"])
+            .arg(env!("CARGO_BIN_EXE_e2sp"))
+            .args(["spawn", life.site.0, "--no-wp"])
+            .output()
+            .unwrap();
+        life.delete_site = out.status.success();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains("Failed to set Sites directory ownership"),
+            "{stderr}"
+        );
+        assert_eq!(life.site.site_leftovers(), Vec::<String>::new());
     }
 
     // ===== update --php =====
@@ -1098,6 +1201,49 @@ mod tests {
                 .contains(&format!("location: {location}")),
             "{response}"
         );
+    }
+
+    /// An HTTPS append that fails halfway is cut off again. The config is
+    /// padded to just under the 32 KiB limit, so only the append crosses it.
+    /// Same inode = the append itself undid the write; the later restore from
+    /// the backup would have replaced the file.
+    #[test]
+    #[ignore]
+    fn test_ssl_update_failed_append_is_cut_off_as_root() {
+        let _root = root_test_lock();
+        use std::os::unix::fs::MetadataExt;
+        const LIMIT_BLOCKS: u32 = 64;
+        if !fake_acme_or_skip("test_ssl_update_failed_append_is_cut_off_as_root") {
+            return;
+        }
+        let site = SslTestSite("ssl-append.e2sp.test");
+        site.assert_fresh();
+        let mut cleanup = SslCleanup {
+            site: SslTestSite(site.0),
+            delete_site: false,
+        };
+        spawn_static_http_site(&site, &mut cleanup);
+        let mut config = std::fs::read_to_string(site.conf()).unwrap();
+        // Short comment lines: nginx rejects one longer than its 4 KiB buffer.
+        let padding = "\n# padding".repeat(LIMIT_BLOCKS as usize * 512 / 10);
+        let room = LIMIT_BLOCKS as usize * 512 - 100 - config.len();
+        config.push_str(&padding[..room]);
+        config.push('\n');
+        std::fs::write(site.conf(), &config).unwrap();
+        let inode = std::fs::metadata(site.conf()).unwrap().ino();
+
+        let out = e2sp_with_file_limit(LIMIT_BLOCKS, &["update", site.0, "--ssl"]);
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains(&format!("Cannot write to '{}'", site.conf())),
+            "{stderr}"
+        );
+        assert_eq!(std::fs::read_to_string(site.conf()).unwrap(), config);
+        assert_eq!(std::fs::metadata(site.conf()).unwrap().ino(), inode);
+        assert!(!std::path::Path::new(&site.ssl_root()).exists());
+        assert!(nginx_config_ok());
     }
 
     /// `update --ssl` turns an HTTP-only site into an HTTPS one; a second

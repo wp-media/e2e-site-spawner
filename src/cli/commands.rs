@@ -63,8 +63,8 @@ use crate::utils::leftovers::{
 use crate::utils::php::{self, PhpVersion};
 use crate::utils::setup_profile::NamedProfile;
 use crate::utils::sites::{
-    self, check_if_site_exists, create_file_with_content_if_not_exists, get_sudo_user,
-    put_wordpress_in_site_directory, revert_site_spawn,
+    self, FileCreationError, check_if_site_exists, create_file_with_content_if_not_exists,
+    get_sudo_user, put_wordpress_in_site_directory, revert_site_spawn,
 };
 use crate::utils::ssl::{self, remove_site_from_acme};
 use crate::utils::validators::validate_site_name;
@@ -396,6 +396,7 @@ pub fn spawn_site(
                 "✗ Failed to create Nginx configuration file for HTTP: {}",
                 e
             );
+            print_leftover_hint(&e);
             process::exit(1);
         }
     }
@@ -403,18 +404,18 @@ pub fn spawn_site(
     // Phase 3: Create site directory
     match sites::create_directory_if_not_exists(nginx_config.root.as_str(), Some(0o777)) {
         Ok(()) => {
+            steps_completed.push(SpawnSteps::CreateSiteDirectory);
             // Hand the directory to the web server up front so a static site is
             // already writable; the tree is re-owned after every file is written.
             if let Err(e) = sites::set_web_server_ownership(nginx_config.root.as_str()) {
                 eprintln!("✗ Failed to set Sites directory ownership: {}", e);
-                sites::remove_directory(nginx_config.root.as_str()).unwrap_or(());
                 revert_site_spawn(site_name, &steps_completed, &nginx_config);
             }
             println!("✓ Site directory created successfully");
-            steps_completed.push(SpawnSteps::CreateSiteDirectory);
         }
         Err(e) => {
             eprintln!("✗ Failed to create site directory: {}", e);
+            print_leftover_hint(&e);
             revert_site_spawn(site_name, &steps_completed, &nginx_config);
         }
     }
@@ -445,6 +446,7 @@ pub fn spawn_site(
             }
             Err(e) => {
                 eprintln!("✗ Failed to create SSL directory: {}", e);
+                print_leftover_hint(&e);
                 revert_site_spawn(site_name, &steps_completed, &nginx_config);
             }
         }
@@ -554,7 +556,16 @@ pub fn spawn_site(
     } else {
         // Create default index.html for static site
         let path = format!("{}/index.html", nginx_config.root);
-        create_file_with_content_if_not_exists(&path, HTML_DEFAULT_INDEX_FILE, None).unwrap_or(());
+        if let Err(e) = create_file_with_content_if_not_exists(&path, HTML_DEFAULT_INDEX_FILE, None)
+        {
+            // Not worth a rollback: the site is served, it only has no page yet.
+            eprintln!("⚠️  Warning: the default page was not created: {e}");
+            print_leftover_hint(&e);
+            eprintln!(
+                "  The site works; add your own index file to '{}'.",
+                nginx_config.root
+            );
+        }
     }
 
     // Hand the finished tree to the web server. Everything above was written by
@@ -578,6 +589,38 @@ pub fn spawn_site(
     });
     if let (Some(prepared), Some(url)) = (&setup, &setup_url) {
         print_setup_summary(prepared, url);
+    }
+}
+
+/// The line telling the user to remove what a failed creation left behind.
+///
+/// Only for paths no rollback removes afterwards: files inside the site
+/// directory of a failed `spawn` go away with that directory.
+///
+/// # Arguments
+///
+/// * `error` - The creation error.
+///
+/// # Returns
+///
+/// `None` unless `error` is a [`FileCreationError::Leftover`].
+fn leftover_hint(error: &FileCreationError) -> Option<String> {
+    match error {
+        FileCreationError::Leftover { path, .. } => {
+            Some(format!("  Remove '{path}' by hand before retrying."))
+        }
+        _ => None,
+    }
+}
+
+/// Prints [`leftover_hint`], if any, on stderr.
+///
+/// # Arguments
+///
+/// * `error` - The creation error, already reported.
+fn print_leftover_hint(error: &FileCreationError) {
+    if let Some(hint) = leftover_hint(error) {
+        eprintln!("{hint}");
     }
 }
 
@@ -3187,6 +3230,7 @@ fn update_with_wordpress(
         }
         Err(e) => {
             eprintln!("✗ Failed to create wp-config.php file: {}", e);
+            print_leftover_hint(&e);
             eprintln!("  Attempting to clean up database...");
 
             // Rollback: Remove the database since configuration failed
@@ -3211,6 +3255,7 @@ fn update_with_wordpress(
     // Step 4: Create the uploads directory WordPress does not ship
     if let Err(e) = sites::create_wp_uploads_directory(&nginx_config.root) {
         eprintln!("✗ Failed to create WordPress uploads directory: {}", e);
+        print_leftover_hint(&e);
         eprintln!("  WordPress is installed but media uploads will ask for FTP credentials.");
         return Err(());
     }
@@ -3518,8 +3563,7 @@ fn read_nginx_config_backup(nginx_config: &nginx::config::NginxConfig) -> Result
 /// - `ssl_root` is `/etc/nginx/ssl/{site_name}` with a site name already
 ///   validated as an RFC 1035 domain, so it cannot traverse elsewhere;
 /// - [`sites::create_directory_if_not_exists`] refuses a path that already
-///   `exists()` (a directory, file, or symlink), so the directory is always new
-///   (missing parents are created by `create_dir_all`);
+///   exists (a directory, file, or symlink), so the directory is always new;
 /// - `std::fs::remove_dir_all` removes symlinks inside it without following
 ///   them.
 ///
@@ -3540,11 +3584,8 @@ fn issue_ssl_certificate(
 ) -> Result<(), ()> {
     if let Err(e) = sites::create_directory_if_not_exists(ssl_root, Some(0o750)) {
         eprintln!("✗ Failed to create SSL directory: {}", e);
-        if Path::new(ssl_root).exists() {
-            eprintln!(
-                "  '{}' is likely left over from an earlier attempt; inspect it and remove it manually before retrying.",
-                ssl_root
-            );
+        if let Some(hint) = ssl_directory_hint(&e, ssl_root) {
+            eprintln!("{hint}");
         }
         return Err(());
     }
@@ -3558,6 +3599,27 @@ fn issue_ssl_certificate(
     }
     println!("✓ SSL certificates generated and installed successfully");
     Ok(())
+}
+
+/// What to do about an SSL directory `update --ssl` could not create.
+///
+/// # Arguments
+///
+/// * `error` - Why it could not be created.
+/// * `ssl_root` - The directory.
+///
+/// # Returns
+///
+/// [`leftover_hint`] for this run's own directory; a hint about an earlier
+/// attempt if anything else is there (a dangling symlink too); else `None`.
+fn ssl_directory_hint(error: &FileCreationError, ssl_root: &str) -> Option<String> {
+    leftover_hint(error).or_else(|| {
+        fs::symlink_metadata(ssl_root).is_ok().then(|| {
+            format!(
+                "  '{ssl_root}' is likely left over from an earlier attempt; inspect it and remove it manually before retrying."
+            )
+        })
+    })
 }
 
 /// Hands the SSL directory to `{sudo_user}:root`, matching what `spawn` does.
@@ -3621,7 +3683,9 @@ fn validate_https_block() -> Result<(), ()> {
 }
 
 /// Writes `original_nginx_config` back to the site's config file, atomically
-/// and refusing symlinks (via [`overwrite_nginx_file`]).
+/// and refusing symlinks (via [`overwrite_nginx_file`]). A file that already
+/// holds it (e.g. after an append that failed and was cut off) is not written:
+/// on a full disk that would fail and report an intact config as broken.
 ///
 /// # Arguments
 ///
@@ -3637,8 +3701,9 @@ fn restore_nginx_config(
     original_nginx_config: &str,
 ) -> Result<(), ()> {
     println!("Attempting to revert Nginx configuration...");
-    if let Err(e) =
-        overwrite_nginx_file(&nginx_config.nginx_config_file_path, original_nginx_config)
+    let conf_path = &nginx_config.nginx_config_file_path;
+    if !file_content_is(conf_path, original_nginx_config)
+        && let Err(e) = overwrite_nginx_file(conf_path, original_nginx_config)
     {
         eprintln!(
             "✗ CRITICAL: Failed to revert Nginx configuration file: {}",
@@ -3653,6 +3718,16 @@ fn restore_nginx_config(
     }
     println!("✓ Successfully reverted Nginx configuration to original state");
     Ok(())
+}
+
+/// Whether the file at `path` can be read and holds exactly `content`.
+///
+/// # Arguments
+///
+/// * `path` - The file to compare.
+/// * `content` - The expected contents.
+fn file_content_is(path: &str, content: &str) -> bool {
+    fs::read(path).is_ok_and(|bytes| bytes == content.as_bytes())
 }
 
 /// Undoes a failed HTTPS append: restores the Nginx config, then drops the
@@ -4354,6 +4429,69 @@ mod tests {
         assert_eq!(result, Err(()));
         assert!(ssl_root.join("privkey.pem").exists());
         assert!(ssl_root.join("fullchain.pem").exists());
+    }
+
+    /// A replaced file gets a new inode, so the same one proves no write.
+    #[test]
+    fn test_restore_nginx_config_does_not_rewrite_an_intact_config() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = nginx_writable_tmp();
+        let config = config_in(tmp.path());
+        let path = &config.nginx_config_file_path;
+        fs::write(path, ORIGINAL_CONFIG).expect("write config");
+        let inode = || fs::metadata(path).expect("stat config").ino();
+        let before = inode();
+
+        assert_eq!(restore_nginx_config(&config, ORIGINAL_CONFIG), Ok(()));
+        assert_eq!(inode(), before);
+
+        fs::write(path, "other").expect("write config");
+        assert_eq!(restore_nginx_config(&config, ORIGINAL_CONFIG), Ok(()));
+        assert!(file_content_is(path, ORIGINAL_CONFIG));
+    }
+
+    /// A [`FileCreationError::Leftover`] for `path`.
+    fn leftover_error(path: &str) -> FileCreationError {
+        FileCreationError::Leftover {
+            cause: Box::new(FileCreationError::FileWriteFailed("disk full".into())),
+            path: path.into(),
+            reason: "I/O error".into(),
+        }
+    }
+
+    #[test]
+    fn test_leftover_hint_only_for_leftovers() {
+        assert_eq!(
+            leftover_hint(&leftover_error("/x/a.conf")).as_deref(),
+            Some("  Remove '/x/a.conf' by hand before retrying.")
+        );
+        let clean = FileCreationError::FileWriteFailed("disk full".into());
+        assert_eq!(leftover_hint(&clean), None);
+    }
+
+    #[test]
+    fn test_ssl_directory_hint_tells_own_leftover_from_an_earlier_one() {
+        let tmp = TempDir::new().expect("create temp dir");
+        let path = tmp.path().join("x.com").to_string_lossy().into_owned();
+        let exists = FileCreationError::DirectoryCreationFailed("exists".into());
+        assert_eq!(ssl_directory_hint(&exists, &path), None);
+
+        std::os::unix::fs::symlink(tmp.path().join("missing"), &path).expect("symlink");
+        let earlier = ssl_directory_hint(&exists, &path).expect("a dangling symlink counts");
+        assert!(earlier.contains("from an earlier attempt"), "{earlier}");
+
+        let own = ssl_directory_hint(&leftover_error(&path), &path).expect("hint");
+        assert!(own.starts_with("  Remove '"), "{own}");
+    }
+
+    #[test]
+    fn test_file_content_is_needs_an_exact_readable_match() {
+        let tmp = TempDir::new().expect("create temp dir");
+        let path = tmp.path().join("a.conf").to_string_lossy().into_owned();
+        assert!(!file_content_is(&path, ""));
+        fs::write(&path, "server {}").expect("write");
+        assert!(file_content_is(&path, "server {}"));
+        assert!(!file_content_is(&path, "server {"));
     }
 
     #[test]

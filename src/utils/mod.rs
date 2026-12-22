@@ -18,6 +18,9 @@ pub mod db;
 /// Atomic no-overwrite renames (`renameat2(RENAME_NOREPLACE)`).
 pub mod fs_atomic;
 
+/// Creates files and directories, undoing a creation that fails halfway.
+pub mod fs_new;
+
 /// Leftovers of a site name without an e2sp config (`delete` guard).
 pub mod leftovers;
 
