@@ -48,12 +48,14 @@ src/
 ├── cli/
 │   ├── args.rs              # CLI definition (subcommands, flags, help, styling)
 │   ├── commands.rs          # spawn / delete / deactivate / activate / update / list
+│   ├── https_urls.rs        # update --ssl beyond the certificate: already-on-https no-op, WordPress URLs to https, resume, messages
 │   ├── setup.rs             # --setup preflight, spawn setup run, summary, failure hints
 │   ├── setup/update.rs      # update --setup: context, guards, re-run plan, manual-finish commands
 │   └── update_steps.rs      # update sub-steps + outcomes (pure data shared by commands and setup/update)
 ├── nginx/
 │   ├── config.rs            # NginxConfig, NginxProtocol, config generation & `nginx -t`
 │   ├── conf_scan.rs         # cross-site checks: shared DB names, letter-case variants, `nginx -T` dump / path references
+│   ├── https_block.rs       # is e2sp's HTTPS block active in a site config? (tokenizer, pure)
 │   ├── managed.rs           # managed-marker state + rename/delete/update decisions (fail closed)
 │   ├── php_fpm.rs           # detect/rewrite a config's PHP-FPM version
 │   └── utils.rs             # create/append config files, reload, managed-marker checks
@@ -71,10 +73,13 @@ src/
     ├── setup_profile.rs     # setup profile model, defaults, validation (pure)
     ├── sites.rs             # filesystem ops, WordPress install, wp-config, rollback
     ├── ssl.rs               # acme.sh issuance/install/removal (bounded), registration rollback/restore
+    ├── tls_probe.rs         # does the running Nginx serve the site's certificate? (openssl s_client)
     ├── toml_safe.rs         # type-only serde visitors: config values never echoed in errors
     ├── trust.rs             # root-trust rules (owner, no g/w-write, real dirs): config + acme.sh
+    ├── untrusted.rs         # site/child output made safe to print (clean_line, quoted `    | ` blocks)
     ├── validators.rs        # RFC-1035 domain (site-name) validation
     ├── wp_cli.rs            # sandboxed WP-CLI runner (as www-data, env -i, cwd /, per-step timeout)
+    ├── wp_urls.rs           # siteurl/home http → https: read (wp eval), decide (pure), WP-CLI writes
     └── wp_setup.rs          # setup plan (pure) + fail-fast executor, is_installed
 tests/
 ├── integration_tests.rs     # CLI tests + #[ignore] root e2e tests
@@ -178,7 +183,9 @@ The codebase uses a deliberate two-layer strategy — follow it:
   model → `nginx::config`, managed/cross-site decisions → `nginx::{managed,conf_scan}`,
   input validation → `utils::validators` (download URL → `utils::download_url`), WP-CLI → `utils::wp_cli`, setup
   profiles/plan → `utils::{setup_profile,setup_config,wp_setup}` (CLI glue in
-  `cli::setup`), `update` step types → `cli::update_steps` (no imports from
+  `cli::setup`), siteurl/home → https → `utils::wp_urls` (CLI glue in
+  `cli::https_urls`; HTTPS live → `nginx::https_block` + `utils::tls_probe`), any printed site/child
+  output → `utils::untrusted`, `update` step types → `cli::update_steps` (no imports from
   `cli::commands`), shared config → `constants`.
 
 ### Documentation Standards
@@ -265,8 +272,8 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 842 unit + 50 integration pass; 95
-are `#[ignore]`d (35 unit + 60 integration: root / Nginx / MySQL / WP-CLI /
+**zero warnings**. `cargo test --locked`: 914 unit + 50 integration pass; 111
+are `#[ignore]`d (35 unit + 76 integration: root / Nginx / MySQL / WP-CLI /
 network / acme.sh), all green in the Docker e2e stack on both databases.
 **Keep it green — do not introduce new fmt/clippy violations, test failures, or
 rustdoc warnings.**

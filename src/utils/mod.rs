@@ -30,6 +30,9 @@ pub mod sites;
 /// SSL/TLS helpers for certificate generation and housekeeping.
 pub mod ssl;
 
+/// Checks the running Nginx serves a site over HTTPS (local TLS handshake).
+pub mod tls_probe;
+
 /// Input validation helpers (site names, paths, etc.).
 pub mod validators;
 
@@ -45,6 +48,10 @@ pub mod setup_profile;
 /// WordPress setup: plans WP-CLI steps from a resolved profile and runs them.
 pub mod wp_setup;
 
+/// Switches an installed WordPress' `siteurl`/`home` to `https://`: reads,
+/// decides (pure) and plans the WP-CLI writes.
+pub mod wp_urls;
+
 /// Validated WordPress archive URL (wordpress.org or a configured mirror).
 pub mod download_url;
 
@@ -53,6 +60,9 @@ pub mod setup_config;
 
 /// Ownership/permission rules for files root trusts (config, acme.sh).
 pub mod trust;
+
+/// Makes text written by others (site PHP, child processes) safe to print.
+pub mod untrusted;
 
 /// Type-only TOML visitors: config errors name types, never quote values.
 pub mod toml_safe;

@@ -24,6 +24,7 @@
 //! and will exit the process if critical errors occur to prevent
 //! system instability.
 
+use crate::cli::https_urls::{UpdateRun, UrlSwitch};
 use crate::cli::setup::update::{AfterSteps, prepare_update_setup, setup_after_update};
 use crate::cli::setup::{
     PreparedSetup, SetupCommand, prepare_setup, print_setup_failure, print_setup_summary,
@@ -1858,6 +1859,13 @@ pub fn activate_site(site_name: &str) {
 /// or a failed step could not restore its own change, the config is restored
 /// to the backup taken before any step ran, and Nginx is not reloaded.
 ///
+/// With `ssl` (and no `setup`, which writes its own URL), an installed
+/// WordPress is then switched to `https://` URLs with WP-CLI
+/// (`cli::https_urls`), only once Nginx really serves HTTPS. On a site whose
+/// e2sp HTTPS block is already active, `ssl` finishes a pending switch, or is
+/// a no-op when nothing is left and HTTPS is live; else it refuses. Failing
+/// to switch never undoes SSL; a missing WP-CLI only warns.
+///
 /// `setup` runs last, only if every requested step succeeded and the final
 /// Nginx apply went through (D13); otherwise it is skipped and the update
 /// fails, printing a re-run command that can succeed as printed (see
@@ -1875,6 +1883,7 @@ pub fn activate_site(site_name: &str) {
 /// WP-CLI or the setup profile fails the setup preflight, `setup` targets a
 /// site without `wp-config.php` (and no `wp`) or an installed one,
 /// any requested sub-step failed, the final Nginx validation/reload failed,
+/// a needed switch of the WordPress URLs to `https://` did not happen,
 /// setup was skipped (a step or the reload failed), or a setup step failed
 /// (nothing is reverted). Exits with `0` only when every requested step (setup included)
 /// succeeded and any needed reload went through.
@@ -1926,18 +1935,22 @@ pub fn update_site(
     let nginx_config = build_spawn_config(site_name, ssl, target);
     let prepared = setup.map(|profile| prepare_update_setup_for(&profile, &nginx_config, wp));
     println!("Preparing to update site: {}", site_name);
+    let url_switch = UrlSwitch::prepare(ssl, prepared.is_some(), &pre_update_config, &nginx_config);
     // Phase 2: Apply every requested sub-step, then reload and report once
-    let steps = UpdateStep::requested(wordpress, ssl, php);
+    // On a site that already serves HTTPS the SSL step would only refuse
+    let steps = UpdateStep::requested(wordpress, ssl && !url_switch.replaces_ssl_step(), php);
     let next = WpNextSteps::for_setup(prepared.is_some());
-    let outcomes = run_update_steps(&steps, &nginx_config, next);
-    let summary = UpdateSummary::from_outcomes(&outcomes);
+    let outcomes = run_update_steps(&steps, &nginx_config, next, &url_switch);
+    let summary = UpdateSummary::from_outcomes(&outcomes).with_reload(url_switch.needs_reload());
     let apply = finish_update(&nginx_config, &pre_update_config, summary);
+    let url_code = url_switch.finish(&nginx_config, UpdateRun::collect(&steps, &outcomes, apply));
     let setup_code = prepared.map_or(0, |prepared| {
         let referenced = ssl_dir_referenced(&nginx_config);
-        let after = AfterSteps::collect(&steps, &outcomes, apply, &pre_update_config, referenced);
+        let https_before = nginx_config.https_block_in(&pre_update_config);
+        let after = AfterSteps::collect(&steps, &outcomes, apply, https_before, referenced);
         setup_after_update(&nginx_config, prepared, after)
     });
-    let exit_code = summary.final_exit_code(apply).max(setup_code);
+    let exit_code = summary.final_exit_code(apply).max(setup_code).max(url_code);
     exit_with_update_status(site_name, exit_code);
 }
 
@@ -2261,6 +2274,8 @@ impl UpdateStep {
     /// * `nginx_config` - The site being updated (built with SSL for `Ssl`,
     ///   and with the resolved PHP version).
     /// * `next` - What the `WordPress` step tells the user to do next.
+    /// * `url_switch` - May refuse the `Ssl` step
+    ///   ([`UrlSwitch::allow_ssl_step`]).
     ///
     /// # Returns
     ///
@@ -2269,6 +2284,7 @@ impl UpdateStep {
         &self,
         nginx_config: &nginx::config::NginxConfig,
         next: WpNextSteps,
+        url_switch: &UrlSwitch,
     ) -> UpdateStepOutcome {
         let changed = match self {
             Self::Php(version) => update_with_php(nginx_config, *version)?,
@@ -2278,7 +2294,10 @@ impl UpdateStep {
                     .map(|()| true)
                     .map_err(|()| StepFailure::ConfigIntact)?
             }
-            Self::Ssl => update_with_ssl(nginx_config).map(|()| true)?,
+            Self::Ssl => {
+                url_switch.allow_ssl_step(nginx_config)?;
+                update_with_ssl(nginx_config).map(|()| true)?
+            }
         };
         Ok(if changed {
             self.nginx_change()
@@ -2296,6 +2315,7 @@ impl UpdateStep {
 /// * `steps` - The requested steps, from [`UpdateStep::requested`].
 /// * `nginx_config` - The site being updated.
 /// * `next` - Passed to the `WordPress` step (see [`WpNextSteps`]).
+/// * `url_switch` - May refuse the SSL step ([`UrlSwitch::allow_ssl_step`]).
 ///
 /// # Returns
 ///
@@ -2304,10 +2324,11 @@ fn run_update_steps(
     steps: &[UpdateStep],
     nginx_config: &nginx::config::NginxConfig,
     next: WpNextSteps,
+    url_switch: &UrlSwitch,
 ) -> Vec<UpdateStepOutcome> {
     fold_step_outcomes(
         steps,
-        |step| step.run(nginx_config, next),
+        |step| step.run(nginx_config, next, url_switch),
         || {
             eprintln!(
                 "✗ Skipping SSL: the PHP version switch failed, so the HTTPS block would not match."
@@ -2454,6 +2475,19 @@ impl UpdateSummary {
             needs_reload: outcomes.contains(&Ok(NginxChange::Changed)),
             any_failed: outcomes.iter().any(Result::is_err),
             restore_needed: outcomes.contains(&Err(StepFailure::ConfigLeftModified)),
+        }
+    }
+
+    /// Also requires a reload when `reload` is set (pure), e.g. to be sure an
+    /// HTTPS block already on disk is live before WordPress relies on it.
+    ///
+    /// # Arguments
+    ///
+    /// * `reload` - Reload even if no step changed the config.
+    fn with_reload(self, reload: bool) -> Self {
+        Self {
+            needs_reload: self.needs_reload || reload,
+            ..self
         }
     }
 
@@ -3486,6 +3520,9 @@ fn refuse_existing_ssl(
         eprintln!(
             "✗ SSL seems to already exist for site '{site_name}' (its config has an HTTPS block). Cannot update."
         );
+        eprintln!(
+            "  If that block is commented out, edited or uses a certificate other than {ssl_root}/fullchain.pem: restore it (or remove it and {ssl_root}), run `sudo nginx -t && sudo systemctl reload nginx`, then retry."
+        );
         return Err(StepFailure::AlreadyPresent);
     }
     if ssl::check_if_ssl_files_exist(ssl_root) {
@@ -4018,6 +4055,28 @@ mod tests {
         fs::write(ssl_root.join("privkey.pem"), "key").expect("write key");
         fs::write(ssl_root.join("fullchain.pem"), "cert").expect("write cert");
         ssl_root
+    }
+
+    #[test]
+    fn test_with_reload_only_ever_adds_the_reload() {
+        assert_eq!(summary(false, true).with_reload(true), summary(true, true));
+        assert_eq!(
+            summary(true, false).with_reload(false),
+            summary(true, false)
+        );
+        assert_eq!(
+            summary(false, false).with_reload(false),
+            summary(false, false)
+        );
+        // A pending restore still wins over the reload.
+        let restore = UpdateSummary {
+            restore_needed: true,
+            ..summary(false, true)
+        };
+        assert_eq!(
+            restore.with_reload(true).final_action(),
+            FinalNginxAction::RestorePreUpdate
+        );
     }
 
     #[test]
