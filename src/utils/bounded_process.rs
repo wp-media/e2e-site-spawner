@@ -12,7 +12,8 @@
 //!   large input or output cannot deadlock on full pipes while this thread
 //!   watches the clock;
 //! - each output stream is captured up to
-//!   [`crate::utils::bounded_process::OUTPUT_LIMIT`]; the rest is read and
+//!   [`crate::utils::bounded_process::OUTPUT_LIMIT`] (another limit:
+//!   [`crate::utils::bounded_process::run_with_output_limit`]); the rest is read and
 //!   discarded (a chatty command neither blocks nor is killed, and cannot
 //!   exhaust root's memory) and the text ends with a marker. Whoever
 //!   **parses** output must first check
@@ -73,11 +74,11 @@ pub const KILL_GRACE: Duration = Duration::from_secs(2);
 /// runs prints when healthy.
 pub const OUTPUT_LIMIT: usize = 1 << 20;
 
-/// Appended to a stream that exceeded [`OUTPUT_LIMIT`].
+/// Appended to a stream that exceeded its output limit.
 const TRUNCATED_MARKER: &str = "\n[output truncated by e2sp]\n";
 
-/// Whether captured output (as bytes or lossy text) was cut at
-/// [`OUTPUT_LIMIT`] (pure), so it must not be parsed as if complete.
+/// Whether captured output (as bytes or lossy text) was cut at its
+/// output limit (pure), so it must not be parsed as if complete.
 ///
 /// A command can print the marker itself; that only makes its output refused.
 pub fn is_truncated(output: impl AsRef<[u8]>) -> bool {
@@ -249,6 +250,22 @@ pub fn fmt_limit(limit: Duration) -> String {
 ///   success on partial input is not trusted. A non-zero exit is returned
 ///   as is, its own error being the real cause.
 pub fn run(label: &str, cmd: Command, input: Input, limit: Duration) -> Result<Output, ProcError> {
+    run_with_output_limit(label, cmd, input, limit, OUTPUT_LIMIT)
+}
+
+/// [`run`], keeping at most `output_limit` bytes of stdout and of stderr (see
+/// [`is_truncated`]).
+///
+/// # Errors
+///
+/// See [`run`].
+pub fn run_with_output_limit(
+    label: &str,
+    cmd: Command,
+    input: Input,
+    limit: Duration,
+    output_limit: usize,
+) -> Result<Output, ProcError> {
     let deadline = Instant::now()
         .checked_add(limit)
         .ok_or_else(|| ProcError::Spawn(format!("time limit of {label} out of range")))?;
@@ -259,7 +276,7 @@ pub fn run(label: &str, cmd: Command, input: Input, limit: Duration) -> Result<O
     forwarding.track(&child);
     drop(window);
     let writer = start_stdin_writer(&mut child, label, data)?;
-    let pipes = start_output_readers(&mut child, label, writer)?;
+    let pipes = start_capped_readers(&mut child, label, writer, output_limit)?;
     match wait_until(deadline, || run_complete(&child, &pipes)) {
         Ok(true) => finish(&mut child, pipes, label),
         Ok(false) => Err(stop_timed_out(&mut child, pipes, label, limit)),
@@ -540,20 +557,22 @@ impl PipeThreads {
     }
 }
 
-/// Starts one thread per output pipe of `child`.
+/// Starts one thread per output pipe of `child`, each keeping at most
+/// `output_limit` bytes.
 ///
 /// # Errors
 ///
 /// [`ProcError::Spawn`] if a pipe is missing or a thread cannot start (the
 /// child's group is killed and the child reaped first).
-fn start_output_readers(
+fn start_capped_readers(
     child: &mut Child,
     label: &str,
     stdin: Option<StdinWriter>,
+    output_limit: usize,
 ) -> Result<PipeThreads, ProcError> {
     let started = match (child.stdout.take(), child.stderr.take()) {
-        (Some(out), Some(err)) => spawn_reader(out, "proc-stdout")
-            .and_then(|stdout| Ok((stdout, spawn_reader(err, "proc-stderr")?))),
+        (Some(out), Some(err)) => spawn_reader(out, "proc-stdout", output_limit)
+            .and_then(|stdout| Ok((stdout, spawn_reader(err, "proc-stderr", output_limit)?))),
         _ => Err(io::Error::other("output pipes missing")),
     };
     match started {
@@ -572,15 +591,29 @@ fn start_output_readers(
     }
 }
 
+/// [`start_capped_readers`] keeping everything, for tests.
+#[cfg(test)]
+fn start_output_readers(
+    child: &mut Child,
+    label: &str,
+    stdin: Option<StdinWriter>,
+) -> Result<PipeThreads, ProcError> {
+    start_capped_readers(child, label, stdin, usize::MAX)
+}
+
 /// Reads `pipe` to EOF on a new thread named `name` (see [`read_capped`]).
 ///
 /// # Errors
 ///
 /// The OS error if the thread cannot be created.
-fn spawn_reader(pipe: impl Read + Send + 'static, name: &str) -> io::Result<OutputReader> {
+fn spawn_reader(
+    pipe: impl Read + Send + 'static,
+    name: &str,
+    output_limit: usize,
+) -> io::Result<OutputReader> {
     thread::Builder::new()
         .name(name.to_string())
-        .spawn(move || read_capped(pipe, OUTPUT_LIMIT))
+        .spawn(move || read_capped(pipe, output_limit))
 }
 
 /// Reads `source` to EOF keeping its first `limit` bytes; anything beyond is
@@ -864,6 +897,17 @@ mod tests {
         // Still recognised when the cut splits a multi-byte character.
         let kept = read_capped("abc\u{e9}\u{e9}".as_bytes(), 4).expect("read");
         assert!(is_truncated(String::from_utf8_lossy(&kept).as_ref()));
+    }
+
+    #[test]
+    fn output_limit_applies_per_stream_and_lets_the_command_finish() {
+        // 4 MiB exceeds any pipe buffer: blocks if the reader stops early.
+        let script = "head -c 4194304 /dev/zero; echo short >&2; exit 3";
+        let out = run_with_output_limit("l", sh(script), Input::Null, AMPLE, 100).expect("ran");
+        assert_eq!(exit_code(out.status), 3);
+        assert!(is_truncated(&out.stdout));
+        assert_eq!(out.stdout.len(), 100 + TRUNCATED_MARKER.len());
+        assert_eq!(out.stderr, b"short\n");
     }
 
     #[test]
