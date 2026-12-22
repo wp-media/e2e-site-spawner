@@ -42,6 +42,10 @@ pub mod setup_profile;
 /// WordPress setup: plans WP-CLI steps from a resolved profile and runs them.
 pub mod wp_setup;
 
+/// Switches an installed WordPress' `siteurl`/`home` to `https://`: reads,
+/// decides (pure) and plans the WP-CLI writes.
+pub mod wp_urls;
+
 /// Validated WordPress archive URL (wordpress.org or a configured mirror).
 pub mod download_url;
 

@@ -263,8 +263,8 @@ fn option_update(name: &str, value: &str) -> SetupStep {
 }
 
 /// `option update <name>` for a value that is not a secret (timezone,
-/// `blog_public`), so it may be shown in manual-finish commands.
-fn public_option_update(name: &str, value: &str) -> SetupStep {
+/// `blog_public`, site URLs), so it may be shown in manual-finish commands.
+pub fn public_option_update(name: &str, value: &str) -> SetupStep {
     SetupStep {
         stdin_secret: false,
         ..option_update(name, value)

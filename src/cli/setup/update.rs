@@ -120,7 +120,7 @@ fn target_check_needed(wp_requested: bool, has_wp_config: bool) -> bool {
 ///
 /// `true` if `<site_root>/wp-config.php` exists (symlinks followed, like
 /// the `--wp` step's own check).
-fn has_wp_config(site_root: &Path) -> bool {
+pub(in crate::cli) fn has_wp_config(site_root: &Path) -> bool {
     site_root.join(WP_CONFIG_FILE).exists()
 }
 
@@ -234,7 +234,7 @@ pub fn run_update_setup(nginx_config: &NginxConfig, ctx: &UpdateSetupContext) ->
 /// # Errors
 ///
 /// The index of the failed step in `plan` and its error.
-fn run_plan_tracking(
+pub(in crate::cli) fn run_plan_tracking(
     runner: &impl RunStep,
     plan: &[SetupStep],
 ) -> Result<(), (usize, WpSetupError)> {
@@ -374,7 +374,7 @@ fn manual_start(plan: &[SetupStep], failed: usize) -> usize {
 ///
 /// `# <label>` and the shell command; a secret stdin value is replaced by
 /// `"$VALUE"`, a public one is shell-quoted literally.
-fn manual_step_lines(cli: &WpCli, step: &SetupStep) -> [String; 2] {
+pub(in crate::cli) fn manual_step_lines(cli: &WpCli, step: &SetupStep) -> [String; 2] {
     let command = cli
         .command_argv(&step.cli)
         .iter()
@@ -671,7 +671,10 @@ pub(in crate::cli) fn setup_after_update(
 ///
 /// [`SslOutcome::NotRequested`] without an SSL step, else whether it
 /// returned `Ok`.
-fn update_ssl_outcome(steps: &[UpdateStep], outcomes: &[UpdateStepOutcome]) -> SslOutcome {
+pub(in crate::cli) fn update_ssl_outcome(
+    steps: &[UpdateStep],
+    outcomes: &[UpdateStepOutcome],
+) -> SslOutcome {
     steps
         .iter()
         .zip(outcomes)
