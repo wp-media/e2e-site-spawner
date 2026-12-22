@@ -1,0 +1,3 @@
+✗ Setup profile 'bad' is invalid for this site:
+  - admin_user: must not start with '-'
+Nothing was changed.

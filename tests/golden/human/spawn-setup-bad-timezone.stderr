@@ -1,0 +1,3 @@
+⚠ php8.3 CLI not found; WP-CLI will use 'php' from PATH, whose version may differ from PHP-FPM 8.3 (install php8.3-cli to match)
+✗ WordPress setup preflight failed: timezone 'Mars/Base' is not a PHP timezone identifier
+Nothing was created.

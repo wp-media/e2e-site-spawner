@@ -45,7 +45,7 @@ src/
 │   ├── http.conf.template   #   placeholders: !{{site_name}}!, !{{site_path}}!, !{{php_fpm_socket}}!
 │   ├── https.conf.template  #   + !{{ssl_path}}!
 │   └── default-index.html   #   static-site landing page (--no-wp)
-├── cli/
+├── cli/                     # mod.rs also holds or_exit, the shim for commands that do not return errors yet
 │   ├── args.rs              # CLI definition (subcommands, flags, help, styling)
 │   ├── json_output.rs       # --json I/O: StdoutGuard (stdout only for the document, all else to stderr; also completes on a non-blocking pipe), argv scan
 │   ├── outcome.rs           # what commands return (CommandOutput / CommandError, stable codes) and the --json document (pure)
@@ -185,7 +185,8 @@ The codebase uses a deliberate two-layer strategy — follow it:
   `✓`/`✗` + `colored` style and return it (`CommandError::report`); only `main`
   ends the process. Not converted yet: functions with
   `#[expect(clippy::exit)]`, which call `process::exit(1)` or, for a
-  partially-completed spawn, `revert_site_spawn`; add no new ones. Panics must never reach
+  partially-completed spawn, `revert_site_spawn`; add no new ones (they unwrap a
+  converted helper with `cli::or_exit`). Panics must never reach
   the user.
 - **Existing `unwrap`/`panic!` are intentional invariants** — preserve their
   intent, don't cargo-cult more: clap guarantees a required positional arg is
@@ -318,8 +319,8 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 1056 unit + 63 integration + 31 golden + 26 JSON + 29 e2e-shard
-pass; 160 are `#[ignore]`d (37 unit + 114 integration + 6 golden + 3 JSON: root / Nginx / MySQL / WP-CLI /
+**zero warnings**. `cargo test --locked`: 1067 unit + 63 integration + 32 golden + 26 JSON + 29 e2e-shard
+pass; 163 are `#[ignore]`d (37 unit + 114 integration + 9 golden + 3 JSON: root / Nginx / MySQL / WP-CLI /
 network / acme.sh), all green in the Docker e2e stack on both databases (the 10
 `test_pebble_*` ones in its Pebble leg, skipped elsewhere).
 **Keep it green — do not introduce new fmt/clippy violations, test failures, or

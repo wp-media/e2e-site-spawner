@@ -1,0 +1,4 @@
+✗ Setup profile 'bad' is invalid for this site:
+  - admin_user: must not start with '-'
+  - admin_email: must be a valid address like user@example.com
+Nothing was created.

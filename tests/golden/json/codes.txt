@@ -9,3 +9,10 @@ warning conf_dir_missing
 warning config_unreadable
 warning config_not_a_site
 warning config_name_invalid
+error acme_unavailable
+error wp_cli_unavailable
+error config_invalid
+error profile_invalid
+error setup_preflight_failed
+error not_wordpress
+error wordpress_already_installed

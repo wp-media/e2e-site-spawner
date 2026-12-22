@@ -1,0 +1,4 @@
+✗ 'acme.sh' is not usable by root: acme.sh is neither on PATH nor at /root/.acme.sh/acme.sh. SSL generation requires 'acme.sh' installed as root.
+  e2sp runs the first 'acme.sh' on root's PATH, else /root/.acme.sh/acme.sh (the official installer's location; it must be root-owned and not group/world-writable).
+
+Install it as root from https://github.com/acmesh-official/acme.sh
