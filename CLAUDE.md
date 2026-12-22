@@ -265,7 +265,7 @@ All new code MUST be tested and MUST NOT break existing passing tests.
   (must pass with both) or `pebble_acme_or_skip` (only the real one can prove
   it; list the last two kinds in `docker/common/pebble/tests.txt`); tests that write host-global
   files (e.g. `/etc/e2sp/config.toml`) must call `e2e_image_or_skip`.
-  Any program a test writes and then runs (stubs, shims) is created with
+  Any file a test writes and then executes directly (stubs, shims) is created with
   `write_executable` (shims on `PATH`: `urls_path_shim`), never `fs::write`: a
   concurrent fork makes running it fail with "Text file busy".
   `E2SP_E2E=1` (set in the image) turns those skips into failures. Running root tests on a disposable
