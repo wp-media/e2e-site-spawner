@@ -6,8 +6,10 @@
 //!
 //! Everything else is as with the std macros: same buffering (stdout by line,
 //! stderr not at all), same order, arguments evaluated once and always, also
-//! when nobody reads. `clippy::print_stdout`/`print_stderr` are denied in
-//! `main.rs`, so nothing prints past these macros.
+//! when nobody reads. `main.rs` denies the std macros outside tests. Two
+//! kinds of text do not come through here and ignore errors too: clap's help
+//! and usage errors, and nginx's own output of a reload
+//! ([`crate::nginx::reload_nginx`]).
 
 use std::fmt;
 use std::io::{self, Write};

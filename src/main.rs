@@ -17,8 +17,8 @@
 //! All operations require elevated privileges (root/sudo) to ensure proper
 //! system file access and service management capabilities.
 
-// `println!` and `eprintln!` panic when nobody reads: use `utils::term`.
-#![deny(clippy::print_stdout, clippy::print_stderr)]
+// These macros panic when nobody reads: print with `utils::term`.
+#![deny(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)]
 
 mod cli;
 pub mod constants;

@@ -411,10 +411,10 @@ Every phase: validation suite and Docker e2e green; from J0.5 on the golden file
 
 ### J0.6: Print macros that survive a closed pipe ✅
 
-- **Shipped:** `utils::term`: `out!`, `out_part!` (no line end) and `err!` replace all 283 `println!`/`print!`/`eprintln!` lines outside tests and doc comments. A failed write (reader gone, full disk) is ignored: the run goes on, rolls back if it must, and keeps its exit code. Buffering, order and argument evaluation are as before. `main.rs` denies `clippy::print_stdout`/`print_stderr`; `clippy.toml` allows them in tests.
+- **Shipped:** `utils::term`: `out!`, `out_part!` (no line end) and `err!` replace all 283 `println!`/`print!`/`eprintln!` lines outside tests and doc comments. A failed write (reader gone, full disk) is ignored: the run goes on, rolls back if it must, and keeps its exit code. Buffering, order and argument evaluation are as before. `main.rs` denies `clippy::print_stdout`/`print_stderr`/`dbg_macro`; `clippy.toml` allows the prints in tests.
 - **Checked:** macro names turned back with `sed`, `cargo fmt`, `diff -r` against the old `src`: only `term.rs`, its imports and `mod` line, and the `deny` attribute differ. Golden files unchanged.
 - **Needed no change:** `finish_reload` already ignored write errors; clap ignores them for help, version and usage errors; every child's output is piped, none inherits e2sp's streams; std resets SIGPIPE for children; std opens `/dev/null` for closed descriptors at startup (`>&-` never crashed).
-- **Known:** a generated password that could not be printed is lost. In human mode the run still exits 0 and says nothing about it (J1.2 handles this for JSON). The site works: set a new password with WP-CLI (`wp user update <user> --prompt=user_pass`, checked; WP-CLI echoes the new password on stdout).
+- **Known:** a generated password that could not be printed is lost. Until J1.2 a human-mode run still exits 0 and says nothing about it. The site works: set a new password with WP-CLI (`wp user update <user> --prompt=user_pass`, checked; WP-CLI echoes the new password on stdout).
 - libtest does not capture direct writes, so `cargo test` output is noisier.
 
 ### J1.1: JSON core + `list --json`
@@ -435,10 +435,12 @@ Every phase: validation suite and Docker e2e green; from J0.5 on the golden file
 - **Panics:** `guarded(run)` wraps **everything after `StdoutGuard::take()`** except writing the document, i.e. root check, early checks, lock and command, in `catch_unwind(AssertUnwindSafe(…))`. Both modes; returns `internal_error`, exit 1.
 - **Slow readers:** if stdout is a non-blocking pipe, `write_all` stops with `WouldBlock` and cuts the document. Write in a loop: retry on `Interrupted`, `poll` for `POLLOUT` on `WouldBlock` (checked: 300,000 bytes arrive complete).
 - **Write failure:** exit 1; stderr says the result was lost. If it held a password, name the reset command (`wp user update <user> --prompt=user_pass`), never the password.
+- **Lost login, human mode (decided):** if writing the login block of `--setup` fails (any line, or the final `flush`: stdout can keep a failed line in its buffer) **and** a password was generated, print to stderr that the login could not be shown, with the reset command for each user whose password was generated, never the password. Exit 1, no rollback: the site works. Only this block checks its writes (`setup::print_setup_summary`, used by `spawn` and `update`); everything else keeps ignoring them. The same on every `update --setup` path; when a later setup step failed, the login goes to stderr and the exit code is already 1, so the note may be lost with it.
+- **Reset command:** WP-CLI echoes the new password on stdout with `--prompt=user_pass` (checked). Say so next to the command, in both modes.
 - **Untrusted text:** `SafeText` as described in [Text and passwords](#text-and-passwords), on top of `utils::untrusted::clean_line` (character level, already tested; do not write a second one). Use the type for the fields, so nobody can forget it.
 - **Raw nginx output:** `reload_nginx` (`finish_reload`) passes nginx's stderr on unquoted, as before J0.2; `reload_nginx_quietly` does so only for a failed reload. Only root-written configs influence it. If it is ever recorded as a warning, it must go through `SafeText`.
 
-**Tests:** `guarded(|| panic!())`; the non-blocking pipe case; `SafeText` with colour and title sequences, a lone ESC, NUL, DEL, C1, tab, indented and empty lines, long lines and long lists.
+**Tests:** `guarded(|| panic!())`; the non-blocking pipe case; lost login, root e2e: `spawn --setup` and `update --setup` with stdout on `/dev/full`, with a reader that closes after the first line, and with a nearly full non-blocking pipe whose reader is alive but reads only 20 s later (today all three `spawn` cases exit 0 without a word): exit 1, site kept, the note on stderr, no password there, the printed command works; with profile passwords only: exit 0, no note; `SafeText` with colour and title sequences, a lone ESC, NUL, DEL, C1, tab, indented and empty lines, long lines and long lists.
 
 ### J1.3: Preflight checks return errors
 
@@ -519,6 +521,7 @@ Why a lock: `delete`, `update` and `spawn` of the **same** site can overlap and 
 This is the worst case: a language download that hangs after the database exists. A hung certificate request has no database yet: 900 + 600 + 120 = 1620 s. The non-admin user is one local step (300 s), so the longest step does not change. A run in which every step hits its limit needs about two hours; waiting for that helps nobody. In `constants.rs`, `const _: () = assert!(HOST_LOCK_WAIT.as_secs() >= max(issue, network) + 2 * acme_local + 5 * db_io + 2 * nginx)` breaks the build if a limit outgrows the wait (checked; `max` needs a small `const fn`).
 
 Limits to document: the wait is not first come, first served; after a `kill -9` a child such as acme.sh can live a moment longer; acme.sh's own renewal cron does not take the lock.
+A reader of stdout or stderr that stays open but stops reading blocks e2sp while it holds the lock (only the JSON document is written after the release): other runs then get `busy` after their wait.
 
 **Tests:** unit with a temp file: free, held, released, expired, holder killed while its child lives, short entry after a long one. Root e2e, the test holds the lock: `spawn` waits and changes nothing, then continues after the release; two spawns of **one name**: the second waits, then gets `site_exists`, `unchanged`; `--wait 0` gives `busy`, `unchanged`; `list` still works.
 
