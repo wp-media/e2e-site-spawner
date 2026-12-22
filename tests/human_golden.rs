@@ -32,6 +32,9 @@ const WP_CLI: &str = "/usr/local/bin/wp";
 /// Where [`FailingWpCli`] keeps the real phar meanwhile.
 const REAL_WP_CLI: &str = "/usr/local/bin/wp.golden-real";
 
+/// The config file e2sp reads.
+const CONFIG: &str = "/etc/e2sp/config.toml";
+
 /// Makes the fake acme.sh refuse the certificate.
 const ACME_REFUSES: (&str, &str) = ("E2SP_FAKE_ACME_FAIL", "issue");
 
@@ -106,6 +109,12 @@ struct Site(&'static str);
 impl Site {
     /// Guard for `name`. Panics if any path of it exists already.
     fn fresh(name: &'static str) -> Self {
+        Self::assert_absent(name);
+        Self(name)
+    }
+
+    /// Panics if any path of the site `name` exists.
+    fn assert_absent(name: &str) {
         let paths = [
             format!("{CONF_D}/{name}.conf"),
             format!("{CONF_D}/{name}.conf.deactivated"),
@@ -116,7 +125,6 @@ impl Site {
         for path in paths {
             assert!(!Path::new(&path).exists(), "{path} already exists");
         }
-        Self(name)
     }
 
     /// acme.sh's directory for `name`; e2sp only unregisters the domain.
@@ -190,18 +198,20 @@ impl Drop for Database {
     }
 }
 
-/// Replaces the WP-CLI phar by a script that fails `wp user create` and passes
-/// everything else on to the real one: a failing setup step whose message
-/// depends on neither WP-CLI nor the network. Restored on drop.
+/// Replaces the WP-CLI phar by a script that fails one command and passes
+/// everything else on to the real one: a failure whose message depends on
+/// neither WP-CLI nor the network. Restored on drop.
 struct FailingWpCli;
 
 impl FailingWpCli {
-    /// Installs the script. Panics if an earlier one was never restored.
-    fn install() -> Self {
+    /// Installs the script; `command` (e.g. `["user", "create"]`) fails.
+    /// Panics if an earlier script was never restored.
+    fn install(command: [&str; 2]) -> Self {
         assert!(!Path::new(REAL_WP_CLI).exists(), "{REAL_WP_CLI} exists");
+        let [group, action] = command;
         let script = format!(
             "<?php\n\
-             if (in_array('user', $argv, true) && in_array('create', $argv, true)) {{\n\
+             if (in_array('{group}', $argv, true) && in_array('{action}', $argv, true)) {{\n\
              \x20   fwrite(STDERR, \"Error: injected\\n\");\n\
              \x20   exit(1);\n\
              }}\n\
@@ -222,6 +232,63 @@ impl Drop for FailingWpCli {
             eprintln!("cannot restore {WP_CLI}: {e}");
         }
     }
+}
+
+/// A file moved out of the way; moved back on drop.
+struct MovedAway(&'static str);
+
+impl MovedAway {
+    /// Hides `path`. Panics if an earlier one was never moved back.
+    fn hide(path: &'static str) -> Self {
+        let away = Self::away(path);
+        assert!(!Path::new(&away).exists(), "{away} exists");
+        std::fs::rename(path, away).unwrap();
+        Self(path)
+    }
+
+    /// Where `path` is meanwhile.
+    fn away(path: &str) -> String {
+        format!("{path}.golden-away")
+    }
+}
+
+impl Drop for MovedAway {
+    /// Moves the file back.
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::rename(Self::away(self.0), self.0) {
+            eprintln!("cannot restore {}: {e}", self.0);
+        }
+    }
+}
+
+/// Another mode for a path; the old one is restored on drop.
+struct TestMode(&'static str, std::fs::Permissions);
+
+impl TestMode {
+    /// Gives `path` the permission bits `mode`.
+    fn set(path: &'static str, mode: u32) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let guard = Self(path, std::fs::metadata(path).unwrap().permissions());
+        std::fs::set_permissions(path, PermissionsExt::from_mode(mode)).unwrap();
+        guard
+    }
+}
+
+impl Drop for TestMode {
+    /// Restores the mode, best effort (the path may be gone).
+    fn drop(&mut self) {
+        let _ = std::fs::set_permissions(self.0, self.1.clone());
+    }
+}
+
+/// Runs `spawn` and `update` of `site` with the same `flags` and `env`, panics
+/// unless both print the same, and returns one of them: the checks in `main`
+/// know neither the command nor the site.
+fn refused_alike(site: &str, flags: &[&str], env: &[(&str, &str)]) -> Output {
+    let run = |command| e2sp_with(&[&[command, site], flags].concat(), env);
+    let (spawn, update) = (run("spawn"), run("update"));
+    assert_eq!(spawn, update, "{flags:?}");
+    spawn
 }
 
 /// Panics unless `fixture` is the only site, so `list` shows it and the
@@ -287,6 +354,8 @@ fn golden_spawn_setup_as_root() {
     let site = Site::fresh("golden-setup.e2sp.test");
     golden_test(&golden_dir(), E2SP, |golden| {
         golden.check("spawn-setup", 0, &e2sp(&["spawn", site.0, "--setup"]));
+        let again = e2sp(&["update", site.0, "--setup"]);
+        golden.check("update-setup-installed", 1, &again);
     });
 }
 
@@ -299,7 +368,7 @@ fn golden_spawn_setup_fails_as_root() {
         return;
     }
     let site = Site::fresh("golden-setup-fails.e2sp.test");
-    let _wp_cli = FailingWpCli::install();
+    let _wp_cli = FailingWpCli::install(["user", "create"]);
     golden_test(&golden_dir(), E2SP, |golden| {
         golden.check("spawn-setup-fails", 1, &e2sp(&["spawn", site.0, "--setup"]));
     });
@@ -364,4 +433,117 @@ fn golden_spawn_database_exists_as_root() {
         golden.check("spawn-database-exists", 1, &e2sp(&["spawn", site.0]));
     });
     drop(database); // before the site: `delete` must find nothing of it
+}
+
+/// The checks before any site is looked at, in their order: everything is
+/// broken at first, and each step repairs only what was reported last.
+#[test]
+#[ignore]
+fn golden_preflight_order_as_root() {
+    let _root = root_test_lock();
+    let test = "golden_preflight_order_as_root";
+    if !image_or_skip(test) || !fake_acme_or_skip(test) {
+        return;
+    }
+    let site = Site::fresh("golden-preflight.e2sp.test");
+    let flags = ["--ssl", "--setup", "--profile", "nope"];
+    let refused = || refused_alike(site.0, &flags, &[]);
+    // A password of the wrong type: the message must not show it.
+    let broken = "[profiles.qa]\nadmin_password = 20261222\n";
+    let valid = "[profiles.qa]\nadmin_password = \"Golden-pass-2026\"\n";
+    let broken_acme = tempfile::tempdir().unwrap();
+    write_executable(
+        &broken_acme.path().join("acme.sh"),
+        b"#!/bin/sh\nexit 3\n",
+        0o755,
+    );
+    let broken_acme = format!("{}:/usr/bin:/bin", broken_acme.path().display());
+
+    golden_test(&golden_dir(), E2SP, |golden| {
+        let config = TestFile::create(CONFIG, broken);
+        let no_wp_cli = MovedAway::hide(WP_CLI);
+        let no_acme = refused_alike(site.0, &flags, &[("PATH", "/usr/bin:/bin")]);
+        golden.check("preflight-acme-missing", 1, &no_acme);
+        let acme_fails = refused_alike(site.0, &flags, &[("PATH", &broken_acme)]);
+        golden.check("preflight-acme-fails", 1, &acme_fails);
+        golden.check("preflight-wp-cli-missing", 1, &refused());
+        drop(no_wp_cli);
+        {
+            let _writable = TestMode::set("/usr/local/bin", 0o775);
+            golden.check("preflight-wp-cli-unsafe", 1, &refused());
+        }
+        golden.check("preflight-config-invalid", 1, &refused());
+        drop(config);
+        let config = TestFile::create(CONFIG, valid);
+        {
+            let _readable = TestMode::set(CONFIG, 0o644);
+            golden.check("preflight-config-insecure", 1, &refused());
+        }
+        golden.check("preflight-profile-unknown", 1, &refused());
+        drop(config);
+        golden.check("preflight-profile-without-config", 1, &refused());
+    });
+    Site::assert_absent(site.0);
+}
+
+/// `spawn --setup` refused by the setup preflight: nothing is created.
+#[test]
+#[ignore]
+fn golden_spawn_setup_preflight_as_root() {
+    let _root = root_test_lock();
+    if !image_or_skip("golden_spawn_setup_preflight_as_root") {
+        return;
+    }
+    let site = Site::fresh("golden-refused.e2sp.test");
+    let _config = TestFile::create(
+        CONFIG,
+        "[profiles.bad]\nadmin_user = \"-bad\"\nadmin_email = \"none\"\n\
+         [profiles.mars]\ntimezone = \"Mars/Base\"\n",
+    );
+    golden_test(&golden_dir(), E2SP, |golden| {
+        let bad = e2sp(&["spawn", site.0, "--setup", "--profile", "bad"]);
+        golden.check("spawn-setup-bad-profile", 1, &bad);
+        {
+            // Without its CLI, PHP 8.3 only gets a warning before the refusal.
+            let _no_php = MovedAway::hide("/usr/bin/php8.3");
+            let mars = ["--php", "8.3", "--setup", "--profile", "mars"];
+            let mars = e2sp(&[&["spawn", site.0][..], &mars].concat());
+            golden.check("spawn-setup-bad-timezone", 1, &mars);
+        }
+        let _wp_cli = FailingWpCli::install(["cli", "version"]);
+        let no_cli = e2sp(&["spawn", site.0, "--setup"]);
+        golden.check("spawn-setup-wp-cli-fails", 1, &no_cli);
+    });
+    Site::assert_absent(site.0);
+}
+
+/// `update --setup` refused by the setup preflight or because of the site:
+/// its config stays as it was, although `--php` comes first.
+#[test]
+#[ignore]
+fn golden_update_setup_preflight_as_root() {
+    let _root = root_test_lock();
+    if !image_or_skip("golden_update_setup_preflight_as_root") {
+        return;
+    }
+    let site = Site::fresh("golden-update-refused.e2sp.test");
+    assert!(e2sp(&["spawn", site.0, "--no-wp"]).status.success());
+    let nginx_config = || std::fs::read(format!("{CONF_D}/{}.conf", site.0)).unwrap();
+    let before = nginx_config();
+    let _config = TestFile::create(CONFIG, "[profiles.bad]\nadmin_user = \"-bad\"\n");
+    let update = ["update", site.0, "--php", "8.3", "--setup"];
+    golden_test(&golden_dir(), E2SP, |golden| {
+        let bad = e2sp(&[&update[..], &["--profile", "bad"]].concat());
+        golden.check("update-setup-bad-profile", 1, &bad);
+        golden.check("update-setup-not-wordpress", 1, &e2sp(&update));
+        {
+            let _wp_cli = FailingWpCli::install(["cli", "version"]);
+            golden.check("update-setup-wp-cli-fails", 1, &e2sp(&update));
+        }
+        let wp_config = format!("/var/www/html/{}/wp-config.php", site.0);
+        let _wp_config = TestFile::create(wp_config, "<?php\n");
+        let _wp_cli = FailingWpCli::install(["core", "is-installed"]);
+        golden.check("update-setup-state-unknown", 1, &e2sp(&update));
+    });
+    assert_eq!(nginx_config(), before);
 }

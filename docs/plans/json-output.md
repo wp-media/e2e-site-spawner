@@ -1,6 +1,6 @@
 # Plan: machine-readable output (`--json`)
 
-**Status (2026-12-22):** audited, approved for implementation. Shipped: J0.1-J0.6, J1.1. Line numbers refer to commit `453328e`; other work shifts them, so search by function name.
+**Status (2026-12-22):** audited, approved for implementation. Shipped: J0.1-J0.6, J1.1, J1.3. Line numbers refer to commit `453328e`; other work shifts them, so search by function name.
 
 ## TLDR
 
@@ -74,7 +74,7 @@ Every field listed in this contract is always present; "no value" is `null` or `
 | `code` | string | Stable, see [codes](#codes) |
 | `message` | string | One line for people |
 | `details` | string array | More lines for people |
-| `state` | string | `unchanged`: this run changed nothing. `rolled_back`: it changed something, and all of it is undone. `partial`: a change remains (wanted or not), or e2sp cannot prove otherwise. **When in doubt: `partial`** |
+| `state` | string | `unchanged`: this run changed nothing. `rolled_back`: it changed something, and all of it is undone. `partial`: a change remains (wanted or not), or e2sp cannot prove otherwise. **When in doubt: `partial`**. Exception, never counted: the shared, harmless WP-CLI state directory (`/var/cache/e2sp/wp-cli`), which `--setup` creates on first use and nothing removes |
 | `recovery` | string array | Shell commands, to run as root in order, that finish or undo **only what this run touched**. `[]`: nothing to run, or a person must look |
 | `rollback` | array or null | `[{step, ok, message}]` in execution order; `null` when no rollback ran |
 
@@ -256,9 +256,9 @@ Error codes and where they come from. "Rollback" = `rolled_back` or `partial`, b
 | `busy`, `lock_failed` | J3 | unchanged |
 | `acme_unavailable` | `main.rs:193`; `delete` refused because the registration cannot be checked (:900) | unchanged |
 | `wp_cli_unavailable` | `main.rs:254` | unchanged |
-| `config_invalid` | `main.rs:382` | unchanged |
-| `profile_invalid` | `main.rs:430`; `setup.rs:309` (`resolve_error_lines`) | unchanged |
-| `setup_preflight_failed` | `setup.rs:311`; `setup/update.rs:93` when it cannot tell whether WordPress is installed | unchanged |
+| `config_invalid` | `main.rs:382`; `main.rs:430` when the file is at fault (see J1.3) | unchanged |
+| `profile_invalid` | `main.rs:430` when the requested profile is missing; `setup.rs:309` (`resolve_error_lines`); `setup.rs:311` for a timezone PHP does not know | unchanged |
+| `setup_preflight_failed` | `setup.rs:311` (any other check); `setup/update.rs:93` when it cannot tell whether WordPress is installed | unchanged |
 | `not_wordpress`, `wordpress_already_installed` | `setup/update.rs:93` (`setup_precondition`) | unchanged |
 | `nginx_invalid` | first `nginx -t` of a command: :336, :1492, :1645, :1744, :1970 | unchanged |
 | `invalid_site_name` | J0.4: database name too long; :341, :362, :1505, :1658, :1757, :1869, :1964 (for the last six: only if `validate_site_name` fails, else `filesystem_failed`) | unchanged |
@@ -354,7 +354,7 @@ Rust 2024, MSRV 1.100. `serde` 1.0.230, `colored` 3 (present); `nix` 0.32 (prese
 | J0.6 ✅ | Print macros that survive a closed pipe | J0.5 | **nothing** | S | Easy |
 | J1.1 ✅ | JSON core + `list --json` | J0.6 | E | M | Medium |
 | J1.2 | Hardening: panics, slow readers, untrusted text | J1.1 | J1.3, E | S | Medium |
-| J1.3 | Preflight checks return errors | J1.1 | J1.2 | S | Easy |
+| J1.3 ✅ | Preflight checks return errors | J1.1 | J1.2 | S | Easy |
 | J2.1 | `spawn` returns errors, one rollback call | J1.3 | J1.2 | M | Hard |
 | J2.2 | **`spawn --json`** | J1.2, J2.1, **E** | none | M | Medium |
 | J3 | Host lock and `--wait` | J2.2 | J4.1, J4.2 | M | Medium |
@@ -443,13 +443,14 @@ Every phase: validation suite and Docker e2e green; from J0.5 on the golden file
 
 **Tests:** `guarded(|| panic!())`; the non-blocking pipe case; lost login, root e2e: `spawn --setup` and `update --setup` with stdout on `/dev/full`, with a reader that closes after the first line, and with a nearly full non-blocking pipe whose reader is alive but reads only 20 s later (today all three `spawn` cases exit 0 without a word): exit 1, site kept, the note on stderr, no password there, the printed command works; with profile passwords only: exit 0, no note; `SafeText` with colour and title sequences, a lone ESC, NUL, DEL, C1, tab, indented and empty lines, long lines and long lists.
 
-### J1.3: Preflight checks return errors
+### J1.3: Preflight checks return errors ✅
 
-- `main.rs`: `require_acme_sh`, `require_wp_cli`, `require_config` and `require_setup_profile` return `Result`.
-- `setup.rs`: `prepare_setup` returns `Result`. `resolve_and_check` returns bare text lines for two different causes: give it an error type so `profile_invalid` and `setup_preflight_failed` can be told apart.
-- `prepare_update_setup` uses `or_exit` until J5.1. Keep the order of the checks.
-
-**Done when:** `main.rs` and `setup.rs` have no `process::exit` except the shim.
+- **Shipped:** `main.rs`: `require_acme_sh`, `require_wp_cli`, `require_config`, `require_setup_profile` and their callers `run_spawn` / `run_update` return `Result<_, CommandError>`. `setup.rs`: `prepare_setup` too; `resolve_and_check` fails with `SetupRefusal { code, lines }`. `CommandError::refusal(code, &lines)` prints a refusal and returns it as `unchanged`; use it for every check before the first change.
+- **`cli::or_exit`** ends the process for callers that cannot return errors yet: `spawn_site` (until J2.1) and `prepare_update_setup` (until J5.1).
+- **Codes:** `acme_unavailable`, `wp_cli_unavailable`, `config_invalid`, `profile_invalid`, `setup_preflight_failed`, `not_wordpress`, `wordpress_already_installed`. The last two come from `inspect_setup_target`; `check_setup_target`, the second check, still drops the code: J5.3 needs it.
+- **File or profile (decided):** `config_invalid` if the file is at fault, `profile_invalid` if the requested profile is missing or unfit, `setup_preflight_failed` if the host is. `ConfigError` (`main::config_error_code`): `Insecure`, `Unreadable`, `Parse` and `InvalidProfileNames` (any bad table name, also when another profile is requested) → `config_invalid`; `UnknownProfile`, `NoConfigFile` → `profile_invalid`. `PreflightError::code`: `UnknownTimezone` → `profile_invalid`; `StateDir`, `Cli`, `Php`, `TimezoneCheck` (could not run) → `setup_preflight_failed`. Both matches are exhaustive.
+- **Golden cases**, recorded before the change: `preflight-*` (everything broken, repaired one by one, so the order is pinned; `spawn` and `update` alike) and `{spawn,update}-setup-*` for a refused setup.
+- **Known:** the text of an unknown timezone names the profile's value, in human mode as before, so it will be in `error.message`. No other refusal shows a value from the config file.
 
 ### J2.1: `spawn` returns errors, one rollback call
 
@@ -489,6 +490,7 @@ No visible change. First add golden human files for the `spawn` failure paths th
 
 **Tests:**
 - Golden JSON: static, WordPress, `--setup`, `--ssl --setup`, profile password (`password_source: "profile"`, value unchanged even with a tab).
+- One JSON case per preflight code `spawn` can return: `acme_unavailable`, `wp_cli_unavailable`, `config_invalid`, `profile_invalid`, `setup_preflight_failed` (J5.3 does the same for `update`, plus `not_wordpress` and `wordpress_already_installed`).
 - Root e2e: log in as **both** users with the returned passwords (`wp user check-password`).
 - Failed SSL (`issue`, `install`) and failed setup → `rolled_back`, nothing left. Name taken → `site_exists`. SIGINT during the fake's `hang` → empty stdout, killed by the signal.
 - Contract tests 5 and 6.
@@ -656,7 +658,7 @@ Entry `setup`. `installed` and `users`:
 - `installed_login_lines`, `non_admin_lines` and `unconfirmed_user_lines` (`setup/update.rs`, `setup.rs`) print passwords to stderr: Architecture rule 4 applies, and their password lines are not in `details` either. `manual_finish_lines` never holds a password. For a second user not created, its command asks for "a new password"; in JSON mode the document already has one, so say to use that.
 - Remove the `conflicts_with` from J5.2.
 
-**Done when:** each row has a test, `Spawn` included, and a root e2e run matches the partial-setup example in fields, codes, statuses and state.
+**Done when:** each row and each preflight code has a test, `Spawn` included, and a root e2e run matches the partial-setup example in fields, codes, statuses and state.
 
 ### J6: Wrap-up
 

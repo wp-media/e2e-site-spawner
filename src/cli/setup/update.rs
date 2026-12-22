@@ -17,6 +17,8 @@ use std::path::Path;
 
 use colored::Colorize;
 
+use crate::cli::or_exit;
+use crate::cli::outcome::{CommandError, ErrorCode};
 use crate::cli::update_steps::{
     NginxApply, NginxChange, StepFailure, UpdateStep, UpdateStepOutcome,
 };
@@ -34,9 +36,9 @@ use crate::utils::wp_setup::{
 };
 
 use super::{
-    ADMIN_ROLE, PreparedSetup, SetupCommand, announce_setup, exit_with_lines, non_admin_lines,
-    password_text, prepare_setup, print_setup_summary, role_line, setup_failure_lines,
-    setup_summary_lines, update_setup_command,
+    ADMIN_ROLE, PreparedSetup, SetupCommand, announce_setup, non_admin_lines, password_text,
+    prepare_setup, print_setup_summary, role_line, setup_failure_lines, setup_summary_lines,
+    update_setup_command,
 };
 
 /// File whose presence marks a WordPress site (created by `--wp`/`spawn`).
@@ -66,8 +68,8 @@ pub struct UpdateSetupContext {
 /// runs the WP-CLI preflight and checks the site is a WordPress site that is
 /// not installed yet (see [`target_check_needed`]; with `--wp` only when a
 /// `wp-config.php` already exists, so an installed site is refused here
-/// instead of after a skipped `--wp`). On failure prints the reason and
-/// exits 1 with nothing changed.
+/// instead of after a skipped `--wp`). On failure exits 1 ([`or_exit`]) with
+/// the reason printed and nothing changed.
 ///
 /// # Arguments
 ///
@@ -92,13 +94,33 @@ pub fn prepare_update_setup(
 ) -> PreparedSetup {
     let command = SetupCommand::Update;
     let prepared = prepare_setup(profile, profile_name, site_name, site_root, php, command);
+    let prepared = or_exit(prepared);
     let has_config = has_wp_config(site_root);
-    if target_check_needed(wp_requested, has_config)
-        && let Err(reason) = check_setup_target(&prepared.cli, has_config)
-    {
-        exit_with_lines(&[format!("✗ {reason}"), command.nothing_done().to_string()]);
+    if target_check_needed(wp_requested, has_config) {
+        let target = inspect_setup_target(&prepared.cli, has_config);
+        or_exit(target.map_err(|refusal| refusal.into_error(command)));
     }
     prepared
+}
+
+/// Why setup must not run on a site.
+#[derive(Debug, PartialEq, Eq)]
+struct TargetRefusal {
+    /// Stable code.
+    code: ErrorCode,
+    /// The user-facing reason (without `✗`).
+    reason: String,
+}
+
+impl TargetRefusal {
+    /// Prints the refusal of `command`'s preflight and returns it.
+    fn into_error(self, command: SetupCommand) -> CommandError {
+        let lines = [
+            format!("✗ {}", self.reason),
+            command.nothing_done().to_string(),
+        ];
+        CommandError::refusal(self.code, &lines)
+    }
 }
 
 /// Whether the `update --setup` preflight must check the target (pure).
@@ -160,15 +182,32 @@ pub fn setup_precondition(has_wp_config: bool, installed: bool) -> Result<(), St
 ///
 /// # Errors
 ///
-/// The reason setup must not run, including a failed installed-check (fail
-/// closed: an unknown state is never treated as "not installed").
-fn check_setup_target(runner: &impl RunStep, has_wp_config: bool) -> Result<(), String> {
+/// Why setup must not run: `not_wordpress`, `wordpress_already_installed`, or
+/// `setup_preflight_failed` if the installed-check failed (fail closed: an
+/// unknown state is never treated as "not installed").
+fn inspect_setup_target(runner: &impl RunStep, has_wp_config: bool) -> Result<(), TargetRefusal> {
+    let refusal = |code| move |reason| TargetRefusal { code, reason };
     if !has_wp_config {
-        return setup_precondition(false, false);
+        return setup_precondition(false, false).map_err(refusal(ErrorCode::NotWordpress));
     }
     let installed = is_installed(runner)
-        .map_err(|e| format!("cannot tell whether WordPress is installed: {e}"))?;
-    setup_precondition(true, installed)
+        .map_err(|e| format!("cannot tell whether WordPress is installed: {e}"))
+        .map_err(refusal(ErrorCode::SetupPreflightFailed))?;
+    setup_precondition(true, installed).map_err(refusal(ErrorCode::WordpressAlreadyInstalled))
+}
+
+/// [`inspect_setup_target`] without the code, for the second check right before
+/// the setup runs (J5.3 of `docs/plans/json-output.md` needs the code there too).
+///
+/// # Arguments
+///
+/// * `runner`, `has_wp_config` - See [`inspect_setup_target`].
+///
+/// # Errors
+///
+/// The reason only.
+fn check_setup_target(runner: &impl RunStep, has_wp_config: bool) -> Result<(), String> {
+    inspect_setup_target(runner, has_wp_config).map_err(|refusal| refusal.reason)
 }
 
 /// Whether `update --setup` may run after the update steps (pure, D13).
@@ -963,6 +1002,38 @@ mod tests {
                 "{reason}"
             );
         }
+    }
+
+    #[test]
+    fn inspect_setup_target_names_each_cause() {
+        let code = |result, has_wp_config| {
+            inspect_setup_target(&FixedRunner::new(result), has_wp_config)
+                .map_err(|refusal| refusal.code)
+        };
+        let installed = || Ok(String::new());
+        assert_eq!(code(installed(), false), Err(ErrorCode::NotWordpress));
+        assert_eq!(
+            code(installed(), true),
+            Err(ErrorCode::WordpressAlreadyInstalled)
+        );
+        assert_eq!(
+            code(Err(failed(255, "")), true),
+            Err(ErrorCode::SetupPreflightFailed)
+        );
+        assert_eq!(code(Err(failed(1, "")), true), Ok(()));
+    }
+
+    #[test]
+    fn target_refusal_becomes_an_error_with_the_closing_line() {
+        let refusal = TargetRefusal {
+            code: ErrorCode::NotWordpress,
+            reason: "no".to_string(),
+        };
+        let lines = ["✗ no", "Nothing was changed."].map(String::from);
+        assert_eq!(
+            refusal.into_error(SetupCommand::Update),
+            CommandError::refusal(ErrorCode::NotWordpress, &lines)
+        );
     }
 
     #[test]

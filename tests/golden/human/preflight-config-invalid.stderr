@@ -1,0 +1,2 @@
+✗ Cannot use /etc/e2sp/config.toml: invalid config: line 2, column 18: admin_password: expected a string, got integer
+  Every WordPress install (spawn without --no-wp, update --wp) and --setup reads it ([wordpress] download_url, setup profiles). Nothing was changed: fix the file and re-run.

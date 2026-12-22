@@ -1,0 +1,3 @@
+✗ WordPress setup preflight failed: WP-CLI version check failed (exit 1): Error: injected
+  Make sure the PHP 8.5 CLI and its MySQL extension are installed: sudo apt install php8.5-cli php8.5-mysql
+Nothing was created.

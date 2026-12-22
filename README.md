@@ -388,7 +388,7 @@ sudo e2sp list --json 2>/dev/null | jq -r '.result.sites[] | select(.managed) | 
 - **`ok`** is `true` exactly when the exit code is 0; then `error` is `null`.
 - **`result`** can be set when `ok` is `false` too, so always read it: with later commands it may hold the only copy of a password. A failed `list` has none.
 - **`error`**: `code`, `message`, `details` (more lines) and
-  - `state`: `unchanged` (this run changed nothing), `rolled_back` (it changed something and undid all of it) or `partial` (a change remains, or e2sp cannot prove otherwise). `list` only knows `unchanged`.
+  - `state`: `unchanged` (this run changed nothing), `rolled_back` (it changed something and undid all of it) or `partial` (a change remains, or e2sp cannot prove otherwise). The shared WP-CLI state directory that `--setup` creates on first use never counts. `list` only knows `unchanged`.
   - `recovery`: shell commands, to run as root in order, that finish or undo what this run touched; `[]` if there are none.
   - `rollback`: what a rollback did, as a list of `{"step", "ok", "message"}`, or `null` if none ran (always for `list`).
 - **Error codes** so far: `not_root`, `filesystem_failed` (exit 1); `usage` (exit 2, `command` is `null`).

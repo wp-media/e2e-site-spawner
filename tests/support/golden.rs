@@ -25,8 +25,12 @@ const PROGRAM_MASK: &str = "<E2SP>";
 const PASSWORD_MASK: &str = "<PASSWORD>";
 
 /// Shortest run of letters and digits treated as a possible secret. The
-/// longest one in e2sp's own texts is `administrator` (13).
+/// longest one in e2sp's own texts is `administrator` (13), apart from
+/// [`KNOWN_RUNS`].
 const SECRET_RUN: usize = 16;
+
+/// Longer runs in e2sp's own texts: the host of the WP-CLI download.
+const KNOWN_RUNS: [&str; 1] = ["githubusercontent"];
 
 /// Prefix nginx puts before its messages: date, time, level, pid#tid.
 static NGINX_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
@@ -58,7 +62,7 @@ pub fn mask(text: &str, program: &str) -> String {
 
 /// First line of `masked` that may hold a real password: something other than
 /// the mask or a profile's name after `Password:`, or [`SECRET_RUN`] letters
-/// and digits in a row. Such text never goes into a golden file.
+/// and digits in a row that are none of [`KNOWN_RUNS`]. Such text never goes into a golden file.
 fn possible_secret(masked: &str) -> Option<&str> {
     let unmasked_password = |line: &str| {
         line.split_once("Password: ").is_some_and(|(_, value)| {
@@ -67,7 +71,7 @@ fn possible_secret(masked: &str) -> Option<&str> {
     };
     let long_run = |line: &str| {
         line.split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|run| run.len() >= SECRET_RUN)
+            .any(|run| run.len() >= SECRET_RUN && !KNOWN_RUNS.contains(&run))
     };
     masked
         .lines()
@@ -356,6 +360,15 @@ mod tests {
         for secret in ["  Password: short", &relabelled] {
             assert_eq!(possible_secret(secret), secret.lines().last());
         }
+    }
+
+    /// A known run is excused only as a whole, not as a part of a longer one.
+    #[test]
+    fn possible_secret_excuses_known_runs() {
+        assert_eq!(possible_secret("https://raw.githubusercontent.com/x"), None);
+        assert!(possible_secret("githubusercontent7").is_some());
+        let beside = format!("githubusercontent {PASS}");
+        assert!(possible_secret(&beside).is_some());
     }
 
     #[test]

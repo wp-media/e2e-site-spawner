@@ -1,0 +1,3 @@
+✗ Cannot use /etc/e2sp/config.toml: refusing an insecure config: /etc/e2sp/config.toml sets admin_password, non_admin_password, custom options or download_url but is group/world-readable (mode 0644); use mode 0600
+  Every WordPress install (spawn without --no-wp, update --wp) and --setup reads it ([wordpress] download_url, setup profiles). Nothing was changed: fix the file and re-run.
+  Expected: /etc/e2sp/config.toml a regular file owned by root:root with mode 0600 (0644 is allowed only without passwords, non-empty options or download_url); /etc/e2sp and /etc owned by root, not group/world-writable.

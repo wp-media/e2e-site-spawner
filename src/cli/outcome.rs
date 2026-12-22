@@ -51,6 +51,22 @@ codes! {
         Usage = "usage",
         /// Not started as root.
         NotRoot = "not_root",
+        /// No acme.sh that root can use.
+        AcmeUnavailable = "acme_unavailable",
+        /// WP-CLI is missing or not safe to run.
+        WpCliUnavailable = "wp_cli_unavailable",
+        /// The config file cannot be used, whatever profile was asked for.
+        ConfigInvalid = "config_invalid",
+        /// The requested setup profile does not exist, or one of its values
+        /// cannot be used for the site.
+        ProfileInvalid = "profile_invalid",
+        /// The host cannot run `--setup`: a check of WP-CLI or PHP failed or
+        /// could not run.
+        SetupPreflightFailed = "setup_preflight_failed",
+        /// `update --setup` on a site without WordPress.
+        NotWordpress = "not_wordpress",
+        /// `update --setup` on a site whose WordPress is installed.
+        WordpressAlreadyInstalled = "wordpress_already_installed",
         /// A file or directory cannot be read, created or changed.
         FilesystemFailed = "filesystem_failed",
     }
@@ -75,7 +91,9 @@ codes! {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SiteState {
-    /// This run changed nothing.
+    /// This run changed nothing, apart from the shared, harmless WP-CLI state
+    /// directory ([`crate::constants::WP_CLI_STATE_DIR`]) that `--setup` creates
+    /// on first use and nothing ever removes.
     Unchanged,
 }
 
@@ -219,6 +237,22 @@ impl CommandError {
     pub fn report(code: ErrorCode, state: SiteState, text: &str) -> Self {
         err!("{text}");
         Self::new(code, state, text)
+    }
+
+    /// [`Self::report`] of a refusal before anything was changed.
+    ///
+    /// # Arguments
+    ///
+    /// * `code` - Stable code.
+    /// * `lines` - The complete message, one line of output each.
+    pub fn refusal(code: ErrorCode, lines: &[String]) -> Self {
+        Self::report(code, SiteState::Unchanged, &lines.join("\n"))
+    }
+
+    /// The stable code, for tests of the commands that choose it.
+    #[cfg(test)]
+    pub fn code(&self) -> ErrorCode {
+        self.code
     }
 }
 
@@ -381,6 +415,17 @@ mod tests {
             assert_eq!(error.message.0, message, "{text:?}");
             assert_eq!(texts(&error.details), details, "{text:?}");
         }
+    }
+
+    #[test]
+    fn refusal_is_unchanged_and_keeps_every_line() {
+        let lines = ["✗ a", "", "  b", "c\n    | d"].map(String::from);
+        let error = CommandError::refusal(ErrorCode::ConfigInvalid, &lines);
+        assert_eq!(error.code, ErrorCode::ConfigInvalid);
+        assert_eq!(error.state, SiteState::Unchanged);
+        assert_eq!(error.message.0, "a");
+        assert_eq!(texts(&error.details), ["b", "c", "| d"]);
+        assert!(error.recovery.is_empty() && error.rollback.is_none());
     }
 
     #[test]
