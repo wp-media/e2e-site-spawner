@@ -412,7 +412,10 @@ fn resolve_error_lines(
 /// # Returns
 ///
 /// `Some(message)` for [`PhpCliChoice::Fallback`], else `None`.
-fn php_fallback_warning(choice: &PhpCliChoice, php: PhpVersion) -> Option<String> {
+pub(in crate::cli) fn php_fallback_warning(
+    choice: &PhpCliChoice,
+    php: PhpVersion,
+) -> Option<String> {
     match choice {
         PhpCliChoice::Matching(_) => None,
         PhpCliChoice::Fallback => Some(format!(

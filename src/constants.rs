@@ -594,6 +594,14 @@ pub const ACME_ISSUE_TIMEOUT: Duration = Duration::from_secs(900);
 /// would otherwise never finish.
 pub const ACME_LOCAL_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// Wall-clock limit of one local TLS handshake (see
+/// [`crate::utils::tls_probe`]); milliseconds normally.
+pub const TLS_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long to wait for a reloaded Nginx to serve HTTPS: a reload is
+/// asynchronous, but takes well under a second even with many sites.
+pub const HTTPS_LIVE_TIMEOUT: Duration = Duration::from_secs(10);
+
 // ===== WordPress setup profile defaults (`--setup`, built-in `default` profile) =====
 //
 // Used by `crate::utils::setup_profile::resolve` for every field a profile

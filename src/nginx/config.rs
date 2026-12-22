@@ -40,8 +40,10 @@ use crate::constants::{
     NGINX_HTTP_TEMPLATE, NGINX_HTTPS_TEMPLATE, NGINX_OUTPUT_LIMIT, SITES_SSL_PATH,
 };
 use crate::nginx::command::run_nginx;
+use crate::nginx::https_block::{HttpsBlock, https_block};
 use crate::utils::bounded_process::is_truncated;
 use crate::utils::php::PhpVersion;
+use crate::utils::untrusted::quoted_block;
 use std::path::Path;
 
 /// Represents the protocol type for Nginx configuration.
@@ -158,6 +160,11 @@ pub struct NginxConfig {
     pub php_version: PhpVersion,
 }
 
+/// SSL directory of a site (pure): `{SITES_SSL_PATH}/{site_name}`.
+fn site_ssl_root(site_name: &str) -> String {
+    format!("{SITES_SSL_PATH}/{site_name}")
+}
+
 impl NginxConfig {
     /// Creates a new NginxConfig instance with the specified parameters.
     ///
@@ -206,7 +213,7 @@ impl NginxConfig {
     /// - Prevent manual path construction errors
     /// - Centralize path generation logic
     pub fn new(site_name: String, sites_path: String, nginx_config: String, use_ssl: bool) -> Self {
-        let ssl_root = use_ssl.then(|| format!("{}/{}", SITES_SSL_PATH, site_name));
+        let ssl_root = use_ssl.then(|| site_ssl_root(&site_name));
         let nginx_config_file_path = format!("{}/{}.conf", nginx_config, site_name);
         let root = format!("{}/{}", sites_path, site_name);
         NginxConfig {
@@ -216,6 +223,22 @@ impl NginxConfig {
             ssl_root,
             php_version: PhpVersion::default_version(),
         }
+    }
+
+    /// The site's SSL directory, also when this config was built without SSL.
+    pub fn ssl_dir(&self) -> String {
+        self.ssl_root
+            .clone()
+            .unwrap_or_else(|| site_ssl_root(&self.site_name))
+    }
+
+    /// State of e2sp's HTTPS block for this site (see [`https_block`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `config` - The site's nginx config text.
+    pub fn https_block_in(&self, config: &str) -> HttpsBlock {
+        https_block(config, &self.site_name, &self.ssl_dir())
     }
 
     /// Returns this config targeting the PHP-FPM socket of `php_version`.
@@ -541,8 +564,8 @@ pub fn validate_nginx_configuration() -> Result<(), String> {
 
         // Format a concise error message
         Err(format!(
-            "Nginx configuration validation failed:\n{}",
-            stderr.trim()
+            "Nginx configuration validation failed:{}",
+            quoted_block(&stderr)
         ))
     }
 }
@@ -563,7 +586,7 @@ pub fn dump_nginx_configuration() -> Result<String, String> {
     let output = run_nginx(&["-T"])?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("nginx -T failed:\n{}", stderr.trim()));
+        return Err(format!("nginx -T failed:{}", quoted_block(&stderr)));
     }
     complete_dump(&output.stdout)
 }
@@ -677,9 +700,9 @@ pub fn validate_nginx_config_file(config_path: &str) -> Result<(), String> {
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr);
         Err(format!(
-            "Invalid configuration in '{}':\n{}",
+            "Invalid configuration in '{}':{}",
             config_path,
-            stderr.trim()
+            quoted_block(&stderr)
         ))
     }
 }

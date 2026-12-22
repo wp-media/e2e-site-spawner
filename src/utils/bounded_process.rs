@@ -11,10 +11,12 @@
 //!   an inherited terminal); stdout/stderr are drained by helper threads, so
 //!   large input or output cannot deadlock on full pipes while this thread
 //!   watches the clock;
-//! - [`crate::utils::bounded_process::run_with_output_limit`] keeps only the
-//!   start of each output stream; the rest is read and discarded (a chatty
-//!   command neither blocks nor is killed) and the text ends with a marker.
-//!   Whoever **parses** such output must first check
+//! - each output stream is captured up to
+//!   [`crate::utils::bounded_process::OUTPUT_LIMIT`] (another limit:
+//!   [`crate::utils::bounded_process::run_with_output_limit`]); the rest is read and
+//!   discarded (a chatty command neither blocks nor is killed, and cannot
+//!   exhaust root's memory) and the text ends with a marker. Whoever
+//!   **parses** output must first check
 //!   [`crate::utils::bounded_process::is_truncated`];
 //! - the child leads its own process group, so on expiry the whole group
 //!   (e.g. `runuser` and the command it runs, or `acme.sh` and its `curl`)
@@ -54,6 +56,8 @@ use nix::sys::prctl::set_pdeathsig;
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::{Pid, getpid, getppid};
 
+use crate::utils::untrusted::quoted;
+
 mod signals;
 
 pub use signals::reset_sigchld;
@@ -66,15 +70,25 @@ pub const WAIT_POLL: Duration = Duration::from_millis(10);
 /// held open by a process outside the group cannot hang e2sp.
 pub const KILL_GRACE: Duration = Duration::from_secs(2);
 
+/// Most bytes kept of each output stream; far above what any command e2sp
+/// runs prints when healthy.
+pub const OUTPUT_LIMIT: usize = 1 << 20;
+
 /// Appended to a stream that exceeded its output limit.
 const TRUNCATED_MARKER: &str = "\n[output truncated by e2sp]\n";
 
-/// Whether captured output (as bytes or lossy text) was cut at its output
-/// limit (pure), so it must not be parsed as if complete.
+/// Whether captured output (as bytes or lossy text) was cut at its
+/// output limit (pure), so it must not be parsed as if complete.
 ///
 /// A command can print the marker itself; that only makes its output refused.
 pub fn is_truncated(output: impl AsRef<[u8]>) -> bool {
     output.as_ref().ends_with(TRUNCATED_MARKER.as_bytes())
+}
+
+/// `text` as a truncated capture, for tests of callers that parse output.
+#[cfg(test)]
+pub(crate) fn truncated(text: &str) -> String {
+    format!("{text}{TRUNCATED_MARKER}")
 }
 
 /// What the child reads on stdin.
@@ -184,15 +198,15 @@ impl From<ProcError> for io::Error {
 }
 
 /// `<label> timed out after <limit> and was killed[: <output>]` (pure);
-/// `output` is trimmed and omitted when blank.
+/// `output` is untrusted: shown through [`quoted`], omitted when blank.
 pub fn timed_out_message(label: &str, after: Duration, output: &str) -> String {
     let head = format!(
         "{label} timed out after {} and was killed",
         fmt_limit(after)
     );
-    match output.trim() {
-        "" => head,
-        tail => format!("{head}: {tail}"),
+    match quoted(output) {
+        tail if tail.is_empty() => head,
+        tail => format!("{head}:{tail}"),
     }
 }
 
@@ -221,7 +235,8 @@ pub fn fmt_limit(limit: Duration) -> String {
 ///
 /// # Returns
 ///
-/// The child's status, stdout and stderr, whatever the exit status.
+/// The child's status, stdout and stderr, whatever the exit status; each
+/// stream cut at [`OUTPUT_LIMIT`] (see [`is_truncated`]).
 ///
 /// # Errors
 ///
@@ -235,7 +250,7 @@ pub fn fmt_limit(limit: Duration) -> String {
 ///   success on partial input is not trusted. A non-zero exit is returned
 ///   as is, its own error being the real cause.
 pub fn run(label: &str, cmd: Command, input: Input, limit: Duration) -> Result<Output, ProcError> {
-    run_with_output_limit(label, cmd, input, limit, usize::MAX)
+    run_with_output_limit(label, cmd, input, limit, OUTPUT_LIMIT)
 }
 
 /// [`run`], keeping at most `output_limit` bytes of stdout and of stderr (see
@@ -893,6 +908,31 @@ mod tests {
         assert!(is_truncated(&out.stdout));
         assert_eq!(out.stdout.len(), 100 + TRUNCATED_MARKER.len());
         assert_eq!(out.stderr, b"short\n");
+    }
+
+    #[test]
+    fn run_drains_and_caps_a_chatty_command_without_failing_it() {
+        // 64 MiB per stream: blocks forever if the reader stops at the cap.
+        let out = run_sh(
+            "head -c 67108864 /dev/zero; head -c 67108864 /dev/zero >&2; echo end; exit 3",
+            Input::Null,
+        )
+        .expect("completes");
+        assert_eq!(exit_code(out.status), 3);
+        for stream in [&out.stdout, &out.stderr] {
+            assert!(is_truncated(stream));
+            assert_eq!(stream.len(), OUTPUT_LIMIT + TRUNCATED_MARKER.len());
+        }
+    }
+
+    #[test]
+    fn run_times_out_an_endless_writer_with_capped_output() {
+        let err = run("l", sh("exec cat /dev/zero"), Input::Null, TINY).unwrap_err();
+        let ProcError::TimedOut { stdout, .. } = err else {
+            panic!("{err:?}");
+        };
+        assert!(is_truncated(&stdout));
+        assert_eq!(stdout.len(), OUTPUT_LIMIT + TRUNCATED_MARKER.len());
     }
 
     #[test]
@@ -1691,7 +1731,7 @@ mod tests {
         );
         assert_eq!(
             timed_out("out\n", "err\n").to_string(),
-            "l timed out after 5 s and was killed: out\nerr"
+            "l timed out after 5 s and was killed:\n    | out\n    | err"
         );
     }
 
