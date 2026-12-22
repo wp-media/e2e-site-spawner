@@ -1,0 +1,2 @@
+✗ Cannot create site 'golden-dark.e2sp.test': cannot check whether its SSL directory '/etc/nginx/ssl/golden-dark.e2sp.test' already exists: Permission denied (os error 13)
+  Nothing was changed.

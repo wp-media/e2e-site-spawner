@@ -767,6 +767,34 @@ fn golden_spawn_refusals_as_root() {
     Site::assert_absent(site.0);
 }
 
+/// `spawn` cannot read `conf.d`, or cannot check the site's SSL path. nginx is
+/// replaced: without root's rights the real one would already refuse.
+#[test]
+#[ignore]
+fn golden_spawn_unreadable_directories_as_root() {
+    let _root = root_test_lock();
+    let test = "golden_spawn_unreadable_directories_as_root";
+    if !image_or_skip(test) || !fake_acme_or_skip(test) {
+        return;
+    }
+    let site = Site::fresh("golden-dark.e2sp.test");
+    let stubs = Stubs::new().with("nginx", "exit 0");
+    let spawn = |flag| {
+        let args = ["spawn", site.0, flag];
+        e2sp_limited(&WITHOUT_DAC, &args, &[("PATH", &stubs.path())])
+    };
+    golden_test(&golden_dir(), E2SP, |golden| {
+        {
+            let _unreadable = TestMode::set(CONF_D, 0o311);
+            golden.check("spawn-conf-dir-unreadable", 1, &spawn("--no-wp"));
+        }
+        let _closed = TestMode::set(NoSslParent::PATH, 0o600);
+        // Checked before the database, so that is never asked for.
+        golden.check("spawn-ssl-directory-unknown", 1, &spawn("--ssl"));
+    });
+    Site::assert_absent(site.0);
+}
+
 /// Each step every `spawn` has fails once: nothing is left.
 #[test]
 #[ignore]
