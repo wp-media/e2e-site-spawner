@@ -12,6 +12,7 @@
 
 use std::io::ErrorKind;
 
+use crate::cli::outcome::ErrorCode;
 use crate::constants::SITES_PATH;
 use crate::utils::db::{DbError, create_db_name, validate_db_name};
 
@@ -161,6 +162,17 @@ fn check_database(
 }
 
 impl SpawnObstacle {
+    /// The stable code of this obstacle.
+    pub(super) fn code(&self) -> ErrorCode {
+        match self {
+            Self::DatabaseName { .. } => ErrorCode::InvalidSiteName,
+            Self::SslDirectory { .. } => ErrorCode::LeftoversFound,
+            Self::SslDirectoryUnknown { .. } => ErrorCode::FilesystemFailed,
+            Self::Database { .. } => ErrorCode::DatabaseExists,
+            Self::DatabaseUnknown { .. } => ErrorCode::DatabaseFailed,
+        }
+    }
+
     /// The refusal printed for this obstacle: what is in the way, that nothing
     /// was changed, and what to do. The only removal suggested is of exactly
     /// the thing named; what `delete --force` removes beyond it is spelled out.
@@ -453,6 +465,45 @@ mod tests {
         assert!(lines.contains(&format!("\n  - {file}\n")), "{lines}");
         for removal in ["DROP DATABASE", "--force"] {
             assert!(!lines.contains(removal), "{lines}");
+        }
+    }
+
+    #[test]
+    fn obstacle_codes() {
+        let text = String::new;
+        let database = SpawnObstacle::Database {
+            name: text(),
+            maybe_used_by: Vec::new(),
+        };
+        for (obstacle, code) in [
+            (
+                SpawnObstacle::DatabaseName {
+                    name: text(),
+                    error: text(),
+                },
+                ErrorCode::InvalidSiteName,
+            ),
+            (
+                SpawnObstacle::SslDirectory { path: text() },
+                ErrorCode::LeftoversFound,
+            ),
+            (
+                SpawnObstacle::SslDirectoryUnknown {
+                    path: text(),
+                    error: text(),
+                },
+                ErrorCode::FilesystemFailed,
+            ),
+            (database, ErrorCode::DatabaseExists),
+            (
+                SpawnObstacle::DatabaseUnknown {
+                    name: text(),
+                    error: text(),
+                },
+                ErrorCode::DatabaseFailed,
+            ),
+        ] {
+            assert_eq!(obstacle.code(), code, "{obstacle:?}");
         }
     }
 }

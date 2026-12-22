@@ -354,17 +354,8 @@ pub fn spawn_site(
     out!("Preparing to create site: {}", site_name);
     out!();
     // Phase 1: Pre-validation
-    validate_nginx_configuration().unwrap_or_else(|e| {
-        err!("✗ Nginx configuration validation failed before spawning a new site.");
-        err!("Make sure Nginx configuration is okay, since nginx reloads is required.");
-        err!("Nginx error: \n{}", e);
-        process::exit(1);
-    });
-
-    if !validate_site_name(site_name) {
-        err!("✗ Invalid site name: {}", site_name);
-        process::exit(1);
-    }
+    or_exit(check_nginx_configuration("spawning a new site"));
+    or_exit(check_site_name(site_name));
 
     // Initialize tracking for rollback
     let mut steps_completed: Vec<SpawnSteps> = Vec::new();
@@ -372,28 +363,21 @@ pub fn spawn_site(
     // Create Nginx configuration object
     let nginx_config = build_spawn_config(site_name, ssl, php);
     if check_if_site_exists(&nginx_config) {
-        err!(
-            "✗ Site '{}' seems to already exist. Cannot continue.",
-            site_name
-        );
-        process::exit(1);
+        let line = format!("✗ Site '{site_name}' seems to already exist. Cannot continue.");
+        or_exit(Err(CommandError::refusal(ErrorCode::SiteExists, &[line])))
     }
     let configs = SiteConfigs::inspect(&nginx_config.nginx_config_file_path);
     if let Some(lines) = deactivated_spawn_refusal(site_name, &configs) {
-        refuse(&lines);
+        or_exit(Err(CommandError::refusal(
+            ErrorCode::SiteDeactivated,
+            &lines,
+        )))
     }
-    nginx_config.validate().unwrap_or_else(|e| {
-        err!("✗ Validation failed: {}", e);
-        process::exit(1);
-    });
-    exit_on_name_conflict(
-        site_name,
-        NewSiteAction::Spawn {
-            wp: wordpress.is_some(),
-        },
-    );
-    exit_unless_fpm_available(nginx_config.php_version);
-    exit_on_spawn_obstacle(&nginx_config, wordpress.is_some());
+    or_exit(check_name_and_paths(&nginx_config));
+    let wp = wordpress.is_some();
+    or_exit(check_name_conflict(site_name, NewSiteAction::Spawn { wp }));
+    or_exit(check_fpm_available(nginx_config.php_version));
+    or_exit(check_spawn_obstacle(&nginx_config, wp));
     let setup =
         setup.map(|profile| or_exit(prepare_spawn_setup(&profile, site_name, &nginx_config)));
 
@@ -821,7 +805,7 @@ fn deactivated_spawn_refusal(site_name: &str, configs: &SiteConfigs) -> Option<V
     ])
 }
 
-/// What a name-conflict preflight protects ([`exit_on_name_conflict`]).
+/// What a name-conflict preflight protects ([`check_name_conflict`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NewSiteAction {
     /// `spawn`; `wp` = it creates a database.
@@ -843,7 +827,7 @@ impl NewSiteAction {
     }
 }
 
-/// Exits `1` before any change when `site_name` clashes with another
+/// Refuses, before any change, a `site_name` that clashes with another
 /// configured site ([`name_conflict`]), or `conf.d` cannot be read to check:
 /// `spawn` refuses a legacy config differing only in letter case (nginx
 /// would ignore the new site as a conflicting server name), and both
@@ -854,49 +838,63 @@ impl NewSiteAction {
 ///
 /// * `site_name` - The site.
 /// * `action` - What is about to happen.
-fn exit_on_name_conflict(site_name: &str, action: NewSiteAction) {
+///
+/// # Errors
+///
+/// `name_conflict`, or `filesystem_failed` if `conf.d` cannot be read; printed.
+fn check_name_conflict(site_name: &str, action: NewSiteAction) -> Result<(), CommandError> {
     let (check_case, needs_db) = match action {
         NewSiteAction::Spawn { wp } => (true, wp),
         NewSiteAction::AddWordPress => (false, true),
     };
-    let configured = config_site_names(NGINX_CONF_D_PATH).unwrap_or_else(|e| {
-        refuse(&[format!(
+    let configured = config_site_names(NGINX_CONF_D_PATH).map_err(|e| {
+        let line = format!(
             "✗ Cannot {} '{site_name}': cannot check other sites' configs: {e}",
             action.label()
-        )])
-    });
-    if let Some(conflict) = name_conflict(site_name, &configured, check_case, needs_db) {
-        refuse(&name_conflict_refusal(site_name, action, &conflict));
+        );
+        CommandError::refusal(ErrorCode::FilesystemFailed, &[line])
+    })?;
+    match name_conflict(site_name, &configured, check_case, needs_db) {
+        None => Ok(()),
+        Some(conflict) => Err(CommandError::refusal(
+            ErrorCode::NameConflict,
+            &name_conflict_refusal(site_name, action, &conflict),
+        )),
     }
 }
 
-/// Exits `1` before any change when the SSL directory or database this spawn
+/// Refuses, before any change, when the SSL directory or database this spawn
 /// would create already exists, or that cannot be checked
 /// ([`check_spawn_obstacles`]).
 ///
-/// Runs after [`exit_on_name_conflict`], which names the other site if the
+/// Runs after [`check_name_conflict`], which names the other site if the
 /// database belongs to one.
 ///
 /// # Arguments
 ///
 /// * `nginx_config` - The spawn's config (`ssl_root` is set only with `--ssl`).
 /// * `wordpress` - WordPress is installed, so a database is created.
-fn exit_on_spawn_obstacle(nginx_config: &nginx::config::NginxConfig, wordpress: bool) {
+///
+/// # Errors
+///
+/// The obstacle with its code, printed.
+fn check_spawn_obstacle(
+    nginx_config: &nginx::config::NginxConfig,
+    wordpress: bool,
+) -> Result<(), CommandError> {
     let site_name = &nginx_config.site_name;
     let ssl_root = nginx_config.ssl_root.as_deref();
-    let found = check_spawn_obstacles(
+    check_spawn_obstacles(
         site_name,
         ssl_root,
         wordpress,
         |name| db::database_exists(name, None),
         |name| wp_configs_naming_db(SITES_PATH, name),
-    );
-    if let Err(obstacle) = found {
-        refuse(&obstacle.refusal(site_name));
-    }
+    )
+    .map_err(|obstacle| CommandError::refusal(obstacle.code(), &obstacle.refusal(site_name)))
 }
 
-/// Message for [`exit_on_name_conflict`].
+/// Message for [`check_name_conflict`].
 ///
 /// # Arguments
 ///
@@ -929,10 +927,9 @@ fn name_conflict_refusal(
 }
 
 /// Handles `delete` of a site name with no e2sp config
-/// ([`no_config_delete_decision`]): exits `0` when nothing of it exists,
-/// exits `1` listing its leftovers unless `force`, and returns (so `delete`
-/// removes them) when `force` is set and [`acme_registered_or_refuse`]
-/// lets it.
+/// ([`no_config_delete_decision`]): reports that nothing of it exists,
+/// refuses its leftovers unless `force`, and lets `delete` remove them when
+/// `force` is set and [`check_acme_registration`] allows it.
 ///
 /// # Arguments
 ///
@@ -944,21 +941,24 @@ fn name_conflict_refusal(
 /// # Returns
 ///
 /// Whether acme.sh registers the domain (asked once, after the letter-case
-/// refusal, and shared with the leftovers list).
+/// refusal, and shared with the leftovers list); `None` if there is nothing to
+/// delete (already said).
+///
+/// # Errors
+///
+/// `leftovers_found`, `name_conflict`, or the error of
+/// [`check_dirs_unused_elsewhere`] or [`check_acme_registration`]; printed.
 ///
 /// A config whose name differs only in letter case (a site created before
 /// names were lowercased) always refuses, `force` or not: e2sp never acts
 /// on it.
-#[expect(clippy::exit, reason = "until J4.2 of docs/plans/json-output.md")]
-fn exit_unless_leftovers_forced(
+fn check_leftovers_forced(
     site_name: &str,
     nginx_config: &nginx::config::NginxConfig,
     configured: &Result<Vec<String>, String>,
     force: bool,
-) -> bool {
-    if let Some(lines) = case_variant_lines(site_name, configured) {
-        refuse(&lines);
-    }
+) -> Result<Option<bool>, CommandError> {
+    check_case_variant(site_name, configured)?;
     let acme_registration = ssl::is_registered_with_acme_if_installed(site_name);
     let leftovers = find_leftovers(
         site_name,
@@ -975,21 +975,24 @@ fn exit_unless_leftovers_forced(
             for leftover in &leftovers {
                 out!("  Note: {leftover}.");
             }
-            process::exit(0);
+            Ok(None)
         }
-        NoConfigDelete::Refuse => refuse(&leftovers_refusal(site_name, &leftovers)),
+        NoConfigDelete::Refuse => Err(CommandError::refusal(
+            ErrorCode::LeftoversFound,
+            &leftovers_refusal(site_name, &leftovers),
+        )),
         NoConfigDelete::CleanLeftovers => {
-            exit_if_dirs_used_elsewhere(site_name, nginx_config);
-            let registered = acme_registered_or_refuse(site_name, acme_registration);
+            check_dirs_unused_elsewhere(site_name, nginx_config)?;
+            let registered = check_acme_registration(site_name, acme_registration)?;
             out!(
                 "⚠ Site '{site_name}' has no e2sp Nginx config; removing its leftovers (--force)."
             );
-            registered
+            Ok(Some(registered))
         }
     }
 }
 
-/// [`acme_delete_decision`], exiting `1` with its refusal (nothing changed).
+/// [`acme_delete_decision`] with its refusal as an error (nothing changed).
 ///
 /// # Arguments
 ///
@@ -1000,11 +1003,19 @@ fn exit_unless_leftovers_forced(
 /// # Returns
 ///
 /// Whether the domain is registered.
-fn acme_registered_or_refuse(site_name: &str, registration: Result<bool, String>) -> bool {
-    acme_delete_decision(site_name, registration).unwrap_or_else(|lines| refuse(&lines))
+///
+/// # Errors
+///
+/// `acme_unavailable`, printed.
+fn check_acme_registration(
+    site_name: &str,
+    registration: Result<bool, String>,
+) -> Result<bool, CommandError> {
+    acme_delete_decision(site_name, registration)
+        .map_err(|lines| CommandError::refusal(ErrorCode::AcmeUnavailable, &lines))
 }
 
-/// Exits `1` with [`case_variant_refusal`] when a config in `conf.d` differs
+/// Refuses with [`case_variant_refusal`] when a config in `conf.d` differs
 /// from `site_name` only in letter case (a legacy mixed-case site). Used where
 /// a command found no config of its own (`deactivate`, `activate`, `update`),
 /// so it names the site the operator most likely meant instead of reporting
@@ -1014,9 +1025,18 @@ fn acme_registered_or_refuse(site_name: &str, registration: Result<bool, String>
 /// # Arguments
 ///
 /// * `site_name` - The (lowercase) site.
-fn exit_on_case_variant(site_name: &str) {
-    if let Some(lines) = case_variant_lines(site_name, &config_site_names(NGINX_CONF_D_PATH)) {
-        refuse(&lines);
+/// * `configured` - Site names of every config in `conf.d`.
+///
+/// # Errors
+///
+/// `name_conflict`, printed.
+fn check_case_variant(
+    site_name: &str,
+    configured: &Result<Vec<String>, String>,
+) -> Result<(), CommandError> {
+    match case_variant_lines(site_name, configured) {
+        None => Ok(()),
+        Some(lines) => Err(CommandError::refusal(ErrorCode::NameConflict, &lines)),
     }
 }
 
@@ -1071,20 +1091,6 @@ fn leftovers_refusal(site_name: &str, leftovers: &[Leftover]) -> Vec<String> {
         "  To remove them anyway: e2sp delete {site_name} --force"
     ));
     lines
-}
-
-/// Prints `lines` to stderr and exits with status `1` (a command refused to
-/// act; nothing was changed).
-///
-/// # Arguments
-///
-/// * `lines` - The `✗` message and its hints.
-#[expect(clippy::exit, reason = "until J2.1 of docs/plans/json-output.md")]
-fn refuse(lines: &[String]) -> ! {
-    for line in lines {
-        err!("{line}");
-    }
-    process::exit(1);
 }
 
 /// Message for a command refusing a config without e2sp's marker.
@@ -1266,7 +1272,7 @@ fn drop_database_step(
 /// ([`dir_users`]; `Err` when that could not be checked).
 type DirUse = (String, Result<Vec<String>, String>);
 
-/// Exits `1` before any change when another config uses the site root or
+/// Refuses, before any change, when another config uses the site root or
 /// SSL directory `delete` would remove, or that cannot be checked (fail
 /// closed): removing it would break that config (a missing certificate
 /// fails `nginx -t`) after the database was already dropped. Checks
@@ -1278,7 +1284,14 @@ type DirUse = (String, Result<Vec<String>, String>);
 ///
 /// * `site_name` - The site (its own configs are ignored).
 /// * `nginx_config` - Its paths (root, SSL dir, active config).
-fn exit_if_dirs_used_elsewhere(site_name: &str, nginx_config: &nginx::config::NginxConfig) {
+///
+/// # Errors
+///
+/// `files_in_use`, printed.
+fn check_dirs_unused_elsewhere(
+    site_name: &str,
+    nginx_config: &nginx::config::NginxConfig,
+) -> Result<(), CommandError> {
     let dirs: Vec<&str> = [
         Some(nginx_config.root.as_str()),
         nginx_config.ssl_root.as_deref(),
@@ -1289,7 +1302,7 @@ fn exit_if_dirs_used_elsewhere(site_name: &str, nginx_config: &nginx::config::Ng
     .filter(|dir| fs::symlink_metadata(dir).is_ok())
     .collect();
     if dirs.is_empty() {
-        return;
+        return Ok(());
     }
     let dump = dump_nginx_configuration();
     let own_path = nginx_config.nginx_config_file_path.as_str();
@@ -1300,8 +1313,9 @@ fn exit_if_dirs_used_elsewhere(site_name: &str, nginx_config: &nginx::config::Ng
         .into_iter()
         .map(|dir| (dir.to_string(), dir_users(site_name, dir, &dump, own)))
         .collect();
-    if let Some(lines) = dirs_in_use_refusal(site_name, &uses) {
-        refuse(&lines);
+    match dirs_in_use_refusal(site_name, &uses) {
+        None => Ok(()),
+        Some(lines) => Err(CommandError::refusal(ErrorCode::FilesInUse, &lines)),
     }
 }
 
@@ -1338,7 +1352,7 @@ fn dir_users(
     Ok(users)
 }
 
-/// Message for [`exit_if_dirs_used_elsewhere`] (pure).
+/// Message for [`check_dirs_unused_elsewhere`] (pure).
 ///
 /// # Arguments
 ///
@@ -1506,7 +1520,7 @@ impl SiteToggle {
 
 /// Whether neither of the site's own configs exists (pure): only then may a
 /// letter-case variant be the site the operator meant
-/// (`exit_on_case_variant`); an already (de)activated site is not.
+/// (`check_case_variant`); an already (de)activated site is not.
 ///
 /// # Arguments
 ///
@@ -1521,7 +1535,7 @@ fn has_no_config(configs: &SiteConfigs) -> bool {
 /// before renaming, when the source is not managed by e2sp or the target
 /// already exists (the rename would overwrite it) or the rename fails. With
 /// neither own config present but a config differing only in letter case (a
-/// legacy site), it exits `1` with a hint (see `exit_on_case_variant`).
+/// legacy site), it exits `1` with a hint (see `check_case_variant`).
 ///
 /// # Arguments
 ///
@@ -1542,15 +1556,22 @@ fn toggle_site_config(site_name: &str, configs: &SiteConfigs, toggle: SiteToggle
         RenameDecision::Rename => {}
         RenameDecision::NothingToDo => {
             if has_no_config(configs) {
-                exit_on_case_variant(site_name);
+                or_exit(check_case_variant(
+                    site_name,
+                    &config_site_names(NGINX_CONF_D_PATH),
+                ));
             }
             out!("Nothing to {verb} for site '{site_name}'.");
             process::exit(0);
         }
-        RenameDecision::RefuseUnmanaged => refuse(&unmanaged_refusal(site_name, verb, source)),
-        RenameDecision::RefuseTargetExists => {
-            refuse(&target_exists_refusal(site_name, verb, source, target))
-        }
+        RenameDecision::RefuseUnmanaged => or_exit(Err(CommandError::refusal(
+            ErrorCode::SiteNotManaged,
+            &unmanaged_refusal(site_name, verb, source),
+        ))),
+        RenameDecision::RefuseTargetExists => or_exit(Err(CommandError::refusal(
+            ErrorCode::TargetExists,
+            &target_exists_refusal(site_name, verb, source, target),
+        ))),
     }
     // No-overwrite rename: a target created since the check is never clobbered.
     if let Err(e) = rename_noreplace(Path::new(source), Path::new(target)) {
@@ -1585,9 +1606,9 @@ fn toggle_site_config(site_name: &str, configs: &SiteConfigs, toggle: SiteToggle
 ///    `{site_name}.conf.deactivated` exists without e2sp's marker (or cannot
 ///    be read), it refuses and nothing is removed. With no config at all it
 ///    exits `0` if nothing of the site exists, else lists the leftovers and
-///    exits `1` unless `force` (see `exit_unless_leftovers_forced`). It
+///    exits `1` unless `force` (see `check_leftovers_forced`). It
 ///    also refuses when another config uses the site root or SSL directory
-///    (see `exit_if_dirs_used_elsewhere`), or when the domain's acme.sh
+///    (see `check_dirs_unused_elsewhere`), or when the domain's acme.sh
 ///    registration exists but acme.sh is missing or untrusted, or acme.sh
 ///    cannot be run ([`acme_delete_decision`])
 /// 2. **Resource Removal**: Attempts to delete (continues on failure):
@@ -1621,7 +1642,7 @@ fn toggle_site_config(site_name: &str, configs: &SiteConfigs, toggle: SiteToggle
 ///   and counts as a failure
 /// - Another config in `conf.d` references the site root or SSL directory
 ///   it would remove, or that cannot be checked (nothing is touched; see
-///   `exit_if_dirs_used_elsewhere`)
+///   `check_dirs_unused_elsewhere`)
 /// - The domain's acme.sh registration cannot be checked or removed
 ///   (nothing is touched; see [`acme_delete_decision`])
 /// - Nginx configuration validation fails after deletion (Nginx is not
@@ -1685,17 +1706,22 @@ pub fn delete_site(site_name: &str, force: bool) {
     // leftovers list needs it), and its refusal still precedes any removal.
     let (managed_configs, acme_registered) = match delete_decision(&configs) {
         DeleteDecision::Proceed(roles) => {
-            exit_if_dirs_used_elsewhere(site_name, &nginx_config);
+            or_exit(check_dirs_unused_elsewhere(site_name, &nginx_config));
             let registration = ssl::is_registered_with_acme_if_installed(site_name);
-            (roles, acme_registered_or_refuse(site_name, registration))
+            let registered = or_exit(check_acme_registration(site_name, registration));
+            (roles, registered)
         }
-        DeleteDecision::RefuseUnmanaged(role) => {
-            refuse(&unmanaged_refusal(site_name, "delete", configs.path(role)))
+        DeleteDecision::RefuseUnmanaged(role) => or_exit(Err(CommandError::refusal(
+            ErrorCode::SiteNotManaged,
+            &unmanaged_refusal(site_name, "delete", configs.path(role)),
+        ))),
+        DeleteDecision::NoConfig => {
+            let forced = check_leftovers_forced(site_name, &nginx_config, &configured, force);
+            let Some(registered) = or_exit(forced) else {
+                process::exit(0); // Nothing to delete.
+            };
+            (Vec::new(), registered)
         }
-        DeleteDecision::NoConfig => (
-            Vec::new(),
-            exit_unless_leftovers_forced(site_name, &nginx_config, &configured, force),
-        ),
     };
 
     // Attempt to remove all resources (continue on failure, report at the end)
@@ -1724,11 +1750,18 @@ pub fn delete_site(site_name: &str, force: bool) {
 
     // Validate configuration after changes; never reload an invalid one
     if let Err(e) = validate_nginx_configuration() {
-        refuse(&after_delete_check_lines(
-            site_name,
-            &e,
-            removed.contains(&false),
-        ));
+        let step_failed = removed.contains(&false);
+        let code = if step_failed {
+            ErrorCode::DeleteIncomplete
+        } else {
+            ErrorCode::NginxConfigFailed
+        };
+        let lines = after_delete_check_lines(site_name, &e, step_failed);
+        or_exit(Err(CommandError::report(
+            code,
+            SiteState::Partial,
+            &lines.join("\n"),
+        )))
     }
 
     // Reload Nginx to apply changes
@@ -2050,17 +2083,14 @@ pub fn update_site(
         out!("No updates specified for site '{}'. Exiting.", site_name);
         process::exit(0);
     }
-    if !validate_site_name(site_name) {
-        err!("✗ Invalid site name: {}", site_name);
-        process::exit(1);
-    }
+    or_exit(check_site_name(site_name));
     let base_config = build_spawn_config(site_name, ssl, PhpVersion::default_version());
-    exit_unless_existing_managed_site(&base_config);
+    or_exit(check_existing_managed_site(&base_config));
     if wp {
-        exit_on_name_conflict(site_name, NewSiteAction::AddWordPress);
+        or_exit(check_name_conflict(site_name, NewSiteAction::AddWordPress));
     }
     if writes_nginx_config(ssl, php) {
-        exit_unless_regular_config_file(&base_config);
+        or_exit(check_regular_config_file(&base_config));
     }
     // Taken before any step runs, so the final gate can undo the combined result
     let pre_update_config =
@@ -2137,7 +2167,7 @@ fn ssl_dir_referenced(nginx_config: &nginx::config::NginxConfig) -> bool {
         .map_or(true, |config| config_references_path(&config, ssl_root))
 }
 
-/// Exits with a `✗` error unless `nginx_config` is a valid, existing site
+/// Refuses unless `nginx_config` is a valid, existing site
 /// whose active config is managed by e2sp ([`update_refusal`]; a deactivated
 /// site is named as such) and Nginx's current configuration passes `nginx -t`.
 ///
@@ -2145,31 +2175,92 @@ fn ssl_dir_referenced(nginx_config: &nginx::config::NginxConfig) -> bool {
 ///
 /// * `nginx_config` - The site about to be updated.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Never panics; exits the process with status `1` on any failed check.
-#[expect(clippy::exit, reason = "until J5.1 of docs/plans/json-output.md")]
-fn exit_unless_existing_managed_site(nginx_config: &nginx::config::NginxConfig) {
+/// The first failed check, printed.
+fn check_existing_managed_site(
+    nginx_config: &nginx::config::NginxConfig,
+) -> Result<(), CommandError> {
     let site_name = &nginx_config.site_name;
-    nginx_config.validate().unwrap_or_else(|e| {
-        err!("✗ Validation failed: {}", e);
-        process::exit(1);
-    });
-    validate_nginx_configuration().unwrap_or_else(|e| {
-        err!("✗ Nginx configuration validation failed before updating.");
-        err!("Make sure Nginx configuration is okay, since nginx reloads is required.");
-        err!("Nginx error: \n{}", e);
-        process::exit(1);
-    });
+    check_name_and_paths(nginx_config)?;
+    check_nginx_configuration("updating")?;
     let configs = SiteConfigs::inspect(&nginx_config.nginx_config_file_path);
     let root_exists = Path::new(&nginx_config.root).exists();
     if let Some(refusal) = update_refusal(&configs, root_exists) {
         // `Missing` implies neither own config exists (`has_no_config`).
         if refusal == UpdateRefusal::Missing {
-            exit_on_case_variant(site_name);
+            check_case_variant(site_name, &config_site_names(NGINX_CONF_D_PATH))?;
         }
-        err!("{}", update_refusal_message(site_name, refusal));
-        process::exit(1);
+        let line = update_refusal_message(site_name, refusal);
+        return Err(CommandError::refusal(update_refusal_code(refusal), &[line]));
+    }
+    Ok(())
+}
+
+/// Refuses an invalid site name.
+///
+/// # Arguments
+///
+/// * `site_name` - The site.
+///
+/// # Errors
+///
+/// `invalid_site_name`, printed.
+fn check_site_name(site_name: &str) -> Result<(), CommandError> {
+    if validate_site_name(site_name) {
+        return Ok(());
+    }
+    let line = format!("✗ Invalid site name: {site_name}");
+    Err(CommandError::refusal(ErrorCode::InvalidSiteName, &[line]))
+}
+
+/// Refuses unless `nginx -t` passes before a command changes anything.
+///
+/// # Arguments
+///
+/// * `action` - What is about to happen, e.g. `updating`.
+///
+/// # Errors
+///
+/// `nginx_invalid`, printed.
+fn check_nginx_configuration(action: &str) -> Result<(), CommandError> {
+    validate_nginx_configuration().map_err(|e| {
+        let lines = [
+            format!("✗ Nginx configuration validation failed before {action}."),
+            "Make sure Nginx configuration is okay, since nginx reloads is required.".to_string(),
+            format!("Nginx error: \n{e}"),
+        ];
+        CommandError::refusal(ErrorCode::NginxInvalid, &lines)
+    })
+}
+
+/// Refuses unless the site name is valid and the directories e2sp writes to
+/// exist ([`nginx::config::NginxConfig::validate`]).
+///
+/// # Arguments
+///
+/// * `nginx_config` - The site.
+///
+/// # Errors
+///
+/// `invalid_site_name` or `filesystem_failed`, printed.
+fn check_name_and_paths(nginx_config: &nginx::config::NginxConfig) -> Result<(), CommandError> {
+    nginx_config.validate().map_err(|e| {
+        let code = if validate_site_name(&nginx_config.site_name) {
+            ErrorCode::FilesystemFailed
+        } else {
+            ErrorCode::InvalidSiteName
+        };
+        CommandError::refusal(code, &[format!("✗ Validation failed: {e}")])
+    })
+}
+
+/// The stable code of an [`UpdateRefusal`] (pure).
+fn update_refusal_code(refusal: UpdateRefusal) -> ErrorCode {
+    match refusal {
+        UpdateRefusal::Missing => ErrorCode::SiteNotFound,
+        UpdateRefusal::Unmanaged => ErrorCode::SiteNotManaged,
+        UpdateRefusal::Deactivated => ErrorCode::SiteDeactivated,
     }
 }
 
@@ -2208,7 +2299,7 @@ fn writes_nginx_config(ssl: bool, php: Option<PhpVersion>) -> bool {
     ssl || php.is_some()
 }
 
-/// Exits with a `✗` error unless the site's config is a regular file.
+/// Refuses unless the site's config is a regular file.
 ///
 /// Called only when a requested step writes the config (see
 /// [`writes_nginx_config`]). `--ssl` appends through a symlink while every restore
@@ -2219,17 +2310,23 @@ fn writes_nginx_config(ssl: bool, php: Option<PhpVersion>) -> bool {
 /// # Arguments
 ///
 /// * `nginx_config` - The site about to be updated.
-#[expect(clippy::exit, reason = "until J5.1 of docs/plans/json-output.md")]
-fn exit_unless_regular_config_file(nginx_config: &nginx::config::NginxConfig) {
-    if let Err(e) = ensure_regular_nginx_file(&nginx_config.nginx_config_file_path) {
-        err!(
-            "✗ Cannot update site '{}' safely: {}",
-            nginx_config.site_name,
-            e
-        );
-        err!("  Replace it with a regular file (not a symlink) and retry.");
-        process::exit(1);
-    }
+///
+/// # Errors
+///
+/// `site_not_managed`, printed.
+fn check_regular_config_file(
+    nginx_config: &nginx::config::NginxConfig,
+) -> Result<(), CommandError> {
+    ensure_regular_nginx_file(&nginx_config.nginx_config_file_path).map_err(|e| {
+        let lines = [
+            format!(
+                "✗ Cannot update site '{}' safely: {e}",
+                nginx_config.site_name
+            ),
+            "  Replace it with a regular file (not a symlink) and retry.".to_string(),
+        ];
+        CommandError::refusal(ErrorCode::SiteNotManaged, &lines)
+    })
 }
 
 /// Resolves the PHP version an `update` writes and preflights its socket.
@@ -2263,7 +2360,7 @@ fn resolve_update_php(
         process::exit(1);
     });
     if fpm_preflight_needed(requested, &detected, ssl) {
-        exit_unless_fpm_available(target);
+        or_exit(check_fpm_available(target));
     }
     target
 }
@@ -2386,7 +2483,7 @@ fn build_spawn_config(site_name: &str, ssl: bool, php: PhpVersion) -> nginx::con
     .with_php_version(php)
 }
 
-/// Exits with a `✗` error unless `version`'s PHP-FPM socket is live.
+/// Refuses unless `version`'s PHP-FPM socket is live.
 ///
 /// Preflight for `spawn` and `update --php` / `--ssl`, called before any
 /// mutation so a config is never written for a missing socket (`nginx -t`
@@ -2396,12 +2493,13 @@ fn build_spawn_config(site_name: &str, ssl: bool, php: PhpVersion) -> nginx::con
 /// # Arguments
 ///
 /// * `version` - Version whose socket path will be written.
-#[expect(clippy::exit, reason = "until J2.1 of docs/plans/json-output.md")]
-fn exit_unless_fpm_available(version: PhpVersion) {
-    if let Err(e) = php::ensure_fpm_available(version) {
-        err!("✗ {}", e);
-        process::exit(1);
-    }
+///
+/// # Errors
+///
+/// `php_unavailable`, printed.
+fn check_fpm_available(version: PhpVersion) -> Result<(), CommandError> {
+    php::ensure_fpm_available(version)
+        .map_err(|e| CommandError::refusal(ErrorCode::PhpUnavailable, &[format!("✗ {e}")]))
 }
 
 /// Execution of an [`UpdateStep`] (the I/O half; the type and its pure
@@ -4264,6 +4362,83 @@ mod tests {
     }
 
     /// `--wp` alone never writes the config, so it skips the regular-file check.
+    // ===== Codes of the checks before the first change =====
+
+    #[test]
+    fn check_site_name_refuses_only_invalid_names() {
+        assert_eq!(check_site_name("a.example.com"), Ok(()));
+        let refused = check_site_name("a_b.example.com").unwrap_err();
+        assert_eq!(refused.code(), ErrorCode::InvalidSiteName);
+    }
+
+    #[test]
+    fn check_name_and_paths_tells_the_name_from_the_host() {
+        let code = |name: &str, sites: &str| {
+            let config =
+                nginx::config::NginxConfig::new(name.into(), sites.into(), "/tmp".into(), false);
+            check_name_and_paths(&config).map_err(|e| e.code())
+        };
+        assert_eq!(code("a.example.com", "/tmp"), Ok(()));
+        assert_eq!(
+            code("a_b.example.com", "/tmp"),
+            Err(ErrorCode::InvalidSiteName)
+        );
+        assert_eq!(
+            code("a.example.com", "/nonexistent"),
+            Err(ErrorCode::FilesystemFailed)
+        );
+    }
+
+    #[test]
+    fn check_case_variant_ignores_an_unreadable_directory() {
+        let check = |configured| check_case_variant("a.test", &configured).map_err(|e| e.code());
+        assert_eq!(
+            check(Ok(vec!["A.test".into()])),
+            Err(ErrorCode::NameConflict)
+        );
+        assert_eq!(check(Ok(vec!["a.test".into(), "b.test".into()])), Ok(()));
+        assert_eq!(check(Err("denied".into())), Ok(()));
+    }
+
+    #[test]
+    fn check_acme_registration_passes_the_answer_on() {
+        let check = |answer| check_acme_registration("a.test", answer).map_err(|e| e.code());
+        assert_eq!(check(Ok(true)), Ok(true));
+        assert_eq!(check(Ok(false)), Ok(false));
+        assert_eq!(check(Err("broken".into())), Err(ErrorCode::AcmeUnavailable));
+    }
+
+    #[test]
+    fn check_regular_config_file_refuses_a_symlink() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().to_str().unwrap().to_string();
+        let config = nginx::config::NginxConfig::new("a.test".into(), root.clone(), root, false);
+        let path = Path::new(&config.nginx_config_file_path);
+        std::os::unix::fs::symlink("/dev/null", path).unwrap();
+        let refused = check_regular_config_file(&config).unwrap_err();
+        assert_eq!(refused.code(), ErrorCode::SiteNotManaged);
+        fs::remove_file(path).unwrap();
+        fs::write(path, "").unwrap();
+        assert_eq!(check_regular_config_file(&config), Ok(()));
+    }
+
+    #[test]
+    fn check_fpm_available_names_a_missing_version() {
+        let missing = check_fpm_available(PhpVersion::parse("1.0").unwrap()).unwrap_err();
+        assert_eq!(missing.code(), ErrorCode::PhpUnavailable);
+    }
+
+    #[test]
+    fn update_refusal_codes() {
+        for (refusal, code) in [
+            (UpdateRefusal::Missing, ErrorCode::SiteNotFound),
+            (UpdateRefusal::Unmanaged, ErrorCode::SiteNotManaged),
+            (UpdateRefusal::Deactivated, ErrorCode::SiteDeactivated),
+        ] {
+            assert_eq!(update_refusal_code(refusal), code);
+        }
+    }
+
     #[test]
     fn writes_nginx_config_is_false_for_wp_only() {
         assert!(!writes_nginx_config(false, None));

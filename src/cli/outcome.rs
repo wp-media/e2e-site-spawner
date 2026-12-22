@@ -71,6 +71,38 @@ codes! {
         FilesystemFailed = "filesystem_failed",
         /// e2sp panicked: a bug.
         InternalError = "internal_error",
+        /// The nginx configuration is broken already.
+        NginxInvalid = "nginx_invalid",
+        /// Not a domain name, or too long for a database name.
+        InvalidSiteName = "invalid_site_name",
+        /// `spawn` of a site whose directory or config exists.
+        SiteExists = "site_exists",
+        /// The site is deactivated.
+        SiteDeactivated = "site_deactivated",
+        /// `update` of a site that does not exist.
+        SiteNotFound = "site_not_found",
+        /// The site's config is not e2sp's, or a symlink.
+        SiteNotManaged = "site_not_managed",
+        /// Another site has this name in other letter case, or the same
+        /// database name.
+        NameConflict = "name_conflict",
+        /// Something of a site without config is there already.
+        LeftoversFound = "leftovers_found",
+        /// The site's database exists.
+        DatabaseExists = "database_exists",
+        /// Another nginx config uses files `delete` would remove, or that
+        /// cannot be checked.
+        FilesInUse = "files_in_use",
+        /// `activate` or `deactivate` would overwrite a config.
+        TargetExists = "target_exists",
+        /// PHP-FPM of the requested version does not run.
+        PhpUnavailable = "php_unavailable",
+        /// nginx rejects the configuration after e2sp changed it.
+        NginxConfigFailed = "nginx_config_failed",
+        /// The database server cannot be asked, or refuses.
+        DatabaseFailed = "database_failed",
+        /// `delete` could not remove everything.
+        DeleteIncomplete = "delete_incomplete",
     }
 }
 
