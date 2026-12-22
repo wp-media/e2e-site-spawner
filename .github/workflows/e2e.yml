@@ -5,6 +5,8 @@ name: E2E
 # (MariaDB, MySQL, and the certificate tests with the real acme.sh against
 # Pebble). Called by ci.yml (part of the `CI` gate) and
 # release-cli.yml (before publishing), so both run the exact same steps.
+# The database variants split the tests over containers on the same runner
+# (docker/run-shards.sh, which also proves that none is lost).
 # External dependencies: every run downloads WordPress from
 # wordpress.org (retried once below, only on a network error of that download),
 # and an uncached image rebuild pulls live Debian/sury packages (the Pebble
@@ -48,21 +50,25 @@ jobs:
         # DB=<db> and ACME=<acme> (a future `apache` joins here). `variant` names the job, the
         # image tag, the cache scope and the log artifact, so keep it unique.
         # The database variants run the full suite with the fake acme.sh: most
-        # tests use the database and a full run takes 5-7 min. `nginx-pebble`
-        # runs only the tests that depend on acme.sh, with the real one (~2 min).
+        # tests use the database; 6-8 min in a row, so they run in `shards`
+        # containers. `nginx-pebble` runs only the tests that depend on acme.sh,
+        # with the real one (~2 min), unsharded.
         include:
           - variant: nginx
             server: nginx
             db: mariadb
             acme: fake
+            shards: 3
           - variant: nginx-mysql
             server: nginx
             db: mysql
             acme: fake
+            shards: 3
           - variant: nginx-pebble
             server: nginx
             db: mariadb
             acme: pebble
+            shards: 1
     steps:
       - uses: actions/checkout@v7
         with:
@@ -104,12 +110,12 @@ jobs:
           # cache. mode=max keeps the intermediate stages too.
           cache-from: type=gha,scope=e2e-${{ matrix.variant }}
           cache-to: type=gha,scope=e2e-${{ matrix.variant }},mode=max
-      - name: Run e2e tests in the container
+      - name: Run e2e tests in the containers
         id: run
-        # A full run takes 5-7 min. One WordPress download gives up within
+        # A shard takes 3-4 min. One WordPress download gives up within
         # ~10 min (e2sp's WORDPRESS_DOWNLOAD_LIMITS), so a first attempt that
-        # hits that worst case (~17 min) still leaves room for a normal retry
-        # (~7 min), not for a second download that slow.
+        # hits that worst case (~14 min) still leaves room for a normal retry
+        # (~4 min). The shards run, and retry, at the same time.
         timeout-minutes: 30
         env:
           VARIANT: ${{ matrix.variant }}
@@ -118,6 +124,7 @@ jobs:
           DB: ${{ matrix.db }}
           # Same for acme.sh (a lost build arg would silently give the fake).
           ACME: ${{ matrix.acme }}
+          SHARDS: ${{ matrix.shards }}
           # e2sp's WordPress-download error, emitted only for a failed curl run
           # (`utils::sites::download_error`: "Command failed with status exit
           # status: N:"), which already retried up to 3 times. N here is a network or
@@ -126,42 +133,29 @@ jobs:
           # receive, HTTP/2 stream. The tests' own local curl calls never
           # produce this text, so it cannot mask them.
           WP_DOWNLOAD_NET_ERROR: "Command failed with status exit status: (6|7|18|22|28|35|52|56|92):"
-        # No --rm: on failure the stopped containers' logs are copied out
-        # below; the runner VM is discarded after the job anyway. A slower
-        # shared runner gets 60 s (default 30) per service to come up.
-        # One retry, in a fresh container, only when the first attempt failed
-        # AND its output shows a network error of the wordpress.org download;
-        # the retry must pass in full, so a real failure still fails the job.
-        # `retried=true` makes the steps below keep attempt 1's logs even when
-        # the retry passes.
+        # One retry per container, only when its first attempt failed AND its
+        # output shows a network error of the wordpress.org download; the retry
+        # must pass in full, so a real failure still fails the job.
+        # `retried=true` makes the steps below keep the logs even when the
+        # retry passes.
+        # `exec`: on a timeout or cancel the runner signals only this shell, which
+        # would not pass it on; the script then stops the containers and prints
+        # what they wrote.
         run: |
           readarray -t bins < "$RUNNER_TEMP/e2e-bins"
-          # run_attempt NAME — full run in a fresh container NAME; output is
-          # streamed and kept in $RUNNER_TEMP/NAME.out for the retry decision.
-          run_attempt() {
-            docker run --name "$1" -e E2SP_E2E_TIMEOUT=60 \
-              -v "$PWD:$PWD" -w "$PWD" "e2sp-e2e:$VARIANT" \
-              e2sp-e2e-run-tests --db "$DB" --acme "$ACME" --e2sp "$PWD/target/debug/e2sp" "${bins[@]}" 2>&1 \
-              | tee "$RUNNER_TEMP/$1.out"
-          }
-          run_attempt e2sp-e2e && exit 0
-          if ! grep -Eq "$WP_DOWNLOAD_NET_ERROR" "$RUNNER_TEMP/e2sp-e2e.out"; then
-            exit 1
-          fi
-          echo "retried=true" >> "$GITHUB_OUTPUT"
-          echo "::warning::E2E attempt 1 failed on a wordpress.org download network error; retrying once in a fresh container."
-          run_attempt e2sp-e2e-retry
+          exec docker/run-shards.sh --shards "$SHARDS" --image "e2sp-e2e:$VARIANT" \
+            --out "$RUNNER_TEMP/e2e-logs" --retry-on "$WP_DOWNLOAD_NET_ERROR" -- \
+            --db "$DB" --acme "$ACME" --e2sp "$PWD/target/debug/e2sp" "${bins[@]}"
       - name: Collect service logs
         if: failure() || steps.run.outputs.retried == 'true'
         # The database, nginx, PHP-FPM and Pebble all log under /var/log
-        # (docker/README.md), one directory per attempt, next to each attempt's console output.
-        # `|| true`: a container that never started (or no retry) has nothing
-        # to copy.
+        # (docker/README.md): one directory per container (shard and attempt),
+        # next to its console output. The containers were kept for this.
+        # `|| true`: a container that never started has nothing to copy.
         run: |
           mkdir -p "$RUNNER_TEMP/e2e-logs"
-          for name in e2sp-e2e e2sp-e2e-retry; do
-            docker cp "$name:/var/log" "$RUNNER_TEMP/e2e-logs/$name" 2>/dev/null || true
-            cp "$RUNNER_TEMP/$name.out" "$RUNNER_TEMP/e2e-logs/" 2>/dev/null || true
+          for name in $(docker ps -a --filter name=e2sp-e2e --format '{{.Names}}'); do
+            docker cp "$name:/var/log" "$RUNNER_TEMP/e2e-logs/$name" || true
           done
       - uses: actions/upload-artifact@v7
         if: failure() || steps.run.outputs.retried == 'true'

@@ -91,6 +91,7 @@ src/
     └── wp_setup.rs          # setup plan incl. non-admin user (pure) + fail-fast executor, is_installed
 tests/
 ├── integration_tests.rs     # CLI tests + #[ignore] root e2e tests
+├── e2e_shards.rs            # guards of docker/common/shards.sh + docker/run-shards.sh, on stubs
 ├── human_golden.rs          # full human output vs golden/human/<case>.{stdout,stderr} (+ #[ignore] root cases)
 ├── json_contract.rs         # --json contract, read by strict structs (+ #[ignore] root cases)
 ├── golden/json/codes.txt    # every published --json code, append only
@@ -279,7 +280,9 @@ All new code MUST be tested and MUST NOT break existing passing tests.
   `e2e / E2E (nginx-pebble)` (`.github/workflows/e2e.yml`: in the `CI` gate, and
   run before every release). The last one runs the acme.sh tests with the real
   acme.sh against Pebble (image `ACME=pebble`, runner `--acme pebble`): run it
-  when you touch `utils::ssl` or `utils::acme_bin`.
+  when you touch `utils::ssl` or `utils::acme_bin`. The database jobs split the
+  tests over 3 containers (`docker/run-shards.sh`, also usable locally); it fails
+  if any test ran in none, and new tests or binaries need no change there.
   Use it for root tests by default; they must pass on both databases (run both
   when you touch `utils::db`).
 - **Root-test rules** (`tests/support/mod.rs`): every root test starts with
@@ -315,7 +318,7 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 1056 unit + 63 integration + 31 golden + 26 JSON
+**zero warnings**. `cargo test --locked`: 1056 unit + 63 integration + 31 golden + 26 JSON + 29 e2e-shard
 pass; 160 are `#[ignore]`d (37 unit + 114 integration + 6 golden + 3 JSON: root / Nginx / MySQL / WP-CLI /
 network / acme.sh), all green in the Docker e2e stack on both databases (the 10
 `test_pebble_*` ones in its Pebble leg, skipped elsewhere).
