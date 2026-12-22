@@ -2,8 +2,8 @@
 //! `tests/golden/human/` (rules: `support/golden.rs`, regenerating:
 //! docker/README.md). They pin the text while its code is restructured.
 //!
-//! The runs get a cleared environment, so the output is what a script sees: no
-//! colours (clap's own help and usage errors are always coloured).
+//! The runs get a cleared environment, so the output is what a script sees,
+//! without colours; the `*-coloured` cases force them.
 
 /// Golden-file comparison.
 #[path = "support/golden.rs"]
@@ -15,7 +15,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use golden::{directory_problems, golden_test};
-use support::{db_client, e2e_image_or_skip, fake_acme_or_skip, fixture_or_skip, root_test_lock};
+use support::{
+    db_client, e2e_image_or_skip, fake_acme_or_skip, fixture_or_skip, root_test_lock,
+    write_executable,
+};
 
 /// The e2sp binary under test.
 const E2SP: &str = env!("CARGO_BIN_EXE_e2sp");
@@ -23,8 +26,14 @@ const E2SP: &str = env!("CARGO_BIN_EXE_e2sp");
 /// Where nginx loads the site configs from.
 const CONF_D: &str = "/etc/nginx/conf.d";
 
-/// e2sp's config file; `spawn-setup-fails` needs a profile that fails.
-const CONFIG_FILE: &str = "/etc/e2sp/config.toml";
+/// The WP-CLI phar e2sp runs.
+const WP_CLI: &str = "/usr/local/bin/wp";
+
+/// Where [`FailingWpCli`] keeps the real phar meanwhile.
+const REAL_WP_CLI: &str = "/usr/local/bin/wp.golden-real";
+
+/// Makes the fake acme.sh refuse the certificate.
+const ACME_REFUSES: (&str, &str) = ("E2SP_FAKE_ACME_FAIL", "issue");
 
 /// The golden files. Read at run time: the Docker runs mount the repository at
 /// the same path.
@@ -43,6 +52,11 @@ fn e2sp_with(args: &[&str], env: &[(&str, &str)]) -> Output {
 /// Runs `e2sp <args>` without colours.
 fn e2sp(args: &[&str]) -> Output {
     e2sp_with(args, &[])
+}
+
+/// Runs `e2sp <args>` with colours.
+fn e2sp_coloured(args: &[&str]) -> Output {
+    e2sp_with(args, &[("CLICOLOR_FORCE", "1")])
 }
 
 /// Every golden file belongs to exactly one case of this file, and none holds
@@ -73,8 +87,7 @@ fn golden_not_root() {
     let args = ["spawn", "golden.e2sp.test", "--no-wp"];
     golden_test(&golden_dir(), E2SP, |golden| {
         golden.check("not-root", 1, &e2sp(&args));
-        let coloured = e2sp_with(&args, &[("CLICOLOR_FORCE", "1")]);
-        golden.check("not-root-coloured", 1, &coloured);
+        golden.check("not-root-coloured", 1, &e2sp_coloured(&args));
     });
 }
 
@@ -177,6 +190,40 @@ impl Drop for Database {
     }
 }
 
+/// Replaces the WP-CLI phar by a script that fails `wp user create` and passes
+/// everything else on to the real one: a failing setup step whose message
+/// depends on neither WP-CLI nor the network. Restored on drop.
+struct FailingWpCli;
+
+impl FailingWpCli {
+    /// Installs the script. Panics if an earlier one was never restored.
+    fn install() -> Self {
+        assert!(!Path::new(REAL_WP_CLI).exists(), "{REAL_WP_CLI} exists");
+        let script = format!(
+            "<?php\n\
+             if (in_array('user', $argv, true) && in_array('create', $argv, true)) {{\n\
+             \x20   fwrite(STDERR, \"Error: injected\\n\");\n\
+             \x20   exit(1);\n\
+             }}\n\
+             pcntl_exec(PHP_BINARY, ['{REAL_WP_CLI}', ...array_slice($argv, 1)]);\n\
+             exit(99);\n"
+        );
+        std::fs::rename(WP_CLI, REAL_WP_CLI).unwrap();
+        let guard = Self;
+        write_executable(Path::new(WP_CLI), script.as_bytes(), 0o755);
+        guard
+    }
+}
+
+impl Drop for FailingWpCli {
+    /// Puts the real phar back over the script.
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::rename(REAL_WP_CLI, WP_CLI) {
+            eprintln!("cannot restore {WP_CLI}: {e}");
+        }
+    }
+}
+
 /// Panics unless `fixture` is the only site, so `list` shows it and the
 /// caller's sites and nothing a broken earlier test left.
 fn assert_only_fixture_configured(fixture: &str) {
@@ -208,6 +255,13 @@ fn golden_site_lifecycle_as_root() {
         golden.check("spawn-existing-name", 1, &e2sp(&spawn));
         let update = ["update", site.0, "--php", "8.3", "--wp", "--ssl", "--setup"];
         golden.check("update-all", 0, &e2sp(&update));
+        // Emptied, WordPress is not installed again: the coloured setup needs
+        // no second download. The grant on the database survives.
+        let database = "wp_golden_life_e2sp_test";
+        let empty = format!("DROP DATABASE {database}; CREATE DATABASE {database}");
+        assert!(Database::sql(&empty));
+        let setup = e2sp_coloured(&["update", site.0, "--setup"]);
+        golden.check("update-setup-coloured", 0, &setup);
         golden.check("deactivate", 0, &e2sp(&["deactivate", site.0]));
         {
             let _hand_written = TestFile::create(
@@ -215,8 +269,7 @@ fn golden_site_lifecycle_as_root() {
                 "server { listen 80; server_name golden-manual.e2sp.test; }\n",
             );
             golden.check("list", 0, &e2sp(&["list"]));
-            let coloured = e2sp_with(&["list"], &[("CLICOLOR_FORCE", "1")]);
-            golden.check("list-coloured", 0, &coloured);
+            golden.check("list-coloured", 0, &e2sp_coloured(&["list"]));
         }
         golden.check("activate", 0, &e2sp(&["activate", site.0]));
         golden.check("delete", 0, &e2sp(&["delete", site.0]));
@@ -246,10 +299,37 @@ fn golden_spawn_setup_fails_as_root() {
         return;
     }
     let site = Site::fresh("golden-setup-fails.e2sp.test");
-    let _config = TestFile::create(CONFIG_FILE, "[profiles.golden]\nlocale = \"zz_ZZ\"\n");
-    let args = ["spawn", site.0, "--setup", "--profile", "golden"];
+    let _wp_cli = FailingWpCli::install();
     golden_test(&golden_dir(), E2SP, |golden| {
-        golden.check("spawn-setup-fails", 1, &e2sp(&args));
+        golden.check("spawn-setup-fails", 1, &e2sp(&["spawn", site.0, "--setup"]));
+    });
+}
+
+/// `spawn` and `update` with a certificate on static sites, and `delete` with
+/// colours. Each site has its own name: for a known one the fake acme.sh reuses
+/// the old certificate, which changes the text.
+#[test]
+#[ignore]
+fn golden_static_ssl_as_root() {
+    let _root = root_test_lock();
+    let test = "golden_static_ssl_as_root";
+    if !image_or_skip(test) || !fake_acme_or_skip(test) {
+        return;
+    }
+    let spawned = Site::fresh("golden-ssl.e2sp.test");
+    let updated = Site::fresh("golden-ssl-update.e2sp.test");
+    assert!(e2sp(&["spawn", updated.0, "--no-wp"]).status.success());
+
+    golden_test(&golden_dir(), E2SP, |golden| {
+        let spawn = e2sp(&["spawn", spawned.0, "--no-wp", "--ssl"]);
+        golden.check("spawn-static-ssl", 0, &spawn);
+        let delete = e2sp_coloured(&["delete", spawned.0]);
+        golden.check("delete-coloured", 0, &delete);
+        let update = ["update", updated.0, "--php", "8.3", "--ssl"];
+        golden.check("update-ssl-fails", 1, &e2sp_with(&update, &[ACME_REFUSES]));
+        // Finds what the refused run left in acme.sh and issues again.
+        let retry = e2sp_coloured(&update);
+        golden.check("update-ssl-coloured", 0, &retry);
     });
 }
 
@@ -265,7 +345,7 @@ fn golden_spawn_ssl_fails_as_root() {
     let site = Site::fresh("golden-ssl-fails.e2sp.test");
     let args = ["spawn", site.0, "--ssl"];
     golden_test(&golden_dir(), E2SP, |golden| {
-        let out = e2sp_with(&args, &[("E2SP_FAKE_ACME_FAIL", "issue")]);
+        let out = e2sp_with(&args, &[ACME_REFUSES]);
         golden.check("spawn-ssl-fails", 1, &out);
     });
 }

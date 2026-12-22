@@ -1,0 +1,3 @@
+<DATE> [notice] <PID>: signal process started
+<DATE> [warn] <PID>: the "listen ... http2" directive is deprecated, use the "http2" directive instead in /etc/nginx/conf.d/golden-ssl.e2sp.test.conf:34
+<DATE> [notice] <PID>: signal process started

@@ -159,7 +159,7 @@ Not covered: public DNS, Let's Encrypt's own limits and wording, IPv6 validation
 
 ## Golden output tests
 
-`golden_*_as_root` (`tests/human_golden.rs`; domains `golden-*.e2sp.test`, `E2SP_E2E=1` only, the SSL ones need the fake acme.sh) compare e2sp's whole stdout and stderr, and its exit code, with `tests/golden/human/<case>.{stdout,stderr}`; the cases without root run in plain `cargo test`. Masked: the e2sp path, generated passwords (exactly 24 letters or digits), date and pid of nginx's messages, the WP-CLI version. Not checked: how the two streams interleave. The files also hold nginx's, WP-CLI's and the fake acme.sh's own messages, so an update of those can change them.
+`golden_*_as_root` (`tests/human_golden.rs`; domains `golden-*.e2sp.test`, `E2SP_E2E=1` only, the SSL ones need the fake acme.sh) compare e2sp's whole stdout and stderr, and its exit code, with `tests/golden/human/<case>.{stdout,stderr}`; the cases without root run in plain `cargo test`. Masked: the e2sp path, generated passwords (exactly 24 letters or digits), date and pid of nginx's messages, the WP-CLI version. Not checked: how the two streams interleave. The files also hold nginx's and the fake acme.sh's own messages, so an update of those can change them. A failing setup step is injected by a script in place of the WP-CLI phar, so apart from the wordpress.org download nothing depends on a live service.
 
 Regenerate after an intended change of the output, then review `git diff`. These runs always end as failed, and a case that is no longer used must be deleted by hand:
 

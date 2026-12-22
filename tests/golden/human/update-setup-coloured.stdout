@@ -1,0 +1,20 @@
+✓ WordPress setup preflight passed (WP-CLI <VERSION>)
+Preparing to update site: golden-life.e2sp.test
+Setting up WordPress with WP-CLI (profile 'default')...
+[32m✓[0m install WordPress
+[32m✓[0m set option timezone_string
+[32m✓[0m verify option timezone_string
+[32m✓[0m set permalink structure
+[32m✓[0m set option blog_public
+[32m✓[0m create user non-admin
+
+✓ WordPress is installed and configured:
+  Login:    https://golden-life.e2sp.test/wp-admin
+  User:     test
+  Password: <PASSWORD>  (generated; shown only once, save it now)
+  Role:     administrator
+
+  User:     non-admin
+  Password: <PASSWORD>  (generated; shown only once, save it now)
+  Role:     contributor
+✓ Site 'golden-life.e2sp.test' updated successfully

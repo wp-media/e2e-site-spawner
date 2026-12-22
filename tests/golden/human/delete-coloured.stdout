@@ -1,0 +1,7 @@
+Preparing to delete site: golden-ssl.e2sp.test
+Validating Nginx configuration...[92m ok[0m
+Attempting to delete site resources...[92m ok[0m
+Attempting to remove Nginx configuration '/etc/nginx/conf.d/golden-ssl.e2sp.test.conf'...[92m ok[0m
+Attempting to remove site from acme (Deactivate SSL renewal)...[92m ok[0m
+Attempting to remove SSL files...[92m ok[0m
+Attempting to drop database 'wp_golden_ssl_e2sp_test'...[92m ok[0m

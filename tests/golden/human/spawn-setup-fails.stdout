@@ -11,8 +11,12 @@ Creating database 'wp_golden_setup_fails_e2sp_test'...
 ✓ WordPress configuration file created successfully
 ✓ WordPress uploads directory created successfully
 ✓ Site files ownership set to www-data
-Setting up WordPress with WP-CLI (profile 'golden')...
+Setting up WordPress with WP-CLI (profile 'default')...
 ✓ install WordPress
+✓ set option timezone_string
+✓ verify option timezone_string
+✓ set permalink structure
+✓ set option blog_public
 Reverting: Deleting site directory for site: golden-setup-fails.e2sp.test
 Reverting: Dropping database: wp_golden_setup_fails_e2sp_test
 Reverting: Deleting Nginx config for site: golden-setup-fails.e2sp.test
