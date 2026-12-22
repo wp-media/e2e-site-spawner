@@ -292,9 +292,16 @@ fn require_elevated_privileges() -> Result<(), CommandError> {
 /// Both `spawn --ssl` and `update --ssl`, so the prerequisite is enforced
 /// consistently for every command that can request a certificate.
 fn require_acme_sh() -> Result<(), CommandError> {
-    check_acme_sh().map_err(|reason| {
-        CommandError::refusal(ErrorCode::AcmeUnavailable, &acme_sh_missing_lines(&reason))
-    })
+    check_acme_sh().map_err(|reason| acme_sh_refusal(&reason))
+}
+
+/// Prints and returns the refusal for an unusable acme.sh.
+///
+/// # Arguments
+///
+/// * `reason` - Why [`check_acme_sh`] failed.
+fn acme_sh_refusal(reason: &str) -> CommandError {
+    CommandError::refusal(ErrorCode::AcmeUnavailable, &acme_sh_missing_lines(reason))
 }
 
 /// Runs the resolved `acme.sh --version` (see [`utils::acme_bin::acme_command`])
@@ -349,8 +356,16 @@ fn acme_sh_missing_lines(reason: &str) -> Vec<String> {
 /// `wp_cli_unavailable`, after printing the reason and how to fix it
 /// ([`wp_cli_missing_lines`]).
 fn require_wp_cli() -> Result<(), CommandError> {
-    check_phar(Path::new(WP_CLI_PATH))
-        .map_err(|e| CommandError::refusal(ErrorCode::WpCliUnavailable, &wp_cli_missing_lines(&e)))
+    check_phar(Path::new(WP_CLI_PATH)).map_err(|e| wp_cli_refusal(&e))
+}
+
+/// Prints and returns the refusal for a missing/unsafe WP-CLI phar.
+///
+/// # Arguments
+///
+/// * `error` - Why [`check_phar`] refused [`WP_CLI_PATH`].
+fn wp_cli_refusal(error: &WpCliError) -> CommandError {
+    CommandError::refusal(ErrorCode::WpCliUnavailable, &wp_cli_missing_lines(error))
 }
 
 /// Error report for a missing/unsafe WP-CLI phar (pure).
@@ -480,11 +495,35 @@ fn require_config_inputs(
 ///
 /// # Errors
 ///
-/// `config_invalid` for any [`ConfigError`], after printing
-/// [`config_error_lines`] (never a value from the file).
+/// [`config_error_code`], after printing [`config_error_lines`] (never a value
+/// from the file).
 fn require_config() -> Result<LoadedConfig, CommandError> {
     load_config(Path::new(E2SP_CONFIG_PATH))
-        .map_err(|e| CommandError::refusal(ErrorCode::ConfigInvalid, &config_error_lines(&e)))
+        .map_err(|e| config_refusal(&e, &config_error_lines(&e)))
+}
+
+/// Prints and returns the refusal for a [`ConfigError`].
+///
+/// # Arguments
+///
+/// * `error` - Picks the code ([`config_error_code`]).
+/// * `lines` - The complete message.
+fn config_refusal(error: &ConfigError, lines: &[String]) -> CommandError {
+    CommandError::refusal(config_error_code(error), lines)
+}
+
+/// The stable code of a [`ConfigError`] (pure): `config_invalid` if the file is
+/// at fault, `profile_invalid` if only the requested profile is missing.
+fn config_error_code(error: &ConfigError) -> ErrorCode {
+    match error {
+        ConfigError::Insecure(_)
+        | ConfigError::Unreadable(_)
+        | ConfigError::Parse(_)
+        | ConfigError::InvalidProfileNames(_) => ErrorCode::ConfigInvalid,
+        ConfigError::UnknownProfile { .. } | ConfigError::NoConfigFile { .. } => {
+            ErrorCode::ProfileInvalid
+        }
+    }
 }
 
 /// Error report for a config file that cannot be used (pure).
@@ -519,15 +558,12 @@ fn config_error_lines(error: &ConfigError) -> Vec<String> {
 ///
 /// # Errors
 ///
-/// `profile_invalid` for a [`ConfigError`], after printing the reason (never a
-/// value from the file).
+/// [`config_error_code`], after printing the reason (never a value from the
+/// file).
 fn require_setup_profile(config: LoadedConfig, name: &str) -> Result<NamedProfile, CommandError> {
-    let profile = config.into_profile(name).map_err(|e| {
-        CommandError::refusal(
-            ErrorCode::ProfileInvalid,
-            &setup_profile_error_lines(name, &e),
-        )
-    })?;
+    let profile = config
+        .into_profile(name)
+        .map_err(|e| config_refusal(&e, &setup_profile_error_lines(name, &e)))?;
     Ok(NamedProfile {
         name: name.to_string(),
         profile,
@@ -900,6 +936,35 @@ mod tests {
         );
         let refused = require_setup_profile(LoadedConfig::default(), "qa");
         assert_eq!(refused.expect_err("no config file"), expected);
+    }
+
+    #[test]
+    fn unusable_programs_have_their_own_codes() {
+        assert_eq!(acme_sh_refusal("x").code(), ErrorCode::AcmeUnavailable);
+        let error = WpCliError::NotFound("x".into());
+        assert_eq!(wp_cli_refusal(&error).code(), ErrorCode::WpCliUnavailable);
+    }
+
+    #[test]
+    fn config_refusal_tells_the_file_from_the_requested_profile() {
+        for error in [
+            ConfigError::Insecure("x".into()),
+            ConfigError::Unreadable("x".into()),
+            ConfigError::Parse("x".into()),
+            ConfigError::InvalidProfileNames(vec!["B".into()]),
+        ] {
+            let refusal = config_refusal(&error, &["x".to_string()]);
+            assert_eq!(refusal.code(), ErrorCode::ConfigInvalid);
+        }
+        let unknown = ConfigError::UnknownProfile {
+            name: "qa".into(),
+            available: vec!["default".into()],
+        };
+        let no_file = ConfigError::NoConfigFile { name: "qa".into() };
+        for error in [unknown, no_file] {
+            let refusal = config_refusal(&error, &["x".to_string()]);
+            assert_eq!(refusal.code(), ErrorCode::ProfileInvalid);
+        }
     }
 
     /// Without the flags neither WP-CLI nor the config file is looked at.

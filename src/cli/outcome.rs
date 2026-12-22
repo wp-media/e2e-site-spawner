@@ -55,11 +55,13 @@ codes! {
         AcmeUnavailable = "acme_unavailable",
         /// WP-CLI is missing or not safe to run.
         WpCliUnavailable = "wp_cli_unavailable",
-        /// The config file cannot be used.
+        /// The config file cannot be used, whatever profile was asked for.
         ConfigInvalid = "config_invalid",
-        /// The setup profile does not exist or does not fit the site.
+        /// The requested setup profile does not exist, or one of its values
+        /// cannot be used for the site.
         ProfileInvalid = "profile_invalid",
-        /// A check that `--setup` needs failed or could not run.
+        /// The host cannot run `--setup`: a check of WP-CLI or PHP failed or
+        /// could not run.
         SetupPreflightFailed = "setup_preflight_failed",
         /// `update --setup` on a site without WordPress.
         NotWordpress = "not_wordpress",
@@ -89,7 +91,9 @@ codes! {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SiteState {
-    /// This run changed nothing.
+    /// This run changed nothing, apart from the shared, harmless WP-CLI state
+    /// directory ([`crate::constants::WP_CLI_STATE_DIR`]) that `--setup` creates
+    /// on first use and nothing ever removes.
     Unchanged,
 }
 
@@ -243,6 +247,12 @@ impl CommandError {
     /// * `lines` - The complete message, one line of output each.
     pub fn refusal(code: ErrorCode, lines: &[String]) -> Self {
         Self::report(code, SiteState::Unchanged, &lines.join("\n"))
+    }
+
+    /// The stable code, for tests of the commands that choose it.
+    #[cfg(test)]
+    pub fn code(&self) -> ErrorCode {
+        self.code
     }
 }
 

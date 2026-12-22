@@ -228,6 +228,17 @@ impl PreflightError {
     fn php_related(&self) -> bool {
         matches!(self, Self::Cli(_) | Self::Php(_))
     }
+
+    /// The stable code: a timezone PHP does not know is the profile's fault,
+    /// everything else the host's.
+    fn code(&self) -> ErrorCode {
+        match self {
+            Self::UnknownTimezone(_) => ErrorCode::ProfileInvalid,
+            Self::StateDir(_) | Self::Cli(_) | Self::Php(_) | Self::TimezoneCheck(_) => {
+                ErrorCode::SetupPreflightFailed
+            }
+        }
+    }
 }
 
 /// Hint naming the PHP packages WP-CLI needs for `php` (pure).
@@ -276,7 +287,7 @@ pub fn prepare_setup(
     }
     let (resolved, version) =
         resolve_and_check(profile, profile_name, site_name, &cli, php, command)
-            .map_err(|refusal| CommandError::refusal(refusal.code, &refusal.lines))?;
+            .map_err(|refusal| refusal.report())?;
     out!("✓ WordPress setup preflight passed ({version})");
     Ok(PreparedSetup {
         resolved,
@@ -295,6 +306,13 @@ struct SetupRefusal {
     lines: Vec<String>,
 }
 
+impl SetupRefusal {
+    /// Prints the message and returns it as an error.
+    fn report(&self) -> CommandError {
+        CommandError::refusal(self.code, &self.lines)
+    }
+}
+
 /// Resolves the profile, then runs the preflight (no checks run when the
 /// profile is invalid).
 ///
@@ -310,9 +328,9 @@ struct SetupRefusal {
 ///
 /// # Errors
 ///
-/// `profile_invalid` with every profile error (all are collected), or
-/// `setup_preflight_failed` with the first failed check and its hint; the lines
-/// of both end with [`SetupCommand`]'s closing line.
+/// `profile_invalid` with every profile error (all are collected), or the
+/// first failed check with its [`PreflightError::code`] and hint; the lines of
+/// both end with [`SetupCommand`]'s closing line.
 fn resolve_and_check(
     profile: &SetupProfile,
     profile_name: &str,
@@ -326,7 +344,7 @@ fn resolve_and_check(
         lines: resolve_error_lines(profile_name, &errors, command),
     })?;
     let version = preflight(checks, resolved.timezone()).map_err(|e| SetupRefusal {
-        code: ErrorCode::SetupPreflightFailed,
+        code: e.code(),
         lines: preflight_failure_lines(&e, php, command),
     })?;
     Ok((resolved, version))
@@ -1073,6 +1091,45 @@ mod tests {
         assert!(lines[0].contains("mysqli missing"), "{lines:?}");
         assert!(lines[1].contains("php8.3-cli php8.3-mysql"), "{lines:?}");
         assert_eq!(lines[2], NOTHING_CHANGED);
+    }
+
+    #[test]
+    fn only_an_unknown_timezone_is_the_profiles_fault() {
+        for error in [
+            PreflightError::StateDir(failed("")),
+            PreflightError::Cli(failed("")),
+            PreflightError::Php(failed("")),
+            PreflightError::TimezoneCheck(failed("")),
+        ] {
+            assert_eq!(error.code(), ErrorCode::SetupPreflightFailed, "{error:?}");
+        }
+        let unknown = PreflightError::UnknownTimezone("Mars/Base".to_string());
+        assert_eq!(unknown.code(), ErrorCode::ProfileInvalid);
+    }
+
+    #[test]
+    fn setup_refusal_reports_its_own_code_and_lines() {
+        for code in [ErrorCode::ProfileInvalid, ErrorCode::SetupPreflightFailed] {
+            let lines = vec!["✗ a".to_string(), "b".to_string()];
+            let expected = CommandError::refusal(code, &lines);
+            assert_eq!(SetupRefusal { code, lines }.report(), expected);
+        }
+    }
+
+    /// An invalid profile is refused before any check runs, so this touches
+    /// nothing.
+    #[test]
+    fn prepare_setup_hands_the_code_over() {
+        let profile = SetupProfile {
+            admin_user: Some("-bad".to_string()),
+            ..SetupProfile::default()
+        };
+        let root = Path::new("/nonexistent");
+        let refused = prepare_setup(&profile, "qa", SITE, root, v("8.5"), SetupCommand::Spawn);
+        assert_eq!(
+            refused.expect_err("invalid").code(),
+            ErrorCode::ProfileInvalid
+        );
     }
 
     // --- run_planned_setup / setup_failure_lines --------------------------------
