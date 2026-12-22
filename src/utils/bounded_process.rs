@@ -55,6 +55,8 @@ use nix::sys::prctl::set_pdeathsig;
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::{Pid, getpid, getppid};
 
+use crate::utils::untrusted::quoted;
+
 mod signals;
 
 pub use signals::reset_sigchld;
@@ -195,15 +197,15 @@ impl From<ProcError> for io::Error {
 }
 
 /// `<label> timed out after <limit> and was killed[: <output>]` (pure);
-/// `output` is trimmed and omitted when blank.
+/// `output` is untrusted: shown through [`quoted`], omitted when blank.
 pub fn timed_out_message(label: &str, after: Duration, output: &str) -> String {
     let head = format!(
         "{label} timed out after {} and was killed",
         fmt_limit(after)
     );
-    match output.trim() {
-        "" => head,
-        tail => format!("{head}: {tail}"),
+    match quoted(output) {
+        tail if tail.is_empty() => head,
+        tail => format!("{head}:{tail}"),
     }
 }
 
@@ -1685,7 +1687,7 @@ mod tests {
         );
         assert_eq!(
             timed_out("out\n", "err\n").to_string(),
-            "l timed out after 5 s and was killed: out\nerr"
+            "l timed out after 5 s and was killed:\n    | out\n    | err"
         );
     }
 

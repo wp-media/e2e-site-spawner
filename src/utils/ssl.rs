@@ -33,6 +33,7 @@ use crate::utils::acme_bin::{AcmeBinary, acme_binary, acme_command};
 use crate::utils::bounded_process::{self, Input};
 use crate::utils::fs_atomic::rename_noreplace;
 use crate::utils::sites::get_sudo_user;
+use crate::utils::untrusted::quoted_block;
 use colored::*;
 use std::fs;
 use std::io;
@@ -348,11 +349,10 @@ fn install_certificate(site_name: &str, ssl_root: &str) -> Result<(), String> {
             • Check if the SSL directory {} exists\n\
             • Ensure proper permissions to write to {}\n\
             • Verify nginx service is running\n\n\
-            Error output:\n{}{}",
+            Error output:{}",
             ssl_root,
             ssl_root,
-            String::from_utf8_lossy(&install_output.stdout),
-            String::from_utf8_lossy(&install_output.stderr)
+            quoted_block(&combined_output(&install_output))
         ));
     }
 
@@ -456,11 +456,16 @@ fn issue_args<'a>(site_name: &'a str, webroot: &'a str, force: bool) -> Vec<&'a 
 /// [`acme_execution_error`] of a start failure or timeout.
 fn issue_output(result: io::Result<Output>) -> Result<String, String> {
     let output = result.map_err(acme_execution_error)?;
-    Ok(format!(
+    Ok(combined_output(&output))
+}
+
+/// stdout followed by stderr, as (raw) text (pure).
+fn combined_output(output: &Output) -> String {
+    format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
-    ))
+    )
 }
 
 /// Runs the resolved acme.sh (see [`crate::utils::acme_bin::acme_command`])
@@ -565,16 +570,19 @@ fn describe_issuance_failure(site_name: &str, webroot: &str, acme_output: &str) 
             • DNS has propagated (can take up to 48 hours)\n\
             • Port 80 is accessible from the internet\n\
             • The webroot path {} exists and is accessible\n\n\
-            Error output:\n{}",
-            site_name, webroot, acme_output
+            Error output:{}",
+            site_name,
+            webroot,
+            quoted_block(acme_output)
         );
     }
 
     format!(
         "Failed to issue SSL certificate for '{}': \
         acme.sh finished without producing a certificate.\n\n\
-        Error output:\n{}",
-        site_name, acme_output
+        Error output:{}",
+        site_name,
+        quoted_block(acme_output)
     )
 }
 
@@ -990,13 +998,11 @@ pub fn remove_site_from_acme(site_name: &str) -> Result<(), String> {
     let remove_output = run_acme(&["--remove", "-d", site_name], ACME_LOCAL_TIMEOUT)
         .map_err(acme_execution_error)?;
     if !remove_output.status.success() {
-        let stderr = String::from_utf8_lossy(&remove_output.stderr);
-        let stdout = String::from_utf8_lossy(&remove_output.stdout);
-
         return Err(format!(
             "Failed to remove site {} from acme:\n\
-            Error output:\n{}{}",
-            site_name, stdout, stderr
+            Error output:{}",
+            site_name,
+            quoted_block(&combined_output(&remove_output))
         ));
     }
 

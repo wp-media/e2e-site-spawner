@@ -28,6 +28,7 @@ use crate::constants::{
 };
 use crate::utils::bounded_process::is_truncated;
 use crate::utils::setup_profile::ResolvedSetup;
+use crate::utils::untrusted::inline;
 use crate::utils::wp_cli::{RunStep, WpCliError, WpCliStep};
 
 /// stdout `wp core install` prints (with exit 0) when WordPress is already
@@ -192,7 +193,11 @@ impl fmt::Display for SetupFailure {
             Self::AlreadyInstalled => f.write_str(ALREADY_INSTALLED_MESSAGE),
             Self::OutputTruncated => f.write_str(OUTPUT_TRUNCATED),
             Self::Mismatch { expected, actual } => {
-                write!(f, "expected '{expected}', WordPress has '{actual}'")
+                write!(
+                    f,
+                    "expected '{expected}', WordPress has '{}'",
+                    inline(actual)
+                )
             }
         }
     }
@@ -212,7 +217,8 @@ impl std::error::Error for SetupFailure {
 ///
 /// This module never puts step stdin (passwords, option values) into it, not
 /// even when the child echoes stdin on stdout. A [`SetupFailure::Command`]
-/// carries the child's own stderr verbatim, which this module cannot filter.
+/// carries the child's own stderr, which this module cannot filter for secrets
+/// (its `Display` only makes it safe to print).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WpSetupError {
     /// Label of the failed step.

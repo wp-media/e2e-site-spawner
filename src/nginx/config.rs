@@ -38,6 +38,7 @@
 
 use crate::constants::{NGINX_HTTP_TEMPLATE, NGINX_HTTPS_TEMPLATE, SITES_SSL_PATH};
 use crate::utils::php::PhpVersion;
+use crate::utils::untrusted::quoted_block;
 use std::path::Path;
 use std::process::Command;
 
@@ -541,8 +542,8 @@ pub fn validate_nginx_configuration() -> Result<(), String> {
 
         // Format a concise error message
         Err(format!(
-            "Nginx configuration validation failed:\n{}",
-            stderr.trim()
+            "Nginx configuration validation failed:{}",
+            quoted_block(&stderr)
         ))
     }
 }
@@ -565,7 +566,7 @@ pub fn dump_nginx_configuration() -> Result<String, String> {
         .map_err(|e| format!("Failed to execute nginx: {e}."))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("nginx -T failed:\n{}", stderr.trim()));
+        return Err(format!("nginx -T failed:{}", quoted_block(&stderr)));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
@@ -670,9 +671,9 @@ pub fn validate_nginx_config_file(config_path: &str) -> Result<(), String> {
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr);
         Err(format!(
-            "Invalid configuration in '{}':\n{}",
+            "Invalid configuration in '{}':{}",
             config_path,
-            stderr.trim()
+            quoted_block(&stderr)
         ))
     }
 }

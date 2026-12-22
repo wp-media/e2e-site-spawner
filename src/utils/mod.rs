@@ -55,5 +55,8 @@ pub mod setup_config;
 /// Ownership/permission rules for files root trusts (config, acme.sh).
 pub mod trust;
 
+/// Makes text written by others (site PHP, child processes) safe to print.
+pub mod untrusted;
+
 /// Type-only TOML visitors: config errors name types, never quote values.
 pub mod toml_safe;

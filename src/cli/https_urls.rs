@@ -264,9 +264,9 @@ fn inspect_wordpress(runner: &impl RunStep, site_name: &str) -> WpUrlState {
     }
 }
 
-/// [`WpUrlState::Unknown`] with a terminal-safe cause (pure).
+/// [`WpUrlState::Unknown`] (pure); the error's text is safe to print.
 fn unknown(error: &WpCliError) -> WpUrlState {
-    WpUrlState::Unknown(terminal_safe(&error.to_string()))
+    WpUrlState::Unknown(error.to_string())
 }
 
 /// Carries out `plan`: reports the URLs left alone, writes the others and
@@ -324,7 +324,7 @@ fn verify_switch(runner: &impl RunStep, changes: &[UrlChange]) -> Result<(), Vec
         vec![
             format!(
                 "✗ The WordPress URLs were written but could not be checked: {}",
-                terminal_safe(&e.to_string())
+                e
             ),
             SSL_KEPT.to_string(),
         ]
@@ -366,7 +366,7 @@ fn switch_failure_lines(
     let mut lines = vec![
         format!(
             "✗ WordPress was not fully switched to https: {}",
-            terminal_safe(&error.source.to_string())
+            error.source
         ),
         SSL_KEPT.to_string(),
         format!(
@@ -429,7 +429,7 @@ fn postponed_lines(site_name: &str) -> Vec<String> {
 ///
 /// # Arguments
 ///
-/// * `cause` - Terminal-safe cause.
+/// * `cause` - Why, safe to print.
 /// * `site_name` - The site.
 /// * `php` - Its PHP version, for the package names.
 fn unknown_lines(cause: &str, site_name: &str, php: PhpVersion) -> Vec<String> {
@@ -465,25 +465,6 @@ fn report_state(state: &WpUrlState, nginx_config: &NginxConfig) {
             warn(&unknown_lines(cause, site_name, nginx_config.php_version).join("\n"));
         }
     }
-}
-
-/// Makes untrusted (possibly multi-line) text safe to print (pure): control
-/// characters are escaped and continuation lines indented, so a site can
-/// neither drive the terminal nor fake an e2sp status line.
-fn terminal_safe(text: &str) -> String {
-    text.trim()
-        .lines()
-        .map(|line| {
-            line.chars()
-                .map(|c| match c {
-                    '\t' => " ".to_string(),
-                    c if c.is_control() => c.escape_default().to_string(),
-                    c => c.to_string(),
-                })
-                .collect::<String>()
-        })
-        .collect::<Vec<_>>()
-        .join("\n    ")
 }
 
 /// Prints `message` to stderr after a yellow `⚠`.
@@ -760,9 +741,11 @@ mod tests {
             source: SetupFailure::Command(failed(1, "Error: \u{1b}[2Jboom\n✓ fake")),
         };
         let text = switch_failure_lines(&cli, &error, &steps[1..], SITE).join("\n");
-        assert!(text.starts_with("✗ WordPress was not fully switched to https: x failed (exit 1)"));
+        assert!(text.starts_with(
+            "✗ WordPress was not fully switched to https: x failed (exit 1):\n    | Error: boom"
+        ));
         assert!(!text.contains('\u{1b}'), "{text}");
-        assert!(text.contains("\n    ✓ fake"), "{text}");
+        assert!(text.contains("\n    | ✓ fake"), "{text}");
         assert!(text.contains(SSL_KEPT), "{text}");
         assert!(
             text.contains("sudo e2sp update example.com --ssl"),
@@ -810,14 +793,5 @@ mod tests {
         assert!(text.contains("php8.3-cli, php8.3-mysql"), "{text}");
         assert!(text.contains(rerun), "{text}");
         assert!(postponed_lines(SITE).join("\n").contains(rerun));
-    }
-
-    #[test]
-    fn terminal_safe_escapes_controls_and_indents_lines() {
-        assert_eq!(
-            terminal_safe(" a\tb\u{1b}[2J\r\n✓ c\u{9b}\n"),
-            "a b\\u{1b}[2J\n    ✓ c\\u{9b}"
-        );
-        assert_eq!(terminal_safe(""), "");
     }
 }
