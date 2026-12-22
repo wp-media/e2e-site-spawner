@@ -37,6 +37,7 @@ use crate::utils::download_url::DownloadUrl;
 use crate::utils::fs_new;
 use crate::utils::safe_dir::{SafeDir, chown_tree};
 use crate::utils::ssl;
+use crate::utils::term::{err, out};
 use crate::utils::untrusted::quoted;
 use nix::unistd::{Gid, Group, Uid};
 use rand::Rng;
@@ -192,7 +193,7 @@ pub fn revert_site_spawn(
     steps: &[SpawnSteps],
     nginx_config: &nginx::config::NginxConfig,
 ) {
-    eprintln!("✗ Site creation failed, reverting changes...");
+    err!("✗ Site creation failed, reverting changes...");
     let mut reverted_steps_completed: Vec<SpawnSteps> = Vec::new();
     for step in steps.iter().rev() {
         // Skip if a step from the same group has already been reverted
@@ -202,11 +203,12 @@ pub fn revert_site_spawn(
 
         match step {
             SpawnSteps::CreateNginxConfig | SpawnSteps::CreateNginxConfigWithSSL => {
-                println!("Reverting: Deleting Nginx config for site: {}", site_name);
+                out!("Reverting: Deleting Nginx config for site: {}", site_name);
                 remove_file(&nginx_config.nginx_config_file_path).unwrap_or_else(|e| {
-                    eprintln!(
+                    err!(
                         "✗ Failed to delete Nginx config for site: {}: {}",
-                        site_name, e
+                        site_name,
+                        e
                     );
                 });
             }
@@ -220,9 +222,9 @@ pub fn revert_site_spawn(
                 revert_acme_registration(site_name, *registered_before);
             }
             SpawnSteps::CreateDatabase(db_name) => {
-                println!("Reverting: Dropping database: {}", db_name);
+                out!("Reverting: Dropping database: {}", db_name);
                 db::drop_database(db_name).unwrap_or_else(|e| {
-                    eprintln!("✗ Failed to drop database: {}: {}", db_name, e);
+                    err!("✗ Failed to drop database: {}: {}", db_name, e);
                 });
             }
             // Only useful once the config file is gone: done after the loop.
@@ -238,14 +240,14 @@ pub fn revert_site_spawn(
             &nginx_config.nginx_config_file_path,
             || {
                 // Said first: a hanging nginx is silent for up to two minutes.
-                println!("Reverting: Reloading Nginx");
+                out!("Reverting: Reloading Nginx");
                 nginx::config::validate_nginx_configuration()
             },
             nginx::reload_nginx_quietly,
         )
-        .unwrap_or_else(|cause| eprintln!("{}", still_served_message(site_name, &cause)));
+        .unwrap_or_else(|cause| err!("{}", still_served_message(site_name, &cause)));
     }
-    println!("Site creation process reverted for site: {}", site_name);
+    out!("Site creation process reverted for site: {}", site_name);
     process::exit(1);
 }
 
@@ -335,12 +337,12 @@ fn still_served_message(site_name: &str, cause: &str) -> String {
 /// * `dir` - The directory; `None` (an SSL step without an SSL directory, a
 ///   programming error) is reported instead of panicking
 fn revert_directory(site_name: &str, kind: &str, dir: Option<&str>) {
-    println!("Reverting: Deleting {kind} directory for site: {site_name}");
+    out!("Reverting: Deleting {kind} directory for site: {site_name}");
     let result = dir
         .ok_or_else(|| format!("no {kind} directory is configured"))
         .and_then(|dir| remove_directory(dir).map_err(|e| e.to_string()));
     if let Err(e) = result {
-        eprintln!("✗ Failed to delete {kind} directory for site: {site_name}: {e}");
+        err!("✗ Failed to delete {kind} directory for site: {site_name}: {e}");
     }
 }
 
@@ -353,7 +355,7 @@ fn revert_directory(site_name: &str, kind: &str, dir: Option<&str>) {
 /// * `site_name` - Name of the site being reverted
 /// * `registered_before` - acme.sh already tracked the domain before the spawn
 fn revert_acme_registration(site_name: &str, registered_before: bool) {
-    println!("Reverting: acme.sh registration for site: {}", site_name);
+    out!("Reverting: acme.sh registration for site: {}", site_name);
     if ssl::rollback_acme_registration_best_effort(site_name, registered_before)
         == Some(ssl::AcmeRollbackAction::KeepPreExisting)
     {

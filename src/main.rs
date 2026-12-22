@@ -17,6 +17,9 @@
 //! All operations require elevated privileges (root/sudo) to ensure proper
 //! system file access and service management capabilities.
 
+// These macros panic when nobody reads: print with `utils::term`.
+#![deny(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)]
+
 mod cli;
 pub mod constants;
 pub mod nginx;
@@ -30,6 +33,7 @@ use crate::utils::download_url::DownloadUrl;
 use crate::utils::php::PhpVersion;
 use crate::utils::setup_config::{ConfigError, LoadedConfig, load_config};
 use crate::utils::setup_profile::NamedProfile;
+use crate::utils::term::{err, out};
 use crate::utils::wp_cli::{ParentFault, WpCliError, check_phar};
 use cli::commands::{
     activate_site, deactivate_site, delete_site, list_sites, spawn_site, update_site,
@@ -189,7 +193,7 @@ fn require_acme_sh() {
     };
     acme_sh_missing_lines(&reason)
         .iter()
-        .for_each(|line| eprintln!("{line}"));
+        .for_each(|line| err!("{line}"));
     process::exit(1);
 }
 
@@ -250,7 +254,7 @@ fn require_wp_cli() {
     };
     wp_cli_missing_lines(&e)
         .iter()
-        .for_each(|line| eprintln!("{line}"));
+        .for_each(|line| err!("{line}"));
     process::exit(1);
 }
 
@@ -378,7 +382,7 @@ fn require_config() -> LoadedConfig {
     load_config(Path::new(E2SP_CONFIG_PATH)).unwrap_or_else(|e| {
         config_error_lines(&e)
             .iter()
-            .for_each(|line| eprintln!("{line}"));
+            .for_each(|line| err!("{line}"));
         process::exit(1);
     })
 }
@@ -426,7 +430,7 @@ fn require_setup_profile(config: LoadedConfig, name: &str) -> NamedProfile {
         Err(e) => {
             setup_profile_error_lines(name, &e)
                 .iter()
-                .for_each(|line| eprintln!("{line}"));
+                .for_each(|line| err!("{line}"));
             process::exit(1);
         }
     }
@@ -501,7 +505,7 @@ fn is_running_as_root() -> bool {
     {
         // For non-Unix systems, you might want to implement a different check
         // or just return false with a warning
-        eprintln!("Warning: Cannot check for root privileges on non-Unix systems");
+        err!("Warning: Cannot check for root privileges on non-Unix systems");
         false
     }
 }
@@ -557,81 +561,81 @@ fn is_running_as_root() -> bool {
 fn print_privilege_error() {
     use colored::*;
 
-    println!();
-    println!(
+    out!();
+    out!(
         "{}",
         "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━".bright_red()
     );
-    println!(
+    out!(
         "{}",
         "                    ⚠️  ELEVATED PRIVILEGES REQUIRED  ⚠️"
             .bright_red()
             .bold()
     );
-    println!(
+    out!(
         "{}",
         "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━".bright_red()
     );
-    println!();
-    println!(
+    out!();
+    out!(
         "{}",
         "This command requires administrative privileges to:".bright_yellow()
     );
-    println!();
-    println!(
+    out!();
+    out!(
         "  {}  Create/modify files in system directories (/etc/nginx, /var/www)",
         "•".bright_cyan()
     );
-    println!(
+    out!(
         "  {}  Manage Nginx configuration and reload the service",
         "•".bright_cyan()
     );
-    println!(
+    out!(
         "  {}  Create MySQL/MariaDB databases and manage permissions",
         "•".bright_cyan()
     );
-    println!(
+    out!(
         "  {}  Set proper file ownership and permissions",
         "•".bright_cyan()
     );
-    println!();
-    println!(
+    out!();
+    out!(
         "{}",
         "─────────────────────────────────────────────────────────────".bright_black()
     );
-    println!();
-    println!(
+    out!();
+    out!(
         "{} ",
         "Please run this command with sudo:".bright_white().bold()
     );
-    println!();
+    out!();
 
     // Get the current command line arguments to show the exact command
     let command = display_command_line(std::env::args_os());
 
-    println!(
+    out!(
         "  {} {}",
         "$ sudo".bright_green().bold(),
         command.bright_white()
     );
-    println!();
+    out!();
 
-    println!(
+    out!(
         "{} ",
         "Or, if you're using the root user:".italic().bright_black()
     );
-    println!();
-    println!("  {} {}", "$".bright_green().bold(), command.bright_white());
-    println!();
-    println!(
+    out!();
+    out!("  {} {}", "$".bright_green().bold(), command.bright_white());
+    out!();
+    out!(
         "{}",
         "─────────────────────────────────────────────────────────────".bright_black()
     );
-    println!();
-    println!("{}", "📚 Learn more:".bright_blue().bold());
-    println!("   • https://linux.die.net/man/8/sudo");
-    println!("   • https://docs.nginx.com/nginx/admin-guide/");
-    println!();
+    out!();
+    out!("{}", "📚 Learn more:".bright_blue().bold());
+    out!("   • https://linux.die.net/man/8/sudo");
+    out!("   • https://docs.nginx.com/nginx/admin-guide/");
+    out!();
 }
 
 /// Joins the program path and arguments with spaces, for display only.

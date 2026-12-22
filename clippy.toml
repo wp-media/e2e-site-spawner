@@ -1,0 +1,2 @@
+# Tests may print; the rest of src prints through utils::term (see main.rs).
+allow-print-in-tests = true

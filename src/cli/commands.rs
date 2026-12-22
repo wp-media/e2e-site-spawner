@@ -71,6 +71,7 @@ use crate::utils::sites::{
     get_sudo_user, put_wordpress_in_site_directory, revert_site_spawn,
 };
 use crate::utils::ssl::{self, remove_site_from_acme};
+use crate::utils::term::{err, out, out_part};
 use crate::utils::validators::validate_site_name;
 use crate::utils::wp_config_scan::wp_configs_naming_db;
 use colored::*;
@@ -342,18 +343,18 @@ pub fn spawn_site(
     php: PhpVersion,
     setup: Option<NamedProfile>,
 ) {
-    println!("Preparing to create site: {}", site_name);
-    println!();
+    out!("Preparing to create site: {}", site_name);
+    out!();
     // Phase 1: Pre-validation
     validate_nginx_configuration().unwrap_or_else(|e| {
-        eprintln!("✗ Nginx configuration validation failed before spawning a new site.");
-        eprintln!("Make sure Nginx configuration is okay, since nginx reloads is required.");
-        eprintln!("Nginx error: \n{}", e);
+        err!("✗ Nginx configuration validation failed before spawning a new site.");
+        err!("Make sure Nginx configuration is okay, since nginx reloads is required.");
+        err!("Nginx error: \n{}", e);
         process::exit(1);
     });
 
     if !validate_site_name(site_name) {
-        eprintln!("✗ Invalid site name: {}", site_name);
+        err!("✗ Invalid site name: {}", site_name);
         process::exit(1);
     }
 
@@ -363,7 +364,7 @@ pub fn spawn_site(
     // Create Nginx configuration object
     let nginx_config = build_spawn_config(site_name, ssl, php);
     if check_if_site_exists(&nginx_config) {
-        eprintln!(
+        err!(
             "✗ Site '{}' seems to already exist. Cannot continue.",
             site_name
         );
@@ -374,7 +375,7 @@ pub fn spawn_site(
         refuse(&lines);
     }
     nginx_config.validate().unwrap_or_else(|e| {
-        eprintln!("✗ Validation failed: {}", e);
+        err!("✗ Validation failed: {}", e);
         process::exit(1);
     });
     exit_on_name_conflict(
@@ -392,11 +393,11 @@ pub fn spawn_site(
     }
 
     match &wordpress {
-        Some(url) => println!(
+        Some(url) => out!(
             "WordPress will be installed on this site (downloaded from {}).",
             url.host()
         ),
-        None => println!("WordPress will not be installed on this site."),
+        None => out!("WordPress will not be installed on this site."),
     }
 
     // Phase 2: Create HTTP configuration
@@ -405,11 +406,11 @@ pub fn spawn_site(
         &nginx_config.generate_config(nginx::config::NginxProtocol::Http),
     ) {
         Ok(()) => {
-            println!("✓ Nginx configuration file for HTTP created successfully");
+            out!("✓ Nginx configuration file for HTTP created successfully");
             steps_completed.push(SpawnSteps::CreateNginxConfig);
         }
         Err(e) => {
-            eprintln!(
+            err!(
                 "✗ Failed to create Nginx configuration file for HTTP: {}",
                 e
             );
@@ -425,13 +426,13 @@ pub fn spawn_site(
             // Hand the directory to the web server up front so a static site is
             // already writable; the tree is re-owned after every file is written.
             if let Err(e) = sites::set_web_server_ownership(nginx_config.root.as_str()) {
-                eprintln!("✗ Failed to set Sites directory ownership: {}", e);
+                err!("✗ Failed to set Sites directory ownership: {}", e);
                 revert_site_spawn(site_name, &steps_completed, &nginx_config);
             }
-            println!("✓ Site directory created successfully");
+            out!("✓ Site directory created successfully");
         }
         Err(e) => {
-            eprintln!("✗ Failed to create site directory: {}", e);
+            err!("✗ Failed to create site directory: {}", e);
             print_leftover_hint(&e);
             revert_site_spawn(site_name, &steps_completed, &nginx_config);
         }
@@ -439,7 +440,7 @@ pub fn spawn_site(
 
     // Validate Nginx config after HTTP setup
     validate_nginx_configuration().unwrap_or_else(|e| {
-        eprintln!(
+        err!(
             "✗ Nginx configuration validation failed after creating HTTP config. \n{}",
             e
         );
@@ -448,23 +449,23 @@ pub fn spawn_site(
 
     // Nginx reload is needed for the site to be accessible at least by HTTP (Required for SSL generation)
     reload_nginx().unwrap_or_else(|e| {
-        eprintln!("✗ Failed to reload Nginx: {}", e);
+        err!("✗ Failed to reload Nginx: {}", e);
         revert_site_spawn(site_name, &steps_completed, &nginx_config);
     });
     steps_completed.push(SpawnSteps::NginxReloaded);
 
     // Phase 4: SSL setup (if enabled)
     if let Some(ssl_root) = &nginx_config.ssl_root {
-        println!("SSL will be enabled for this site.");
+        out!("SSL will be enabled for this site.");
 
         // Create SSL directory
         match sites::create_directory_if_not_exists(ssl_root, Some(0o750)) {
             Ok(()) => {
-                println!("✓ SSL directory created successfully");
+                out!("✓ SSL directory created successfully");
                 steps_completed.push(SpawnSteps::CreateSSLDirectory);
             }
             Err(e) => {
-                eprintln!("✗ Failed to create SSL directory: {}", e);
+                err!("✗ Failed to create SSL directory: {}", e);
                 print_leftover_hint(&e);
                 revert_site_spawn(site_name, &steps_completed, &nginx_config);
             }
@@ -474,23 +475,23 @@ pub fn spawn_site(
                 steps_completed.push(SpawnSteps::AcmeRegistration { registered_before })
             }
             Err(e) => {
-                eprintln!("✗ SSL generation failed: {}", e);
+                err!("✗ SSL generation failed: {}", e);
                 revert_site_spawn(site_name, &steps_completed, &nginx_config);
             }
         }
         match ssl::generate_ssl(&nginx_config) {
             Ok(()) => {
-                println!("✓ SSL certificates generated and installed successfully");
+                out!("✓ SSL certificates generated and installed successfully");
                 steps_completed.push(SpawnSteps::CreateSSL);
                 let https_config =
                     nginx_config.generate_config(nginx::config::NginxProtocol::Https);
                 match append_to_nginx_file(&nginx_config.nginx_config_file_path, &https_config) {
                     Ok(()) => {
-                        println!("✓ Nginx configuration file updated for HTTPS successfully");
+                        out!("✓ Nginx configuration file updated for HTTPS successfully");
                         steps_completed.push(SpawnSteps::CreateNginxConfigWithSSL);
                     }
                     Err(e) => {
-                        eprintln!(
+                        err!(
                             "✗ Failed to update Nginx configuration file for HTTPS: {}",
                             e
                         );
@@ -499,12 +500,12 @@ pub fn spawn_site(
                 }
             }
             Err(e) => {
-                eprintln!("✗ SSL generation failed: {}", e);
+                err!("✗ SSL generation failed: {}", e);
                 revert_site_spawn(site_name, &steps_completed, &nginx_config);
             }
         }
         validate_nginx_configuration().unwrap_or_else(|e| {
-            eprintln!(
+            err!(
                 "✗ Nginx configuration validation failed after creating HTTPS config. \n{}",
                 e
             );
@@ -515,29 +516,29 @@ pub fn spawn_site(
         sites::set_path_owner_recursive(Some(&current_user), Some("root"), ssl_root).unwrap_or(());
     }
     if let Some(url) = &wordpress {
-        println!("Installing WordPress on the site.");
+        out!("Installing WordPress on the site.");
 
         // Download and extract WordPress
         match sites::put_wordpress_in_site_directory(nginx_config.root.as_str(), url) {
             Ok(()) => {
-                println!("✓ WordPress installed successfully in site directory");
+                out!("✓ WordPress installed successfully in site directory");
             }
             Err(e) => {
-                eprintln!("✗ Failed to install WordPress: {}", e);
+                err!("✗ Failed to install WordPress: {}", e);
                 revert_site_spawn(site_name, &steps_completed, &nginx_config);
             }
         }
 
         // Create database for WordPress site
         let db_name = db::create_db_name(site_name);
-        println!("Creating database '{}'...", db_name);
+        out!("Creating database '{}'...", db_name);
         match db::create_wordpress_database(&db_name, false) {
             Ok(db_name) => {
-                println!("✓ Database created successfully: {}", db_name);
+                out!("✓ Database created successfully: {}", db_name);
                 steps_completed.push(SpawnSteps::CreateDatabase(db_name.clone()));
             }
             Err(e) => {
-                eprintln!("✗ Failed to create database: {}", e);
+                err!("✗ Failed to create database: {}", e);
                 revert_site_spawn(site_name, &steps_completed, &nginx_config);
             }
         }
@@ -552,11 +553,11 @@ pub fn spawn_site(
             DB_CHARSET,
         ) {
             Ok(()) => {
-                println!("✓ WordPress configuration file created successfully");
+                out!("✓ WordPress configuration file created successfully");
                 steps_completed.push(SpawnSteps::CreateWPConfigFile);
             }
             Err(e) => {
-                eprintln!("✗ Failed to create wp-config.php file: {}", e);
+                err!("✗ Failed to create wp-config.php file: {}", e);
                 revert_site_spawn(site_name, &steps_completed, &nginx_config);
             }
         }
@@ -565,10 +566,10 @@ pub fn spawn_site(
         // the tree still belongs to root, so create it before handing the site over.
         match sites::create_wp_uploads_directory(&nginx_config.root) {
             Ok(()) => {
-                println!("✓ WordPress uploads directory created successfully");
+                out!("✓ WordPress uploads directory created successfully");
             }
             Err(e) => {
-                eprintln!("✗ Failed to create WordPress uploads directory: {}", e);
+                err!("✗ Failed to create WordPress uploads directory: {}", e);
                 revert_site_spawn(site_name, &steps_completed, &nginx_config);
             }
         }
@@ -578,9 +579,9 @@ pub fn spawn_site(
         if let Err(e) = create_file_with_content_if_not_exists(&path, HTML_DEFAULT_INDEX_FILE, None)
         {
             // Not worth a rollback: the site is served, it only has no page yet.
-            eprintln!("⚠️  Warning: the default page was not created: {e}");
+            err!("⚠️  Warning: the default page was not created: {e}");
             print_leftover_hint(&e);
-            eprintln!(
+            err!(
                 "  The site works; add your own index file to '{}'.",
                 nginx_config.root
             );
@@ -591,10 +592,10 @@ pub fn spawn_site(
     // root, and PHP-FPM must own it to write uploads, plugins, themes, and
     // debug.log.
     if let Err(e) = sites::set_web_server_ownership(&nginx_config.root) {
-        eprintln!("✗ Failed to set site directory ownership: {}", e);
+        err!("✗ Failed to set site directory ownership: {}", e);
         revert_site_spawn(site_name, &steps_completed, &nginx_config);
     }
-    println!("✓ Site files ownership set to {}", WEB_SERVER_USER);
+    out!("✓ Site files ownership set to {}", WEB_SERVER_USER);
 
     // Setup needs the DB, wp-config.php and www-data ownership, all done above.
     let setup_url = setup
@@ -603,7 +604,7 @@ pub fn spawn_site(
 
     // Phase 6: Reload Nginx to apply changes
     reload_nginx().unwrap_or_else(|e| {
-        eprintln!("✗ Failed to reload Nginx: {}", e);
+        err!("✗ Failed to reload Nginx: {}", e);
         revert_site_spawn(site_name, &steps_completed, &nginx_config);
     });
     if let (Some(prepared), Some(url)) = (&setup, &setup_url) {
@@ -639,7 +640,7 @@ fn leftover_hint(error: &FileCreationError) -> Option<String> {
 /// * `error` - The creation error, already reported.
 fn print_leftover_hint(error: &FileCreationError) {
     if let Some(hint) = leftover_hint(error) {
-        eprintln!("{hint}");
+        err!("{hint}");
     }
 }
 
@@ -954,10 +955,10 @@ fn exit_unless_leftovers_forced(
     );
     match no_config_delete_decision(&leftovers, force) {
         NoConfigDelete::NothingToDelete => {
-            println!("✓ Site '{site_name}' does not exist; nothing to delete.");
+            out!("✓ Site '{site_name}' does not exist; nothing to delete.");
             // Only a database another site maps to can be left: inform, keep it.
             for leftover in &leftovers {
-                println!("  Note: {leftover}.");
+                out!("  Note: {leftover}.");
             }
             process::exit(0);
         }
@@ -965,7 +966,7 @@ fn exit_unless_leftovers_forced(
         NoConfigDelete::CleanLeftovers => {
             exit_if_dirs_used_elsewhere(site_name, nginx_config);
             let registered = acme_registered_or_refuse(site_name, acme_registration);
-            println!(
+            out!(
                 "⚠ Site '{site_name}' has no e2sp Nginx config; removing its leftovers (--force)."
             );
             registered
@@ -1065,7 +1066,7 @@ fn leftovers_refusal(site_name: &str, leftovers: &[Leftover]) -> Vec<String> {
 /// * `lines` - The `✗` message and its hints.
 fn refuse(lines: &[String]) -> ! {
     for line in lines {
-        eprintln!("{line}");
+        err!("{line}");
     }
     process::exit(1);
 }
@@ -1124,18 +1125,18 @@ enum StepDone {
 ///
 /// `true` when the step succeeded (removed or skipped).
 fn report_delete_step(label: &str, result: Result<StepDone, String>) -> bool {
-    print!("{label}...");
+    out_part!("{label}...");
     match result {
         Ok(done) => {
-            println!("{}", " ok".bright_green());
+            out!("{}", " ok".bright_green());
             if let StepDone::Skipped(note) = done {
-                println!("✓ {note}");
+                out!("✓ {note}");
             }
             true
         }
         Err(e) => {
-            println!("{}", " failed".bright_red());
-            eprintln!("✗ {e}");
+            out!("{}", " failed".bright_red());
+            err!("✗ {e}");
             false
         }
     }
@@ -1526,7 +1527,7 @@ fn toggle_site_config(site_name: &str, configs: &SiteConfigs, toggle: SiteToggle
             if has_no_config(configs) {
                 exit_on_case_variant(site_name);
             }
-            println!("Nothing to {verb} for site '{site_name}'.");
+            out!("Nothing to {verb} for site '{site_name}'.");
             process::exit(0);
         }
         RenameDecision::RefuseUnmanaged => refuse(&unmanaged_refusal(site_name, verb, source)),
@@ -1536,10 +1537,10 @@ fn toggle_site_config(site_name: &str, configs: &SiteConfigs, toggle: SiteToggle
     }
     // No-overwrite rename: a target created since the check is never clobbered.
     if let Err(e) = rename_noreplace(Path::new(source), Path::new(target)) {
-        eprintln!("✗ Failed to {verb} site '{site_name}': {e}");
+        err!("✗ Failed to {verb} site '{site_name}': {e}");
         process::exit(1);
     }
-    println!("✓ Site '{site_name}' {verb}d successfully.");
+    out!("✓ Site '{site_name}' {verb}d successfully.");
 }
 
 /// Deletes an existing site and all its associated resources.
@@ -1633,18 +1634,18 @@ fn toggle_site_config(site_name: &str, configs: &SiteConfigs, toggle: SiteToggle
 /// * [`spawn_site`] - To create a new site
 /// * [`deactivate_site`] - To temporarily disable without deletion
 pub fn delete_site(site_name: &str, force: bool) {
-    println!("Preparing to delete site: {}", site_name);
-    print!("Validating Nginx configuration...");
+    out!("Preparing to delete site: {}", site_name);
+    out_part!("Validating Nginx configuration...");
 
     // Ensure Nginx is healthy before making changes
     validate_nginx_configuration().unwrap_or_else(|e| {
-        println!("{}", " failed".bright_red());
-        eprintln!("✗ Nginx configuration validation failed before deletion.");
-        eprintln!("Make sure Nginx configuration is okay before deleting a site, since nginx reloads is required.");
-        eprintln!("Nginx error: \n{}", e);
+        out!("{}", " failed".bright_red());
+        err!("✗ Nginx configuration validation failed before deletion.");
+        err!("Make sure Nginx configuration is okay before deleting a site, since nginx reloads is required.");
+        err!("Nginx error: \n{}", e);
         process::exit(1);
     });
-    println!("{}", " ok".bright_green());
+    out!("{}", " ok".bright_green());
     // Create config object to get paths
     let nginx_config = nginx::config::NginxConfig::new(
         site_name.to_string(),
@@ -1654,7 +1655,7 @@ pub fn delete_site(site_name: &str, force: bool) {
     );
 
     nginx_config.validate().unwrap_or_else(|e| {
-        eprintln!("✗ Validation failed: {}", e);
+        err!("✗ Validation failed: {}", e);
         process::exit(1);
     });
     // Decide before removing anything, so a refusal leaves the site intact.
@@ -1714,11 +1715,11 @@ pub fn delete_site(site_name: &str, force: bool) {
 
     // Reload Nginx to apply changes
     reload_nginx().unwrap_or_else(|e| {
-        eprintln!("✗ Failed to reload Nginx: {}", e);
+        err!("✗ Failed to reload Nginx: {}", e);
         process::exit(1);
     });
     if removed.contains(&false) {
-        eprintln!("{}", partial_delete_message(site_name));
+        err!("{}", partial_delete_message(site_name));
         process::exit(1);
     }
 }
@@ -1788,13 +1789,13 @@ pub fn delete_site(site_name: &str, force: bool) {
 /// * [`activate_site`] - To re-enable the deactivated site
 /// * [`delete_site`] - To permanently remove the site
 pub fn deactivate_site(site_name: &str) {
-    println!("Attempting to deactivate site: {}", site_name);
+    out!("Attempting to deactivate site: {}", site_name);
 
     // Validate Nginx before changes
     validate_nginx_configuration().unwrap_or_else(|e| {
-        eprintln!("✗ Nginx configuration validation failed before deactivation.");
-        eprintln!("Make sure Nginx configuration is okay, since nginx reloads is required.");
-        eprintln!("Nginx error: \n{}", e);
+        err!("✗ Nginx configuration validation failed before deactivation.");
+        err!("Make sure Nginx configuration is okay, since nginx reloads is required.");
+        err!("Nginx error: \n{}", e);
         process::exit(1);
     });
 
@@ -1807,7 +1808,7 @@ pub fn deactivate_site(site_name: &str) {
     );
 
     nginx_config.validate().unwrap_or_else(|e| {
-        eprintln!("✗ Validation failed: {}", e);
+        err!("✗ Validation failed: {}", e);
         process::exit(1);
     });
 
@@ -1816,7 +1817,7 @@ pub fn deactivate_site(site_name: &str) {
 
     // Reload Nginx to apply changes
     reload_nginx().unwrap_or_else(|e| {
-        eprintln!("✗ Failed to reload Nginx: {}", e);
+        err!("✗ Failed to reload Nginx: {}", e);
         process::exit(1);
     });
 }
@@ -1887,13 +1888,13 @@ pub fn deactivate_site(site_name: &str) {
 /// * [`deactivate_site`] - To temporarily disable a site
 /// * [`spawn_site`] - To create a new site
 pub fn activate_site(site_name: &str) {
-    println!("Attempting to activate site: {}", site_name);
+    out!("Attempting to activate site: {}", site_name);
 
     // Validate Nginx before changes
     validate_nginx_configuration().unwrap_or_else(|e| {
-        eprintln!("✗ Nginx configuration validation failed before activation.");
-        eprintln!("Make sure Nginx configuration is okay, since nginx reloads is required.");
-        eprintln!("Nginx error: \n{}", e);
+        err!("✗ Nginx configuration validation failed before activation.");
+        err!("Make sure Nginx configuration is okay, since nginx reloads is required.");
+        err!("Nginx error: \n{}", e);
         process::exit(1);
     });
 
@@ -1906,7 +1907,7 @@ pub fn activate_site(site_name: &str) {
     );
 
     nginx_config.validate().unwrap_or_else(|e| {
-        eprintln!("✗ Validation failed: {}", e);
+        err!("✗ Validation failed: {}", e);
         process::exit(1);
     });
 
@@ -1915,7 +1916,7 @@ pub fn activate_site(site_name: &str) {
 
     // Reload Nginx to apply changes
     reload_nginx().unwrap_or_else(|e| {
-        eprintln!("✗ Failed to reload Nginx: {}", e);
+        err!("✗ Failed to reload Nginx: {}", e);
         process::exit(1);
     });
 }
@@ -2025,11 +2026,11 @@ pub fn update_site(
 ) {
     let wp = wordpress.is_some();
     if !update_requested(wp, ssl, php, setup.is_some()) {
-        println!("No updates specified for site '{}'. Exiting.", site_name);
+        out!("No updates specified for site '{}'. Exiting.", site_name);
         process::exit(0);
     }
     if !validate_site_name(site_name) {
-        eprintln!("✗ Invalid site name: {}", site_name);
+        err!("✗ Invalid site name: {}", site_name);
         process::exit(1);
     }
     let base_config = build_spawn_config(site_name, ssl, PhpVersion::default_version());
@@ -2046,7 +2047,7 @@ pub fn update_site(
     let target = resolve_update_php(php, ssl, setup.is_some(), &pre_update_config);
     let nginx_config = build_spawn_config(site_name, ssl, target);
     let prepared = setup.map(|profile| prepare_update_setup_for(&profile, &nginx_config, wp));
-    println!("Preparing to update site: {}", site_name);
+    out!("Preparing to update site: {}", site_name);
     let url_switch = UrlSwitch::prepare(ssl, prepared.is_some(), &pre_update_config, &nginx_config);
     // Phase 2: Apply every requested sub-step, then reload and report once
     // On a site that already serves HTTPS the SSL step would only refuse
@@ -2129,13 +2130,13 @@ fn ssl_dir_referenced(nginx_config: &nginx::config::NginxConfig) -> bool {
 fn exit_unless_existing_managed_site(nginx_config: &nginx::config::NginxConfig) {
     let site_name = &nginx_config.site_name;
     nginx_config.validate().unwrap_or_else(|e| {
-        eprintln!("✗ Validation failed: {}", e);
+        err!("✗ Validation failed: {}", e);
         process::exit(1);
     });
     validate_nginx_configuration().unwrap_or_else(|e| {
-        eprintln!("✗ Nginx configuration validation failed before updating.");
-        eprintln!("Make sure Nginx configuration is okay, since nginx reloads is required.");
-        eprintln!("Nginx error: \n{}", e);
+        err!("✗ Nginx configuration validation failed before updating.");
+        err!("Make sure Nginx configuration is okay, since nginx reloads is required.");
+        err!("Nginx error: \n{}", e);
         process::exit(1);
     });
     let configs = SiteConfigs::inspect(&nginx_config.nginx_config_file_path);
@@ -2145,7 +2146,7 @@ fn exit_unless_existing_managed_site(nginx_config: &nginx::config::NginxConfig) 
         if refusal == UpdateRefusal::Missing {
             exit_on_case_variant(site_name);
         }
-        eprintln!("{}", update_refusal_message(site_name, refusal));
+        err!("{}", update_refusal_message(site_name, refusal));
         process::exit(1);
     }
 }
@@ -2198,11 +2199,12 @@ fn writes_nginx_config(ssl: bool, php: Option<PhpVersion>) -> bool {
 /// * `nginx_config` - The site about to be updated.
 fn exit_unless_regular_config_file(nginx_config: &nginx::config::NginxConfig) {
     if let Err(e) = ensure_regular_nginx_file(&nginx_config.nginx_config_file_path) {
-        eprintln!(
+        err!(
             "✗ Cannot update site '{}' safely: {}",
-            nginx_config.site_name, e
+            nginx_config.site_name,
+            e
         );
-        eprintln!("  Replace it with a regular file (not a symlink) and retry.");
+        err!("  Replace it with a regular file (not a symlink) and retry.");
         process::exit(1);
     }
 }
@@ -2233,7 +2235,7 @@ fn resolve_update_php(
 ) -> PhpVersion {
     let detected = detect_php_version(current_config);
     let target = resolve_php_version(requested, &detected, ssl || setup).unwrap_or_else(|e| {
-        eprintln!("✗ {}", e);
+        err!("✗ {}", e);
         process::exit(1);
     });
     if fpm_preflight_needed(requested, &detected, ssl) {
@@ -2372,7 +2374,7 @@ fn build_spawn_config(site_name: &str, ssl: bool, php: PhpVersion) -> nginx::con
 /// * `version` - Version whose socket path will be written.
 fn exit_unless_fpm_available(version: PhpVersion) {
     if let Err(e) = php::ensure_fpm_available(version) {
-        eprintln!("✗ {}", e);
+        err!("✗ {}", e);
         process::exit(1);
     }
 }
@@ -2443,7 +2445,7 @@ fn run_update_steps(
         steps,
         |step| step.run(nginx_config, next, url_switch),
         || {
-            eprintln!(
+            err!(
                 "✗ Skipping SSL: the PHP version switch failed, so the HTTPS block would not match."
             );
         },
@@ -2513,22 +2515,22 @@ fn update_with_php(
     let original =
         read_nginx_config_backup(nginx_config).map_err(|()| StepFailure::ConfigIntact)?;
     if !php_switch_needed(&detect_php_version(&original), target) {
-        println!("✓ Site '{site_name}' already uses PHP {target}; nothing to change");
+        out!("✓ Site '{site_name}' already uses PHP {target}; nothing to change");
         return Ok(false);
     }
     let rewritten = set_php_version(&original, target).map_err(|e| {
-        eprintln!("✗ Cannot switch site '{site_name}' to PHP {target}: {e}");
+        err!("✗ Cannot switch site '{site_name}' to PHP {target}: {e}");
         StepFailure::ConfigIntact
     })?;
     write_nginx_config(nginx_config, &rewritten).map_err(|()| StepFailure::ConfigIntact)?;
     if let Err(e) = validate_nginx_configuration() {
-        eprintln!("✗ Nginx configuration validation failed after the PHP switch: {e}");
+        err!("✗ Nginx configuration validation failed after the PHP switch: {e}");
         return Err(StepFailure::after_restore(restore_nginx_config(
             nginx_config,
             &original,
         )));
     }
-    println!("✓ Site '{site_name}' switched to PHP {target}");
+    out!("✓ Site '{site_name}' switched to PHP {target}");
     Ok(true)
 }
 
@@ -2545,7 +2547,7 @@ fn update_with_php(
 /// * `Err(())` - The write failed (already reported); the file is unchanged
 fn write_nginx_config(nginx_config: &nginx::config::NginxConfig, content: &str) -> Result<(), ()> {
     overwrite_nginx_file(&nginx_config.nginx_config_file_path, content).map_err(|e| {
-        eprintln!("✗ Failed to write Nginx configuration file: {e}");
+        err!("✗ Failed to write Nginx configuration file: {e}");
     })
 }
 
@@ -2768,9 +2770,9 @@ fn finish_update(
 /// Never returns: the process exits with `exit_code`.
 fn exit_with_update_status(site_name: &str, exit_code: i32) -> ! {
     if exit_code == 0 {
-        println!("✓ Site '{}' updated successfully", site_name);
+        out!("✓ Site '{}' updated successfully", site_name);
     } else {
-        eprintln!("✗ Update of site '{}' finished with errors.", site_name);
+        err!("✗ Update of site '{}' finished with errors.", site_name);
     }
     process::exit(exit_code);
 }
@@ -2796,7 +2798,7 @@ fn retry_pre_update_restore(
     pre_update_config: &str,
     running: RunningNginx,
 ) -> NginxApply {
-    eprintln!("✗ A failed step left the Nginx config modified; restoring its pre-update state.");
+    err!("✗ A failed step left the Nginx config modified; restoring its pre-update state.");
     NginxApply::after_restore(restore_pre_update_config(
         nginx_config,
         pre_update_config,
@@ -2832,7 +2834,7 @@ fn restore_pre_update_config(
         Err(()) => &running.restore_failed_lines(),
     };
     for line in lines {
-        eprintln!("{line}");
+        err!("{line}");
     }
     restored
 }
@@ -2861,8 +2863,8 @@ fn apply_nginx_changes(
 ) -> NginxApply {
     // Each step validates its own edit; this gates the combined result of all steps
     if let Err(e) = validate_nginx_configuration() {
-        eprintln!("✗ Nginx configuration validation failed after updating; not reloading.");
-        eprintln!("Nginx error: \n{}", e);
+        err!("✗ Nginx configuration validation failed after updating; not reloading.");
+        err!("Nginx error: \n{}", e);
         // Reported (with recovery steps) either way; the update fails regardless
         return NginxApply::after_restore(restore_pre_update_config(
             nginx_config,
@@ -2871,12 +2873,12 @@ fn apply_nginx_changes(
         ));
     }
     if let Err(e) = reload_nginx() {
-        eprintln!("✗ Failed to reload Nginx: {}", e);
-        eprintln!("  The config is updated and valid; apply it with:");
-        eprintln!("    sudo nginx -t && sudo systemctl reload nginx");
+        err!("✗ Failed to reload Nginx: {}", e);
+        err!("  The config is updated and valid; apply it with:");
+        err!("    sudo nginx -t && sudo systemctl reload nginx");
         return NginxApply::ReloadFailed;
     }
-    println!("✓ Nginx reloaded successfully");
+    out!("✓ Nginx reloaded successfully");
     NginxApply::Reloaded
 }
 
@@ -3124,7 +3126,7 @@ fn print_site_line(site: &SiteInfo) {
         "(deactivated)".yellow()
     };
     if !site.is_managed {
-        println!(
+        out!(
             "  {} - {} - {}",
             site.name.bright_white(),
             status,
@@ -3137,7 +3139,7 @@ fn print_site_line(site: &SiteInfo) {
         .map(colorize_feature)
         .collect::<Vec<_>>()
         .join(", ");
-    println!(
+    out!(
         "  {} - {} - {}",
         site.name.bright_white(),
         features_str,
@@ -3168,18 +3170,18 @@ fn list_counts(sites: &[SiteInfo]) -> (usize, usize, usize) {
 fn print_list_summary(sites: &[SiteInfo]) {
     let (total, active, managed) = list_counts(sites);
     let unmanaged = total - managed;
-    println!("{}", "Summary:".bold());
-    println!(
+    out!("{}", "Summary:".bold());
+    out!(
         "  Total sites: {} ({} active, {} deactivated)",
         total.to_string().bright_white(),
         active.to_string().green(),
         (total - active).to_string().yellow()
     );
     if managed > 0 {
-        println!("  Managed by e2sp: {}", managed.to_string().cyan());
+        out!("  Managed by e2sp: {}", managed.to_string().cyan());
     }
     if unmanaged > 0 {
-        println!("  Not managed by e2sp: {}", unmanaged.to_string().dimmed());
+        out!("  Not managed by e2sp: {}", unmanaged.to_string().dimmed());
     }
 }
 
@@ -3197,18 +3199,18 @@ fn print_list_summary(sites: &[SiteInfo]) {
 pub fn list_sites() {
     let config_sites_path = Path::new(NGINX_CONF_D_PATH);
     if !config_sites_path.is_dir() {
-        println!(
+        out!(
             "No Nginx configuration directory found at '{}'.",
             NGINX_CONF_D_PATH
         );
         return;
     }
     let entries = list_site_config_entries(NGINX_CONF_D_PATH).unwrap_or_else(|e| {
-        eprintln!("✗ Failed to read Nginx configuration directory: {}", e);
+        err!("✗ Failed to read Nginx configuration directory: {}", e);
         process::exit(1);
     });
     if entries.is_empty() {
-        println!(
+        out!(
             "No sites found in Nginx configuration directory '{}'.",
             NGINX_CONF_D_PATH
         );
@@ -3221,13 +3223,13 @@ pub fn list_sites() {
         .collect();
     sites.sort_by(|a, b| a.name.cmp(&b.name));
     if sites.is_empty() {
-        println!("No valid sites found.");
+        out!("No valid sites found.");
         return;
     }
-    println!("\n{}", "Site list:".bold().underline());
-    println!();
+    out!("\n{}", "Site list:".bold().underline());
+    out!();
     sites.iter().for_each(print_site_line);
-    println!();
+    out!();
     print_list_summary(&sites);
 }
 
@@ -3400,8 +3402,8 @@ fn update_with_wordpress(
     let site_name = &nginx_config.site_name;
 
     if let Err(e) = sites::check_wp_uploads_path(&nginx_config.root) {
-        eprintln!("✗ Cannot install WordPress: {}", e);
-        eprintln!("  WordPress was not installed. Correct the path named above, then retry.");
+        err!("✗ Cannot install WordPress: {}", e);
+        err!("  WordPress was not installed. Correct the path named above, then retry.");
         return Err(());
     }
 
@@ -3410,35 +3412,36 @@ fn update_with_wordpress(
     match db::database_exists(&db_name, None) {
         Ok(exists) => {
             if exists {
-                eprintln!(
+                err!(
                     "✗ Database '{}' already exists for site '{}'. Cannot update.",
-                    db_name, site_name
+                    db_name,
+                    site_name
                 );
-                eprintln!("  This may indicate a previous WordPress installation.");
-                eprintln!("  Please check and clean up any existing database if needed.");
+                err!("  This may indicate a previous WordPress installation.");
+                err!("  Please check and clean up any existing database if needed.");
                 return Err(());
             }
         }
         Err(e) => {
-            eprintln!("✗ Failed to check database existence: {}", e);
-            eprintln!("  Cannot proceed without verifying database state.");
+            err!("✗ Failed to check database existence: {}", e);
+            err!("  Cannot proceed without verifying database state.");
             return Err(());
         }
     }
 
-    println!("Attempting to install WordPress on this site...");
-    println!("  Site directory: {}", nginx_config.root);
-    println!("  Database name: {}", db_name);
-    println!("  Download from: {}", url.host());
+    out!("Attempting to install WordPress on this site...");
+    out!("  Site directory: {}", nginx_config.root);
+    out!("  Database name: {}", db_name);
+    out!("  Download from: {}", url.host());
 
     // Step 1: Download and extract WordPress files to site directory
     match put_wordpress_in_site_directory(nginx_config.root.as_str(), url) {
         Ok(()) => {
-            println!("✓ WordPress files installed successfully in site directory");
+            out!("✓ WordPress files installed successfully in site directory");
         }
         Err(e) => {
-            eprintln!("✗ Failed to install WordPress files: {}", e);
-            eprintln!("  Ensure the site directory exists and is writable.");
+            err!("✗ Failed to install WordPress files: {}", e);
+            err!("  Ensure the site directory exists and is writable.");
             return Err(());
         }
     }
@@ -3446,15 +3449,15 @@ fn update_with_wordpress(
     // Step 2: Create MySQL database for WordPress
     match db::create_wordpress_database(&db_name, false) {
         Ok(created_db_name) => {
-            println!("✓ Database '{}' created successfully", created_db_name);
+            out!("✓ Database '{}' created successfully", created_db_name);
 
             // Note: created_db_name might differ from db_name if a suffix was added
             // due to conflicts, but we use the original for consistency
         }
         Err(e) => {
-            eprintln!("✗ Failed to create database: {}", e);
-            eprintln!("  WordPress files have been installed but database creation failed.");
-            eprintln!("  You may need to manually clean up the WordPress files.");
+            err!("✗ Failed to create database: {}", e);
+            err!("  WordPress files have been installed but database creation failed.");
+            err!("  You may need to manually clean up the WordPress files.");
             return Err(());
         }
     }
@@ -3469,55 +3472,58 @@ fn update_with_wordpress(
         DB_CHARSET,
     ) {
         Ok(()) => {
-            println!("✓ WordPress configuration file (wp-config.php) created successfully");
+            out!("✓ WordPress configuration file (wp-config.php) created successfully");
         }
         Err(e) => {
-            eprintln!("✗ Failed to create wp-config.php file: {}", e);
+            err!("✗ Failed to create wp-config.php file: {}", e);
             print_leftover_hint(&e);
-            eprintln!("  Attempting to clean up database...");
+            err!("  Attempting to clean up database...");
 
             // Rollback: Remove the database since configuration failed
             match db::drop_database(&db_name) {
                 Ok(()) => {
-                    println!("  Database '{}' has been removed.", db_name);
+                    out!("  Database '{}' has been removed.", db_name);
                 }
                 Err(drop_err) => {
-                    eprintln!(
+                    err!(
                         "  WARNING: Failed to remove database '{}': {}",
-                        db_name, drop_err
+                        db_name,
+                        drop_err
                     );
-                    eprintln!("  Manual cleanup of the database may be required.");
+                    err!("  Manual cleanup of the database may be required.");
                 }
             }
 
-            eprintln!("  WordPress files remain in the directory and need manual cleanup.");
+            err!("  WordPress files remain in the directory and need manual cleanup.");
             return Err(());
         }
     }
 
     // Step 4: Create the uploads directory WordPress does not ship
     if let Err(e) = sites::create_wp_uploads_directory(&nginx_config.root) {
-        eprintln!("✗ Failed to create WordPress uploads directory: {}", e);
+        err!("✗ Failed to create WordPress uploads directory: {}", e);
         print_leftover_hint(&e);
-        eprintln!("  WordPress is installed but media uploads will ask for FTP credentials.");
+        err!("  WordPress is installed but media uploads will ask for FTP credentials.");
         return Err(());
     }
-    println!("✓ WordPress uploads directory created successfully");
+    out!("✓ WordPress uploads directory created successfully");
 
     // Step 5: Hand the tree to the web server, which wrote none of these files
     if let Err(e) = sites::set_web_server_ownership(&nginx_config.root) {
-        eprintln!("✗ Failed to set site directory ownership: {}", e);
-        eprintln!("  WordPress is installed but its files still belong to root, so uploads,");
-        eprintln!("  plugin installs, and debug logging will fail. Fix it with:");
-        eprintln!(
+        err!("✗ Failed to set site directory ownership: {}", e);
+        err!("  WordPress is installed but its files still belong to root, so uploads,");
+        err!("  plugin installs, and debug logging will fail. Fix it with:");
+        err!(
             "    sudo chown -R {}:{} {}",
-            WEB_SERVER_USER, WEB_SERVER_GROUP, nginx_config.root
+            WEB_SERVER_USER,
+            WEB_SERVER_GROUP,
+            nginx_config.root
         );
         return Err(());
     }
-    println!("✓ Site files ownership set to {}", WEB_SERVER_USER);
+    out!("✓ Site files ownership set to {}", WEB_SERVER_USER);
 
-    println!("✓ WordPress successfully installed on site '{}'", site_name);
+    out!("✓ WordPress successfully installed on site '{}'", site_name);
     next.print(site_name);
 
     Ok(())
@@ -3538,11 +3544,11 @@ fn refuse_existing_wordpress(nginx_config: &nginx::config::NginxConfig) -> Resul
     if !Path::new(&wp_config_path).exists() {
         return Ok(());
     }
-    eprintln!(
+    err!(
         "✗ WordPress seems to already exist for site '{}'. Cannot update.",
         nginx_config.site_name
     );
-    eprintln!("  Found existing wp-config.php at: {}", wp_config_path);
+    err!("  Found existing wp-config.php at: {}", wp_config_path);
     Err(StepFailure::AlreadyPresent)
 }
 
@@ -3594,9 +3600,7 @@ impl WpNextSteps {
 
     /// Prints [`WpNextSteps::lines`].
     fn print(self, site_name: &str) {
-        self.lines(site_name)
-            .iter()
-            .for_each(|line| println!("{line}"));
+        self.lines(site_name).iter().for_each(|line| out!("{line}"));
     }
 }
 
@@ -3681,7 +3685,7 @@ fn update_with_ssl(nginx_config: &nginx::config::NginxConfig) -> Result<(), Step
 
     refuse_existing_ssl(nginx_config, ssl_root)?;
 
-    println!("Attempting to enable SSL for this site...");
+    out!("Attempting to enable SSL for this site...");
 
     let registered_before = acme_registration_before_update(site_name)?;
     issue_ssl_certificate(nginx_config, ssl_root, registered_before)
@@ -3703,7 +3707,7 @@ fn update_with_ssl(nginx_config: &nginx::config::NginxConfig) -> Result<(), Step
         return Err(StepFailure::after_restore(rolled_back));
     }
 
-    println!("✓ SSL successfully enabled for site '{}'", site_name);
+    out!("✓ SSL successfully enabled for site '{}'", site_name);
     Ok(())
 }
 
@@ -3726,19 +3730,19 @@ fn refuse_existing_ssl(
 ) -> Result<(), StepFailure> {
     let site_name = &nginx_config.site_name;
     if check_if_https_in_nginx_config_file(&nginx_config.nginx_config_file_path) {
-        eprintln!(
+        err!(
             "✗ SSL seems to already exist for site '{site_name}' (its config has an HTTPS block). Cannot update."
         );
-        eprintln!(
+        err!(
             "  If that block is commented out, edited or uses a certificate other than {ssl_root}/fullchain.pem: restore it (or remove it and {ssl_root}), run `sudo nginx -t && sudo systemctl reload nginx`, then retry."
         );
         return Err(StepFailure::AlreadyPresent);
     }
     if ssl::check_if_ssl_files_exist(ssl_root) {
-        eprintln!(
+        err!(
             "✗ SSL seems to already exist for site '{site_name}': certificate files are in '{ssl_root}' but its config has no HTTPS block. Cannot update."
         );
-        eprintln!(
+        err!(
             "  If they are left over (e.g. kept by a restored update), remove them, then retry: sudo rm -r {ssl_root}"
         );
         return Err(StepFailure::ConfigIntact);
@@ -3760,7 +3764,7 @@ fn refuse_existing_ssl(
 ///   nothing was changed yet
 fn acme_registration_before_update(site_name: &str) -> Result<bool, StepFailure> {
     ssl::is_registered_with_acme(site_name).map_err(|e| {
-        eprintln!("✗ SSL generation failed: {}", e);
+        err!("✗ SSL generation failed: {}", e);
         StepFailure::ConfigIntact
     })
 }
@@ -3793,11 +3797,12 @@ fn release_acme_registration(site_name: &str, registered_before: bool) {
 /// * `Err(())` - The file could not be read (already reported)
 fn read_nginx_config_backup(nginx_config: &nginx::config::NginxConfig) -> Result<String, ()> {
     fs::read_to_string(&nginx_config.nginx_config_file_path).map_err(|e| {
-        eprintln!(
+        err!(
             "✗ Failed to read existing Nginx configuration file for site '{}': {}",
-            nginx_config.site_name, e
+            nginx_config.site_name,
+            e
         );
-        eprintln!("  Cannot proceed with the update without a backup.");
+        err!("  Cannot proceed with the update without a backup.");
     })
 }
 
@@ -3829,21 +3834,21 @@ fn issue_ssl_certificate(
     registered_before: bool,
 ) -> Result<(), ()> {
     if let Err(e) = sites::create_directory_if_not_exists(ssl_root, Some(0o750)) {
-        eprintln!("✗ Failed to create SSL directory: {}", e);
+        err!("✗ Failed to create SSL directory: {}", e);
         if let Some(hint) = ssl_directory_hint(&e, ssl_root) {
-            eprintln!("{hint}");
+            err!("{hint}");
         }
         return Err(());
     }
-    println!("✓ SSL directory created successfully");
+    out!("✓ SSL directory created successfully");
 
     if let Err(e) = ssl::generate_ssl(nginx_config) {
-        eprintln!("✗ SSL generation failed: {}", e);
+        err!("✗ SSL generation failed: {}", e);
         remove_ssl_directory(ssl_root);
         release_acme_registration(&nginx_config.site_name, registered_before);
         return Err(());
     }
-    println!("✓ SSL certificates generated and installed successfully");
+    out!("✓ SSL certificates generated and installed successfully");
     Ok(())
 }
 
@@ -3879,10 +3884,11 @@ fn ssl_directory_hint(error: &FileCreationError, ssl_root: &str) -> Option<Strin
 fn hand_over_ssl_directory(ssl_root: &str) {
     let current_user = get_sudo_user();
     if let Err(e) = sites::set_path_owner_recursive(Some(&current_user), Some("root"), ssl_root) {
-        eprintln!("✗ Failed to set SSL directory ownership: {}", e);
-        eprintln!(
+        err!("✗ Failed to set SSL directory ownership: {}", e);
+        err!(
             "  HTTPS still works; fix it with: sudo chown -R {}:root {}",
-            current_user, ssl_root
+            current_user,
+            ssl_root
         );
     }
 }
@@ -3902,13 +3908,13 @@ fn hand_over_ssl_directory(ssl_root: &str) {
 fn append_https_block(nginx_config: &nginx::config::NginxConfig) -> Result<(), ()> {
     let https_config = nginx_config.generate_config(nginx::config::NginxProtocol::Https);
     if let Err(e) = append_to_nginx_file(&nginx_config.nginx_config_file_path, &https_config) {
-        eprintln!(
+        err!(
             "✗ Failed to update Nginx configuration file for HTTPS: {}",
             e
         );
         return Err(());
     }
-    println!("✓ Nginx configuration file updated for HTTPS successfully");
+    out!("✓ Nginx configuration file updated for HTTPS successfully");
     Ok(())
 }
 
@@ -3921,7 +3927,7 @@ fn append_https_block(nginx_config: &nginx::config::NginxConfig) -> Result<(), (
 ///   the backup
 fn validate_https_block() -> Result<(), ()> {
     validate_nginx_configuration().map_err(|e| {
-        eprintln!(
+        err!(
             "✗ Nginx configuration validation failed after SSL update: {}",
             e
         );
@@ -3946,23 +3952,23 @@ fn restore_nginx_config(
     nginx_config: &nginx::config::NginxConfig,
     original_nginx_config: &str,
 ) -> Result<(), ()> {
-    println!("Attempting to revert Nginx configuration...");
+    out!("Attempting to revert Nginx configuration...");
     let conf_path = &nginx_config.nginx_config_file_path;
     if !file_content_is(conf_path, original_nginx_config)
         && let Err(e) = overwrite_nginx_file(conf_path, original_nginx_config)
     {
-        eprintln!(
+        err!(
             "✗ CRITICAL: Failed to revert Nginx configuration file: {}",
             e
         );
-        eprintln!("  The Nginx configuration may be in an invalid state.");
-        eprintln!(
+        err!("  The Nginx configuration may be in an invalid state.");
+        err!(
             "  Manual intervention required to fix '{}'.",
             nginx_config.nginx_config_file_path
         );
         return Err(());
     }
-    println!("✓ Successfully reverted Nginx configuration to original state");
+    out!("✓ Successfully reverted Nginx configuration to original state");
     Ok(())
 }
 
@@ -4000,7 +4006,7 @@ fn rollback_https_update(
     original_nginx_config: &str,
 ) -> Result<(), ()> {
     if restore_nginx_config(nginx_config, original_nginx_config).is_err() {
-        eprintln!("  SSL files kept in '{}'.", ssl_root);
+        err!("  SSL files kept in '{}'.", ssl_root);
         return Err(());
     }
     remove_ssl_directory(ssl_root);
@@ -4036,16 +4042,16 @@ enum SslDirCleanup {
 fn remove_ssl_directory(ssl_root: &str) -> SslDirCleanup {
     match remove_ssl_dir_step(Some(ssl_root)) {
         Ok(StepDone::Removed) => {
-            println!("✓ SSL directory '{}' removed", ssl_root);
+            out!("✓ SSL directory '{}' removed", ssl_root);
             SslDirCleanup::Removed
         }
         Ok(StepDone::Skipped(_)) => {
-            println!("  No SSL directory to remove at '{}'", ssl_root);
+            out!("  No SSL directory to remove at '{}'", ssl_root);
             SslDirCleanup::Absent
         }
         Err(e) => {
-            eprintln!("✗ {e}");
-            eprintln!("  Remove it manually before retrying `update --ssl`.");
+            err!("✗ {e}");
+            err!("  Remove it manually before retrying `update --ssl`.");
             SslDirCleanup::Failed
         }
     }
