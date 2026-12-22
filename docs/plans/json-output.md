@@ -1,6 +1,6 @@
 # Plan: machine-readable output (`--json`)
 
-**Status (2026-12-22):** audited, approved for implementation. Shipped: J0.1, J0.2, J0.3. Line numbers refer to commit `453328e`; other work shifts them, so search by function name.
+**Status (2026-12-22):** audited, approved for implementation. Shipped: J0.1-J0.4. Line numbers refer to commit `453328e`; other work shifts them, so search by function name.
 
 ## TLDR
 
@@ -23,7 +23,7 @@ User decisions are marked **(user)** and are final.
 | D4 | **(user)** Passwords from `/etc/e2sp/config.toml` are too, marked `"password_source": "profile"`. | The calling tool does not read e2sp's config. Consequence, stated in the README: anyone who may run e2sp with sudo, and any log that stores the document, gets the password. |
 | D5 | **(user)** The document must be stable, clean, safe and secure to parse. | Enforced by the [contract tests](#contract-tests) from J1.1 on. |
 | D6 | **(user)** Overlapping runs: a real lock plus a bounded wait. | See [J3](#j3-host-lock). |
-| D7 | Users are an array. `--setup` also creates `non-admin` (contributor, own generated password): item E in `wp-auto-setup.md`, a separate change that lands before J2.2. | **(user)** wants the second user; an array takes more without a new version. |
+| D7 | Users are an array. `--setup` also creates `non-admin` (contributor, own generated password): shipped (D16 in `wp-auto-setup.md`). | **(user)** wants the second user; an array takes more without a new version. |
 | D8 | In JSON mode no password is written to stderr. Colours are off. | stderr usually ends up in logs. |
 | D9 | The DB password is not in the document; name, user and host are. | It is a constant already in `wp-config.php`. |
 | D10 | `serde_json`, not hand-written JSON. | Already in `Cargo.lock` (1.0.157, via `mysql`), so nothing new is downloaded. |
@@ -140,7 +140,7 @@ In the examples `e2sp_version` is illustrative and `details` is shortened.
 
 - `--no-wp`: `wordpress` is `null`. WordPress without `--setup`: `installed: false`, `profile: null`, `users: []`, and `login_url` still points to `/wp-admin` (the wizard).
 - `installed` and `created` are `true`, `false` or `null` (unknown). Consumers select a user by `role`, not by position.
-- The non-admin email follows whatever item E ships.
+- A profile can change the second user's login, email, role (`editor`, `author`, `contributor`, `subscriber`) and password, or disable it (`non_admin = false`): then `users` holds only the administrator.
 
 **Failure with rollback** (`spawn --ssl`, domain not verified):
 
@@ -269,7 +269,7 @@ Error codes and where they come from. "Rollback" = `rolled_back` or `partial`, b
 | `files_in_use` | :1193 | unchanged |
 | `target_exists` | :1381 | unchanged |
 | `php_unavailable`, `php_undetectable` | :2207 / :2068 | unchanged |
-| `filesystem_failed` | :399, :786, :1387, :1881, :2928; rollback: :411, :418, :448, :476, :539, :551, :565 | unchanged / rollback |
+| `filesystem_failed` | SSL path cannot be checked (J0.4); :399, :786, :1387, :1881, :2928; rollback: :411, :418, :448, :476, :539, :551, :565 | unchanged / rollback |
 | `nginx_config_failed` | rollback: :428, :490; `delete` :1555 if every removal worked | rollback / partial |
 | `nginx_reload_failed` | rollback: :434, :577; `delete` :1565 if every removal worked; `activate`/`deactivate` :1667, :1766 | rollback / partial |
 | `ssl_failed` | rollback: :457, :482 | rollback |
@@ -345,7 +345,7 @@ Rust 2024, MSRV 1.100. `serde` 1.0.230, `colored` 3 (present); `nix` 0.32 (prese
 | J0.1 ✅ | No partial files; no crash on odd program paths | none | J0.2, J0.4, E | S | Easy |
 | J0.2 ✅ | Time limits on nginx commands | none | J0.1, J0.4, E | S | Easy |
 | J0.3 ✅ | nginx reload after a rollback | J0.1, J0.2 | J0.4, E | S | Easy |
-| J0.4 | `spawn` refuses existing SSL directory or database up front | none | J0.1-J0.3, E | S | Easy |
+| J0.4 ✅ | `spawn` refuses existing SSL directory or database up front | none | J0.1-J0.3, E | S | Easy |
 | J0.5 | Golden tests for human output | J0.1-J0.4 | none | M | Easy |
 | J0.6 | Print macros that survive a closed pipe | J0.5 | **nothing** | S | Easy |
 | J1.1 | JSON core + `list --json` | J0.6 | E | M | Medium |
@@ -366,7 +366,7 @@ At most three workers at a time. Overlaps with other work:
 | Work | Files it shares | Rule |
 |---|---|---|
 | **A** `update --ssl` URL switch (`ffcfd86`, in audit) | `commands.rs`, `setup.rs`, `setup/update.rs`, `args.rs` | Merge before J0.6. J5.x builds on `cli/https_urls.rs`: re-check the J5.2 table against what was merged. |
-| **E** non-admin user | `setup_profile.rs`, `wp_setup.rs`, `setup.rs`, `setup/update.rs` | Merge before J2.2, never while J0.6 is open. If it lands after J0.5, it updates the `--setup` golden files on purpose. It must track "password generated" **per user**, and its manual-finish text must not say "the profile's value" for a generated password. |
+| **E** non-admin user ✅ | `setup_profile.rs`, `wp_setup.rs`, `setup.rs`, `setup/update.rs` | Shipped: "password generated" is per user, and the manual-finish text depends on it. Merge while J0.6 is not open. If it lands after J0.5, it updates the `--setup` golden files on purpose. |
 | **C** MySQL 8 e2e (in progress) | `db.rs`, `tests/support/mod.rs`, `docker/` | Merge before J0.6. Tests here must not match server error texts. |
 | **D** real-ACME e2e | `docker/`, `tests/support/mod.rs` | No source conflict. SSL tests here use the fake through `fake_acme_or_skip`. |
 | **B** MySQL connect limit | `db.rs` | Not during J0.6. Until it lands, connecting to the MySQL socket is the one e2sp step without a limit. |
@@ -393,17 +393,12 @@ Every phase: validation suite and Docker e2e green; from J0.5 on the golden file
 - If the config file is still there, `nginx -t` does not succeed or the reload fails: one line, `✗ Nginx may still serve site '…': <cause>, then run: sudo nginx -t && sudo systemctl reload nginx`. Nothing is reloaded in the first two cases; the rollback still finishes and exits 1.
 - **For J2.1:** `unload_site` returns the cause as `Err`. A config file that could not be removed fails both steps, `nginx_config` and `nginx_reload`.
 
-### J0.4: `spawn` refuses leftovers up front
+### J0.4: `spawn` refuses leftovers up front ✅
 
-`check_if_site_exists` (`sites.rs:1825`) ignores the SSL directory, and the database is only checked when it is created. Both cases already fail today, but late, after a certificate request or a download.
-
-- With `--ssl`: refuse if `/etc/nginx/ssl/<site>` exists (`symlink_metadata`, so a dangling symlink counts).
-- With WordPress: refuse if `wp_<site>` exists (`db::database_exists`), if MySQL cannot be asked, or if the database name is too long (`InvalidDatabaseName`, site names from 62 characters): that one is about the name, not about MySQL, so say so.
-- Do both after the name checks and before `prepare_spawn_setup`. Name the path or database, and say that nothing was changed.
-- Keep the later checks: they cover another process creating it in between.
-
-**Tests:** root e2e for both; afterwards the existing directory and database are untouched.
-**Done when:** the site directory, config, SSL directory (`--ssl`) and database (WordPress) of a failed spawn can only come from that run. Exception, by design: an acme.sh registration that existed before is kept by the rollback and never listed in `recovery`. J2.1 relies on this.
+- **Shipped:** `cli::spawn_checks` (`check_spawn_obstacles` → `SpawnObstacle`, `refusal`), called by `commands::exit_on_spawn_obstacle` after the name and PHP-FPM checks and before `prepare_spawn_setup`. First hit wins: database name too long (WordPress), anything at the SSL path (`--ssl`, `symlink_metadata`), database exists or MySQL cannot be asked (WordPress, one query). A path that cannot be checked is refused too.
+- **Audit fixes:** `utils::wp_config_scan` looks for the existing database in `/var/www/html/*/wp-config.php`; a hit or an unreadable file is listed instead of a `DROP` command. `check_if_site_exists` uses `symlink_metadata` (a dangling symlink at the site directory path is refused early). `delete` treats a derived database name that is too long as "no database".
+- The creating steps keep their own checks, for another process creating it in between; the rollback leaves such a directory or database alone (tested).
+- **For J2.1:** the site directory, config, SSL directory (`--ssl`) and database (WordPress) of a failed spawn can only come from that run, if `steps` records them. Exception, by design: an acme.sh registration that existed before is kept by the rollback and never listed in `recovery`. Codes: `DatabaseName` → `invalid_site_name`, `SslDirectory` → `leftovers_found`, `SslDirectoryUnknown` → `filesystem_failed`, `Database` → `database_exists`, `DatabaseUnknown` → `database_failed`; all `unchanged`.
 
 ### J0.5: Golden tests for human output
 
@@ -490,7 +485,7 @@ No visible change.
 ### J2.2: `spawn --json`
 
 1. Add `utils/diag.rs`: `warn(code, text)` prints as today and records; `record(code, text)` only records, for the failure ignored silently today (:494). `index_not_created` (:557) already prints its warning since J0.1: record it, with the path if the error is `Leftover`; `take()` drains. Thread-local, so parallel unit tests do not mix. The two MySQL warnings come from deep inside `run_bounded` and `drop_database`; returning them would change every signature in between.
-2. Build the report from `NginxConfig`, the database name and `PreparedSetup`, including every user from item E.
+2. Build the report from `NginxConfig`, the database name and `PreparedSetup`, including the second user (`ResolvedSetup::non_admin()`: login, email, role, password, `password_generated()`; `None` when disabled).
 3. Login summary: human mode only (Architecture rule 4), for **all** users.
 4. Add `json_arg()`, help text, the README section with an example, and the D4 consequence.
 
@@ -542,6 +537,7 @@ Limits to document: the wait is not first come, first served; after a `kill -9` 
 
 ### J4.2: `delete --json`
 
+- **Open, waits for the user:** which resources `delete` may remove, see "What `delete` may remove" in [`wp-auto-setup.md`](wp-auto-setup.md#follow-ups). Settle it first: it decides which steps are skipped, and their text.
 - First add golden human files.
 - `report_delete_step` (:1038) also returns the step entry. Codes of failed steps: `site_directory`, `nginx_config`, `ssl_directory` → `filesystem_failed`; `acme_registration` → `ssl_failed`; `database` → `database_failed`. A grant that stays is only the warning `grant_not_revoked`, exit 0 as today.
 - Nothing to delete → `ok: true`, `existed: false`, `steps: []`.
@@ -655,7 +651,8 @@ Entry `setup`. `installed` and `users`:
 - **Credentials are left out only when it is proven that this run's `core install` never started or did nothing.** Proof of "never started" is `NotFound`, `Insecure`, `InsecureParent` or `Io`. **`Spawn` is not proof:** it is also returned after the command ran, even after exit 0 ("writing stdin of…", `bounded_process.rs:652`). Match the variants without a wildcard, so a new one must be classified.
 - The state of a failed `setup` is `unchanged` if `core install` never started or did nothing, else `partial`.
 - Commands to finish by hand can need a secret on stdin, so they stay in `details`, not in `recovery`.
-- `installed_login_lines` (`setup/update.rs:304`) prints passwords to stderr: Architecture rule 4 applies, and the lines are not in `details` either.
+- The second user's `created` is `wp_setup::non_admin_state(plan, failed)`: `Created` → `true`, `Unknown` → `null`, `NotCreated` → `false`; after a failed `core install` it is `NotCreated`, as in the table.
+- `installed_login_lines`, `non_admin_lines` and `unconfirmed_user_lines` (`setup/update.rs`, `setup.rs`) print passwords to stderr: Architecture rule 4 applies, and their password lines are not in `details` either. `manual_finish_lines` never holds a password. For a second user not created, its command asks for "a new password"; in JSON mode the document already has one, so say to use that.
 - Remove the `conflicts_with` from J5.2.
 
 **Done when:** each row has a test, `Spawn` included, and a root e2e run matches the partial-setup example in fields, codes, statuses and state.

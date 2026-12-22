@@ -183,7 +183,7 @@ pub fn build_cli() -> Command {
         .subcommand(
             Command::new("spawn")
                 .about("Creates a new site with Nginx configuration")
-                .long_about(format!("Creates a new site with Nginx configuration. By default, creates a WordPress site with database, downloaded from wordpress.org or the mirror set by [wordpress] download_url in {E2SP_CONFIG_PATH}: a WordPress spawn reads that file before creating anything, and a broken file (insecure, invalid TOML, refused URL) blocks it (exit 1); --no-wp does not read it. Refuses (exit 1, nothing created) a name whose site directory, .conf or .conf.deactivated already exists, a name differing only in letter case from a configured site, and (WordPress only) a name whose database name belongs to another configured site ('.' and '-' both become '_')"))
+                .long_about(format!("Creates a new site with Nginx configuration. By default, creates a WordPress site with database, downloaded from wordpress.org or the mirror set by [wordpress] download_url in {E2SP_CONFIG_PATH}: a WordPress spawn reads that file before creating anything, and a broken file (insecure, invalid TOML, refused URL) blocks it (exit 1); --no-wp does not read it. Refuses (exit 1, nothing created) a name whose site directory, .conf or .conf.deactivated already exists, a name differing only in letter case from a configured site, and (WordPress only) a name whose database name belongs to another configured site ('.' and '-' both become '_'). Also refuses an existing /etc/nginx/ssl/<site> (--ssl) and, for WordPress, an existing database wp_<site>, a site name over 61 characters or a MySQL server that does not answer"))
                 .after_help("EXAMPLES:\n    \
                     e2sp spawn example.e2e.rocketlabsqa.ovh               # Create a WordPress site with database\n    \
                     e2sp spawn example.e2e.rocketlabsqa.ovh --ssl         # Create a WordPress site with SSL\n    \
@@ -210,7 +210,7 @@ pub fn build_cli() -> Command {
                 .arg(
                     Arg::new("setup")
                         .long("setup")
-                        .help(format!("Install and configure WordPress with WP-CLI (admin user, title, permalinks, ...) so no setup wizard is needed; requires WP-CLI at {WP_CLI_PATH}"))
+                        .help(format!("Install and configure WordPress with WP-CLI (admin and non-admin user, title, permalinks, ...) so no setup wizard is needed; requires WP-CLI at {WP_CLI_PATH}"))
                         .action(clap::ArgAction::SetTrue)
                         .conflicts_with("no-wp"),
                 )
@@ -302,7 +302,7 @@ pub fn build_cli() -> Command {
                 .arg(
                     Arg::new("setup")
                         .long("setup")
-                        .help(format!("Install and configure WordPress with WP-CLI after the other steps (only if they and the final nginx validation and reload all succeeded); refused if the site has no wp-config.php (use --wp --setup) or is already installed; requires WP-CLI at {WP_CLI_PATH}"))
+                        .help(format!("Install and configure WordPress (including an admin and a non-admin user) with WP-CLI after the other steps (only if they and the final nginx validation and reload all succeeded); refused if the site has no wp-config.php (use --wp --setup) or is already installed; requires WP-CLI at {WP_CLI_PATH}"))
                         .action(clap::ArgAction::SetTrue),
                 )
                 // `update --setup` conflicts with nothing, so `requires`

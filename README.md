@@ -8,7 +8,7 @@ CLI for provisioning and managing WordPress or static sites on the QA LNMP serve
 
 - **End-to-end lifecycle** – `spawn`, `delete`, `deactivate`, `activate`, `update`, and `list` commands cover the entire site lifecycle.
 - **Safe automation** – every provisioning step is tracked so the tool can roll back partial work automatically when failures occur.
-- **WordPress aware** – downloads the latest WordPress build, creates a dedicated database, and generates a salted `wp-config.php` file. With `--setup` it also finishes the install through WP-CLI (admin user, title, permalinks, …), so no setup wizard is needed.
+- **WordPress aware** – downloads the latest WordPress build, creates a dedicated database, and generates a salted `wp-config.php` file. With `--setup` it also finishes the install through WP-CLI (admin and non-admin user, title, permalinks, …), so no setup wizard is needed.
 - **HTTPS ready** – integrates with [`acme.sh`](https://github.com/acmesh-official/acme.sh) to request and install Let's Encrypt certificates, then appends the HTTPS server block to nginx.
 - **Static sites supported** – `--no-wp` produces a static site skeleton backed by the bundled `default-index.html` template.
 - **Site inventory** – `list` command provides a comprehensive overview of all configured sites with their status and features.
@@ -145,7 +145,14 @@ Use `e2sp <command> --help` for command-specific usage text and examples.
 
 #### `spawn`
 
-Creates `/var/www/html/<site>` along with `/etc/nginx/conf.d/<site>.conf`. Refuses (exit 1, nothing created) a name whose site directory, `.conf` or `.conf.deactivated` already exists (`✗ Site '<site>' already exists as a deactivated site (…)` suggests `activate` or `delete`). When WordPress is enabled (default):
+Creates `/var/www/html/<site>` along with `/etc/nginx/conf.d/<site>.conf`. Refuses (exit 1, nothing created) a name whose site directory, `.conf` or `.conf.deactivated` already exists (`✗ Site '<site>' already exists as a deactivated site (…)` suggests `activate` or `delete`). It also refuses, before any change:
+
+- with `--ssl`: anything at `/etc/nginx/ssl/<site>`, a dangling symlink included. An existing acme.sh registration is no obstacle and survives a rollback.
+- with WordPress: an existing database `wp_<site>`, a MySQL server that does not answer, or a site name over 61 characters (the database name would exceed MySQL's 64).
+
+The message names what exists and how to remove only that; for a database that a `/var/www/html/<site>/wp-config.php` names (or one that cannot be read), it lists those files instead of a `DROP`. So a failed `spawn` never removes an SSL directory or database it did not create.
+
+When WordPress is enabled (default):
 
 - Downloads the latest WordPress release from wordpress.org, or the archive set by [`[wordpress] download_url`](#wordpress-download-mirror).
 - Creates a MySQL database named `wp_<site>` (punctuation replaced with `_`).
@@ -162,7 +169,8 @@ Flags:
   | --- | --- |
   | Title | `<site>` |
   | Admin user / email | `test` / `admin@<site>` |
-  | Admin password | 24 random alphanumeric characters, printed **once** at the end (never stored, never in argv) |
+  | Second user / email / role | `non-admin` / `non-admin@<site>` / `contributor` |
+  | Passwords | One per user: 24 random alphanumeric characters, printed **once** at the end (never stored, never in argv) |
   | Locale / timezone | `en_US` / `UTC` |
   | Permalinks | `/%postname%/` |
   | Search engine visibility | discouraged (`blog_public = 0`) |
@@ -175,6 +183,11 @@ Flags:
     Login:    http://example.com/wp-admin
     User:     test
     Password: <generated>  (generated; shown only once, save it now)
+    Role:     administrator
+
+    User:     non-admin
+    Password: <generated>  (generated; shown only once, save it now)
+    Role:     contributor
   ```
 
 - `--profile NAME` – uses profile `NAME` from [`/etc/e2sp/config.toml`](#setup-profiles) instead of `default`. Requires `--setup` (exit 2 otherwise); `NAME` must be 1–32 characters of `a-z`, `0-9`, `_`, `-`, starting with a letter or digit (exit 2 otherwise).
@@ -190,6 +203,7 @@ The optional root-owned config file `/etc/e2sp/config.toml` holds setup profiles
 [profiles.default]            # overrides the built-in default profile
 admin_user = "qa"
 admin_password = "…"          # omit → generated and printed once
+non_admin_role = "editor"     # or non_admin = false → no second user
 
 [profiles.rocket]
 title = "Rocket QA {site}"
@@ -204,19 +218,24 @@ posts_per_page = 20
 | Field | Type | Built-in default | Rules |
 | --- | --- | --- | --- |
 | `title` | string | `{site}` | 1–200 characters, no control characters. `{site}` → site name |
-| `admin_user` | string | `test` | 1–60 of `A-Z a-z 0-9 space _ . @ -`; no leading `-`, no leading/trailing/double spaces |
-| `admin_email` | string | `admin@{site}` | Valid address after rendering `{site}`, ≤100 characters |
-| `admin_password` | string | generated (24 alphanumeric), printed once | 8–128 characters, no line breaks, no leading/trailing whitespace |
+| `admin_user` | string | `test` | 1–60 of `A-Z a-z 0-9 space _ . @ -`; no leading `-`, no leading/trailing/double spaces; a letter, digit or `_` in the first 50 characters, and not just `0` (WordPress refuses e.g. `.` and `0`) |
+| `admin_email` | string | `admin@{site}` | Valid address after rendering `{site}`, ≤100 characters, no `&` (WordPress would store `&amp;`) |
+| `admin_password` | string | generated (24 alphanumeric), printed once | 8–128 characters, no line breaks or NUL, no leading/trailing whitespace |
+| `non_admin` | bool | `true` | `false` creates no second user and ignores the other `non_admin_*` fields |
+| `non_admin_user` | string | `non-admin` | Like `admin_user`; must differ from `admin_user` and `admin_email` (letter case ignored, as in WordPress) |
+| `non_admin_email` | string | `non-admin@{site}` | Like `admin_email`, no leading `-`; must differ from `admin_email` and `admin_user` (letter case ignored) |
+| `non_admin_password` | string | generated (24 alphanumeric), printed once | Like `admin_password` |
+| `non_admin_role` | string | `contributor` | `editor`, `author`, `contributor` or `subscriber` |
 | `locale` | string | `en_US` | Like `en_US`, `pt_BR`, `de_DE_formal`; other than `en_US` installs the language pack |
 | `timezone` | string | `UTC` | A PHP timezone identifier (checked with the site's PHP before anything is created) |
 | `permalink_structure` | string | `/%postname%/` | `""` keeps WordPress' plain links; otherwise starts with `/`, no whitespace, ≤200 |
 | `blog_public` | bool | `false` | Search-engine visibility |
 | `[…options]` | table | none | Extra `wp option update` values: `name = string \| integer \| bool` (bool → `1`/`0`). Names `^[a-z0-9_]{1,64}$`, values ≤64 KiB; floats, dates, arrays and tables are rejected. Options owned by the fields above (`siteurl`, `home`, `blogname`, `admin_email`, `blog_public`, `timezone_string`, `permalink_structure`, `WPLANG`) are refused |
 
-- **Precedence:** each unset field falls back to the **built-in** default, never to the file's `[profiles.default]` (no inheritance). `{site}` is allowed only in `title` and `admin_email`.
+- **Precedence:** each unset field falls back to the **built-in** default, never to the file's `[profiles.default]` (no inheritance). `{site}` is allowed only in `title`, `admin_email` and `non_admin_email`.
 - **Resolution:** no file → only the built-in `default` (any other `--profile` exits 1). File present → `[profiles.NAME]`, or the built-in `default` when the file does not define it; an unknown name exits 1 listing the available ones.
-- **Strict parsing:** unknown keys, wrong types and invalid profile names are errors (exit 1). Errors show only line/column and the reason: a wrong-typed value is named by its type, never quoted, so no value (including `admin_password` and option values) is printed; key names (e.g. an unknown field) may be.
-- **Permissions** (checked before anything is created; violations exit 1): the file must be a regular file (symlinks refused) owned by root and not group/world-writable; if any profile sets `admin_password` or a non-empty `[…options]` table (values may be license keys), or `download_url` is set (treated as sensitive: it may reveal internal hosts/paths), it must not be group/world-readable either (0644 is refused; use 0600). An empty `[…options]` table does not count. `/etc/e2sp` and `/etc` must be root-owned directories that are not group/world-writable.
+- **Strict parsing:** unknown keys, wrong types and invalid profile names are errors (exit 1). Errors show only line/column and the reason: a wrong-typed value is named by its type, never quoted, so no value (including passwords and option values) is printed; key names (e.g. an unknown field) may be.
+- **Permissions** (checked before anything is created; violations exit 1): the file must be a regular file (symlinks refused) owned by root and not group/world-writable; if any profile sets `admin_password`, `non_admin_password` or a non-empty `[…options]` table (values may be license keys), or `download_url` is set (treated as sensitive: it may reveal internal hosts/paths), it must not be group/world-readable either (0644 is refused; use 0600). An empty `[…options]` table does not count. `/etc/e2sp` and `/etc` must be root-owned directories that are not group/world-writable.
 
   ```bash
   sudo install -d -o root -g root -m 0755 /etc/e2sp
@@ -265,7 +284,7 @@ Extends an existing site in-place. Only active sites managed by e2sp: a hand-wri
 - `--php X.Y` – rewrites every `fastcgi_pass` socket in the site's config to `/var/run/php/phpX.Y-fpm.sock` (atomic write, symlinks refused), validates nginx, and restores the original file on failure. Does nothing if the site already uses `X.Y`. Refuses hand-edited configs whose `fastcgi_pass` is not a managed socket (e.g. `127.0.0.1:9000`). Exits 1 before changing anything if the socket is missing.
 - `--setup` – finishes the WordPress install with WP-CLI, like `spawn --setup` (same requirements, `default` [profile](#setup-profiles) and login summary). Counts as an update on its own (`update <site> --setup` for a site created without it), or combine it with `--wp` for a static site. Before any step runs it checks the profile, WP-CLI, the PHP CLI (the `--php` target, else the site's detected version; an undetectable version exits 1) and, without `--wp`, that the site has a `wp-config.php` (`✗ not a WordPress site (use --wp --setup)`) and is not installed yet (installed sites are refused, never overwritten). With `--wp` on a site that already has a `wp-config.php`, an installed WordPress is refused the same way, before any step. It runs last, only if every other requested step succeeded and nginx was validated and reloaded; otherwise it prints `✗ setup skipped: …` plus the command to re-run and the update exits 1. That command can succeed as printed: it repeats the flags whose change did not stick (e.g. `--ssl --setup`, so the site URL stays right) plus `--profile NAME` when not `default`; it never repeats a flag whose feature already exists (`--ssl` on a site with an HTTPS block, `--wp` with a `wp-config.php`: a note says so). When something must be done first it lists numbered steps: after a failed reload, reload nginx (the changes are on disk, so they are not repeated); after the pre-update config was restored, remove the certificates the restore kept (`sudo rm -r /etc/nginx/ssl/<site>`, `--ssl` refuses while they exist); if that restore failed, repair the config first. Preflight refusals end with `Nothing was changed.`. The site URL is `https://<site>` if e2sp's HTTPS block was active before or `--ssl` succeeded in this run, else `http://<site>`; when the block is there but commented out, edited or using another certificate, a `⚠` says so and how to get `https`. Nothing is reverted on failure:
   - `core install` failed → WordPress is not installed (the `php<X.Y>-cli php<X.Y>-mysql` hint is printed for this step, or when WP-CLI's error names PHP or `mysqli`); fix the cause and re-run `update <site> --setup` (plus `--profile NAME` when not `default`, as printed).
-  - a later step failed → WordPress **is** installed, so a re-run is refused. The tool prints the login (URL, user and the generated password, if any: save it, it is not shown again) and the exact sandboxed `wp` command for each step that did not complete (run them as root from `/`; a failed timezone read-back is listed from its write). Public values (timezone, `blog_public`) are piped in literally; custom option values are shown reading `$VALUE` (set it to the profile's value) and are never printed.
+  - a later step failed → WordPress **is** installed, so a re-run is refused. The tool prints the login of each user that exists (a generated password is not shown again: save it) and the exact sandboxed `wp` command for each step that did not complete (run them as root from `/`; a failed timezone read-back is listed from its write). Public values (timezone, `blog_public`) are piped in literally; custom option values are shown reading `$VALUE` (set it to the profile's value) and are never printed. The command that creates the second user reads its password from `$VALUE` the same way: the profile's `non_admin_password`, or a new one of your choice. If creating it is what failed, the user may exist without its role: its password and the command that sets the role are printed too.
 - `--ssl` – refuses a site whose config already has an HTTPS block (unless it is live, see below), or whose `/etc/nginx/ssl/<site>` holds certificate files without one (the message names the directory to remove). Otherwise it generates certificates, backs up the nginx config, appends the HTTPS block, validates nginx, and reverts on failure (restoring the config and removing the new SSL directory). The HTTPS block uses the site's current PHP version (or the `--php` target), so both blocks always match; if the version cannot be detected, `--ssl` exits 1 before issuing a certificate or changing anything (fail closed): pass `--php X.Y` when the `fastcgi_pass` lines name different versions, or fix them by hand when they are missing or not a managed socket (e.g. `127.0.0.1:9000`). Like `--php` (but not `--wp`, which never writes the nginx config), it also refuses a site config that is a symlink or not a regular file, since a failed change could not be rolled back through it. That revert also unregisters the domain from acme.sh (`acme.sh --remove`, so it stops renewing it) when this run registered it; a registration that existed before is kept (acme.sh still tracks it: re-run `update --ssl` to reuse it, or `e2sp delete` / `acme.sh --remove -d <site>` to stop renewals). acme.sh's certificate files are kept either way.
   - **Site already on HTTPS**: when e2sp's HTTPS block is active in the config and nginx answers a local TLS handshake with the installed, unexpired certificate, `--ssl` is a no-op (exit 0, `✓ SSL is already enabled …; nothing to change`), also combined with other flags, which then run normally. A block that is commented out, edited beyond recognition (e.g. a certificate other than `/etc/nginx/ssl/<site>/fullchain.pem`) or not live is refused with the cause (exit 1). An expired certificate counts as not live: the message shows the `acme.sh --renew` command.
   - **Installed WordPress**: once nginx really serves HTTPS (checked the same way), e2sp switches `siteurl` and `home` from `http://<site>[:80][/path]` to `https://<site>[/path]` with WP-CLI, then reads them back (`✓ WordPress home: http://… -> https://…`). Links stored in posts, widgets or other options are **not** rewritten (use `wp search-replace` for those). A not-yet-installed WordPress and static sites have nothing to switch; with `--setup`, setup writes the `https` URL itself.
@@ -346,7 +365,7 @@ sudo e2sp list
 | PHP-FPM socket | `/var/run/php/php<X.Y>-fpm.sock` | Referenced by every `fastcgi_pass` in the site config (HTTP and HTTPS). `X.Y` is `--php` (default `8.5`); the socket must exist before spawning. `update --php X.Y` switches it later. |
 | SSL material | `/etc/nginx/ssl/<site>/` | Contains `privkey.pem` and `fullchain.pem`. Created only when SSL is requested. |
 | Database | `wp_<site>` | Created through the MySQL root account and granted to the `wordpress` user with password `pleaseadvise` (see `src/constants.rs`). Dropping it (`delete`, rollback) also revokes that grant. |
-| WordPress install | site DB + site root | Only with `spawn --setup` / `update --setup`: admin user, title, URL, locale, timezone, permalinks, search-engine visibility and custom options from the [setup profile](#setup-profiles), applied by WP-CLI as `www-data`. Without it, the install wizard is left to the user. |
+| WordPress install | site DB + site root | Only with `spawn --setup` / `update --setup`: admin and non-admin user, title, URL, locale, timezone, permalinks, search-engine visibility and custom options from the [setup profile](#setup-profiles), applied by WP-CLI as `www-data`. Without it, the install wizard is left to the user. |
 | WP-CLI state | `/var/cache/e2sp/wp-cli/{home,cache}` | Only with `--setup`. Shared by all sites (parent root-owned `0755`, leaves `www-data` `0700`); created on first use and kept on `delete`/rollback. |
 
 Everything under the site root is owned by the web server user because the tool
@@ -459,6 +478,7 @@ Because the release is assembled as a draft, any failure before the final step l
 - **"ELEVATED PRIVILEGES REQUIRED"** – rerun the command with `sudo` (or as root). The CLI prints the exact command to copy/paste.
 - **`✗ 'acme.sh' is not usable by root`** (stderr) – install it as root from <https://github.com/acmesh-official/acme.sh> (default location `/root/.acme.sh/acme.sh` is found automatically) or omit `--ssl`. If installed elsewhere, put it on root's `PATH`, e.g. `sudo ln -sf /path/to/acme.sh /usr/local/bin/acme.sh`. `refusing to run acme.sh at /root/.acme.sh/acme.sh: /root/.acme.sh must not be group/world-writable (mode 0777)` names the offending path and the rule it breaks (see [SSL requirements](#ssl-requirements)): fix it with `sudo chown root:root` and `sudo chmod go-w` on that path.
 - **`delete`: `✗ Cannot delete site '<site>': acme.sh was not found …` / `acme.sh cannot be used (refusing to run …)`, `but … registers '<site>' for renewal`** – acme.sh state for the site exists but acme.sh cannot be run, so nothing was removed (`--force` does not bypass it): install or fix acme.sh for root (or put it on root's `PATH`), or unregister the site yourself (`acme.sh --remove -d <site>`), then re-run `delete`.
+- **`spawn`: `✗ Cannot create site '<site>': its SSL directory '…' already exists` / `its database '…' already exists`** – left over from an earlier site, or owned by something e2sp does not manage; nothing was changed. Look inside; if nobody needs it, remove it as the message says and retry. The check for other users of a database only reads `/var/www/html/<site>/wp-config.php`, so no hit is no proof that it is unused. `e2sp delete <site> --force` can remove more than the message names: anything left under the name (site and SSL directory, database, acme.sh registration).
 - **`acme.sh --issue timed out after 900 s and was killed`** – the issuance hung (typically a stalled connection to Let's Encrypt: acme.sh's own requests have no overall time limit), so e2sp killed acme.sh and everything it started, then failed the SSL step like any other acme.sh error (`spawn` is reverted, `update --ssl` restores the config; the domain's acme.sh registration is removed if this run created it). Check the server reaches `acme-v02.api.letsencrypt.org` and re-run. The other acme.sh commands (`--info`, `--install-cert`, `--remove`, `--version`) are limited to 300 s the same way (a timed-out `--info` shows no output: it would be the domain conf, which may hold hook credentials).
 - **Ctrl-C during a long step** (acme.sh, the WordPress download/extraction, a WP-CLI setup step) – each of these runs in its own process group, so e2sp first kills that whole group (including e.g. acme.sh's `curl`), then exits as interrupted. Nothing is rolled back: `e2sp delete <site>` removes what the interrupted `spawn` created. The same applies to `SIGTERM` and a hangup, unless e2sp was started with that signal ignored (e.g. `SIGHUP` under `nohup`).
 - **`acme.sh did not issue a certificate` / domain verification failed** – the domain is not resolving to this server yet, or port 80 is blocked. Nothing is installed in that case, and the `spawn` is fully reverted (including the domain's acme.sh registration, if the spawn created it). Point the DNS record and re-run the same command: leftover acme.sh state from the failed attempt is detected and overwritten automatically.

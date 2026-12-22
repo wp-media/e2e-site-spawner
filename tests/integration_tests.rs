@@ -4442,6 +4442,382 @@ x67_license = "X67-LICENSE-VALUE-123"
 
     // ===== END update --ssl on an installed WordPress =====
 
+    // ===== BEGIN --setup: the non-admin user =====
+    // Uses the P6.7 / URL helpers (`x67_guard`, `x67_run`, `x67_ok`,
+    // `urls_wp`). Domains `nonadm-*.e2sp.test`; each spawn downloads
+    // wordpress.org. Tests that write the config file or wrap the WP-CLI phar
+    // need `E2SP_E2E=1`.
+
+    /// Values of the `Password:` lines in `output`, in order, up to the first
+    /// blank (generated passwords have none).
+    fn printed_passwords(output: &str) -> Vec<String> {
+        output
+            .lines()
+            .filter_map(|l| l.trim_start().strip_prefix("Password: "))
+            .filter_map(|rest| rest.split_whitespace().next())
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Whether the login form accepts `user`/`password` (302 to wp-admin;
+    /// a refused login answers 200 with the form).
+    fn can_log_in(site: &SslTestSite, user: &str, password: &str) -> bool {
+        let out = std::process::Command::new("curl")
+            .args(["-sS", "-o", "/dev/null", "-w", "%{http_code}"])
+            .args(["-H", &format!("Host: {}", site.0)])
+            .args(["--data-urlencode", &format!("log={user}")])
+            .args(["--data-urlencode", &format!("pwd={password}")])
+            .arg("http://127.0.0.1/wp-login.php")
+            .output()
+            .unwrap();
+        match String::from_utf8_lossy(&out.stdout).as_ref() {
+            "302" => true,
+            "200" => false,
+            other => panic!("wp-login.php answered {other}: {out:?}"),
+        }
+    }
+
+    /// Asserts `user` has exactly `role`, whether it may manage options, and
+    /// that `password` works (WP-CLI and login form) while a wrong one does not.
+    fn assert_wp_user(site: &SslTestSite, user: &str, role: &str, admin: bool, password: &str) {
+        assert_eq!(
+            urls_wp(site, &["user", "get", user, "--field=roles"]),
+            role,
+            "{user}"
+        );
+        let can = format!("--user={user}");
+        let manages = urls_wp(
+            site,
+            &[
+                "eval",
+                "var_export(current_user_can('manage_options'));",
+                &can,
+            ],
+        );
+        assert_eq!(manages, admin.to_string(), "{user}");
+        let check = wp_as_web_user(
+            &site.root(),
+            &["user", "check-password", user, password, "--escape-chars"],
+        );
+        assert!(check.status.success(), "password of {user} refused");
+        assert!(can_log_in(site, user, password), "{user} cannot log in");
+        assert!(!can_log_in(site, user, "wrong-password"), "{user}");
+    }
+
+    /// Logins of every user of the site, by ID.
+    fn wp_logins(site: &SslTestSite) -> Vec<String> {
+        urls_wp(
+            site,
+            &["user", "list", "--field=user_login", "--orderby=ID"],
+        )
+        .lines()
+        .map(str::to_string)
+        .collect()
+    }
+
+    /// What [`WpCliWrapper`] does with `wp user create`.
+    #[derive(Clone, Copy)]
+    enum CreateUser {
+        /// Runs it.
+        Run,
+        /// Fails without running it.
+        FailBefore,
+        /// Runs it, then reports a failure.
+        FailAfter,
+    }
+
+    /// Replaces the WP-CLI phar by a script that logs its argv and
+    /// environment, then runs the real one (see [`CreateUser`]). The phar is
+    /// put back on drop. Only in the e2e image.
+    struct WpCliWrapper {
+        /// Restores the phar over the script.
+        _phar: HiddenWpCli,
+        /// Holds the log.
+        dir: tempfile::TempDir,
+    }
+
+    impl WpCliWrapper {
+        /// Installs the script.
+        fn install(create: CreateUser) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let chmod = |path: &std::path::Path, mode| {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("log");
+            std::fs::write(&log, "").unwrap();
+            // www-data appends to it.
+            chmod(dir.path(), 0o755);
+            chmod(&log, 0o666);
+            let on_create = match create {
+                CreateUser::Run => "",
+                CreateUser::FailBefore => "fwrite(STDERR, \"Error: injected\\n\"); exit(1);",
+                CreateUser::FailAfter => {
+                    "proc_close(proc_open([PHP_BINARY, ...$real], [STDIN, STDOUT, STDERR], $p));\n\
+                     fwrite(STDERR, \"Error: injected\\n\"); exit(1);"
+                }
+            };
+            let script = format!(
+                "<?php\n\
+                 file_put_contents('{}', json_encode([$argv, getenv()], JSON_UNESCAPED_SLASHES) . \"\\n\", FILE_APPEND);\n\
+                 $real = ['{}', ...array_slice($argv, 1)];\n\
+                 if (in_array('user', $argv, true) && in_array('create', $argv, true)) {{ {on_create} }}\n\
+                 pcntl_exec(PHP_BINARY, $real);\n\
+                 exit(99);\n",
+                log.display(),
+                HiddenWpCli::PARKED,
+            );
+            let phar = HiddenWpCli::hide();
+            std::fs::write(WP_CLI_PHAR, script).unwrap();
+            chmod(std::path::Path::new(WP_CLI_PHAR), 0o755);
+            Self { _phar: phar, dir }
+        }
+
+        /// Every logged call, one JSON line (argv, environment) each.
+        fn log(&self) -> String {
+            std::fs::read_to_string(self.dir.path().join("log")).unwrap()
+        }
+    }
+
+    /// Runs, as printed, the command below the `# <label>` comment of
+    /// `stderr`, with `VALUE` set to `value`.
+    fn run_printed_command(stderr: &str, label: &str, value: &str) -> std::process::Output {
+        let comment = format!("    # {label}");
+        let command = stderr
+            .lines()
+            .skip_while(|l| !l.starts_with(&comment))
+            .nth(1)
+            .unwrap_or_else(|| panic!("no command for {label:?} in:\n{stderr}"));
+        std::process::Command::new("sh")
+            .args(["-c", command])
+            .env("VALUE", value)
+            .output()
+            .unwrap()
+    }
+
+    /// Profiles of the non-admin tests: custom values (with characters
+    /// WordPress escapes in the password), no second user, and one whose
+    /// logins collide.
+    const NON_ADMIN_TOML: &str = r#"[profiles.custom]
+non_admin_user = "Jane Doe"
+non_admin_email = "jane@{site}"
+non_admin_role = "editor"
+non_admin_password = "Jane's \"QA\" \\ pass 1"
+
+[profiles.off]
+non_admin = false
+
+[profiles.collision]
+admin_user = "Non-Admin"
+"#;
+
+    /// `non_admin_password` of the `custom` profile in [`NON_ADMIN_TOML`].
+    const NON_ADMIN_PASSWORD: &str = r#"Jane's "QA" \ pass 1"#;
+
+    /// `spawn --setup` creates `test` (administrator) and `non-admin`
+    /// (contributor) with different working passwords, each printed exactly
+    /// once and never in a WP-CLI argv or environment.
+    #[test]
+    #[ignore]
+    fn test_non_admin_spawn_creates_both_users_as_root() {
+        let _root = root_test_lock();
+        const TEST: &str = "test_non_admin_spawn_creates_both_users_as_root";
+        if !e2e_image_or_skip(TEST, "wraps the WP-CLI phar") {
+            return;
+        }
+        let mut cleanup = x67_guard("nonadm-spawn.e2sp.test");
+        let domain = cleanup.site.0;
+        let wrapper = WpCliWrapper::install(CreateUser::Run);
+        let (code, stdout, stderr) = x67_run(&mut cleanup, &["spawn", domain, "--setup"]);
+        let log = wrapper.log();
+        drop(wrapper);
+        assert_eq!(code, Some(0), "{stderr}");
+
+        let passwords = printed_passwords(&stdout);
+        assert_eq!(passwords.len(), 2, "{stdout}");
+        assert_ne!(passwords[0], passwords[1]);
+        assert!(log.contains(r#""user","create","non-admin""#), "{log}");
+        for password in &passwords {
+            assert_eq!(password.len(), 24);
+            assert_eq!(stdout.matches(password.as_str()).count(), 1);
+            assert!(!stderr.contains(password.as_str()), "{stderr}");
+            assert!(!log.contains(password.as_str()), "{log}");
+        }
+        assert!(stdout.contains("Role:     administrator"), "{stdout}");
+        assert!(stdout.contains("Role:     contributor"), "{stdout}");
+
+        assert_eq!(wp_logins(&cleanup.site), ["test", "non-admin"]);
+        let site = &cleanup.site;
+        assert_wp_user(site, "test", "administrator", true, &passwords[0]);
+        assert_wp_user(site, "non-admin", "contributor", false, &passwords[1]);
+        assert_eq!(
+            urls_wp(site, &["user", "get", "non-admin", "--field=user_email"]),
+            format!("non-admin@{domain}")
+        );
+    }
+
+    /// A profile sets every value of the second user or disables it, for
+    /// `spawn` and `update`; one whose logins collide is refused by both
+    /// before any change. Profile passwords are never printed.
+    #[test]
+    #[ignore]
+    fn test_non_admin_profiles_as_root() {
+        let _root = root_test_lock();
+        const TEST: &str = "test_non_admin_profiles_as_root";
+        if !e2e_image_or_skip(TEST, &format!("writes {E2SP_CONFIG_FILE}")) {
+            return;
+        }
+        let _config = ConfigFileGuard::install(NON_ADMIN_TOML);
+        let mut spawned = x67_guard("nonadm-custom.e2sp.test");
+        let mut updated = x67_guard("nonadm-off.e2sp.test");
+        let (spawn_site, update_site) = (spawned.site.0, updated.site.0);
+        let refusal = "  - non_admin_user: must differ from admin_user";
+
+        let colliding = ["--setup", "--profile", "collision"];
+        let args = [&["spawn", spawn_site][..], &colliding].concat();
+        let (code, _, stderr) = x67_run(&mut spawned, &args);
+        assert_eq!(code, Some(1), "{stderr}");
+        assert!(stderr.contains(refusal), "{stderr}");
+        assert!(stderr.ends_with("Nothing was created.\n"), "{stderr}");
+        assert_eq!(spawned.site.site_leftovers(), Vec::<String>::new());
+
+        let args = ["spawn", spawn_site, "--setup", "--profile", "custom"];
+        let stdout = x67_ok(&mut spawned, &args);
+        assert!(!stdout.contains(NON_ADMIN_PASSWORD), "printed a secret");
+        assert!(stdout.contains("User:     Jane Doe"), "{stdout}");
+        assert!(stdout.contains("Role:     editor"), "{stdout}");
+        assert!(
+            stdout.contains("Password: from profile 'custom'"),
+            "{stdout}"
+        );
+        assert_wp_user(
+            &spawned.site,
+            "Jane Doe",
+            "editor",
+            false,
+            NON_ADMIN_PASSWORD,
+        );
+        assert_eq!(
+            urls_wp(
+                &spawned.site,
+                &["user", "get", "Jane Doe", "--field=user_email"]
+            ),
+            format!("jane@{spawn_site}")
+        );
+
+        x67_ok(&mut updated, &["spawn", update_site, "--no-wp"]);
+        let args = [&["update", update_site, "--wp"][..], &colliding].concat();
+        let (code, _, stderr) = x67_run(&mut updated, &args);
+        assert_eq!(code, Some(1), "{stderr}");
+        assert!(stderr.contains(refusal), "{stderr}");
+        assert!(stderr.ends_with("Nothing was changed.\n"), "{stderr}");
+        assert!(!std::path::Path::new(&format!("{}/wp-config.php", updated.site.root())).exists());
+        assert!(!database_exists(&updated.site.db_name()));
+
+        let args = ["update", update_site, "--wp", "--setup", "--profile", "off"];
+        let stdout = x67_ok(&mut updated, &args);
+        assert_eq!(printed_passwords(&stdout).len(), 1, "{stdout}");
+        assert!(!stdout.contains("non-admin"), "{stdout}");
+        assert_eq!(wp_logins(&updated.site), ["test"]);
+    }
+
+    /// A failing `user create` reverts the whole spawn, whether or not
+    /// WordPress stored the user; no password is printed.
+    #[test]
+    #[ignore]
+    fn test_non_admin_failure_reverts_spawn_as_root() {
+        let _root = root_test_lock();
+        const TEST: &str = "test_non_admin_failure_reverts_spawn_as_root";
+        if !e2e_image_or_skip(TEST, "wraps the WP-CLI phar") {
+            return;
+        }
+        let mut cleanup = x67_guard("nonadm-fail.e2sp.test");
+        let domain = cleanup.site.0;
+        for create in [CreateUser::FailBefore, CreateUser::FailAfter] {
+            let _wrapper = WpCliWrapper::install(create);
+            let (code, stdout, stderr) = x67_run(&mut cleanup, &["spawn", domain, "--setup"]);
+            assert_eq!(code, Some(1), "{stdout}{stderr}");
+            assert!(
+                stderr.contains("✗ WordPress setup step 'create user non-admin' failed"),
+                "{stderr}"
+            );
+            assert!(stderr.contains("reverting changes"), "{stderr}");
+            // The echo of `--prompt` never reaches the user either.
+            for output in [&stdout, &stderr] {
+                assert!(!output.contains("Password"), "{output}");
+                assert!(!output.contains("user_pass"), "{output}");
+            }
+            assert_eq!(cleanup.site.site_leftovers(), Vec::<String>::new());
+        }
+    }
+
+    /// `update --wp --setup` creates both users. When `user create` fails, the
+    /// admin login is printed and the printed commands finish the job, both
+    /// when the user is missing and when WordPress had stored it without role.
+    #[test]
+    #[ignore]
+    fn test_non_admin_update_and_manual_finish_as_root() {
+        let _root = root_test_lock();
+        const TEST: &str = "test_non_admin_update_and_manual_finish_as_root";
+        if !e2e_image_or_skip(TEST, "wraps the WP-CLI phar") {
+            return;
+        }
+        let mut good = x67_guard("nonadm-update.e2sp.test");
+        let mut missing = x67_guard("nonadm-missing.e2sp.test");
+        let mut stored = x67_guard("nonadm-stored.e2sp.test");
+        for cleanup in [&mut good, &mut missing, &mut stored] {
+            let domain = cleanup.site.0;
+            x67_ok(cleanup, &["spawn", domain, "--no-wp"]);
+        }
+
+        let (stdout, _) = urls_update(&mut good, &["--wp", "--setup"], 0);
+        let passwords = printed_passwords(&stdout);
+        assert_eq!(passwords.len(), 2, "{stdout}");
+        assert_wp_user(&good.site, "test", "administrator", true, &passwords[0]);
+        assert_wp_user(&good.site, "non-admin", "contributor", false, &passwords[1]);
+
+        let wrapper = WpCliWrapper::install(CreateUser::FailBefore);
+        let (_, stderr) = urls_update(&mut missing, &["--wp", "--setup"], 1);
+        drop(wrapper);
+        let admin = &printed_passwords(&stderr)[0];
+        assert_wp_user(&missing.site, "test", "administrator", true, admin);
+        assert_eq!(wp_logins(&missing.site), ["test"]);
+        assert!(stderr.contains("set VALUE to a new password"), "{stderr}");
+        let made = run_printed_command(&stderr, "create user non-admin", "Chosen-pass-1");
+        assert!(made.status.success(), "{made:?}");
+        assert_wp_user(
+            &missing.site,
+            "non-admin",
+            "contributor",
+            false,
+            "Chosen-pass-1",
+        );
+
+        let wrapper = WpCliWrapper::install(CreateUser::FailAfter);
+        let (_, stderr) = urls_update(&mut stored, &["--wp", "--setup"], 1);
+        drop(wrapper);
+        // As if WP-CLI had been killed before it stored the role.
+        let strip = ["user", "remove-role", "non-admin", "contributor"];
+        urls_wp(&stored.site, &strip);
+        let again = run_printed_command(&stderr, "create user non-admin", "Chosen-pass-1");
+        assert!(!again.status.success(), "{again:?}");
+        let refused = String::from_utf8_lossy(&again.stderr).into_owned();
+        assert!(refused.contains("already registered"), "{refused}");
+        let role = run_printed_command(&stderr, "set role of user non-admin", "");
+        assert!(role.status.success(), "{role:?}");
+        let passwords = printed_passwords(&stderr);
+        assert_eq!(passwords.len(), 2, "{stderr}");
+        assert_wp_user(
+            &stored.site,
+            "non-admin",
+            "contributor",
+            false,
+            &passwords[1],
+        );
+    }
+
+    // ===== END --setup: the non-admin user =====
+
     // ===== Helper Functions =====
 
     /// Check if running as root (same logic as main.rs)
@@ -6020,6 +6396,490 @@ exec /usr/local/bin/acme.sh "$@""#
     }
 
     // ===== END site tree hardening =====
+
+    // ===== BEGIN early spawn refusals: SSL directory or database exists =====
+    // Domains `early-*.e2sp.test`. Reuses the P6.3-P6.6 helpers.
+
+    /// What a refused `spawn` could have changed: the listings of the three
+    /// directories it creates things in (whole host), and the content of the
+    /// site's own SSL directory and database.
+    #[derive(Debug, PartialEq)]
+    struct EarlyState {
+        conf_d: Vec<String>,
+        sites: Vec<String>,
+        ssl: Vec<String>,
+        ssl_content: Vec<(String, u32, u32, u32, Vec<u8>)>,
+        database: Option<String>,
+        granted: bool,
+    }
+
+    impl EarlyState {
+        /// Reads the state around `site`.
+        fn read(site: &SslTestSite) -> Self {
+            Self {
+                conf_d: tree_listing("/etc/nginx/conf.d"),
+                sites: tree_listing("/var/www/html"),
+                ssl: tree_listing("/etc/nginx/ssl"),
+                ssl_content: ssl_content(&site.ssl_root()),
+                database: database_dump(&site.db_name()),
+                granted: wordpress_grant_exists(&site.db_name()),
+            }
+        }
+    }
+
+    /// `(path, mode, uid, gid, bytes)` of `path` and, if it is a directory,
+    /// of each entry in it, sorted; the bytes of a symlink are its target,
+    /// of a directory none. Empty if nothing is there.
+    fn ssl_content(path: &str) -> Vec<(String, u32, u32, u32, Vec<u8>)> {
+        use std::os::unix::ffi::OsStringExt;
+        use std::os::unix::fs::MetadataExt;
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return Vec::new();
+        };
+        let mut children = Vec::new();
+        let bytes = if meta.is_symlink() {
+            std::fs::read_link(path)
+                .unwrap()
+                .into_os_string()
+                .into_vec()
+        } else if meta.is_dir() {
+            for entry in std::fs::read_dir(path).unwrap() {
+                children.extend(ssl_content(entry.unwrap().path().to_str().unwrap()));
+            }
+            Vec::new()
+        } else {
+            std::fs::read(path).unwrap()
+        };
+        children.sort();
+        let own = (path.into(), meta.mode(), meta.uid(), meta.gid(), bytes);
+        std::iter::once(own).chain(children).collect()
+    }
+
+    /// SQL creating database `name` with table `owned` and one row.
+    fn foreign_database_sql(name: &str) -> String {
+        format!(
+            "CREATE DATABASE {name} CHARACTER SET latin1; CREATE TABLE {name}.owned (v TEXT); INSERT INTO {name}.owned VALUES ('keep me')"
+        )
+    }
+
+    /// Definition of database `name`, and definition and rows of its table
+    /// `owned` ([`foreign_database_sql`]); `None` if it does not exist.
+    fn database_dump(name: &str) -> Option<String> {
+        database_exists(name).then(|| {
+            let sql = format!(
+                "SHOW CREATE DATABASE {name}; SHOW TABLES FROM {name}; SHOW CREATE TABLE {name}.owned; SELECT * FROM {name}.owned"
+            );
+            let out = db_client().args(["-N", "-e", &sql]).output().unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        })
+    }
+
+    /// Drops a database the test itself made, on drop (also after a panic).
+    struct DropDatabase(String);
+
+    impl Drop for DropDatabase {
+        /// `DROP DATABASE IF EXISTS` (best effort, reported).
+        fn drop(&mut self) {
+            if !sql_exec(&format!("DROP DATABASE IF EXISTS {}", self.0)) {
+                eprintln!("cleanup failed: drop database {} manually", self.0);
+            }
+        }
+    }
+
+    /// An [`urls_path_shim`] for `program` that runs the shell command
+    /// `before` and then the real program with the same arguments.
+    fn early_shim(program: &str, before: &str) -> (tempfile::TempDir, String) {
+        let out = std::process::Command::new("sh")
+            .args(["-c", &format!("command -v {program}")])
+            .output()
+            .unwrap();
+        let real = String::from_utf8(out.stdout).unwrap();
+        assert!(real.starts_with('/'), "{program}: {real:?}");
+        urls_path_shim(program, &format!("{before}\nexec {} \"$@\"", real.trim()))
+    }
+
+    /// `spawn --ssl` with a directory, a file or a dangling symlink at the
+    /// SSL path (WordPress or static): refused before acme.sh is asked for
+    /// anything, naming path and removal; host state byte-identical. Without
+    /// `--ssl` the path is not in the way and stays untouched. Once removed
+    /// as the message says, `spawn --ssl` works.
+    #[test]
+    #[ignore]
+    fn test_early_spawn_refuses_existing_ssl_path_as_root() {
+        let _root = root_test_lock();
+        if !fake_acme_or_skip("test_early_spawn_refuses_existing_ssl_path_as_root") {
+            return;
+        }
+        let site = SslTestSite("early-ssl.e2sp.test");
+        site.assert_fresh();
+        let mut cleanup = SslCleanup {
+            site: SslTestSite(site.0),
+            delete_site: false,
+        };
+        let path = site.ssl_root();
+        assert!(std::fs::symlink_metadata(&path).is_err(), "{path} exists");
+        let path_guard = RemoveOnDrop(path.clone());
+        let make_dir = || {
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(format!("{path}/fullchain.pem"), "foreign\0cert").unwrap();
+        };
+        let kinds: [(&str, &dyn Fn()); 3] = [
+            ("dangling symlink", &|| {
+                std::os::unix::fs::symlink("/nonexistent/e2sp-early", &path).unwrap()
+            }),
+            ("file", &|| std::fs::write(&path, "foreign").unwrap()),
+            ("directory", &make_dir),
+        ];
+        for (kind, make) in kinds {
+            remove_test_path(&path);
+            make();
+            let before = EarlyState::read(&site);
+            for args in [&["--ssl", "--no-wp"][..], &["--ssl"], &["--ssl", "--setup"]] {
+                let log = AcmeCallLog::new(&site);
+                let out = cmd!()
+                    .args(["spawn", site.0])
+                    .args(args)
+                    .env(FAKE_ACME_LOG_ENV, &log.0)
+                    .output()
+                    .unwrap();
+                cleanup.delete_site = out.status.success();
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert_eq!(out.status.code(), Some(1), "{kind} {args:?}: {stderr}");
+                for expected in [
+                    format!("SSL directory '{path}' already exists"),
+                    "Nothing was changed".to_string(),
+                    format!("sudo rm -r {path}\n"),
+                ] {
+                    assert!(stderr.contains(&expected), "{kind} {args:?}: {stderr}");
+                }
+                assert!(!stderr.contains("reverting"), "{stderr}");
+                assert_eq!(EarlyState::read(&site), before, "{kind} {args:?}");
+                let calls = log.calls();
+                for command in ["--issue", "--install-cert", "--remove"] {
+                    assert!(!calls.contains(command), "{kind} {args:?}: {calls}");
+                }
+            }
+        }
+
+        let content = ssl_content(&path);
+        let out = e2sp(&["spawn", site.0, "--no-wp"]);
+        cleanup.delete_site = out.status.success();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(ssl_content(&path), content, "spawn without --ssl");
+        std::fs::rename(&path, format!("{path}.parked")).unwrap(); // keep it from `delete`
+        let _parked_guard = RemoveOnDrop(format!("{path}.parked"));
+        e2sp_ok(&["delete", site.0]);
+        cleanup.delete_site = false;
+
+        // From here on the path is the spawned site's, removed by `delete`.
+        drop(path_guard);
+        let log = AcmeCallLog::new(&site);
+        e2sp_ssl_ok(&["spawn", site.0, "--ssl", "--no-wp"], &log, &mut cleanup);
+        assert_ssl_installed(&site);
+        https_get(&site, 200);
+    }
+
+    /// A WordPress `spawn` (plain, `--setup`) of a name whose database exists
+    /// but belongs to no configured site: refused before the download, naming
+    /// the database and how to drop only it; database, rows, grants and host
+    /// state unchanged. Once it is dropped, `spawn` works.
+    #[test]
+    #[ignore]
+    fn test_early_spawn_refuses_existing_database_as_root() {
+        let _root = root_test_lock();
+        let mut life = LifecycleCleanup::fresh("early-db.e2sp.test");
+        let db = life.site.db_name();
+        let foreign = DropDatabase(db.clone());
+        assert!(sql_exec(&foreign_database_sql(&db)));
+        let before = EarlyState::read(&life.site);
+
+        for args in [
+            &["spawn", life.site.0][..],
+            &["spawn", life.site.0, "--setup"],
+        ] {
+            let stderr = e2sp_refused(args);
+            for expected in [
+                format!("database '{db}' already exists"),
+                "Nothing was changed".to_string(),
+                format!("DROP DATABASE `{db}`;"),
+            ] {
+                assert!(stderr.contains(&expected), "{args:?}: {stderr}");
+            }
+            assert!(!stderr.contains("reverting"), "{args:?}: {stderr}");
+            assert_eq!(EarlyState::read(&life.site), before, "{args:?}");
+        }
+
+        // Another site's wp-config.php names the database: no DROP command.
+        let user = SslTestSite("early-db-user.e2sp.test");
+        user.assert_fresh();
+        let _user_guard = RemoveOnDrop(user.root());
+        std::fs::create_dir(user.root()).unwrap();
+        let wp_config = format!("{}/wp-config.php", user.root());
+        std::fs::write(&wp_config, format!("<?php define('DB_NAME', '{db}');")).unwrap();
+        let before = EarlyState::read(&life.site);
+        let stderr = e2sp_refused(&["spawn", life.site.0]);
+        assert!(stderr.contains(&format!("  - {wp_config}\n")), "{stderr}");
+        assert!(!stderr.contains("DROP DATABASE"), "{stderr}");
+        assert_eq!(EarlyState::read(&life.site), before);
+
+        drop(foreign); // what the message says
+        life.spawn(&[]);
+        assert_serves_wp_installer(life.site.0);
+        life.delete();
+        assert_eq!(life.site.site_leftovers(), Vec::<String>::new());
+    }
+
+    /// A WordPress site name of 62 characters (database name: 65) is refused
+    /// up front with a message about the name; nothing is created.
+    #[test]
+    #[ignore]
+    fn test_early_spawn_refuses_too_long_name_as_root() {
+        let _root = root_test_lock();
+        let site = SslTestSite("early-long-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.e2sp.test");
+        assert_eq!(site.0.len(), 62);
+        site.assert_fresh();
+        let before = EarlyState::read(&site);
+        for args in [&["spawn", site.0][..], &["spawn", site.0, "--setup"]] {
+            let stderr = e2sp_refused(args);
+            assert!(stderr.contains("at most 61 characters"), "{stderr}");
+            assert!(stderr.contains("Nothing was changed"), "{stderr}");
+            assert!(!stderr.contains("reverting"), "{stderr}");
+            assert_eq!(EarlyState::read(&site), before, "{args:?}");
+        }
+    }
+
+    /// A static site with a name too long for a database can be deleted, and
+    /// a second `delete` (also `--force`) finds nothing. nginx's default
+    /// `server_names_hash_bucket_size` is too small for such a name, so a
+    /// test-made config raises it.
+    #[test]
+    #[ignore]
+    fn test_early_delete_static_site_with_long_name_as_root() {
+        let _root = root_test_lock();
+        let bucket = "/etc/nginx/conf.d/00-early-bucket.conf";
+        assert!(!std::path::Path::new(bucket).exists(), "{bucket} exists");
+        let _bucket_guard = RemoveOnDrop(bucket.to_string());
+        std::fs::write(bucket, "server_names_hash_bucket_size 128;\n").unwrap();
+        let mut life = LifecycleCleanup::fresh(
+            "early-gone-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.e2sp.test",
+        );
+        assert_eq!(life.site.0.len(), 62);
+        life.spawn(&["--no-wp"]);
+        assert_serves_static_index(life.site.0);
+        life.delete();
+        assert_eq!(life.site.site_leftovers(), Vec::<String>::new());
+        for args in [
+            &["delete", life.site.0][..],
+            &["delete", life.site.0, "--force"],
+        ] {
+            let stdout = e2sp_ok(args);
+            assert!(stdout.contains("nothing to delete"), "{args:?}: {stdout}");
+        }
+    }
+
+    /// A dangling symlink at the site directory path is refused before the
+    /// nginx config is written; the link stays.
+    #[test]
+    #[ignore]
+    fn test_early_spawn_refuses_dangling_site_root_link_as_root() {
+        let _root = root_test_lock();
+        let site = SslTestSite("early-link.e2sp.test");
+        site.assert_fresh();
+        let root = site.root();
+        assert!(std::fs::symlink_metadata(&root).is_err(), "{root} exists");
+        let _root_guard = RemoveOnDrop(root.clone());
+        std::os::unix::fs::symlink("/nonexistent/e2sp-early", &root).unwrap();
+        let before = EarlyState::read(&site);
+        let stderr = e2sp_refused(&["spawn", site.0, "--no-wp"]);
+        assert!(stderr.contains("seems to already exist"), "{stderr}");
+        assert!(!stderr.contains("reverting"), "{stderr}");
+        assert_eq!(EarlyState::read(&site), before);
+    }
+
+    /// Renames the server's socket away; put back on drop.
+    struct HiddenDbSocket;
+
+    impl HiddenDbSocket {
+        /// The socket e2sp and the client use.
+        const SOCKET: &'static str = "/var/run/mysqld/mysqld.sock";
+
+        /// Hides it (the listening server is not affected). Only in the image.
+        fn hide() -> Self {
+            std::fs::rename(Self::SOCKET, format!("{}.parked", Self::SOCKET)).unwrap();
+            Self
+        }
+    }
+
+    impl Drop for HiddenDbSocket {
+        /// Restores the socket.
+        fn drop(&mut self) {
+            if let Err(e) = std::fs::rename(format!("{}.parked", Self::SOCKET), Self::SOCKET) {
+                eprintln!("cleanup failed: restore {}: {e}", Self::SOCKET);
+            }
+        }
+    }
+
+    /// With the MySQL server unreachable a WordPress `spawn` is refused before
+    /// any change, naming the connection as the cause; a static one works.
+    #[test]
+    #[ignore]
+    fn test_early_spawn_without_mysql_changes_nothing_as_root() {
+        let _root = root_test_lock();
+        let test = "test_early_spawn_without_mysql_changes_nothing_as_root";
+        if !e2e_image_or_skip(test, "hides the MySQL socket") {
+            return;
+        }
+        let mut life = LifecycleCleanup::fresh("early-down.e2sp.test");
+        let before = EarlyState::read(&life.site);
+        let hidden = HiddenDbSocket::hide();
+        let stderr = e2sp_refused(&["spawn", life.site.0]);
+        drop(hidden);
+        for expected in [
+            format!(
+                "cannot check whether its database '{}' already exists: Connection failed",
+                life.site.db_name()
+            ),
+            "Nothing was changed".to_string(),
+        ] {
+            assert!(stderr.contains(&expected), "{stderr}");
+        }
+        assert!(!stderr.contains("reverting"), "{stderr}");
+        assert_eq!(EarlyState::read(&life.site), before);
+
+        let hidden = HiddenDbSocket::hide();
+        life.spawn(&["--no-wp"]);
+        drop(hidden);
+        life.delete();
+    }
+
+    /// An acme.sh registration that predates the spawn is no reason to
+    /// refuse, and the rollback of a failed spawn never `--remove`s it.
+    #[test]
+    #[ignore]
+    fn test_early_spawn_keeps_existing_acme_registration_as_root() {
+        let _root = root_test_lock();
+        if !fake_acme_or_skip("test_early_spawn_keeps_existing_acme_registration_as_root") {
+            return;
+        }
+        let site = SslTestSite("early-acme.e2sp.test");
+        site.assert_fresh();
+        let mut cleanup = SslCleanup {
+            site: SslTestSite(site.0),
+            delete_site: false,
+        };
+        let webroot = tempfile::TempDir::new().unwrap();
+        std::process::Command::new("acme.sh")
+            .args(["--issue", "-d", site.0, "--webroot"])
+            .arg(webroot.path())
+            .args(["--server", "letsencrypt"])
+            .env(FAKE_ACME_FAIL_ENV, "issue")
+            .output()
+            .unwrap();
+        assert!(std::path::Path::new(&site.acme_conf()).is_file());
+
+        let log = AcmeCallLog::new(&site);
+        let out = cmd!()
+            .args(["spawn", site.0, "--ssl", "--no-wp"])
+            .env(FAKE_ACME_FAIL_ENV, "issue")
+            .env(FAKE_ACME_LOG_ENV, &log.0)
+            .output()
+            .unwrap();
+        cleanup.delete_site = out.status.success();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("reverting changes"), "{stderr}");
+        assert_eq!(site.site_leftovers(), Vec::<String>::new());
+        assert!(std::path::Path::new(&site.acme_conf()).is_file());
+        let calls = log.calls();
+        assert!(calls.contains("--issue"), "{calls}");
+        assert!(!calls.contains("--remove"), "{calls}");
+
+        e2sp_ssl_ok(&["spawn", site.0, "--ssl", "--no-wp"], &log, &mut cleanup);
+        assert_ssl_installed(&site);
+    }
+
+    /// The SSL directory appears after the check (here: during the first nginx
+    /// reload): the creating step still refuses it, and the rollback removes
+    /// what the spawn made but not that directory.
+    #[test]
+    #[ignore]
+    fn test_early_spawn_late_ssl_directory_survives_rollback_as_root() {
+        let _root = root_test_lock();
+        if !fake_acme_or_skip("test_early_spawn_late_ssl_directory_survives_rollback_as_root") {
+            return;
+        }
+        let mut life = LifecycleCleanup::fresh("early-race-ssl.e2sp.test");
+        let ssl = life.site.ssl_root();
+        let _ssl_guard = RemoveOnDrop(ssl.clone());
+        let (_dir, path) = early_shim(
+            "nginx",
+            &format!(
+                "case \"$*\" in *reload*) mkdir '{ssl}' 2>/dev/null && echo foreign > '{ssl}/key';; esac"
+            ),
+        );
+        let out = cmd!()
+            .args(["spawn", life.site.0, "--ssl", "--no-wp"])
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        life.delete_site = out.status.success();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains("Failed to create SSL directory"),
+            "{stderr}"
+        );
+        assert_eq!(file_bytes(&format!("{ssl}/key")).unwrap(), b"foreign\n");
+        assert_eq!(life.site.site_leftovers(), [ssl]);
+    }
+
+    /// The database appears after the check (here: during the download): the
+    /// creating step still refuses it, and the rollback removes the site but
+    /// neither the database nor its rows.
+    #[test]
+    #[ignore]
+    fn test_early_spawn_late_database_survives_rollback_as_root() {
+        let _root = root_test_lock();
+        let mut life = LifecycleCleanup::fresh("early-race-db.e2sp.test");
+        let db = life.site.db_name();
+        let _db_guard = DropDatabase(db.clone());
+        let client = db_client();
+        let (_dir, path) = early_shim(
+            "curl",
+            &format!(
+                "{} -e \"{}\" 2>/dev/null",
+                client.get_program().to_str().unwrap(),
+                foreign_database_sql(&db)
+            ),
+        );
+        let out = cmd!()
+            .args(["spawn", life.site.0])
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        life.delete_site = out.status.success();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "Failed to create database: Database '{db}' already exists"
+            )),
+            "{stderr}"
+        );
+        assert_eq!(life.site.site_leftovers(), [format!("database {db}")]);
+        assert!(database_dump(&db).unwrap().contains("keep me"));
+    }
+
+    // ===== END early spawn refusals =====
 
     // ===== Output Format Tests =====
 

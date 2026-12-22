@@ -49,6 +49,7 @@ src/
 │   ├── args.rs              # CLI definition (subcommands, flags, help, styling)
 │   ├── commands.rs          # spawn / delete / deactivate / activate / update / list
 │   ├── https_urls.rs        # update --ssl beyond the certificate: already-on-https no-op, WordPress URLs to https, resume, messages
+│   ├── spawn_checks.rs      # spawn preflight: existing SSL dir / database, DB name length (nothing changed)
 │   ├── setup.rs             # --setup preflight, spawn setup run, summary, failure hints
 │   ├── setup/update.rs      # update --setup: context, guards, re-run plan, manual-finish commands
 │   └── update_steps.rs      # update sub-steps + outcomes (pure data shared by commands and setup/update)
@@ -80,9 +81,10 @@ src/
     ├── trust.rs             # root-trust rules (owner, no g/w-write, real dirs): config + acme.sh
     ├── untrusted.rs         # site/child output made safe to print (clean_line, quoted `    | ` blocks)
     ├── validators.rs        # RFC-1035 domain (site-name) validation
+    ├── wp_config_scan.rs    # wp-config.php files that may use a database (before a DROP is suggested)
     ├── wp_cli.rs            # sandboxed WP-CLI runner (as www-data, env -i, cwd /, per-step timeout)
     ├── wp_urls.rs           # siteurl/home http → https: read (wp eval), decide (pure), WP-CLI writes
-    └── wp_setup.rs          # setup plan (pure) + fail-fast executor, is_installed
+    └── wp_setup.rs          # setup plan incl. non-admin user (pure) + fail-fast executor, is_installed
 tests/
 ├── integration_tests.rs     # CLI tests + #[ignore] root e2e tests
 └── support/mod.rs           # root-test safety gates, shared with unit tests (crate::test_support)
@@ -279,8 +281,8 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 959 unit + 50 integration pass; 121
-are `#[ignore]`d (35 unit + 86 integration: root / Nginx / MySQL / WP-CLI /
+**zero warnings**. `cargo test --locked`: 1001 unit + 50 integration pass; 134
+are `#[ignore]`d (35 unit + 99 integration: root / Nginx / MySQL / WP-CLI /
 network / acme.sh), all green in the Docker e2e stack on both databases.
 **Keep it green — do not introduce new fmt/clippy violations, test failures, or
 rustdoc warnings.**

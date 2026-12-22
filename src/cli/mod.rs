@@ -14,6 +14,9 @@ pub mod args;
 /// Contains the logic behind each CLI subcommand (spawn, delete, etc.).
 pub mod commands;
 
+/// `spawn` preflight for an SSL directory or database that already exists.
+mod spawn_checks;
+
 /// `update` sub-steps and their outcomes, shared by [`commands`] and
 /// [`setup::update`].
 mod update_steps;
