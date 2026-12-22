@@ -76,7 +76,7 @@ wait_for_db() {
 start_db() {
     case "${E2SP_E2E_DB:-}" in
         mariadb) daemon=mariadbd client=mariadb init_files=db-init.sql ;;
-        mysql) daemon=mysqld client=mysql init_files="db-init.sql db-init-mysql.sql" ;;
+        mysql) daemon=/usr/libexec/mysqld client=mysql init_files="db-init.sql db-init-mysql.sql" ;;
         *) die "E2SP_E2E_DB must be 'mariadb' or 'mysql', got '${E2SP_E2E_DB:-}'" ;;
     esac
     db_log="$LOG_DIR/$E2SP_E2E_DB.log"

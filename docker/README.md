@@ -47,7 +47,7 @@ docker run --rm -v "$PWD:$PWD" -v "$target:$target" -w "$PWD" e2sp-e2e:nginx \
 Build arg `DB` selects the `db-<DB>` Dockerfile stage; all else is shared, and the full suite passes on both.
 
 - `mariadb` (default): Debian's 11.8.
-- `mysql`: 8.4 (the 8.x LTS line; Oracle premier support until April 2029), copied from the official `mysql` image pinned by digest: Debian has no MySQL, Oracle's apt repo is amd64-only. `root` uses `auth_socket`, `wordpress` the server's default `caching_sha2_password`. CI covers 8.4 only; the `utils::db` root tests were also run once by hand against 8.0.46 (Ubuntu 24.04's version) and passed.
+- `mysql`: 8.4 (the 8.x LTS line; Oracle premier support until April 2029), copied from the official `mysql` image pinned by digest: Debian has no MySQL, Oracle's apt repo is amd64-only. The server is at `/usr/libexec/mysqld`, not `/usr/sbin/mysqld`: Ubuntu hosts with MySQL installed have an AppArmor profile for that path, which also applies during image builds. `root` uses `auth_socket`, `wordpress` the server's default `caching_sha2_password`. CI covers 8.4 only; the `utils::db` root tests were also run once by hand against 8.0.46 (Ubuntu 24.04's version) and passed.
 
 The runner's required `--db` names the server a run is meant for and is compared with what the server reports, so an image with the wrong one fails. The tests and the runner use the `mariadb` client, else `mysql`. Measured differences that matter to `src/utils/db.rs` (11.8.9 / 8.4.13; `lock_wait_timeout` = e2sp's session limit):
 
