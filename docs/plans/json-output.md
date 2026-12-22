@@ -375,8 +375,8 @@ Every phase: validation suite and Docker e2e green; from J0.5 on the golden file
 
 ### J0.1: No partial files; no crash on odd program paths ✅
 
-- **Shipped:** `utils::fs_new` (`fill_new_file`, `create_new_dir`, `append_or_restore`), used by `create_nginx_file`, `create_file_with_content_if_not_exists` (`wp-config.php`, `index.html`), `create_directory_if_not_exists` and `append_to_nginx_file`: a failed write or `chmod` removes the new file or directory, a failed append cuts the config back to its old length. `create_directory_if_not_exists` returns `Ok` only for a directory it created itself. `FileCreationError::Leftover { cause, path }` when the removal fails too. `spawn_site` records `CreateSiteDirectory` before `chown`, so the rollback removes the directory and reports a failure. `main::display_command_line` (`args_os`).
-- **Added to the spec:** the append, and `restore_nginx_config` skips the write if the config already has the old content (on a full disk the write fails and an intact config was reported as broken).
+- **Shipped:** `utils::fs_new` (`fill_new_file`, `create_new_dir`, `append_or_restore`), used by `create_nginx_file`, `create_file_with_content_if_not_exists` (`wp-config.php`, `index.html`), `create_directory_if_not_exists` and `append_to_nginx_file`: a failed write or `chmod` removes the new file or directory, a failed append cuts the config back to its old length. `create_directory_if_not_exists` returns `Ok` only for a directory it created itself. A path someone else swapped in meanwhile is never removed. `FileCreationError::Leftover { cause, path, reason }` when the removal fails too; its text only states the facts, and `commands::leftover_hint` adds "remove by hand" where no rollback follows. `spawn_site` records `CreateSiteDirectory` before `chown`, so the rollback removes the directory and reports a failure. `main::display_command_line` (`args_os`).
+- **Added to the spec:** the append, and `restore_nginx_config` skips the write if the config already has the old content (on a full disk the write fails and an intact config was reported as broken); `spawn --no-wp` warns on stderr when `index.html` cannot be written (exit stays 0).
 - **For J2.1:** missing parent directories created on the way (e.g. `/etc/nginx/ssl`) stay after a failure. A `Leftover` `wp-config.php` lies inside the site directory, which the `spawn` rollback removes afterwards: check that the path still exists before listing it in `recovery`.
 
 ### J0.2: Time limits on nginx commands
@@ -494,7 +494,7 @@ No visible change.
 
 ### J2.2: `spawn --json`
 
-1. Add `utils/diag.rs`: `warn(code, text)` prints as today and records; `record(code, text)` only records, for the two failures ignored silently today (:494, :557); `take()` drains. Thread-local, so parallel unit tests do not mix. The two MySQL warnings come from deep inside `run_bounded` and `drop_database`; returning them would change every signature in between.
+1. Add `utils/diag.rs`: `warn(code, text)` prints as today and records; `record(code, text)` only records, for the failure ignored silently today (:494). `index_not_created` (:557) already prints its warning since J0.1: record it, with the path if the error is `Leftover`; `take()` drains. Thread-local, so parallel unit tests do not mix. The two MySQL warnings come from deep inside `run_bounded` and `drop_database`; returning them would change every signature in between.
 2. Build the report from `NginxConfig`, the database name and `PreparedSetup`, including every user from item E.
 3. Login summary: human mode only (Architecture rule 4), for **all** users.
 4. Add `json_arg()`, help text, the README section with an example, and the D4 consequence.

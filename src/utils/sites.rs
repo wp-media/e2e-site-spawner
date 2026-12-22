@@ -66,6 +66,8 @@ pub enum FileCreationError {
         cause: Box<FileCreationError>,
         /// The file or directory that is still there
         path: String,
+        /// Why it could not be removed
+        reason: String,
     },
 }
 
@@ -84,10 +86,12 @@ impl std::fmt::Display for FileCreationError {
                 write!(f, "Failed to set permissions: {}", msg)
             }
             FileCreationError::PathTraversal(msg) => write!(f, "Path traversal detected: {}", msg),
-            FileCreationError::Leftover { cause, path } => write!(
-                f,
-                "{cause}. '{path}' was left behind and must be removed by hand"
-            ),
+            // No advice here: a rollback may still remove it, only the caller knows.
+            FileCreationError::Leftover {
+                cause,
+                path,
+                reason,
+            } => write!(f, "{cause}. '{path}' could not be removed again: {reason}"),
         }
     }
 }
@@ -1934,15 +1938,16 @@ mod tests {
     // ===== File Creation Tests =====
 
     #[test]
-    fn test_leftover_error_names_cause_and_path() {
+    fn test_leftover_error_names_cause_path_and_reason() {
         let error = FileCreationError::Leftover {
             cause: Box::new(FileCreationError::FileWriteFailed("disk full".to_string())),
             path: "/etc/nginx/conf.d/x.com.conf".to_string(),
+            reason: "I/O error".to_string(),
         };
         assert_eq!(
             error.to_string(),
-            "Failed to write file: disk full. '/etc/nginx/conf.d/x.com.conf' was left behind \
-             and must be removed by hand"
+            "Failed to write file: disk full. '/etc/nginx/conf.d/x.com.conf' could not be \
+             removed again: I/O error"
         );
     }
 

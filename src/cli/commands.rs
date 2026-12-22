@@ -396,6 +396,7 @@ pub fn spawn_site(
                 "✗ Failed to create Nginx configuration file for HTTP: {}",
                 e
             );
+            print_leftover_hint(&e);
             process::exit(1);
         }
     }
@@ -414,6 +415,7 @@ pub fn spawn_site(
         }
         Err(e) => {
             eprintln!("✗ Failed to create site directory: {}", e);
+            print_leftover_hint(&e);
             revert_site_spawn(site_name, &steps_completed, &nginx_config);
         }
     }
@@ -444,6 +446,7 @@ pub fn spawn_site(
             }
             Err(e) => {
                 eprintln!("✗ Failed to create SSL directory: {}", e);
+                print_leftover_hint(&e);
                 revert_site_spawn(site_name, &steps_completed, &nginx_config);
             }
         }
@@ -553,7 +556,16 @@ pub fn spawn_site(
     } else {
         // Create default index.html for static site
         let path = format!("{}/index.html", nginx_config.root);
-        create_file_with_content_if_not_exists(&path, HTML_DEFAULT_INDEX_FILE, None).unwrap_or(());
+        if let Err(e) = create_file_with_content_if_not_exists(&path, HTML_DEFAULT_INDEX_FILE, None)
+        {
+            // Not worth a rollback: the site is served, it only has no page yet.
+            eprintln!("⚠️  Warning: the default page was not created: {e}");
+            print_leftover_hint(&e);
+            eprintln!(
+                "  The site works; add your own index file to '{}'.",
+                nginx_config.root
+            );
+        }
     }
 
     // Hand the finished tree to the web server. Everything above was written by
@@ -577,6 +589,38 @@ pub fn spawn_site(
     });
     if let (Some(prepared), Some(url)) = (&setup, &setup_url) {
         print_setup_summary(prepared, url);
+    }
+}
+
+/// The line telling the user to remove what a failed creation left behind.
+///
+/// Only for paths no rollback removes afterwards: files inside the site
+/// directory of a failed `spawn` go away with that directory.
+///
+/// # Arguments
+///
+/// * `error` - The creation error.
+///
+/// # Returns
+///
+/// `None` unless `error` is a [`FileCreationError::Leftover`].
+fn leftover_hint(error: &FileCreationError) -> Option<String> {
+    match error {
+        FileCreationError::Leftover { path, .. } => {
+            Some(format!("  Remove '{path}' by hand before retrying."))
+        }
+        _ => None,
+    }
+}
+
+/// Prints [`leftover_hint`], if any, on stderr.
+///
+/// # Arguments
+///
+/// * `error` - The creation error, already reported.
+fn print_leftover_hint(error: &FileCreationError) {
+    if let Some(hint) = leftover_hint(error) {
+        eprintln!("{hint}");
     }
 }
 
@@ -3186,6 +3230,7 @@ fn update_with_wordpress(
         }
         Err(e) => {
             eprintln!("✗ Failed to create wp-config.php file: {}", e);
+            print_leftover_hint(&e);
             eprintln!("  Attempting to clean up database...");
 
             // Rollback: Remove the database since configuration failed
@@ -3210,6 +3255,7 @@ fn update_with_wordpress(
     // Step 4: Create the uploads directory WordPress does not ship
     if let Err(e) = sites::create_wp_uploads_directory(&nginx_config.root) {
         eprintln!("✗ Failed to create WordPress uploads directory: {}", e);
+        print_leftover_hint(&e);
         eprintln!("  WordPress is installed but media uploads will ask for FTP credentials.");
         return Err(());
     }
@@ -3538,12 +3584,8 @@ fn issue_ssl_certificate(
 ) -> Result<(), ()> {
     if let Err(e) = sites::create_directory_if_not_exists(ssl_root, Some(0o750)) {
         eprintln!("✗ Failed to create SSL directory: {}", e);
-        // A `Leftover` error already says what to do about this run's directory.
-        if !matches!(e, FileCreationError::Leftover { .. }) && Path::new(ssl_root).exists() {
-            eprintln!(
-                "  '{}' is likely left over from an earlier attempt; inspect it and remove it manually before retrying.",
-                ssl_root
-            );
+        if let Some(hint) = ssl_directory_hint(&e, ssl_root) {
+            eprintln!("{hint}");
         }
         return Err(());
     }
@@ -3557,6 +3599,27 @@ fn issue_ssl_certificate(
     }
     println!("✓ SSL certificates generated and installed successfully");
     Ok(())
+}
+
+/// What to do about an SSL directory `update --ssl` could not create.
+///
+/// # Arguments
+///
+/// * `error` - Why it could not be created.
+/// * `ssl_root` - The directory.
+///
+/// # Returns
+///
+/// [`leftover_hint`] for this run's own directory; a hint about an earlier
+/// attempt if anything else is there (a dangling symlink too); else `None`.
+fn ssl_directory_hint(error: &FileCreationError, ssl_root: &str) -> Option<String> {
+    leftover_hint(error).or_else(|| {
+        fs::symlink_metadata(ssl_root).is_ok().then(|| {
+            format!(
+                "  '{ssl_root}' is likely left over from an earlier attempt; inspect it and remove it manually before retrying."
+            )
+        })
+    })
 }
 
 /// Hands the SSL directory to `{sudo_user}:root`, matching what `spawn` does.
@@ -4385,6 +4448,40 @@ mod tests {
         fs::write(path, "other").expect("write config");
         assert_eq!(restore_nginx_config(&config, ORIGINAL_CONFIG), Ok(()));
         assert!(file_content_is(path, ORIGINAL_CONFIG));
+    }
+
+    /// A [`FileCreationError::Leftover`] for `path`.
+    fn leftover_error(path: &str) -> FileCreationError {
+        FileCreationError::Leftover {
+            cause: Box::new(FileCreationError::FileWriteFailed("disk full".into())),
+            path: path.into(),
+            reason: "I/O error".into(),
+        }
+    }
+
+    #[test]
+    fn test_leftover_hint_only_for_leftovers() {
+        assert_eq!(
+            leftover_hint(&leftover_error("/x/a.conf")).as_deref(),
+            Some("  Remove '/x/a.conf' by hand before retrying.")
+        );
+        let clean = FileCreationError::FileWriteFailed("disk full".into());
+        assert_eq!(leftover_hint(&clean), None);
+    }
+
+    #[test]
+    fn test_ssl_directory_hint_tells_own_leftover_from_an_earlier_one() {
+        let tmp = TempDir::new().expect("create temp dir");
+        let path = tmp.path().join("x.com").to_string_lossy().into_owned();
+        let exists = FileCreationError::DirectoryCreationFailed("exists".into());
+        assert_eq!(ssl_directory_hint(&exists, &path), None);
+
+        std::os::unix::fs::symlink(tmp.path().join("missing"), &path).expect("symlink");
+        let earlier = ssl_directory_hint(&exists, &path).expect("a dangling symlink counts");
+        assert!(earlier.contains("from an earlier attempt"), "{earlier}");
+
+        let own = ssl_directory_hint(&leftover_error(&path), &path).expect("hint");
+        assert!(own.starts_with("  Remove '"), "{own}");
     }
 
     #[test]

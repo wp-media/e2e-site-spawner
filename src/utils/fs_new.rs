@@ -2,13 +2,13 @@
 //!
 //! Every helper removes what it just created when a later step (write,
 //! `chmod`) fails. If that removal fails too, the error is
-//! [`crate::utils::sites::FileCreationError::Leftover`], naming the path. The
-//! filesystem calls that may fail are closures, so tests can make each one
+//! [`crate::utils::sites::FileCreationError::Leftover`], naming the path and
+//! the reason. The filesystem calls that may fail are closures, so tests can make each one
 //! fail, also as root.
 
 use std::fs::{self, File, Permissions};
 use std::io::{self, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
 use crate::utils::sites::FileCreationError;
@@ -16,7 +16,7 @@ use crate::utils::sites::FileCreationError;
 /// Fills a file this process just created, removing it again on failure.
 ///
 /// Works on the open handle, so a path swapped in between is never written to
-/// or `chmod`ed.
+/// or `chmod`ed, nor removed (see [`remove_own_file`]).
 ///
 /// # Arguments
 ///
@@ -43,8 +43,32 @@ pub(crate) fn fill_new_file(
             Some(mode) => file.set_permissions(Permissions::from_mode(mode)),
             None => Ok(()),
         },
-        || fs::remove_file(path),
+        || remove_own_file(file, path),
     )
+}
+
+/// Removes `path` only if it is still the file behind `file` (same device and
+/// inode), without following symlinks.
+///
+/// Anything else at `path` was put there by someone else (a site root is
+/// writable by every local user) and is left alone. The check and the removal
+/// are two calls, so this narrows that race but cannot close it.
+///
+/// # Arguments
+///
+/// * `file` - Handle of the file this process created.
+/// * `path` - Where it was created.
+///
+/// # Errors
+///
+/// The `stat` or unlink error (`NotFound` if the path is gone).
+fn remove_own_file(file: &File, path: &str) -> io::Result<()> {
+    let own = file.metadata()?;
+    let current = fs::symlink_metadata(path)?;
+    if (own.dev(), own.ino()) != (current.dev(), current.ino()) {
+        return Ok(());
+    }
+    fs::remove_file(path)
 }
 
 /// Runs the steps of [`fill_new_file`]: `write`, then `set_mode`; `remove` if
@@ -160,16 +184,17 @@ fn undo_creation(
     match remove() {
         Ok(()) => cause,
         Err(e) if e.kind() == io::ErrorKind::NotFound => cause,
-        Err(_) => FileCreationError::Leftover {
+        Err(e) => FileCreationError::Leftover {
             cause: Box::new(cause),
             path: path.to_string(),
+            reason: e.to_string(),
         },
     }
 }
 
 /// Runs `write` on a file opened for appending; if it fails, cuts the file
 /// back to its original length (which needs no disk space), so no partial
-/// block stays in it.
+/// block stays in it. A file someone else shortened meanwhile is not touched.
 ///
 /// # Arguments
 ///
@@ -194,12 +219,30 @@ pub(crate) fn append_or_restore(
     let Err(cause) = write(file) else {
         return Ok(());
     };
-    Err(match file.set_len(original_len) {
+    Err(match truncate_to(file, original_len) {
         Ok(()) => failed(cause.to_string()),
         Err(e) => failed(format!(
             "{cause}. The file may now end in an incomplete block: cutting it back failed: {e}"
         )),
     })
+}
+
+/// Shortens `file` to `len`; never extends it (`set_len` would pad a shorter
+/// file with NUL bytes).
+///
+/// # Arguments
+///
+/// * `file` - Writable file.
+/// * `len` - Longest length to keep.
+///
+/// # Errors
+///
+/// The `stat` or `ftruncate` error.
+fn truncate_to(file: &File, len: u64) -> io::Result<()> {
+    if file.metadata()?.len() <= len {
+        return Ok(());
+    }
+    file.set_len(len)
 }
 
 #[cfg(test)]
@@ -222,12 +265,17 @@ mod tests {
         fs::metadata(path).unwrap().permissions().mode() & 0o7777
     }
 
-    /// Asserts `error` is a [`FileCreationError::Leftover`] for `path` and
-    /// returns its cause.
+    /// Asserts `error` is a [`FileCreationError::Leftover`] for `path` with a
+    /// reason and returns its cause.
     fn leftover_cause(error: FileCreationError, expected_path: &str) -> FileCreationError {
         match error {
-            FileCreationError::Leftover { cause, path } => {
+            FileCreationError::Leftover {
+                cause,
+                path,
+                reason,
+            } => {
                 assert_eq!(path, expected_path);
+                assert!(reason.contains("os error"), "{reason}");
                 *cause
             }
             other => panic!("expected Leftover, got {other:?}"),
@@ -268,6 +316,46 @@ mod tests {
             "{error:?}"
         );
         assert!(!Path::new(&path).exists());
+    }
+
+    #[test]
+    fn remove_own_file_removes_it() {
+        let tmp = TempDir::new().unwrap();
+        let path = path_in(&tmp, "a");
+        let file = File::create_new(&path).unwrap();
+        remove_own_file(&file, &path).unwrap();
+        assert!(!Path::new(&path).exists());
+        let gone = remove_own_file(&file, &path).unwrap_err();
+        assert_eq!(gone.kind(), io::ErrorKind::NotFound);
+    }
+
+    /// The path was swapped while our file was open: the foreign file stays,
+    /// and the error does not claim it is ours to remove.
+    #[test]
+    fn fill_new_file_never_removes_a_file_put_in_its_place() {
+        let tmp = TempDir::new().unwrap();
+        let path = path_in(&tmp, "wp-config.php");
+        fs::write(&path, "").unwrap();
+        let read_only = File::open(&path).unwrap();
+        fs::rename(&path, path_in(&tmp, "moved")).unwrap();
+        fs::write(&path, "foreign").unwrap();
+        let error = fill_new_file(&read_only, &path, "x", None).unwrap_err();
+        assert!(matches!(error, FileCreationError::FileWriteFailed(_)));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "foreign");
+    }
+
+    /// A symlink to our own moved file is not our file either.
+    #[test]
+    fn remove_own_file_does_not_follow_a_symlink() {
+        let tmp = TempDir::new().unwrap();
+        let path = path_in(&tmp, "a");
+        let moved = path_in(&tmp, "moved");
+        let file = File::create_new(&path).unwrap();
+        fs::rename(&path, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &path).unwrap();
+        remove_own_file(&file, &path).unwrap();
+        assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
+        assert!(Path::new(&moved).exists());
     }
 
     #[test]
@@ -437,16 +525,31 @@ mod tests {
         );
     }
 
-    /// A read-only handle refuses both the write and the truncation.
+    #[test]
+    fn append_or_restore_never_extends_a_file_shortened_meanwhile() {
+        let tmp = TempDir::new().unwrap();
+        let path = path_in(&tmp, "a.conf");
+        fs::write(&path, "original").unwrap();
+        append_or_restore(&open_append(&path), &path, |_| {
+            fs::write(&path, "new").and(Err(disk_full()))
+        })
+        .unwrap_err();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+    }
+
+    /// A read-only handle refuses the truncation; the partial block comes from
+    /// a second handle.
     #[test]
     fn append_or_restore_says_when_the_file_may_be_incomplete() {
         let tmp = TempDir::new().unwrap();
         let path = path_in(&tmp, "a.conf");
         fs::write(&path, "http").unwrap();
         let read_only = File::open(&path).unwrap();
-        let error = append_or_restore(&read_only, &path, |mut f| f.write_all(b"+https"))
-            .unwrap_err()
-            .to_string();
+        let error = append_or_restore(&read_only, &path, |_| {
+            open_append(&path).write_all(b"+ht").and(Err(disk_full()))
+        })
+        .unwrap_err()
+        .to_string();
         assert!(
             error.contains("may now end in an incomplete block"),
             "{error}"
