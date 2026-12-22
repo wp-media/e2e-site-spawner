@@ -1224,6 +1224,7 @@ mod tests {
     /// no lock `fork` takes) and do not inherit its socket; then
     /// `process::exit`, as e2sp does on a failure, with the thread still
     /// blocked.
+    #[expect(clippy::exit, reason = "the test is about this call")]
     fn abandoned_connect_exit_helper() -> ! {
         let sockets = inherited_sockets();
         let (_backlog, tid) = abandon_connect();

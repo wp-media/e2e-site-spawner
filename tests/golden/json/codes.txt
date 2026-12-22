@@ -1,0 +1,10 @@
+# Every code of the `--json` document ever released. Append only: removing or
+# renaming one breaks consumers and needs a new `schema_version`. A test compares
+# this list with the source; only the review protects the list itself.
+error usage
+error not_root
+error filesystem_failed
+warning conf_dir_missing
+warning config_unreadable
+warning config_not_a_site
+warning config_name_invalid

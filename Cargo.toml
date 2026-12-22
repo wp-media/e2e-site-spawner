@@ -19,6 +19,7 @@ nix = { version = "0.32.0", features = ["user", "fs", "process", "signal"] }
 rand = "0.9.2"
 walkdir = "3.1.0"
 serde = { version = "1.0.230", features = ["derive"] }  # Deserialize setup profiles
+serde_json = "1.0.157"  # Write the --json document (already locked through mysql)
 toml = { version = "1.2.3", default-features = false, features = ["std", "serde", "parse"] }  # Parse /etc/e2sp/config.toml (no writer needed)
 
 [dev-dependencies]

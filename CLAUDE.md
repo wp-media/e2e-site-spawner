@@ -20,7 +20,7 @@ site follows the same hardened baseline.
   declared in `main.rs` and referenced via `crate::`.
 - Edition 2024, MSRV 1.100 (`rust-version`). Runtime deps: `clap` (builder
   API), `mysql`, `colored`, `libc`, `nix`, `rand`, `walkdir`, `serde` + `toml`
-  (setup profiles). Dev deps: `assert_cmd`, `predicates`, `tempfile`.
+  (setup profiles), `serde_json` (`--json`). Dev deps: `assert_cmd`, `predicates`, `tempfile`.
 - Every lifecycle command requires **root/sudo** and is enforced at runtime via
   `libc::geteuid() == 0`.
 - Paths, users, DB credentials, and service assumptions are hard-coded for the
@@ -47,6 +47,8 @@ src/
 │   └── default-index.html   #   static-site landing page (--no-wp)
 ├── cli/
 │   ├── args.rs              # CLI definition (subcommands, flags, help, styling)
+│   ├── json_output.rs       # --json I/O: StdoutGuard (stdout only for the document, all else to stderr), argv scan
+│   ├── outcome.rs           # what commands return (CommandOutput / CommandError, stable codes) and the --json document (pure)
 │   ├── commands.rs          # spawn / delete / deactivate / activate / update / list
 │   ├── https_urls.rs        # update --ssl beyond the certificate: already-on-https no-op, WordPress URLs to https, resume, messages
 │   ├── spawn_checks.rs      # spawn preflight: existing SSL dir / database, DB name length (nothing changed)
@@ -57,7 +59,7 @@ src/
 │   ├── command.rs           # run_nginx: every nginx command, bounded in time and output
 │   ├── config.rs            # NginxConfig, NginxProtocol, config generation & `nginx -t`
 │   ├── conf_scan.rs         # cross-site checks: shared DB names, letter-case variants, `nginx -T` dump / path references
-│   ├── https_block.rs       # is e2sp's HTTPS block active in a site config? (tokenizer, pure)
+│   ├── https_block.rs       # is e2sp's HTTPS block active in a site config? any `server` block at all? (tokenizer, pure)
 │   ├── managed.rs           # managed-marker state + rename/delete/update decisions (fail closed)
 │   ├── php_fpm.rs           # detect/rewrite a config's PHP-FPM version
 │   └── utils.rs             # create/append config files, reload, managed-marker checks
@@ -89,8 +91,11 @@ src/
 tests/
 ├── integration_tests.rs     # CLI tests + #[ignore] root e2e tests
 ├── human_golden.rs          # full human output vs golden/human/<case>.{stdout,stderr} (+ #[ignore] root cases)
+├── json_contract.rs         # --json contract, read by strict structs (+ #[ignore] root cases)
+├── golden/json/codes.txt    # every published --json code, append only
 ├── golden/human/            # golden files; regenerate, never edit by hand (docker/README.md)
 └── support/
+    ├── json.rs              # strict reader of the --json document
     ├── mod.rs               # root-test safety gates, shared with unit tests (crate::test_support)
     └── golden.rs            # golden-file compare, masks, diff, E2SP_UPDATE_GOLDEN
 docker/                      # Docker e2e stack (see docker/README.md)
@@ -175,8 +180,10 @@ The codebase uses a deliberate two-layer strategy — follow it:
   `unwrap`/`expect`/`panic!` here.
 - **CLI / command layer** (`main.rs`, `cli::commands`, `cli::setup`): this is the process's
   error boundary. Report a clear, user-facing message using the existing
-  `✓`/`✗` + `colored` style, then `process::exit(1)` — or invoke
-  `revert_site_spawn` for a partially-completed spawn. Panics must never reach
+  `✓`/`✗` + `colored` style and return it (`CommandError::report`); only `main`
+  ends the process. Not converted yet: functions with
+  `#[expect(clippy::exit)]`, which call `process::exit(1)` or, for a
+  partially-completed spawn, `revert_site_spawn`; add no new ones. Panics must never reach
   the user.
 - **Existing `unwrap`/`panic!` are intentional invariants** — preserve their
   intent, don't cargo-cult more: clap guarantees a required positional arg is
@@ -252,6 +259,12 @@ All new code MUST be tested and MUST NOT break existing passing tests.
   byte, so a changed message fails them. Only if the change is intended,
   regenerate ([`docker/README.md`](docker/README.md#golden-output-tests)) and
   name the changed files in the commit message.
+- **`--json`** (`cli::outcome`, contract in
+  [`docs/plans/json-output.md`](docs/plans/json-output.md#output-contract)) is a
+  public API: read every document in tests with `support/json.rs`, never remove
+  or rename a field or code, and append new codes to
+  `tests/golden/json/codes.txt` (a removed line there passes the tests: refuse it
+  in review). Free text goes in only as `SafeText`.
 - Tests that require **root**, a live **Nginx**/**MySQL**, **network** (the
   WordPress download), **WP-CLI** or **acme.sh** are marked `#[ignore]`. Preserve
   this convention: pure logic must be unit-testable without root or system
@@ -270,7 +283,7 @@ All new code MUST be tested and MUST NOT break existing passing tests.
   when you touch `utils::db`).
 - **Root-test rules** (`tests/support/mod.rs`): every root test starts with
   `let _root = root_test_lock();` (a meta-test enforces it for
-  `tests/integration_tests.rs` and `tests/human_golden.rs`), uses dedicated names (`*.e2sp.test` sites
+  every file in `tests/`), uses dedicated names (`*.e2sp.test` sites
   checked absent first, unique `wp_test_*` DBs) and cleans up via drop
   guards. Tests that make e2sp `--issue` must call
   `fake_acme_or_skip` (real acme.sh → `SKIPPED`), `fake_or_pebble_acme_or_skip`
@@ -301,8 +314,8 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 1021 unit + 62 integration + 31 golden pass; 155
-are `#[ignore]`d (37 unit + 112 integration + 6 golden: root / Nginx / MySQL / WP-CLI /
+**zero warnings**. `cargo test --locked`: 1039 unit + 63 integration + 31 golden + 23 JSON
+pass; 158 are `#[ignore]`d (37 unit + 112 integration + 6 golden + 3 JSON: root / Nginx / MySQL / WP-CLI /
 network / acme.sh), all green in the Docker e2e stack on both databases (the 10
 `test_pebble_*` ones in its Pebble leg, skipped elsewhere).
 **Keep it green — do not introduce new fmt/clippy violations, test failures, or

@@ -25,6 +25,10 @@
 //! system instability.
 
 use crate::cli::https_urls::{UpdateRun, UrlSwitch};
+use crate::cli::outcome::{
+    CommandError, CommandOutput, ErrorCode, Outcome, Report, SiteReport, SiteState, Warning,
+    WarningCode,
+};
 use crate::cli::setup::update::{AfterSteps, prepare_update_setup, setup_after_update};
 use crate::cli::setup::{
     PreparedSetup, SetupCommand, prepare_setup, print_setup_failure, print_setup_summary,
@@ -46,6 +50,7 @@ use crate::nginx::conf_scan::{
 use crate::nginx::config::{
     ConfigCheckError, dump_nginx_configuration, validate_nginx_configuration,
 };
+use crate::nginx::https_block::has_server_block;
 use crate::nginx::managed::{
     ConfigFileState, ConfigRole, DeleteDecision, RenameDecision, SiteConfigs, UpdateRefusal,
     content_state, delete_decision, rename_decision, update_refusal,
@@ -75,7 +80,7 @@ use crate::utils::term::{err, out, out_part};
 use crate::utils::validators::validate_site_name;
 use crate::utils::wp_config_scan::wp_configs_naming_db;
 use colored::*;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::{fs, process};
 
 /// Represents the various steps involved in spawning a new site.
@@ -336,6 +341,7 @@ pub const REMOVE_SSL_DIRECTORY: [SpawnSteps; 2] =
 ///
 /// * [`delete_site`] - To remove a created site
 /// * [`deactivate_site`] - To temporarily disable a site
+#[expect(clippy::exit, reason = "until J2.1 of docs/plans/json-output.md")]
 pub fn spawn_site(
     site_name: &str,
     ssl: bool,
@@ -935,6 +941,7 @@ fn name_conflict_refusal(
 /// A config whose name differs only in letter case (a site created before
 /// names were lowercased) always refuses, `force` or not: e2sp never acts
 /// on it.
+#[expect(clippy::exit, reason = "until J4.2 of docs/plans/json-output.md")]
 fn exit_unless_leftovers_forced(
     site_name: &str,
     nginx_config: &nginx::config::NginxConfig,
@@ -1064,6 +1071,7 @@ fn leftovers_refusal(site_name: &str, leftovers: &[Leftover]) -> Vec<String> {
 /// # Arguments
 ///
 /// * `lines` - The `✗` message and its hints.
+#[expect(clippy::exit, reason = "until J2.1 of docs/plans/json-output.md")]
 fn refuse(lines: &[String]) -> ! {
     for line in lines {
         err!("{line}");
@@ -1512,6 +1520,7 @@ fn has_no_config(configs: &SiteConfigs) -> bool {
 /// * `site_name` - The site.
 /// * `configs` - The site's inspected configs.
 /// * `toggle` - Which rename.
+#[expect(clippy::exit, reason = "until J4.1 of docs/plans/json-output.md")]
 fn toggle_site_config(site_name: &str, configs: &SiteConfigs, toggle: SiteToggle) {
     let (verb, source, target) = (
         toggle.verb(),
@@ -1633,6 +1642,7 @@ fn toggle_site_config(site_name: &str, configs: &SiteConfigs, toggle: SiteToggle
 ///
 /// * [`spawn_site`] - To create a new site
 /// * [`deactivate_site`] - To temporarily disable without deletion
+#[expect(clippy::exit, reason = "until J4.2 of docs/plans/json-output.md")]
 pub fn delete_site(site_name: &str, force: bool) {
     out!("Preparing to delete site: {}", site_name);
     out_part!("Validating Nginx configuration...");
@@ -1788,6 +1798,7 @@ pub fn delete_site(site_name: &str, force: bool) {
 ///
 /// * [`activate_site`] - To re-enable the deactivated site
 /// * [`delete_site`] - To permanently remove the site
+#[expect(clippy::exit, reason = "until J4.1 of docs/plans/json-output.md")]
 pub fn deactivate_site(site_name: &str) {
     out!("Attempting to deactivate site: {}", site_name);
 
@@ -1887,6 +1898,7 @@ pub fn deactivate_site(site_name: &str) {
 ///
 /// * [`deactivate_site`] - To temporarily disable a site
 /// * [`spawn_site`] - To create a new site
+#[expect(clippy::exit, reason = "until J4.1 of docs/plans/json-output.md")]
 pub fn activate_site(site_name: &str) {
     out!("Attempting to activate site: {}", site_name);
 
@@ -2017,6 +2029,7 @@ pub fn activate_site(site_name: &str) {
 /// let setup = NamedProfile { name: "default".into(), profile: SetupProfile::default() };
 /// update_site("static.example.com", Some(DownloadUrl::default()), false, None, Some(setup));
 /// ```
+#[expect(clippy::exit, reason = "until J5.1 of docs/plans/json-output.md")]
 pub fn update_site(
     site_name: &str,
     wordpress: Option<DownloadUrl>,
@@ -2127,6 +2140,7 @@ fn ssl_dir_referenced(nginx_config: &nginx::config::NginxConfig) -> bool {
 /// # Panics
 ///
 /// Never panics; exits the process with status `1` on any failed check.
+#[expect(clippy::exit, reason = "until J5.1 of docs/plans/json-output.md")]
 fn exit_unless_existing_managed_site(nginx_config: &nginx::config::NginxConfig) {
     let site_name = &nginx_config.site_name;
     nginx_config.validate().unwrap_or_else(|e| {
@@ -2197,6 +2211,7 @@ fn writes_nginx_config(ssl: bool, php: Option<PhpVersion>) -> bool {
 /// # Arguments
 ///
 /// * `nginx_config` - The site about to be updated.
+#[expect(clippy::exit, reason = "until J5.1 of docs/plans/json-output.md")]
 fn exit_unless_regular_config_file(nginx_config: &nginx::config::NginxConfig) {
     if let Err(e) = ensure_regular_nginx_file(&nginx_config.nginx_config_file_path) {
         err!(
@@ -2227,6 +2242,7 @@ fn exit_unless_regular_config_file(nginx_config: &nginx::config::NginxConfig) {
 /// # Returns
 ///
 /// The resolved version every config change of this update will use.
+#[expect(clippy::exit, reason = "until J5.1 of docs/plans/json-output.md")]
 fn resolve_update_php(
     requested: Option<PhpVersion>,
     ssl: bool,
@@ -2372,6 +2388,7 @@ fn build_spawn_config(site_name: &str, ssl: bool, php: PhpVersion) -> nginx::con
 /// # Arguments
 ///
 /// * `version` - Version whose socket path will be written.
+#[expect(clippy::exit, reason = "until J2.1 of docs/plans/json-output.md")]
 fn exit_unless_fpm_available(version: PhpVersion) {
     if let Err(e) = php::ensure_fpm_available(version) {
         err!("✗ {}", e);
@@ -2768,6 +2785,7 @@ fn finish_update(
 /// # Returns
 ///
 /// Never returns: the process exits with `exit_code`.
+#[expect(clippy::exit, reason = "until J5.1 of docs/plans/json-output.md")]
 fn exit_with_update_status(site_name: &str, exit_code: i32) -> ! {
     if exit_code == 0 {
         out!("✓ Site '{}' updated successfully", site_name);
@@ -2998,8 +3016,9 @@ struct SiteInfo {
     is_symlink: bool,
     /// The config has an HTTPS block (managed sites only).
     has_ssl: bool,
-    /// `<site root>/wp-config.php` exists (managed sites only).
-    has_wordpress: bool,
+    /// `<site root>/wp-config.php` exists (managed sites only); `None` if that
+    /// cannot be determined.
+    has_wordpress: Option<bool>,
     /// Detected PHP-FPM version (managed sites only).
     php_version: Option<PhpVersion>,
     /// `.conf` (`true`) or `.conf.deactivated` (`false`).
@@ -3020,7 +3039,7 @@ impl SiteInfo {
             is_managed: false,
             is_symlink,
             has_ssl: false,
-            has_wordpress: false,
+            has_wordpress: None,
             php_version: None,
             is_active,
         }
@@ -3043,14 +3062,54 @@ fn split_site_config_name(file_name: &str) -> Option<(&str, bool)> {
     file_name.strip_suffix(".conf").map(|name| (name, true))
 }
 
+/// Why a config entry of `conf.d` is not a row of `list`.
+#[derive(Debug)]
+enum SkipReason {
+    /// Reading failed: permissions, not UTF-8, no longer a regular file, ….
+    Unreadable(std::io::Error),
+    /// No `server` block, e.g. a snippet with global settings.
+    NoServerBlock,
+    /// The file name without its extension is not a valid site name. The
+    /// content is that of a site, or a symlink's and so unknown.
+    InvalidName,
+}
+
+impl SkipReason {
+    /// The code of the `--json` warning.
+    fn code(&self) -> WarningCode {
+        match self {
+            Self::Unreadable(_) => WarningCode::ConfigUnreadable,
+            Self::NoServerBlock => WarningCode::ConfigNotASite,
+            Self::InvalidName => WarningCode::ConfigNameInvalid,
+        }
+    }
+}
+
+impl std::fmt::Display for SkipReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unreadable(e) => write!(f, "it cannot be read: {e}"),
+            Self::NoServerBlock => write!(f, "it has no `server` block"),
+            Self::InvalidName => write!(f, "its name is not a valid site name"),
+        }
+    }
+}
+
+/// The site name and active state a config path stands for.
+///
+/// # Returns
+///
+/// `None` if the name is not UTF-8 or not a valid site name.
+fn site_of_config_path(path: &Path) -> Option<(&str, bool)> {
+    split_site_config_name(path.file_name()?.to_str()?).filter(|(name, _)| validate_site_name(name))
+}
+
 /// Builds the `list` row for a config entry of `conf.d`.
 ///
 /// A symlink becomes an unmanaged row without being read or followed (so a
 /// dangling one cannot fail the listing). A regular entry is read once via
-/// [`crate::nginx::read_regular_file_no_follow`] and skipped when its name
-/// is not a valid site name, that read fails (including a FIFO or symlink
-/// swapped in since the scan: never followed, never blocks) or it has no
-/// `server {` block; otherwise that content is classified with
+/// [`crate::nginx::read_regular_file_no_follow`] (a FIFO or symlink swapped in
+/// since the scan is never followed and never blocks), then classified with
 /// [`content_state`] and, if managed, its features are detected.
 ///
 /// # Arguments
@@ -3058,26 +3117,37 @@ fn split_site_config_name(file_name: &str) -> Option<(&str, bool)> {
 /// * `entry` - From [`crate::nginx::list_site_config_entries`].
 /// * `sites_root` - Directory holding the site roots (`SITES_PATH`).
 ///
+/// # Errors
+///
+/// Why the entry is skipped. The name is judged last: a file without a
+/// `server` block is no site whatever its name.
+fn inspect_config(entry: &SiteConfigEntry, sites_root: &Path) -> Result<SiteInfo, SkipReason> {
+    let site = site_of_config_path(&entry.path).ok_or(SkipReason::InvalidName);
+    if entry.kind == SiteConfigEntryKind::Symlink {
+        return site.map(|(name, is_active)| SiteInfo::unmanaged(name, is_active, true));
+    }
+    let content = read_regular_file_no_follow(&entry.path).map_err(SkipReason::Unreadable)?;
+    if !has_server_block(&content) {
+        return Err(SkipReason::NoServerBlock);
+    }
+    let (name, is_active) = site?;
+    if content_state(&content) != ConfigFileState::Managed {
+        return Ok(SiteInfo::unmanaged(name, is_active, false));
+    }
+    Ok(managed_site_info(name, is_active, &content, sites_root))
+}
+
+/// Whether `file` exists, following symlinks.
+///
 /// # Returns
 ///
-/// The row, or `None` if the entry is skipped.
-fn site_info(entry: &SiteConfigEntry, sites_root: &Path) -> Option<SiteInfo> {
-    let file_name = Path::new(&entry.path).file_name()?.to_str()?;
-    let (name, is_active) = split_site_config_name(file_name)?;
-    if !validate_site_name(name) {
-        return None;
+/// `None` if that cannot be determined, e.g. without access to its directory.
+fn file_exists(file: &Path) -> Option<bool> {
+    match fs::metadata(file) {
+        Ok(_) => Some(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
     }
-    if entry.kind == SiteConfigEntryKind::Symlink {
-        return Some(SiteInfo::unmanaged(name, is_active, true));
-    }
-    let content = read_regular_file_no_follow(&entry.path).ok()?;
-    if !content.contains("server {") {
-        return None;
-    }
-    if content_state(&content) != ConfigFileState::Managed {
-        return Some(SiteInfo::unmanaged(name, is_active, false));
-    }
-    Some(managed_site_info(name, is_active, &content, sites_root))
 }
 
 /// Builds the `list` row of a managed config from its content.
@@ -3095,7 +3165,7 @@ fn managed_site_info(name: &str, is_active: bool, content: &str, sites_root: &Pa
         is_managed: true,
         is_symlink: false,
         has_ssl: content.contains(NGINX_HTTPS_CONFIG_MARKER),
-        has_wordpress: sites_root.join(name).join("wp-config.php").exists(),
+        has_wordpress: file_exists(&sites_root.join(name).join("wp-config.php")),
         php_version: detect_site_php_version(content),
         is_active,
     }
@@ -3134,7 +3204,8 @@ fn print_site_line(site: &SiteInfo) {
         );
         return;
     }
-    let features_str = format_site_features(site.has_ssl, site.has_wordpress, site.php_version)
+    let has_wordpress = site.has_wordpress == Some(true);
+    let features_str = format_site_features(site.has_ssl, has_wordpress, site.php_version)
         .iter()
         .map(colorize_feature)
         .collect::<Vec<_>>()
@@ -3185,52 +3256,162 @@ fn print_list_summary(sites: &[SiteInfo]) {
     }
 }
 
+/// The site configs of `conf.d`.
+#[derive(Debug, Default)]
+struct SiteListing {
+    /// Rows of `list`: by name, an active config before a deactivated one.
+    sites: Vec<SiteInfo>,
+    /// Path and reason of every other `*.conf` / `*.conf.deactivated` file, by
+    /// path.
+    skipped: Vec<(PathBuf, SkipReason)>,
+}
+
+/// Reads the configs in `conf_dir` (see [`inspect_config`]).
+///
+/// # Arguments
+///
+/// * `conf_dir` - Nginx's `conf.d`.
+/// * `sites_root` - Directory holding the site roots.
+///
+/// # Returns
+///
+/// The listing, or `None` if `conf_dir` does not exist.
+///
+/// # Errors
+///
+/// A message if `conf_dir` is not a directory or cannot be checked or read:
+/// that must not look like a host without sites.
+fn collect_sites(conf_dir: &str, sites_root: &Path) -> Result<Option<SiteListing>, String> {
+    match fs::metadata(conf_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+        Ok(_) => {}
+    }
+    let mut entries = list_site_config_entries(conf_dir)?;
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut listing = SiteListing::default();
+    for entry in entries {
+        match inspect_config(&entry, sites_root) {
+            Ok(site) => listing.sites.push(site),
+            Err(reason) => listing.skipped.push((entry.path, reason)),
+        }
+    }
+    listing
+        .sites
+        .sort_by(|a, b| (&a.name, !a.is_active).cmp(&(&b.name, !b.is_active)));
+    Ok(Some(listing))
+}
+
+/// What `list` prints for people when there is no site to show.
+///
+/// # Arguments
+///
+/// * `listing` - From [`collect_sites`].
+///
+/// # Returns
+///
+/// `None` if there are sites.
+fn no_sites_text(listing: Option<&SiteListing>) -> Option<String> {
+    let Some(SiteListing { sites, skipped }) = listing else {
+        return Some(format!(
+            "No Nginx configuration directory found at '{NGINX_CONF_D_PATH}'."
+        ));
+    };
+    match (sites.is_empty(), skipped.is_empty()) {
+        (false, _) => None,
+        (true, true) => Some(format!(
+            "No sites found in Nginx configuration directory '{NGINX_CONF_D_PATH}'."
+        )),
+        (true, false) => Some("No valid sites found.".to_string()),
+    }
+}
+
+/// Prints `list` for people. Skipped files are not mentioned.
+///
+/// # Arguments
+///
+/// * `listing` - From [`collect_sites`].
+fn print_listing(listing: Option<&SiteListing>) {
+    if let Some(text) = no_sites_text(listing) {
+        out!("{text}");
+        return;
+    }
+    let sites = listing.map_or(&[][..], |listing| &listing.sites);
+    out!("\n{}", "Site list:".bold().underline());
+    out!();
+    sites.iter().for_each(print_site_line);
+    out!();
+    print_list_summary(sites);
+}
+
+/// The `--json` row of `site`: what was not inspected becomes `null`.
+fn site_report(site: SiteInfo) -> SiteReport {
+    SiteReport {
+        ssl: site.is_managed.then_some(site.has_ssl),
+        has_wordpress: site.has_wordpress,
+        php_version: site.php_version.map(|php| php.to_string()),
+        name: site.name,
+        active: site.is_active,
+        managed: site.is_managed,
+        symlink: site.is_symlink,
+    }
+}
+
+/// The `--json` result of `list`, with a warning per skipped file, or one that
+/// there is no config directory.
+///
+/// # Arguments
+///
+/// * `listing` - From [`collect_sites`].
+fn list_output(listing: Option<SiteListing>) -> CommandOutput {
+    let missing = listing.is_none().then(|| {
+        let message = format!("No Nginx configuration directory found at '{NGINX_CONF_D_PATH}'");
+        let conf_dir = Path::new(NGINX_CONF_D_PATH);
+        Warning::about(conf_dir, WarningCode::ConfDirMissing, &message)
+    });
+    let SiteListing { sites, skipped } = listing.unwrap_or_default();
+    let skipped = skipped.iter().map(|(path, reason)| {
+        let message = format!("'{}' is not listed: {reason}", path.display());
+        Warning::about(path, reason.code(), &message)
+    });
+    CommandOutput {
+        warnings: missing.into_iter().chain(skipped).collect(),
+        result: Some(Report::List {
+            sites: sites.into_iter().map(site_report).collect(),
+        }),
+    }
+}
+
 /// Lists all configured sites with their status and features.
 ///
 /// Scans `conf.d` for `*.conf` / `*.conf.deactivated` regular files and
-/// symlinks (see [`site_info`]) and prints, sorted by name:
+/// symlinks (see [`inspect_config`]) and prints, sorted by name:
 /// - whether the site is managed by e2sp (symlinks never are; they are
 ///   marked `(symlink)`),
 /// - for managed sites: SSL (HTTPS block), WordPress (`wp-config.php`) and
 ///   PHP-FPM version (`php X.Y`, or `php ?` if undetectable),
 /// - active/deactivated, from the file extension,
 ///
-/// followed by a summary. Exits 1 if the directory cannot be read.
-pub fn list_sites() {
-    let config_sites_path = Path::new(NGINX_CONF_D_PATH);
-    if !config_sites_path.is_dir() {
-        out!(
-            "No Nginx configuration directory found at '{}'.",
-            NGINX_CONF_D_PATH
-        );
-        return;
-    }
-    let entries = list_site_config_entries(NGINX_CONF_D_PATH).unwrap_or_else(|e| {
-        err!("✗ Failed to read Nginx configuration directory: {}", e);
-        process::exit(1);
-    });
-    if entries.is_empty() {
-        out!(
-            "No sites found in Nginx configuration directory '{}'.",
-            NGINX_CONF_D_PATH
-        );
-        return;
-    }
-    let sites_root = Path::new(SITES_PATH);
-    let mut sites: Vec<SiteInfo> = entries
-        .iter()
-        .filter_map(|entry| site_info(entry, sites_root))
-        .collect();
-    sites.sort_by(|a, b| a.name.cmp(&b.name));
-    if sites.is_empty() {
-        out!("No valid sites found.");
-        return;
-    }
-    out!("\n{}", "Site list:".bold().underline());
-    out!();
-    sites.iter().for_each(print_site_line);
-    out!();
-    print_list_summary(&sites);
+/// followed by a summary.
+///
+/// # Returns
+///
+/// The same for `--json`, which also names the files that were skipped.
+///
+/// # Errors
+///
+/// `filesystem_failed` (printed) if the directory exists but cannot be read, or
+/// that cannot be determined.
+pub fn list_sites() -> Outcome {
+    let listing = collect_sites(NGINX_CONF_D_PATH, Path::new(SITES_PATH)).map_err(|e| {
+        CommandError::report(
+            ErrorCode::FilesystemFailed,
+            SiteState::Unchanged,
+            &format!("✗ Failed to read Nginx configuration directory: {e}"),
+        )
+    })?;
+    print_listing(listing.as_ref());
+    Ok(list_output(listing))
 }
 
 /// Installs WordPress on an existing static site.
@@ -5411,10 +5592,15 @@ mod tests {
         )
     }
 
+    /// The `list` row of `entry`, `None` if it is skipped.
+    fn site_info(entry: &SiteConfigEntry, sites_root: &Path) -> Option<SiteInfo> {
+        inspect_config(entry, sites_root).ok()
+    }
+
     /// The `list` row of `dir/name`, classified as `list` would.
     fn row(dir: &Path, name: &str) -> Option<SiteInfo> {
         let entries = list_site_config_entries(dir.to_str().unwrap()).unwrap();
-        let path = dir.join(name).to_string_lossy().into_owned();
+        let path = dir.join(name);
         let entry = entries.iter().find(|e| e.path == path)?;
         site_info(entry, Path::new("/nonexistent-e2sp-sites-root"))
     }
@@ -5496,9 +5682,197 @@ mod tests {
         fs::write(tmp.path().join("wp.e2sp.test/wp-config.php"), "<?php\n").unwrap();
         fs::create_dir(tmp.path().join("static.e2sp.test")).unwrap();
         fs::write(tmp.path().join("static.e2sp.test/index.html"), "x").unwrap();
-        assert!(info("wp.e2sp.test").has_wordpress);
-        assert!(!info("static.e2sp.test").has_wordpress);
-        assert!(!info("missing.e2sp.test").has_wordpress);
+        assert_eq!(info("wp.e2sp.test").has_wordpress, Some(true));
+        assert_eq!(info("static.e2sp.test").has_wordpress, Some(false));
+        assert_eq!(info("missing.e2sp.test").has_wordpress, Some(false));
+        // A loop: no answer, whoever asks.
+        let site_dir = tmp.path().join("loop.e2sp.test");
+        std::os::unix::fs::symlink(&site_dir, &site_dir).unwrap();
+        assert_eq!(info("loop.e2sp.test").has_wordpress, None);
+    }
+
+    /// The row or the warning code of a regular file `name` with `content`.
+    fn inspected(name: &std::ffi::OsStr, content: &[u8]) -> Result<SiteInfo, WarningCode> {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join(name);
+        fs::write(&path, content).unwrap();
+        let kind = SiteConfigEntryKind::Regular;
+        inspect_config(&SiteConfigEntry { path, kind }, tmp.path()).map_err(|e| e.code())
+    }
+
+    /// A file with a `server` block is never "not a site", whatever its name
+    /// and however the block is written.
+    #[test]
+    fn inspect_config_tells_sites_snippets_and_unreadable_files_apart() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let site = OsStr::new("a.e2sp.test.conf");
+        for content in ["server{ }", "server\n{\n}\n", "server # x\n{ }"] {
+            let row = SiteInfo::unmanaged("a.e2sp.test", true, false);
+            assert_eq!(inspected(site, content.as_bytes()), Ok(row), "{content}");
+        }
+        assert_eq!(
+            inspected(site, b"server { # \xff\n}"),
+            Err(WarningCode::ConfigUnreadable)
+        );
+        let bad_names = [
+            &b"default.conf"[..],
+            b"my_site.test.conf",
+            b"\xff.test.conf",
+        ];
+        for name in bad_names.map(OsStr::from_bytes) {
+            assert_eq!(
+                inspected(name, b"server{ }"),
+                Err(WarningCode::ConfigNameInvalid)
+            );
+            assert_eq!(
+                inspected(name, b"gzip on;"),
+                Err(WarningCode::ConfigNotASite)
+            );
+        }
+    }
+
+    /// The listing of `dir`, which must be readable and exist.
+    fn collected(dir: &Path) -> SiteListing {
+        let listing = collect_sites(dir.to_str().unwrap(), dir).unwrap();
+        listing.unwrap()
+    }
+
+    #[test]
+    fn collect_sites_sorts_rows_and_skipped_files() {
+        let tmp = TempDir::new().unwrap();
+        for name in [
+            "b.test.conf.deactivated",
+            "b.test.conf",
+            "a.test.conf",
+            "default.conf",
+        ] {
+            fs::write(tmp.path().join(name), "server {}").unwrap();
+        }
+        fs::write(tmp.path().join("c.test.conf"), "gzip on;").unwrap();
+        fs::write(tmp.path().join("d.test.txt"), "server {}").unwrap();
+        let listing = collected(tmp.path());
+        let rows: Vec<_> = listing
+            .sites
+            .iter()
+            .map(|s| (&*s.name, s.is_active))
+            .collect();
+        assert_eq!(
+            rows,
+            [("a.test", true), ("b.test", true), ("b.test", false)]
+        );
+        let skipped: Vec<_> = listing
+            .skipped
+            .iter()
+            .map(|(path, _)| path.clone())
+            .collect();
+        assert_eq!(
+            skipped,
+            ["c.test.conf", "default.conf"].map(|name| tmp.path().join(name))
+        );
+    }
+
+    /// Only a directory that does not exist is "missing"; everything else
+    /// could hide sites.
+    #[test]
+    fn collect_sites_tells_missing_from_unreadable() {
+        let tmp = TempDir::new().unwrap();
+        let path = |name| tmp.path().join(name).to_str().unwrap().to_string();
+        assert!(
+            collect_sites(&path("missing"), tmp.path())
+                .unwrap()
+                .is_none()
+        );
+        fs::write(path("file"), "").unwrap();
+        std::os::unix::fs::symlink(path("loop"), path("loop")).unwrap();
+        for name in ["file", "file/conf.d", "loop"] {
+            assert!(collect_sites(&path(name), tmp.path()).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn no_sites_text_names_the_reason() {
+        let text = |listing: Option<&SiteListing>| no_sites_text(listing).unwrap_or_default();
+        let mut listing = SiteListing::default();
+        assert!(text(None).starts_with("No Nginx configuration directory found at '"));
+        assert!(text(Some(&listing)).starts_with("No sites found in Nginx configuration"));
+        let snippet = ("/x.conf".into(), SkipReason::NoServerBlock);
+        listing.skipped.push(snippet);
+        assert_eq!(text(Some(&listing)), "No valid sites found.");
+        listing
+            .sites
+            .push(SiteInfo::unmanaged("a.test", true, false));
+        assert_eq!(no_sites_text(Some(&listing)), None);
+    }
+
+    #[test]
+    fn site_report_has_null_for_what_is_not_known() {
+        let report = site_report(SiteInfo::unmanaged("a.test", false, true));
+        assert!(!report.active && !report.managed && report.symlink);
+        assert_eq!(
+            (report.ssl, report.has_wordpress, report.php_version),
+            (None, None, None)
+        );
+        let managed =
+            managed_site_info("a.test", true, &managed_config(), Path::new("/nonexistent"));
+        let report = site_report(managed);
+        assert!(report.active && report.managed && !report.symlink);
+        assert_eq!(
+            (report.ssl, report.has_wordpress),
+            (Some(false), Some(false))
+        );
+        assert_eq!(report.php_version.as_deref(), Some("8.3"));
+    }
+
+    #[test]
+    fn list_output_warns_about_what_is_not_listed() {
+        let warning =
+            |path: &str, code, message: &str| Warning::about(Path::new(path), code, message);
+        let missing = list_output(None);
+        assert_eq!(missing.result, Some(Report::List { sites: vec![] }));
+        let message = format!("No Nginx configuration directory found at '{NGINX_CONF_D_PATH}'");
+        assert_eq!(
+            missing.warnings,
+            [warning(
+                NGINX_CONF_D_PATH,
+                WarningCode::ConfDirMissing,
+                &message
+            )]
+        );
+
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let output = list_output(Some(SiteListing {
+            sites: vec![SiteInfo::unmanaged("a.test", true, false)],
+            skipped: vec![
+                ("/b".into(), SkipReason::Unreadable(denied)),
+                ("/c".into(), SkipReason::NoServerBlock),
+                ("/d".into(), SkipReason::InvalidName),
+            ],
+        }));
+        let Some(Report::List { sites }) = output.result else {
+            panic!("no result");
+        };
+        assert_eq!(sites.len(), 1);
+        assert_eq!(
+            output.warnings,
+            [
+                warning(
+                    "/b",
+                    WarningCode::ConfigUnreadable,
+                    "'/b' is not listed: it cannot be read: permission denied"
+                ),
+                warning(
+                    "/c",
+                    WarningCode::ConfigNotASite,
+                    "'/c' is not listed: it has no `server` block"
+                ),
+                warning(
+                    "/d",
+                    WarningCode::ConfigNameInvalid,
+                    "'/d' is not listed: its name is not a valid site name"
+                ),
+            ]
+        );
     }
 
     /// Summary counts: total, active and managed rows (empty list included).
@@ -5533,7 +5907,7 @@ mod tests {
         std::os::unix::fs::symlink(d.join("real.e2sp.test.conf"), &link).unwrap();
         for path in [fifo, link] {
             let entry = SiteConfigEntry {
-                path: path.to_string_lossy().into_owned(),
+                path: path.clone(),
                 kind: SiteConfigEntryKind::Regular,
             };
             assert_eq!(site_info(&entry, d), None, "{path:?}");

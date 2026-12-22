@@ -121,6 +121,28 @@ fn server_blocks(config: &str) -> Option<Vec<Vec<Directive>>> {
     open.is_empty().then_some(servers)
 }
 
+/// Whether `config` holds a `server` block, however it is written: `server {`,
+/// `server{`, the brace on another line, comments in between.
+///
+/// When in doubt yes, because it decides whether `list` shows a site: a block
+/// that is commented out, nested or never closed counts too. `include`d files
+/// are not followed.
+///
+/// # Arguments
+///
+/// * `config` - Content of an nginx config file.
+pub fn has_server_block(config: &str) -> bool {
+    let in_text = config
+        .split("server")
+        .skip(1)
+        .any(|rest| rest.trim_start().starts_with('{'));
+    let server = Token::Word("server".to_string());
+    in_text
+        || tokenize(config)
+            .windows(2)
+            .any(|pair| pair[0] == server && pair[1] == Token::Open)
+}
+
 /// The address of a `listen` directive serving TLS on port 443, if it is one
 /// that can be connected to.
 ///
@@ -389,6 +411,32 @@ mod tests {
             ]
         );
         assert_eq!(tokenize("'open"), [word("open")]);
+    }
+
+    #[test]
+    fn server_blocks_are_found_however_they_are_written() {
+        for config in [
+            "server {\n}\n",
+            "server{listen 80;}",
+            "upstream x { server 127.0.0.1:81; }\nserver\r\n\t{\n}",
+            "server # main\n{\n}",
+            "\"server\" {}",
+            "# server {\n# }\n",
+            "server {",
+            "init_by_lua_block { -- don't\n}\nserver{ }",
+        ] {
+            assert!(has_server_block(config), "{config}");
+        }
+        for config in [
+            "",
+            "gzip on;\n",
+            "server_tokens off;\n",
+            "upstream x { server 127.0.0.1:81; }",
+            "# the server\ngeo $x { }",
+            "map $server_name $x { }",
+        ] {
+            assert!(!has_server_block(config), "{config}");
+        }
     }
 
     #[test]

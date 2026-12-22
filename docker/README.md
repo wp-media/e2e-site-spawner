@@ -38,7 +38,7 @@ docker run --rm -v "$PWD:$PWD" -v "$target:$target" -w "$PWD" e2sp-e2e:nginx \
 ```
 
 - Filter tests: append `-- <name filter>` (passed to every binary; with `--acme pebble` it selects from `tests.txt`), e.g. `-- qa_`.
-- Threads: the runner passes `--test-threads=1` (readable output). Every root test also holds a per-binary lock (`tests/support/mod.rs`; `test_every_ignored_test_takes_the_root_lock` and `test_every_ignored_golden_test_takes_the_root_lock` enforce it for `tests/integration_tests.rs` and `tests/human_golden.rs`), so running a binary with more threads is safe too.
+- Threads: the runner passes `--test-threads=1` (readable output). Every root test also holds a per-binary lock (`tests/support/mod.rs`; `test_every_ignored_{,golden_,json_}test_takes_the_root_lock` enforce it for `tests/integration_tests.rs`, `tests/human_golden.rs` and `tests/json_contract.rs`), so running a binary with more threads is safe too.
 - Explore interactively: `docker run --rm -it -v "$PWD:$PWD" -w "$PWD" e2sp-e2e:nginx` (then e.g. `target/debug/e2sp spawn a.test`, `curl -H 'Host: a.test' http://127.0.0.1`).
 - PHP versions: `--build-arg PHP_VERSIONS="…"` (default `8.1 8.3 8.5`). Keep all three for the test suite: `test_spawn_with_php_as_root` uses 8.3, `test_update_php_as_root` switches 8.1 → 8.5, and the `qa_*` tests use the default 8.5. Without 8.1 or 8.3 the two `--php` tests still pass, but only through their "not available" branch.
 - Needs internet: the fixture and every WordPress spawn download `wordpress.org/latest.tar.gz` (the `test_mirror_*` tests a pinned `wordpress.org/wordpress-<ver>.tar.gz`, set through `[wordpress] download_url`).
@@ -160,6 +160,10 @@ Not covered: public DNS, Let's Encrypt's own limits and wording, IPv6 validation
 ## Unwritable output tests
 
 `test_unwritable_output_*_as_root` and `test_reader_leaving_midway_*_as_root` (domains `pipe-*.e2sp.test`; the failing spawns need the fake acme.sh, the last one also `E2SP_E2E=1`): with stdout and stderr closed or on `/dev/full`, `spawn`, `list` and `delete` complete and exit 0; a failing `spawn` whose reader is gone (stderr, both, or stdout after its first line as with `| head -1`) exits 1 and leaves nothing behind.
+
+## JSON contract tests
+
+`list_*_as_root` (`tests/json_contract.rs`, `E2SP_E2E=1` only, else `SKIPPED`): the whole `list --json` document for every kind of site next to configs with hostile names and contents, without `conf.d` (moved aside), with a file or a symlink loop in its place, and with an unreadable config or directory (`setpriv` drops root's permission override). They write to `conf.d` but never reload nginx. The cases without root run in plain `cargo test`.
 
 ## Golden output tests
 

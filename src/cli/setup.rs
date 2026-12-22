@@ -327,6 +327,7 @@ fn resolve_and_check(
 /// # Returns
 ///
 /// Never returns: the process exits with status 1.
+#[expect(clippy::exit, reason = "until J1.3 of docs/plans/json-output.md")]
 fn exit_with_lines(lines: &[String]) -> ! {
     lines.iter().for_each(|line| err!("{line}"));
     process::exit(1);

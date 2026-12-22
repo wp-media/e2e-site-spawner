@@ -1,0 +1,414 @@
+//! What a command reports back and the `--json` document made from it (pure,
+//! except [`crate::cli::outcome::CommandError::report`], which also prints).
+//!
+//! The document is a public contract: `docs/plans/json-output.md`, "Output
+//! contract". Fields are serialized in declaration order and all of them,
+//! always; "no value" is `null` or `[]`. New fields and codes may be added.
+//! Removing, renaming or retyping one needs a new `SCHEMA_VERSION`.
+
+use std::path::Path;
+
+use serde::Serialize;
+
+use crate::utils::term::err;
+use crate::utils::untrusted::clean_line;
+
+/// Version of the document's format (`schema_version`).
+const SCHEMA_VERSION: u32 = 1;
+
+/// Exit code of a run that did what was asked, or had nothing to do.
+const EXIT_OK: u8 = 0;
+
+/// Exit code of a refused or failed run.
+pub const EXIT_FAILURE: u8 = 1;
+
+/// Exit code of a command line that does not parse (clap's own).
+const EXIT_USAGE: u8 = 2;
+
+/// Defines an enum of stable codes: each variant, its text in the document
+/// and, for the tests, the list of all of them. Add each new code to
+/// `tests/golden/json/codes.txt` too.
+macro_rules! codes {
+    ($(#[$meta:meta])* $name:ident { $($(#[$doc:meta])* $variant:ident = $code:literal,)+ }) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+        pub enum $name {
+            $($(#[$doc])* #[serde(rename = $code)] $variant,)+
+        }
+
+        #[cfg(test)]
+        impl $name {
+            /// Every code.
+            const ALL: &'static [Self] = &[$(Self::$variant),+];
+        }
+    };
+}
+
+codes! {
+    /// Why a run failed (`error.code`).
+    ErrorCode {
+        /// The command line does not parse.
+        Usage = "usage",
+        /// Not started as root.
+        NotRoot = "not_root",
+        /// A file or directory cannot be read, created or changed.
+        FilesystemFailed = "filesystem_failed",
+    }
+}
+
+codes! {
+    /// What a run noticed and went on without (`warnings[].code`).
+    WarningCode {
+        /// The nginx configuration directory does not exist.
+        ConfDirMissing = "conf_dir_missing",
+        /// A config file that cannot be read: maybe a site that `list` misses.
+        ConfigUnreadable = "config_unreadable",
+        /// A config file without a `server` block, e.g. global settings.
+        ConfigNotASite = "config_not_a_site",
+        /// A config file that may well be a site, but whose name e2sp cannot
+        /// use as a site name.
+        ConfigNameInvalid = "config_name_invalid",
+    }
+}
+
+/// What a failed run left behind (`error.state`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SiteState {
+    /// This run changed nothing.
+    Unchanged,
+}
+
+/// One line of text for people, safe to show anywhere: cleaned by
+/// [`clean_line`], trimmed. The only type for free text in the document, so
+/// text from others (file names, child output, the command line) cannot get in
+/// uncleaned. Never use it for exact values such as names or commands.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct SafeText(String);
+
+impl SafeText {
+    /// The non-empty lines of `text`.
+    fn lines(text: &str) -> Vec<Self> {
+        text.split('\n')
+            .map(|line| clean_line(line).trim().to_string())
+            .filter(|line| !line.is_empty())
+            .map(Self)
+            .collect()
+    }
+
+    /// `text` as one line: its non-empty lines, joined with a space.
+    fn one_line(text: &str) -> Self {
+        let lines: Vec<String> = Self::lines(text).into_iter().map(|line| line.0).collect();
+        Self(lines.join(" "))
+    }
+}
+
+/// Something worth knowing that did not stop the run (`warnings[]`).
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Warning {
+    /// Stable code.
+    code: WarningCode,
+    /// The file or directory it is about, exactly (not cleaned). Bytes that are
+    /// not UTF-8 become `U+FFFD`.
+    path: Option<String>,
+    /// The same for people.
+    message: SafeText,
+}
+
+impl Warning {
+    /// A warning about the file or directory `path`; `message` may hold
+    /// untrusted text.
+    pub fn about(path: &Path, code: WarningCode, message: &str) -> Self {
+        Self {
+            code,
+            path: Some(path.to_string_lossy().into_owned()),
+            message: SafeText::one_line(message),
+        }
+    }
+}
+
+/// One site of `list` (`result.sites[]`).
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct SiteReport {
+    /// Site name.
+    pub name: String,
+    /// `.conf` (`true`) or `.conf.deactivated`.
+    pub active: bool,
+    /// Whether e2sp manages the config.
+    pub managed: bool,
+    /// Whether the config is a symlink (never managed).
+    pub symlink: bool,
+    /// Whether HTTPS is configured; `None` if unmanaged, i.e. not inspected.
+    pub ssl: Option<bool>,
+    /// Whether `wp-config.php` exists; `None` if unmanaged or it cannot
+    /// be determined.
+    pub has_wordpress: Option<bool>,
+    /// PHP version `X.Y`; `None` if unmanaged or not detectable.
+    pub php_version: Option<String>,
+}
+
+/// `result`, by command.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum Report {
+    /// `list`.
+    List {
+        /// Every listed config, sorted by name.
+        sites: Vec<SiteReport>,
+    },
+}
+
+/// What a command that did its work reports. The default (nothing) is for
+/// commands without `--json`.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct CommandOutput {
+    /// The command's `result`.
+    pub result: Option<Report>,
+    /// `warnings`, in the order they came up.
+    pub warnings: Vec<Warning>,
+}
+
+/// Why a run was refused or failed (`error`). The text for people is already
+/// printed when one exists: whoever gets it only passes it on.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[must_use = "a failed command must end the run"]
+pub struct CommandError {
+    /// Stable code.
+    code: ErrorCode,
+    /// The cause in one line.
+    message: SafeText,
+    /// More lines.
+    details: Vec<SafeText>,
+    /// What this run left behind.
+    state: SiteState,
+    /// Shell commands that finish or undo what this run touched.
+    recovery: Vec<String>,
+    /// The rollback's steps. No command that reports errors rolls back yet, so
+    /// always `null`.
+    rollback: Option<()>,
+}
+
+impl CommandError {
+    /// An error with nothing to recover.
+    ///
+    /// # Arguments
+    ///
+    /// * `code` - Stable code.
+    /// * `state` - What the run left behind.
+    /// * `text` - Message for people, maybe untrusted. Its first non-empty line
+    ///   becomes `message`, without a leading `✗ ` or clap's `error: `, the
+    ///   others `details`.
+    pub fn new(code: ErrorCode, state: SiteState, text: &str) -> Self {
+        let text = ["✗ ", "error: "]
+            .iter()
+            .find_map(|prefix| text.strip_prefix(prefix))
+            .unwrap_or(text);
+        let mut lines = SafeText::lines(text).into_iter();
+        Self {
+            code,
+            message: lines.next().unwrap_or_default(),
+            details: lines.collect(),
+            state,
+            recovery: Vec::new(),
+            rollback: None,
+        }
+    }
+
+    /// Prints `text` to stderr as it is, then returns [`Self::new`] of it.
+    pub fn report(code: ErrorCode, state: SiteState, text: &str) -> Self {
+        err!("{text}");
+        Self::new(code, state, text)
+    }
+}
+
+/// How a command ended.
+pub type Outcome = Result<CommandOutput, CommandError>;
+
+/// The process exit code of `outcome`.
+pub fn exit_code(outcome: &Outcome) -> u8 {
+    match outcome {
+        Ok(_) => EXIT_OK,
+        Err(error) if error.code == ErrorCode::Usage => EXIT_USAGE,
+        Err(_) => EXIT_FAILURE,
+    }
+}
+
+/// The document around every command's result.
+#[derive(Serialize)]
+struct Envelope<'a> {
+    /// [`SCHEMA_VERSION`].
+    schema_version: u32,
+    /// Version of this binary.
+    e2sp_version: &'static str,
+    /// Subcommand; `None` when the command line did not parse.
+    command: Option<&'a str>,
+    /// Whether the exit code is 0.
+    ok: bool,
+    /// What the command found or made.
+    result: Option<&'a Report>,
+    /// Set exactly when `ok` is false.
+    error: Option<&'a CommandError>,
+    /// What the run went on without.
+    warnings: &'a [Warning],
+}
+
+impl<'a> Envelope<'a> {
+    /// The envelope of `command`'s `outcome`.
+    fn new(command: Option<&'a str>, outcome: &'a Outcome) -> Self {
+        let output = outcome.as_ref().ok();
+        Self {
+            schema_version: SCHEMA_VERSION,
+            e2sp_version: env!("CARGO_PKG_VERSION"),
+            command,
+            ok: exit_code(outcome) == EXIT_OK,
+            result: output.and_then(|output| output.result.as_ref()),
+            error: outcome.as_ref().err(),
+            warnings: output.map_or(&[], |output| &output.warnings),
+        }
+    }
+}
+
+/// The complete `--json` output: one compact JSON line with its line end.
+///
+/// # Arguments
+///
+/// * `command` - Subcommand; `None` when the command line did not parse.
+/// * `outcome` - How it ended.
+///
+/// # Errors
+///
+/// When a value cannot be serialized; no type here can cause that.
+pub fn document(command: Option<&str>, outcome: &Outcome) -> serde_json::Result<String> {
+    let mut document = serde_json::to_string(&Envelope::new(command, outcome))?;
+    document.push('\n');
+    Ok(document)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    /// The texts of `lines`.
+    fn texts(lines: &[SafeText]) -> Vec<&str> {
+        lines.iter().map(|line| line.0.as_str()).collect()
+    }
+
+    /// The document of `outcome`, whose version is replaced by `V`.
+    fn rendered(command: Option<&str>, outcome: &Outcome) -> String {
+        let version = concat!("\"", env!("CARGO_PKG_VERSION"), "\"");
+        document(command, outcome)
+            .unwrap()
+            .replacen(version, "\"V\"", 1)
+    }
+
+    /// Byte for byte: field names, their order, `null` for "no value".
+    #[test]
+    fn document_of_a_success_with_a_warning() {
+        let site = |name: &str, php_version: Option<&str>| SiteReport {
+            name: name.into(),
+            active: true,
+            managed: php_version.is_some(),
+            symlink: false,
+            ssl: php_version.map(|_| true),
+            has_wordpress: php_version.map(|_| false),
+            php_version: php_version.map(str::to_string),
+        };
+        let sites = vec![site("a.test", None), site("b.test", Some("8.5"))];
+        let outcome = Ok(CommandOutput {
+            result: Some(Report::List { sites }),
+            warnings: vec![Warning::about(
+                Path::new("/a\u{1b}\"b"),
+                WarningCode::ConfigUnreadable,
+                "x \"y\" \\ z\u{7}",
+            )],
+        });
+        assert_eq!(
+            rendered(Some("list"), &outcome),
+            concat!(
+                r#"{"schema_version":1,"e2sp_version":"V","command":"list","ok":true,"#,
+                r#""result":{"sites":[{"name":"a.test","active":true,"managed":false,"#,
+                r#""symlink":false,"ssl":null,"has_wordpress":null,"php_version":null},"#,
+                r#"{"name":"b.test","active":true,"managed":true,"symlink":false,"#,
+                r#""ssl":true,"has_wordpress":false,"php_version":"8.5"}]},"#,
+                r#""error":null,"#,
+                r#""warnings":[{"code":"config_unreadable","path":"/a\u001b\"b","#,
+                r#""message":"x \"y\" \\ z"}]}"#,
+                "\n"
+            )
+        );
+    }
+
+    #[test]
+    fn document_of_an_error() {
+        let text = "error: bad\n\n  tip: x\n";
+        let error = CommandError::new(ErrorCode::Usage, SiteState::Unchanged, text);
+        assert_eq!(
+            rendered(None, &Err(error)),
+            concat!(
+                r#"{"schema_version":1,"e2sp_version":"V","command":null,"ok":false,"#,
+                r#""result":null,"error":{"code":"usage","message":"bad","details":["tip: x"],"#,
+                r#""state":"unchanged","recovery":[],"rollback":null},"warnings":[]}"#,
+                "\n"
+            )
+        );
+    }
+
+    #[test]
+    fn exit_codes_and_ok_agree() {
+        let error = |code| Err(CommandError::new(code, SiteState::Unchanged, "x"));
+        assert_eq!(exit_code(&Ok(CommandOutput::default())), 0);
+        assert!(Envelope::new(None, &Ok(CommandOutput::default())).ok);
+        for &code in ErrorCode::ALL {
+            let expected = if code == ErrorCode::Usage { 2 } else { 1 };
+            assert_eq!(exit_code(&error(code)), expected, "{code:?}");
+            assert!(!Envelope::new(None, &error(code)).ok, "{code:?}");
+        }
+    }
+
+    #[test]
+    fn error_text_is_split_into_message_and_details() {
+        for (text, message, details) in [
+            ("✗ Failed: x", "Failed: x", &[][..]),
+            ("error: x", "x", &[]),
+            ("no prefix", "no prefix", &[]),
+            ("✗ a\r\n\n  b \n\u{1b}[31m✗ c\u{1b}[0m", "a", &["b", "✗ c"]),
+            ("\n a\nb", "a", &["b"]),
+            ("", "", &[]),
+        ] {
+            let error = CommandError::report(ErrorCode::NotRoot, SiteState::Unchanged, text);
+            assert_eq!(error.message.0, message, "{text:?}");
+            assert_eq!(texts(&error.details), details, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn safe_text_is_cleaned_and_split() {
+        let hostile = "\u{1b}]0;title\u{7} a\u{0}\u{9b}31m\tb \n\r\n\u{202e}c\u{7f}\n";
+        assert_eq!(texts(&SafeText::lines(hostile)), ["a\tb", "\\u{202e}c"]);
+        assert_eq!(SafeText::one_line(hostile).0, "a\tb \\u{202e}c");
+        assert!(SafeText::lines(" \n\t\n").is_empty());
+        assert_eq!(SafeText::one_line("").0, "");
+    }
+
+    /// The source and the published list name the same codes, so a code cannot
+    /// change in the source alone. That nobody removes a line from the list as
+    /// well is up to the review.
+    #[test]
+    fn codes_match_the_published_list() {
+        fn named<T: Serialize>(kind: &str, codes: &[T]) -> Vec<String> {
+            let text = |code| serde_json::to_value(code).unwrap();
+            let line = |code| format!("{kind} {}", text(code).as_str().unwrap());
+            codes.iter().map(line).collect()
+        }
+        let published = include_str!("../../tests/golden/json/codes.txt").lines();
+        let published: Vec<&str> = published.filter(|line| !line.starts_with('#')).collect();
+        let mut source = named("error", ErrorCode::ALL);
+        source.extend(named("warning", WarningCode::ALL));
+
+        let unique: BTreeSet<&str> = published.iter().copied().collect();
+        assert_eq!(unique.len(), published.len(), "duplicate line");
+        assert_eq!(unique, source.iter().map(String::as_str).collect());
+    }
+}
