@@ -7,6 +7,6 @@ Please ensure:
 • The webroot path /var/www/html/golden-ssl-fails.e2sp.test exists and is accessible
 
 Error output:
-    | [e2sp-fake-acme] golden-ssl-fails.e2sp.test:Verify error:injected by
-    | E2SP_FAKE_ACME_FAIL=issue
+    | [e2sp-fake-acme] golden-ssl-fails.e2sp.test: Invalid status. Verification
+    | error details: injected by E2SP_FAKE_ACME_FAIL=issue
 ✗ Site creation failed, reverting changes...

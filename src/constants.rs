@@ -456,16 +456,19 @@ pub const DB_LOCK_WAIT_TIMEOUT_SECS: u32 = 60;
 
 /// Client-side limit of each read or write on the MySQL connection: bounds a
 /// hung server and the waits `lock_wait_timeout` does not cover
-/// ([`crate::utils::db::DbError::IoTimeout`]).
+/// ([`crate::utils::db::DbError::IoTimeout`]). Also the limit of connecting as
+/// a whole (connect, handshake, session setup): a Unix-socket `connect()`
+/// blocks while a frozen server's accept backlog is full
+/// ([`crate::utils::db::DbError::ConnectionError`]).
 ///
 /// Twice [`DB_LOCK_WAIT_TIMEOUT_SECS`], so a lock wait ends with the server's
 /// clear error 1205 first, with 60 s left for the statement itself (dropping
 /// a QA WordPress database takes well under a second).
 pub const DB_IO_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Limit of the TCP connect, used only when no MySQL Unix socket exists. A
-/// Unix-socket connect has no limit in the mysql crate; the handshake after
-/// it is bounded by [`DB_IO_TIMEOUT`].
+/// Limit of the TCP connect, used only when no MySQL Unix socket exists. The
+/// mysql crate has no such limit for a Unix socket: [`DB_IO_TIMEOUT`] bounds
+/// that.
 pub const DB_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 // The read timeout must leave the server's lock-wait error time to arrive,

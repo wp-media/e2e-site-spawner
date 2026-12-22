@@ -369,7 +369,7 @@ At most three workers at a time. Overlaps with other work:
 | **E** non-admin user ✅ | `setup_profile.rs`, `wp_setup.rs`, `setup.rs`, `setup/update.rs` | Shipped: "password generated" is per user, and the manual-finish text depends on it. Merge while J0.6 is not open. If it lands after J0.5, it updates the `--setup` golden files on purpose. |
 | **C** MySQL 8 e2e (in progress) | `db.rs`, `tests/support/mod.rs`, `docker/` | Merge before J0.6. Tests here must not match server error texts. |
 | **D** real-ACME e2e | `docker/`, `tests/support/mod.rs` | No source conflict. SSL tests here use the fake through `fake_acme_or_skip`. |
-| **B** MySQL connect limit | `db.rs` | Not during J0.6. Until it lands, connecting to the MySQL socket is the one e2sp step without a limit. |
+| **B** MySQL connect limit ✅ | `db.rs` | Shipped: connecting takes at most `DB_IO_TIMEOUT` and fails with `DbError::ConnectionError` (`database_failed`). When **creating** a database it means none was created. When **dropping** one (`delete`, rollback) nothing was dropped: the database and its grant stay. |
 
 Every phase: validation suite and Docker e2e green; from J0.5 on the golden files stay unchanged unless the phase says otherwise; `args.rs` help, README and CLAUDE.md in sync.
 
@@ -515,7 +515,7 @@ Why a lock: `delete`, `update` and `spawn` of the **same** site can overlap and 
 |---|---|---|
 | Longest single step | `max(ACME_ISSUE_TIMEOUT, WP_CLI_NETWORK_TIMEOUT)` | 900 |
 | Rollback, acme.sh: `--info`, `--remove` | 2 × `ACME_LOCAL_TIMEOUT` | 600 |
-| Rollback, database: connect, `DROP`, `REVOKE`, then connect and `KILL` | 5 × `DB_IO_TIMEOUT` (it also limits the handshake on the Unix socket) | 600 |
+| Rollback, database: connect, `DROP`, `REVOKE`, then connect and `KILL` | 5 × `DB_IO_TIMEOUT` (it also limits each connect as a whole) | 600 |
 | Rollback, nginx: `-t`, reload | 2 × `NGINX_TIMEOUT` | 120 |
 | **Sum** | | **2220** |
 | Room for the steps that ran normally | | 180 |

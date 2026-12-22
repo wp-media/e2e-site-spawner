@@ -1,0 +1,15 @@
+{
+  "pebble": {
+    "listenAddress": "127.0.0.1:14000",
+    "managementListenAddress": "127.0.0.1:15000",
+    "certificate": "/run/e2sp-e2e/acme/tls.crt",
+    "privateKey": "/run/e2sp-e2e/acme/tls.key",
+    "httpPort": 80,
+    "tlsPort": 443,
+    "keyAlgorithm": "ecdsa",
+    "retryAfter": { "authz": 1, "order": 1 },
+    "profiles": {
+      "default": { "description": "90 days, like Let's Encrypt", "validityPeriod": 7776000 }
+    }
+  }
+}

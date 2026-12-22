@@ -257,8 +257,11 @@ All new code MUST be tested and MUST NOT break existing passing tests.
 - **Docker e2e stack** ([`docker/README.md`](docker/README.md)): throwaway
   nginx + PHP-FPM 8.1/8.3/8.5 + MariaDB (or MySQL 8.4) + WP-CLI container that
   runs every `#[ignore]` test as root (`e2sp-e2e-run-tests`, `--test-threads=1`); required
-  CI jobs `e2e / E2E (nginx)` (MariaDB) and `e2e / E2E (nginx-mysql)`
-  (`.github/workflows/e2e.yml`: in the `CI` gate, and run before every release).
+  CI jobs `e2e / E2E (nginx)` (MariaDB), `e2e / E2E (nginx-mysql)` and
+  `e2e / E2E (nginx-pebble)` (`.github/workflows/e2e.yml`: in the `CI` gate, and
+  run before every release). The last one runs the acme.sh tests with the real
+  acme.sh against Pebble (image `ACME=pebble`, runner `--acme pebble`): run it
+  when you touch `utils::ssl` or `utils::acme_bin`.
   Use it for root tests by default; they must pass on both databases (run both
   when you touch `utils::db`).
 - **Root-test rules** (`tests/support/mod.rs`): every root test starts with
@@ -266,7 +269,9 @@ All new code MUST be tested and MUST NOT break existing passing tests.
   `tests/integration_tests.rs` and `tests/human_golden.rs`), uses dedicated names (`*.e2sp.test` sites
   checked absent first, unique `wp_test_*` DBs) and cleans up via drop
   guards. Tests that make e2sp `--issue` must call
-  `fake_acme_or_skip` (real acme.sh → `SKIPPED`); tests that write host-global
+  `fake_acme_or_skip` (real acme.sh → `SKIPPED`), `fake_or_pebble_acme_or_skip`
+  (must pass with both) or `pebble_acme_or_skip` (only the real one can prove
+  it; list the last two kinds in `docker/common/pebble/tests.txt`); tests that write host-global
   files (e.g. `/etc/e2sp/config.toml`) must call `e2e_image_or_skip`.
   `E2SP_E2E=1` (set in the image) turns those skips into failures. Running root tests on a disposable
   QA VM: README "Development".
@@ -289,9 +294,10 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 1003 unit + 51 integration + 23
-golden pass; 140 are `#[ignore]`d (35 unit + 100 integration + 5 golden: root /
-Nginx / MySQL / WP-CLI / network / acme.sh), all green in the Docker e2e stack on both databases.
+**zero warnings**. `cargo test --locked`: 1016 unit + 58 integration + 28 golden pass; 151
+are `#[ignore]`d (37 unit + 109 integration + 5 golden: root / Nginx / MySQL / WP-CLI /
+network / acme.sh), all green in the Docker e2e stack on both databases (the 10
+`test_pebble_*` ones in its Pebble leg, skipped elsewhere).
 **Keep it green — do not introduce new fmt/clippy violations, test failures, or
 rustdoc warnings.**
 
