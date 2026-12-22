@@ -314,7 +314,7 @@ Each one gets its own worktree, implementation, fresh audit, and merge.
   - Pebble and acme.sh are pinned with checksums.
   - Also answers whether a killed `--issue` leaves an HTTP-01 token in the webroot.
 - **E. Non-admin user:** `--setup` also creates a second WordPress user, `non-admin`, with a low-privilege role (default `contributor`). Its password is generated and shown once, like the admin's. The default admin username stays `test` for now.
-- **F. JSON output (`--json`) for automations and agents:** plan in `docs/plans/json-output.md`, pre-approved for implementation once it has been audited and the verified findings are fixed. User requirement: with `--json`, the WordPress passwords **must** be in the document.
+- **F. JSON output (`--json`) for automations and agents:** plan in [`json-output.md`](json-output.md), audited twice and approved for implementation (phases J0.1–J6). User requirement: with `--json`, the WordPress passwords **must** be in the document.
 - Not chosen:
   - SHA-1 check of the WordPress download.
   - Exact-name grants: `_` in a grant's DB name is a wildcard, so the shared `wordpress` user's grant on `wp_a_b` also matches `wpXaXb`. This was already the case before this work.
