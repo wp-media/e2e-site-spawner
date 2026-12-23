@@ -1,0 +1,5 @@
+nginx: injected
+✗ Failed to reload Nginx: Nginx reload failed with status: exit status: 1
+  The config is updated and valid; apply it with:
+    sudo nginx -t && sudo systemctl reload nginx
+✗ Update of site 'golden-up-php.e2sp.test' finished with errors.

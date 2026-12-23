@@ -1,0 +1,2 @@
+✗ Cannot switch site 'golden-up-no.e2sp.test' to PHP 8.3: unrecognized fastcgi_pass (expected unix:/var/run/php/phpX.Y-fpm.sock;): fastcgi_pass 127.0.0.1:9000;
+✗ Update of site 'golden-up-no.e2sp.test' finished with errors.

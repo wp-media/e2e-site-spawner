@@ -1,0 +1,6 @@
+✗ Nginx configuration validation failed after the PHP switch: Nginx configuration validation failed:
+    | nginx: injected
+✗ Skipping SSL: the PHP version switch failed, so the HTTPS block would not match.
+✗ setup skipped: a requested update step failed
+  Fix the cause, then run: sudo e2sp update golden-up-setup.e2sp.test --php 8.5 --ssl --setup
+✗ Update of site 'golden-up-setup.e2sp.test' finished with errors.

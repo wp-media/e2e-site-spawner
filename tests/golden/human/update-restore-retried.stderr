@@ -1,0 +1,11 @@
+✗ Nginx configuration validation failed after the PHP switch: Nginx configuration validation failed:
+    | nginx: injected
+✗ CRITICAL: Failed to revert Nginx configuration file: Failed to write file: '/etc/nginx/conf.d/golden-up-retry.e2sp.test.conf': Permission denied (os error 13)
+  The Nginx configuration may be in an invalid state.
+  Manual intervention required to fix '/etc/nginx/conf.d/golden-up-retry.e2sp.test.conf'.
+✗ A failed step left the Nginx config modified; restoring its pre-update state.
+  Nginx was not reloaded; all Nginx changes of this update were undone.
+  Files the successful steps created (certificates, WordPress) were kept.
+✗ setup skipped: a requested update step failed
+  Fix the cause, then run: sudo e2sp update golden-up-retry.e2sp.test --php 8.3 --setup
+✗ Update of site 'golden-up-retry.e2sp.test' finished with errors.

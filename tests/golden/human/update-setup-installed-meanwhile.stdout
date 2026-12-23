@@ -1,0 +1,4 @@
+✓ WordPress setup preflight passed (WP-CLI <VERSION>)
+Preparing to update site: golden-up-setup.e2sp.test
+✓ Site 'golden-up-setup.e2sp.test' switched to PHP 8.3
+✓ Nginx reloaded successfully

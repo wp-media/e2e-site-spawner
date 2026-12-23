@@ -1,0 +1,3 @@
+✗ Failed to create WordPress uploads directory: Failed to create directory: '/var/www/html/golden-up-wp.e2sp.test/wp-content': Not a directory (os error 20)
+  WordPress is installed but media uploads will ask for FTP credentials.
+✗ Update of site 'golden-up-wp.e2sp.test' finished with errors.

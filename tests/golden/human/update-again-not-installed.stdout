@@ -1,0 +1,4 @@
+Preparing to update site: golden-up-again.e2sp.test
+✓ SSL is already enabled for site 'golden-up-again.e2sp.test'; nothing to change
+  WordPress is not installed yet; finish it at https://golden-up-again.e2sp.test so it uses https
+✓ Site 'golden-up-again.e2sp.test' updated successfully

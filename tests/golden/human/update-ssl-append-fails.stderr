@@ -1,0 +1,2 @@
+✗ Failed to update Nginx configuration file for HTTPS: Failed to write file: Cannot write to '/etc/nginx/conf.d/golden-up-https.e2sp.test.conf': File too large (os error 27)
+✗ Update of site 'golden-up-https.e2sp.test' finished with errors.

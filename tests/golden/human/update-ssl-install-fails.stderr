@@ -1,0 +1,9 @@
+✗ SSL generation failed: Failed to install SSL certificate:
+• Check if the SSL directory /etc/nginx/ssl/golden-up-cert.e2sp.test exists
+• Ensure proper permissions to write to /etc/nginx/ssl/golden-up-cert.e2sp.test
+• Verify nginx service is running
+
+Error output:
+    | [e2sp-fake-acme] Reload error for: golden-up-cert.e2sp.test (injected by
+    | E2SP_FAKE_ACME_FAIL=install)
+✗ Update of site 'golden-up-cert.e2sp.test' finished with errors.

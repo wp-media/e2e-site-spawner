@@ -1,0 +1,7 @@
+<DATE> [warn] <PID>: the "listen ... http2" directive is deprecated, use the "http2" directive instead in /etc/nginx/conf.d/golden-up-again.e2sp.test.conf:34
+<DATE> [notice] <PID>: signal process started
+✗ WordPress still uses siteurl = http://golden-up-again.e2sp.test although WP-CLI reported success: a plugin or custom code changed the write
+✗ WordPress still uses home = http://golden-up-again.e2sp.test although the option holds the https URL: a plugin or custom code overrides it
+  SSL stays enabled.
+  Fix the cause, then run: sudo e2sp update golden-up-again.e2sp.test --ssl
+✗ Update of site 'golden-up-again.e2sp.test' finished with errors.

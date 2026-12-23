@@ -1,0 +1,4 @@
+✗ SSL is set up for site 'golden-up-again.e2sp.test', but HTTPS is not live: it could not be checked, because openssl did not run: cannot start openssl: not found
+  Fix or install openssl, then run: sudo e2sp update golden-up-again.e2sp.test --ssl
+⚠ WordPress multisite: its URLs were left unchanged; switch the network's sites to https by hand
+✗ Update of site 'golden-up-again.e2sp.test' finished with errors.

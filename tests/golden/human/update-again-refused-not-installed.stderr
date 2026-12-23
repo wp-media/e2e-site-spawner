@@ -1,0 +1,3 @@
+✗ SSL is set up for site 'golden-up-again.e2sp.test', but HTTPS is not live: it could not be checked, because openssl did not run: cannot start openssl: not found
+  Fix or install openssl, then run: sudo e2sp update golden-up-again.e2sp.test --ssl
+✗ Update of site 'golden-up-again.e2sp.test' finished with errors.

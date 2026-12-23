@@ -1,0 +1,4 @@
+✗ Failed to create wp-config.php file: Failed to write file: Cannot read wp-config-sample.php: '/var/www/html/golden-up-wp.e2sp.test/wp-config-sample.php': No such file or directory (os error 2)
+  Attempting to clean up database...
+  WordPress files remain in the directory and need manual cleanup.
+✗ Update of site 'golden-up-wp.e2sp.test' finished with errors.

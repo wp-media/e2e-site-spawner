@@ -1,0 +1,3 @@
+✗ Failed to check database existence: Invalid database name: Database name too long (max 64 characters)
+  Cannot proceed without verifying database state.
+✗ Update of site 'golden-long-long-long-long-long-long-long-long-long-name.e2sp.test' finished with errors.

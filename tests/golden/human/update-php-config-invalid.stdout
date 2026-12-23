@@ -1,0 +1,3 @@
+Preparing to update site: golden-up-php.e2sp.test
+Attempting to revert Nginx configuration...
+✓ Successfully reverted Nginx configuration to original state

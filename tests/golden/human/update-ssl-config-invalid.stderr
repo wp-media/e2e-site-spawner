@@ -1,0 +1,3 @@
+✗ Nginx configuration validation failed after SSL update: Nginx configuration validation failed:
+    | nginx: injected
+✗ Update of site 'golden-up-https.e2sp.test' finished with errors.

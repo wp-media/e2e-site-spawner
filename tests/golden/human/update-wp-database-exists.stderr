@@ -1,0 +1,4 @@
+✗ Database 'wp_golden_up_wp_e2sp_test' already exists for site 'golden-up-wp.e2sp.test'. Cannot update.
+  This may indicate a previous WordPress installation.
+  Please check and clean up any existing database if needed.
+✗ Update of site 'golden-up-wp.e2sp.test' finished with errors.

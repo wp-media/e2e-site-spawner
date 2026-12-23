@@ -1,0 +1,4 @@
+✗ Failed to create database: Connection failed: DriverError { Could not connect to address `/var/run/mysqld/mysqld.sock': Connection refused (os error 111) }
+  WordPress files have been installed but database creation failed.
+  You may need to manually clean up the WordPress files.
+✗ Update of site 'golden-up-wp.e2sp.test' finished with errors.

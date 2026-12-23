@@ -1,0 +1,8 @@
+✓ WordPress setup preflight passed (WP-CLI <VERSION>)
+Preparing to update site: golden-up-setup.e2sp.test
+Setting up WordPress with WP-CLI (profile 'default')...
+✓ install WordPress
+✓ set option timezone_string
+✓ verify option timezone_string
+✓ set permalink structure
+✓ set option blog_public
