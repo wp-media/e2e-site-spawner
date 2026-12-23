@@ -39,7 +39,7 @@ docker run --rm -v "$PWD:$PWD" -v "$target:$target" -w "$PWD" e2sp-e2e:nginx \
 ```
 
 - Filter tests: append `-- <name filter>` (passed to every binary; with `--acme pebble` it selects from `tests.txt`), e.g. `-- qa_`.
-- Threads: the runner passes `--test-threads=1` (readable output). Every root test also holds a per-binary lock (`tests/support/mod.rs`; `test_every_ignored_{,golden_,json_,json_spawn_,json_delete_,json_lock_,json_toggle_,json_update_}test_takes_the_root_lock` enforce it for each file in `tests/`), so running a binary with more threads is safe too.
+- Threads: the runner passes `--test-threads=1` (readable output). Every root test also holds a per-binary lock (`tests/support/mod.rs`; `test_every_ignored_{,golden_,json_,json_spawn_,json_delete_,json_lock_,json_toggle_,json_update_,readme_}test_takes_the_root_lock` enforce it for each file in `tests/`), so running a binary with more threads is safe too.
 - Explore interactively: `docker run --rm -it -v "$PWD:$PWD" -w "$PWD" e2sp-e2e:nginx` (then e.g. `target/debug/e2sp spawn a.test`, `curl -H 'Host: a.test' http://127.0.0.1`).
 - PHP versions: `--build-arg PHP_VERSIONS="…"` (default `8.1 8.3 8.5`). Keep all three for the test suite: `test_spawn_with_php_as_root` uses 8.3, `test_update_php_as_root` switches 8.1 → 8.5, and the `qa_*` tests use the default 8.5. Without 8.1 or 8.3 the two `--php` tests still pass, but only through their "not available" branch.
 - Needs internet: the fixture and every WordPress spawn download `wordpress.org/latest.tar.gz` (the `test_mirror_*` tests a pinned `wordpress.org/wordpress-<ver>.tar.gz`, set through `[wordpress] download_url`).
@@ -200,6 +200,10 @@ Not covered: public DNS, Let's Encrypt's own limits and wording, IPv6 validation
 `*_as_root` in `tests/json_toggle.rs` (domains `toggle*.e2sp.test`, `E2SP_E2E=1` only): how each `activate --json` and `deactivate --json` ends, offline; golden files in `tests/golden/json/toggle/`. A rename that breaks the configuration is made with the real nginx, also in the way only `nginx -t` notices, and must be undone; `recovery` is run as given, and nginx must then serve the site or not.
 
 `*_as_root` in `tests/json_update.rs` (domains `json-up-*.e2sp.test`, `E2SP_E2E=1`, fake acme.sh): how `update --json` ends for each kind of failure, with golden files in `tests/golden/json/update/`; offline, WP-CLI is `SimulatedWpCli`. The strict reader also checks that `error` follows from `steps`. `recovery` runs as pasted, and an update killed at its reload or during its setup is repeated. For each document with passwords the tests check that they are in no other field and not in the log, also when WP-CLI prints them. Two tests download wordpress.org: there the returned logins must work, and the commands in `details` finish a partial setup.
+
+## README example tests
+
+`*_as_root` in `tests/readme_examples.rs` (domains `readme-*.e2sp.test`, `E2SP_E2E=1` only, `complete_as_root` needs the fake acme.sh): the shell examples of the README's "Use from scripts and agents", taken from its text, run as written in every branch, with a `sudo` that takes `-n`. They are why the image has `jq`. Offline.
 
 ## Host lock tests
 
