@@ -83,9 +83,10 @@ use std::process::ExitCode;
 ///
 /// - `0` - Successful execution
 /// - `1` - Error during execution (missing privileges, failed operations, a
-///   panic, etc.), or the `--json` document or a generated password could not
-///   be written
+///   panic, etc.), or, without `--json`, a generated password could not be
+///   written
 /// - `2` - The command line does not parse
+/// - `3` - With `--json`: the document could not be written
 fn main() -> ExitCode {
     start(|| match cli::args::try_get_matches() {
         Ok(matches) => run(&matches),
@@ -116,7 +117,7 @@ fn start(work: impl FnOnce() -> ExitCode) -> ExitCode {
 ///
 /// # Returns
 ///
-/// clap's exit code (0 or 2), or 1 if a document cannot be written.
+/// clap's exit code (0 or 2), or see [`with_document`].
 fn finish_unparsed(error: &clap::Error) -> ExitCode {
     if error.use_stderr() && asks_for_json(std::env::args_os()) {
         return with_document(None, || {
@@ -170,7 +171,8 @@ fn finish(command: &str, json: bool, run: impl FnOnce() -> Outcome) -> ExitCode 
 ///
 /// # Returns
 ///
-/// The exit code; 1 without calling `run` if stdout cannot be reserved.
+/// The exit code (3 if the document cannot be written); 1 without calling
+/// `run` if stdout cannot be reserved.
 fn with_document(command: Option<&str>, run: impl FnOnce() -> Outcome) -> ExitCode {
     match StdoutGuard::take() {
         Ok(stdout) => {

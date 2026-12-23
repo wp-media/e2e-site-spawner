@@ -6,7 +6,7 @@
 
 - `e2sp <command> --json` prints **exactly one JSON document on stdout**. Human text goes to stderr as a live log. Without the flag, stdout and stderr keep today's text.
 - The document says whether the run worked (`ok`), what exists now (`result`, including every WordPress user **with password**), why it failed (`error.code`), what is left behind (`error.state`) and the exact commands that finish or undo it (`error.recovery`).
-- Exit codes stay 0 success, 1 failure, 2 usage error.
+- Exit codes stay 0 success, 1 failure, 2 usage error. New, in JSON mode only: 3, the document could not be written.
 - `--json` swaps file descriptors first, so every print and every child process writes to stderr. The real work is replacing 37 `process::exit` calls with returned errors, one command at a time.
 - Small fixes come first (J0.x): partial files after failed writes, no nginx reload after a rollback, crash on a closed pipe, no time limit on nginx, late refusals. They help human mode too.
 - One lock per host makes overlapping runs wait, up to 2400 s by default, adjustable with `--wait <SECONDS>`.
@@ -63,7 +63,7 @@ User decisions are marked **(user)** and are final.
 | `ok` | bool | `true` exactly when the exit code is 0 |
 | `result` | object or null | Per command. `null` when the run was refused before its first step, and for every failed `spawn` (its site is rolled back, or removed by `recovery`). Otherwise set, even when `ok` is false |
 | `error` | object or null | `null` exactly when `ok` is true |
-| `warnings` | array | `{code, path, message}`; the run went on. `path`: the file or directory concerned, else `null`. It is an exact value (not cleaned, any character); bytes that are not UTF-8 become `U+FFFD`, so such a path names no file |
+| `warnings` | array | `{code, path, message}`; the run went on. `path`: the file or directory concerned (also one that is missing, e.g. the `index.html` of `index_not_created`), else `null`. It is an exact value (not cleaned, any character); bytes that are not UTF-8 become `U+FFFD`, so such a path names no file |
 
 Every field listed in this contract is always present; "no value" is `null` or `[]`.
 
@@ -98,10 +98,11 @@ Every field listed in this contract is always present; "no value" is `null` or `
 | `--help`, `--version` where clap accepts them (`e2sp --version`, `e2sp list --json --help`) | human text: the one exception to "stdout is JSON". `list --json --version` and `--json --help` are usage errors | 0 |
 | Signal, `kill -9`, consumer timeout | empty or cut, no rollback | killed by the signal |
 | `sudo` refuses, or an e2sp without `--json` | empty | 1 or 2 |
-| The document cannot be written (reader gone, disk full) | empty or cut; stderr says so and names the password reset command | 1 |
+| The document cannot be written (reader gone, disk full), whatever the outcome | empty or cut; stderr says so and names what only the document knew: the password reset commands or `recovery` | 3 |
+| stdout cannot be reserved: nothing ran | empty | 1 |
 | stdout closed at start (`>&-`) | lost: Rust opens `/dev/null` instead | as the run |
 
-**Empty or unparsable stdout means "outcome unknown".** Never delete automatically in that case, unless the caller knows the name was free before the run: nothing may have run at all, and the name may belong to a healthy site.
+**No complete document means "outcome unknown"**, except with exit 1 or 2: then nothing ran. That is why a lost document has its own exit code: `sudo` refusing gives 1 too. Never delete automatically in that case, unless the caller knows the name was free before the run: nothing may have run at all, and the name may belong to a healthy site.
 
 ### Results
 
@@ -295,7 +296,8 @@ A time limit has no code of its own: the code names the step, the message says i
 - No version bump: new fields, codes, `status` and `state` values. Consumers must ignore unknown fields and treat unknown codes and values as generic: an error code as a failure, a `state` as `partial`, a warning as information.
 - `result` may be set when `ok` is false, and may then hold the only copy of a password.
 - The README names all three `state` values and the shape of `rollback` from the start.
-- `schema_version` + 1: removing or renaming a field or code, changing its type or meaning, or changing the exit code of a situation.
+- A situation keeps its `error.code`; finer detail comes in new fields, new codes are for new situations.
+- `schema_version` + 1: removing or renaming a field or code, changing its type or meaning, or changing the code or exit code of a situation. One number for all commands; consumers stop on a higher one.
 - `message`, `details`, `messages` and stderr can change at any time.
 
 ### Contract tests
@@ -426,7 +428,7 @@ Every phase: validation suite and Docker e2e green; from J0.5 on the golden file
 - **Shipped:** `cli::outcome` (codes, `CommandOutput`, `CommandError`, `SafeText`, envelope), `cli::json_output` (`StdoutGuard`, `asks_for_json`), `main() -> ExitCode` (`run`, `finish_unparsed`, `with_document`), `require_elevated_privileges` returns `not_root`, `list_sites` split into `collect_sites`, `print_listing` and `list_output`. `#![deny(clippy::exit)]`; each unconverted function has an `#[expect]` that names its phase.
 - **Contract tests** 1-4: `tests/json_contract.rs`, strict reader `tests/support/json.rs` (use it for every `--json` test), codes in `tests/golden/json/codes.txt`; `cli::outcome` pins whole documents byte for byte.
 - **`StdoutGuard`:** descriptor 1 is never switched back, so text still buffered at exit goes to stderr. Checked: a child that inherits stdout writes to stderr and does not get the saved descriptor (close-on-exec); descriptors closed at start; SIGINT, SIGTERM, SIGHUP and SIGKILL leave stdout empty. If stdout cannot be reserved: reason on stderr, exit 1, nothing run.
-- **Added to the spec:** three warning codes with a `path` instead of the planned `config_skipped`, see [Results](#results); an active config is listed before a deactivated one of the same name (was directory order, in human mode too); `SafeText` exists already, without limits, because file names and the command line reach the document; a document that cannot be written already gives exit 1 and a line on stderr.
+- **Added to the spec:** three warning codes with a `path` instead of the planned `config_skipped`, see [Results](#results); an active config is listed before a deactivated one of the same name (was directory order, in human mode too); `SafeText` exists already, without limits, because file names and the command line reach the document; a document that cannot be written already gives its own exit code (1, since J2.2: 3) and a line on stderr.
 - **Human `list` changed too:** a site whose `server` block is written `server{` or with the brace on another line is listed (`nginx::https_block::has_server_block`; when in doubt it says yes); a `conf.d` that exists but is no readable directory ends with exit 1 instead of "No Nginx configuration directory found" and 0.
 
 ### J1.2: Hardening ✅
@@ -434,11 +436,11 @@ Every phase: validation suite and Docker e2e green; from J0.5 on the golden file
 - **Panics:** `cli::panic_guard`. `guarded` wraps everything after `StdoutGuard::take()` except writing the document, in both modes: `internal_error`, exit 1 (was 101), `unchanged` only for `list` and usage errors, else `partial`. The hook prints place, version and thread, plus the calling e2sp function when the place is outside `src/` (e.g. in std; found by name in a backtrace, release build included); the message only if it is a constant of the program, since one built at run time can quote a password (a bad string slice quotes the whole string). `RUST_BACKTRACE` still works. A profile with `panic = "abort"` does not compile.
 - **Helper threads** (pipe readers and writer, MySQL connect): their panic was already turned into an error of the call; only the printed text changed.
 - **Not covered:** a second panic while unwinding, or a stack overflow, aborts: killed by a signal, stdout empty.
-- **Slow readers:** `write_fully` repeats `Interrupted`, sleeps 10 ms on `WouldBlock`, without a limit, as a blocking write would wait. A reader that leaves ends it (exit 1), signals still kill.
+- **Slow readers:** `write_fully` repeats `Interrupted`, sleeps 10 ms on `WouldBlock`, without a limit, as a blocking write would wait. A reader that leaves ends it (exit 3), signals still kill.
 - **Lost login, human mode:** `print_setup_summary` flushes std's buffer, then writes the block straight to the descriptor (`term::write_stdout`), so a failed line cannot surface later. If that fails and a password was generated: exit 1, no rollback, and a note on stderr with one command per such user. A full non-blocking pipe counts as failed at once. When a later step of `update --setup` failed, the login goes to stderr and may be lost with it (exit 1 already). Not detectable: text the system took but nobody read, and `>&-` or `/dev/null`.
 - **Reset command:** the sandboxed argv e2sp itself uses (`manual_step_lines`), `wp user update <user> --skip-email --prompt=user_pass`. Without `--skip-email` WordPress mails the user (seen: `sendmail: not found`). An empty answer changes nothing; WP-CLI shows the new password, and the note says so (all checked, WP-CLI 3.0.1).
 - **`SafeText`:** 4 KiB per line and 64 KiB per text, mark included, cut between characters. `warnings` has no limit on the number of entries, and `path` is never cut: tools need them.
-- **For J5.3:** `StdoutGuard::finish` prints `CommandOutput::if_lost` when the document cannot be written (`PreparedSetup::lost_document_lines`). An `Err` outcome that holds passwords needs the same field.
+- **For J5.3:** `StdoutGuard::finish` prints `CommandOutput::if_lost` when the document cannot be written (`PreparedSetup::lost_document_lines`), or an error's `recovery` (`outcome::lost_document_lines`). An `Err` outcome that holds passwords needs `if_lost` too.
 - **Raw nginx output:** `reload_nginx` (`finish_reload`) passes nginx's stderr on unquoted, `reload_nginx_quietly` only for a failed reload. Only root-written configs influence it. If it is ever recorded as a warning, it must go through `SafeText`.
 
 ### J1.3: Preflight checks return errors ✅
@@ -460,7 +462,7 @@ Every phase: validation suite and Docker e2e green; from J0.5 on the golden file
 - **`state`** (`cli::recovery`, pure) is `partial` if any of these holds, else `rolled_back`, or `unchanged` without a completed step:
   - `provision` panicked, or a rollback step failed;
   - a new file or directory could not be removed again (`FileCreationError::Leftover`), unless the rollback then removed the directory around it; likewise the private download directory in `/tmp` (`DownloadLeft`);
-  - a database or its grant may be left: `CREATE DATABASE` got no answer (timeout **or** lost connection), or could not be undone (`db::create_site_database` → `CreateFailure::left`); or the database was dropped but its grant not revoked (`DropOutcome::GrantLeft`, a failed `database` step).
+  - a database or its grant may be left: `CREATE DATABASE` got no answer (timeout **or** lost connection), or could not be undone (`db::create_site_database` → `CreateFailure::left`); or the database was dropped but its grant not revoked (`DropOutcome::GrantLeft`, a failed `database` step), or the `GRANT` got no answer and its session could not be ended, so it may still be applied (`StatementFailure::pending`).
 - **`recovery`**, always in this order. Every command was run as pasted, on both databases and with the real acme.sh:
 
 | Leftover | Commands |
@@ -484,10 +486,12 @@ Every phase: validation suite and Docker e2e green; from J0.5 on the golden file
 - **Added to the spec (decided):**
   - The document escapes control characters from U+007F on, line separators (U+0085, U+2028, U+2029) and invisible or text-reversing characters as `\uXXXX`: some readers split lines there (Python's `splitlines`), terminals obey some. Parsed values are the same.
   - A step's secret in WP-CLI's stderr becomes `***`, in human mode too (`WpCliError::redacted`): PHP of the site can write anything there. Only the exact value, from 8 characters on; an escaped or cut form is not recognized.
-  - A lost document always says that the site was created and stays; with generated passwords, the reset commands follow.
+  - A lost document of a success always says that the site was created and stays; with generated passwords, the reset commands follow. After a `partial` failure the `recovery` commands follow.
+  - A deactivated site is `site_deactivated` with the `activate` hint also if its directory exists, as it normally does, in human mode too. An active config next to it, or a directory alone, is `site_exists`.
+  - What nginx says about a failed reload is printed apart, so the document adds it: to `details`, and to the `nginx_reload` step of the rollback (`ReloadError::with_output`, `sites::StillLoaded`).
   - The log says `Login: see the JSON result` where the login would be.
   - New warning codes: `php_cli_fallback`, `grant_not_revoked`, `mysql_session_not_ended`, `ssl_ownership_failed`, `index_not_created`. `acme_unusable` comes from `delete` only: J4.2.
-- **Tests** (`tests/json_spawn.rs`): byte-for-byte documents and logs in `tests/golden/json/spawn/` (static, WordPress, `--setup`, `--ssl --setup`, odd profile passwords, warnings, name taken, one rollback, one `partial`); code, state and rollback steps of every refusal and failing step; both logins through WP-CLI and the login form; `recovery` run as given; SIGINT; hostile acme.sh output; lost documents. Passwords are searched for in the log, the arguments and environment of all processes, and the files of the host, also after failed setup steps that print them. Shared helpers: `tests/support/spawn_env.rs`.
+- **Tests** (`tests/json_spawn.rs`): byte-for-byte documents and logs in `tests/golden/json/spawn/` (static, WordPress, `--setup`, `--ssl --setup`, odd profile passwords, warnings, name taken, one rollback, one `partial`); code, state and rollback steps of every refusal and failing step; both logins through WP-CLI and the login form; `recovery` run as given; SIGINT; hostile acme.sh output; lost documents; umask 077. Passwords are searched for in the log, the arguments and environment of all processes, and the files of the host, also after failed setup steps that print them. Shared helpers: `tests/support/spawn_env.rs`.
 - **For J4 and J5:** an error carries `warnings` now, but no `result` and no `if_lost`. A failed `delete` or `update` needs them; clippy then wants the error boxed (`result_large_err`, 128 bytes).
 
 ### J3: Host lock
@@ -657,29 +661,9 @@ Entry `setup`. `installed` and `users`:
 ### J6: Wrap-up
 
 - One test runs every subcommand of `build_cli()` with `--json` as non-root and checks the document, so a new command without `--json` fails.
-- README "Use from scripts and agents" (exists since J2.2 for `spawn` and `list`): add the other commands. Its example and the rules:
+- README "Use from scripts and agents" (exists since J2.2 for `spawn` and `list`): add the other commands, and `--wait` to its timeout advice (a caller's own limit must cover `--wait` plus the run). With the host lock, relax "one command per site at a time".
 
-```bash
-umask 077
-sudo -n e2sp spawn "$site" --setup --json >result.json 2>e2sp.log
-if ! jq -e . result.json >/dev/null 2>&1; then
-  echo "outcome unknown, see e2sp.log" >&2
-elif jq -e .ok result.json >/dev/null; then
-  jq -r '.result.wordpress.users[] | select(.role == "administrator") | .username, .password' result.json
-else
-  jq -r '.error | "\(.code) (\(.state)): \(.message)"' result.json >&2
-fi
-```
-
-Rules for consumers:
-- Decide by `ok` and `error.code`, never by text.
-- Keep stdout and stderr apart (no `2>&1`, no `ssh -t`) and read both, or send stderr to a file. A full pipe that nobody reads blocks e2sp.
-- Read `result` even when `ok` is false: it can hold the only copy of a password.
-- Do not kill a running spawn, since nothing is rolled back. A timeout of your own must cover `--wait` plus the run.
-- Store the document with mode 0600. In GitHub Actions, mask each password (`::add-mask::`) before anything prints it.
-- Run `recovery` commands only as given, and only right after the run.
-
-**Done when:** the README example runs as written in Docker for all three branches.
+**Done when:** the README examples run as written in Docker, each branch of them.
 
 ## Risks
 

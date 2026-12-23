@@ -22,10 +22,14 @@ const SCHEMA_VERSION: u32 = 1;
 const EXIT_OK: u8 = 0;
 
 /// Exit code of a refused or failed run.
-pub const EXIT_FAILURE: u8 = 1;
+const EXIT_FAILURE: u8 = 1;
 
 /// Exit code of a command line that does not parse (clap's own).
 const EXIT_USAGE: u8 = 2;
+
+/// Exit code of a `--json` run whose document could not be written, however
+/// the run itself ended.
+pub const EXIT_DOCUMENT_LOST: u8 = 3;
 
 /// Defines an enum of stable codes: each variant, its text in the document
 /// and, for the tests, the list of all of them. Add each new code to
@@ -554,7 +558,30 @@ pub fn with_warnings(mut outcome: Outcome, mut recorded: Vec<Warning>) -> Outcom
     outcome
 }
 
-/// The process exit code of `outcome`.
+/// What stderr says if the document of `outcome` cannot be written: whatever
+/// only the document knows and somebody must act on.
+///
+/// # Returns
+///
+/// [`CommandOutput::if_lost`], or the `recovery` commands of an error; empty if
+/// there is nothing to do.
+pub fn lost_document_lines(outcome: &Outcome) -> Vec<String> {
+    let error = match outcome {
+        Ok(output) => return output.if_lost.clone(),
+        Err(error) if error.recovery.is_empty() => return Vec::new(),
+        Err(error) => error,
+    };
+    let what =
+        "  Something of this run is left. Run these commands at once, as root, in this order:";
+    let commands = error
+        .recovery
+        .iter()
+        .map(|command| format!("    {command}"));
+    std::iter::once(what.to_string()).chain(commands).collect()
+}
+
+/// The process exit code of `outcome`, unless its document is lost
+/// ([`EXIT_DOCUMENT_LOST`]).
 pub fn exit_code(outcome: &Outcome) -> u8 {
     match outcome {
         Ok(_) => EXIT_OK,
@@ -736,6 +763,34 @@ mod tests {
         let state = |state| serde_json::to_value(state).unwrap();
         assert_eq!(state(SiteState::RolledBack), "rolled_back");
         assert_eq!(state(SiteState::Unchanged), "unchanged");
+    }
+
+    #[test]
+    fn a_lost_document_leaves_what_to_do() {
+        let output = CommandOutput {
+            if_lost: vec!["  a".into()],
+            ..CommandOutput::default()
+        };
+        assert_eq!(lost_document_lines(&Ok(output)), ["  a"]);
+        assert_eq!(lost_document_lines(&Ok(CommandOutput::default())), [""; 0]);
+
+        let error = |recovery: &[&str]| {
+            let after = Aftermath {
+                state: SiteState::Partial,
+                recovery: recovery.iter().map(ToString::to_string).collect(),
+                rollback: None,
+            };
+            Err(CommandError::after_rollback(
+                ErrorCode::SslFailed,
+                "x",
+                after,
+            ))
+        };
+        assert_eq!(lost_document_lines(&error(&[])), [""; 0]);
+        let lines = lost_document_lines(&error(&["rm -r /a", "nginx -t && nginx -s reload"]));
+        assert!(lines[0].contains("at once, as root, in this order:"));
+        let commands = ["    rm -r /a", "    nginx -t && nginx -s reload"];
+        assert_eq!(lines[1..], commands);
     }
 
     /// Passwords are exact: nothing is cleaned, trimmed or cut, and the

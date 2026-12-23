@@ -797,26 +797,32 @@ mod tests {
         let steps = plan(&SetupProfile {
             options: [
                 ("key".to_string(), OptionValue::Str("licence-1234".into())),
-                ("short".to_string(), OptionValue::Str("on".into())),
+                ("short".to_string(), OptionValue::Str("seven-7".into())),
+                (
+                    "long_enough".to_string(),
+                    OptionValue::Str("eight--8".into()),
+                ),
             ]
             .into(),
             ..profile()
         });
+        // As PHP has the value: without the line end of a password.
         let quotes_stdin = Mock::new(|s: &WpCliStep| {
             let stdin = s.stdin.clone().unwrap_or_default();
-            Err(failed(&format!("Error on \"{stdin}\"")))
+            Err(failed(&format!("Error on \"{}\"", stdin.trim_end())))
         });
         let error = |label: &str| {
             let step = steps.iter().find(|s| s.cli.label == label).unwrap();
             run_step(&quotes_stdin, step).unwrap_err().to_string()
         };
         let install = error(CORE_INSTALL_LABEL);
-        assert!(install.contains("Error on \"***"), "{install}");
+        assert!(install.contains("Error on \"***\""), "{install}");
         assert!(!install.contains("s3cr3t"), "{install}");
         assert!(error("set option key").contains("Error on \"***\""));
+        assert!(error("set option long_enough").contains("Error on \"***\""));
         // Public, or too short to be told from other text.
         assert!(error("set option blog_public").contains("\"0\""));
-        assert!(error("set option short").contains("Error on \"on\""));
+        assert!(error("set option short").contains("Error on \"seven-7\""));
 
         let timed_out = WpCliError::TimedOut {
             label: "x".into(),

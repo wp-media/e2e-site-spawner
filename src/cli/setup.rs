@@ -935,6 +935,30 @@ mod tests {
         assert!(lines.iter().all(|l| !l.contains("Second-Pass-123")));
     }
 
+    /// The document's `password_source`, with one password of each kind.
+    #[test]
+    fn created_users_have_their_own_password_source() {
+        use PasswordSource::{Generated, Profile};
+        let secret = || Some(Secret::new("From-Profile-1".to_string()));
+        for (admin, second, sources) in [
+            (secret(), None, [Profile, Generated]),
+            (None, secret(), [Generated, Profile]),
+        ] {
+            let profile = SetupProfile {
+                admin_password: admin,
+                non_admin_password: second,
+                ..SetupProfile::default()
+            };
+            let users = created_users(&resolve(&profile, SITE).expect("resolves"));
+            let found: Vec<_> = users.iter().map(|user| user.password_source).collect();
+            assert_eq!(found, sources);
+            for user in users {
+                let from_profile = user.password.expose() == "From-Profile-1";
+                assert_eq!(from_profile, user.password_source == Profile);
+            }
+        }
+    }
+
     #[test]
     fn full_summary_without_a_second_user_ends_with_the_admin() {
         let profile = SetupProfile {

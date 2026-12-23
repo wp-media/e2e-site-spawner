@@ -32,6 +32,7 @@ use crate::constants::{
     WP_CONFIG_E2SP_MARKER, WP_UPLOADS_PERMISSIONS, WP_UPLOADS_RELATIVE_PATH,
 };
 use crate::nginx;
+use crate::nginx::ReloadError;
 use crate::nginx::config::ConfigCheckError;
 use crate::utils::bounded_process::{self, Input, ProcError, timed_out_message};
 use crate::utils::db::{self, DropOutcome};
@@ -267,9 +268,10 @@ pub fn revert_site_spawn(
         );
         match unloaded {
             Ok(()) => rollback.done(StepCode::NginxReload),
-            Err(cause) => {
-                err!("{}", still_served_message(site_name, &cause));
-                rollback.failed(StepCode::NginxReload, Left::NginxReload, &cause);
+            Err(why) => {
+                err!("{}", still_served_message(site_name, &why.advice));
+                let message = format!("Nginx may still serve the site: {}", why.cause);
+                rollback.failed(StepCode::NginxReload, Left::NginxReload, &message);
             }
         }
     }
@@ -317,6 +319,16 @@ fn nginx_loaded_site(steps: &[SpawnSteps]) -> bool {
         .any(|step| matches!(step, SpawnSteps::NginxReloaded))
 }
 
+/// Why [`unload_site`] did not make Nginx drop the site.
+#[derive(Debug, PartialEq, Eq)]
+struct StillLoaded {
+    /// The complete cause, with nginx's output: for the document.
+    cause: String,
+    /// The cause in short and what to do about it, on one line without a full
+    /// stop: for [`still_served_message`].
+    advice: String,
+}
+
 /// Makes Nginx drop a site whose config file was removed: checks the
 /// remaining configuration, then reloads.
 ///
@@ -331,26 +343,33 @@ fn nginx_loaded_site(steps: &[SpawnSteps]) -> bool {
 ///
 /// # Errors
 ///
-/// Why Nginx was not reloaded and what to do about it, on one line, for
-/// [`still_served_message`].
+/// Why Nginx was not reloaded.
 fn unload_site(
     config_path: &str,
     check: impl FnOnce() -> Result<(), ConfigCheckError>,
-    reload: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
+    reload: impl FnOnce() -> Result<(), ReloadError>,
+) -> Result<(), StillLoaded> {
     let gone =
         fs::symlink_metadata(config_path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
     if !gone {
-        return Err(format!("'{config_path}' could not be removed. Remove it"));
+        let cause = format!("'{config_path}' could not be removed");
+        let advice = format!("{cause}. Remove it");
+        return Err(StillLoaded { cause, advice });
     }
-    check().map_err(|e| match e {
-        // nginx's own output is left out: the printed command shows it again.
-        ConfigCheckError::Invalid(_) => {
-            "the remaining Nginx configuration is invalid. Fix it".to_string()
-        }
-        ConfigCheckError::NotChecked(e) => fix_cause_first(&e),
+    check().map_err(|e| StillLoaded {
+        cause: e.to_string(),
+        advice: match e {
+            // nginx's own output is left out: the printed command shows it again.
+            ConfigCheckError::Invalid(_) => {
+                "the remaining Nginx configuration is invalid. Fix it".to_string()
+            }
+            ConfigCheckError::NotChecked(e) => fix_cause_first(&e),
+        },
     })?;
-    reload().map_err(|e| fix_cause_first(&e))
+    reload().map_err(|e| StillLoaded {
+        cause: e.with_output(),
+        advice: fix_cause_first(&e.to_string()),
+    })
 }
 
 /// The first line of an nginx command's `error` and the advice to fix it
@@ -370,7 +389,7 @@ fn fix_cause_first(error: &str) -> String {
 /// # Arguments
 ///
 /// * `site_name` - Name of the site being reverted
-/// * `cause` - From [`unload_site`]
+/// * `cause` - [`StillLoaded::advice`]
 fn still_served_message(site_name: &str, cause: &str) -> String {
     format!(
         "✗ Nginx may still serve site '{site_name}': {cause}, then run: sudo nginx -t && sudo systemctl reload nginx"
@@ -2673,13 +2692,23 @@ define('NONCE_SALT',       'put your unique phrase here');
         }
     }
 
-    /// Runs [`unload_site`] with canned nginx results; also returns which
-    /// commands ran, in order.
+    /// [`unload_fully`] with the advice of an error only.
     fn unload_with(
         config_path: &Path,
         check: Result<(), ConfigCheckError>,
         reload: Result<(), String>,
     ) -> (Result<(), String>, Vec<&'static str>) {
+        let (result, ran) = unload_fully(config_path, check, reload.map_err(ReloadError::Failed));
+        (result.map_err(|why| why.advice), ran)
+    }
+
+    /// Runs [`unload_site`] with canned nginx results; also returns which
+    /// commands ran, in order.
+    fn unload_fully(
+        config_path: &Path,
+        check: Result<(), ConfigCheckError>,
+        reload: Result<(), ReloadError>,
+    ) -> (Result<(), StillLoaded>, Vec<&'static str>) {
         let ran = std::cell::RefCell::new(Vec::new());
         let result = unload_site(
             config_path.to_str().unwrap(),
@@ -2758,6 +2787,48 @@ define('NONCE_SALT',       'put your unique phrase here');
         let (result, ran) = unload_with(&gone, Ok(()), Err(error.into()));
         assert_eq!(result, Err(format!("{error}. Fix the cause")));
         assert_eq!(ran, ["check", "reload"]);
+    }
+
+    /// The document gets nginx's output, the terminal a line without it.
+    #[test]
+    fn test_unload_site_keeps_the_whole_cause_for_the_document() {
+        let dir = TempDir::new().unwrap();
+        let gone = dir.path().join("a.test.conf");
+        let there = dir.path().to_path_buf();
+        let invalid = || Err(ConfigCheckError::Invalid("failed:\n    | [emerg] x".into()));
+        let refused = || {
+            Err(ReloadError::Refused {
+                message: "status 1".into(),
+                output: "\n    | [emerg] y".into(),
+            })
+        };
+        let not_removed = format!("'{}' could not be removed", there.display());
+        for (path, check, reload, cause, advice) in [
+            (
+                &there,
+                Ok(()),
+                Ok(()),
+                not_removed.as_str(),
+                format!("{not_removed}. Remove it"),
+            ),
+            (
+                &gone,
+                invalid(),
+                Ok(()),
+                "failed:\n    | [emerg] x",
+                "the remaining Nginx configuration is invalid. Fix it".into(),
+            ),
+            (
+                &gone,
+                Ok(()),
+                refused(),
+                "status 1\n    | [emerg] y",
+                "status 1. Fix the cause".into(),
+            ),
+        ] {
+            let why = unload_fully(path, check, reload).0.unwrap_err();
+            assert_eq!((why.cause.as_str(), why.advice), (cause, advice));
+        }
     }
 
     #[test]

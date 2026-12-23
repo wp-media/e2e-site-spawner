@@ -37,7 +37,7 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 
 use crate::constants::{NGINX_HTTP_CONFIG_MARKER, NGINX_HTTPS_CONFIG_MARKER};
-use crate::nginx::command::{ReloadError, run_nginx, run_reload};
+use crate::nginx::command::{ReloadError, run_reload};
 use crate::utils::fs_new;
 use crate::utils::sites::FileCreationError;
 use crate::utils::term::out;
@@ -563,7 +563,8 @@ fn write_temp_then_rename(
 /// ensure proper sudo configuration or run the application with appropriate permissions.
 pub fn reload_nginx() -> Result<(), ReloadError> {
     let output = run_reload()?;
-    finish_reload(&output, &mut io::stdout(), &mut io::stderr()).map_err(ReloadError::Failed)
+    finish_reload(&output, &mut io::stdout(), &mut io::stderr())
+        .map_err(|status| ReloadError::refused(status, &output))
 }
 
 /// [`reload_nginx`] that prints nginx's output only if the reload failed.
@@ -573,9 +574,10 @@ pub fn reload_nginx() -> Result<(), ReloadError> {
 /// # Errors
 ///
 /// See [`reload_nginx`].
-pub fn reload_nginx_quietly() -> Result<(), String> {
-    let output = run_nginx(&["-s", "reload"])?;
+pub fn reload_nginx_quietly() -> Result<(), ReloadError> {
+    let output = run_reload()?;
     finish_quiet_reload(&output, &mut io::stdout(), &mut io::stderr())
+        .map_err(|status| ReloadError::refused(status, &output))
 }
 
 /// [`finish_reload`] that prints nothing for a successful run.

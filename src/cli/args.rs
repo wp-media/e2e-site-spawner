@@ -205,11 +205,12 @@ pub fn build_cli() -> Command {
                     stdout holds exactly one line, a JSON document. Everything else goes to stderr, as a log without passwords.\n    \
                     The document holds the password of every WordPress user created by --setup, also the ones set in the config\n    \
                     file: store it with mode 0600 and keep it out of CI logs.\n    \
-                    ok            true exactly when the exit code is 0 (1: refused or failed, 2: usage error)\n    \
+                    ok            true exactly when the exit code is 0 (1: refused or failed, 2: usage error, 3: document lost)\n    \
                     result        the site: url, docroot, nginx_config, php_version, ssl, wordpress (login_url, database, users); null on failure\n    \
                     error.code    why it failed, e.g. site_exists\n    \
                     error.state   unchanged | rolled_back | partial (then run the commands in error.recovery at once, as root, in order)\n    \
-                    Empty stdout  outcome unknown (killed), or the document could not be written (exit 1, see stderr)\n    \
+                    Empty stdout  exit 1: nothing ran (e.g. sudo refused), see stderr; else the outcome is unknown: killed, or\n    \
+                                  the document could not be written (exit 3, see stderr)\n    \
                     Full reference: README, \"Use from scripts and agents\"")
                 .arg(
                     site_name_arg("The name of the site to create"),

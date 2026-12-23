@@ -25,7 +25,7 @@ use crate::constants::{
 use crate::nginx::config::{
     ConfigCheckError, NginxConfig, NginxProtocol, validate_nginx_configuration,
 };
-use crate::nginx::managed::SiteConfigs;
+use crate::nginx::managed::{ConfigFileState, SiteConfigs};
 use crate::nginx::{ReloadError, append_to_nginx_file, create_nginx_file, reload_nginx};
 use crate::utils::acme_bin::{AcmeBinary, acme_binary};
 use crate::utils::db::{self, CreateFailure, DbError};
@@ -325,8 +325,9 @@ fn check_spawn(
     })
 }
 
-/// Refuses a name whose site directory or config exists, also a deactivated
-/// one.
+/// Refuses a name whose site directory or config exists. A deactivated site
+/// normally still has its directory, so its config is looked at first; with an
+/// active config next to it, `activate` would not help.
 ///
 /// # Arguments
 ///
@@ -337,15 +338,17 @@ fn check_spawn(
 /// `site_exists` or `site_deactivated`, printed.
 fn check_name_unused(config: &NginxConfig) -> Result<(), CommandError> {
     let site_name = &config.site_name;
-    if sites::check_if_site_exists(config) {
+    let configs = SiteConfigs::inspect(&config.nginx_config_file_path);
+    let has_active = configs.active != ConfigFileState::Absent;
+    if !has_active && let Some(lines) = deactivated_spawn_refusal(site_name, &configs) {
+        return Err(CommandError::refusal(ErrorCode::SiteDeactivated, &lines));
+    }
+    // An active config that cannot be looked up counts as one.
+    if has_active || sites::check_if_site_exists(config) {
         let line = format!("✗ Site '{site_name}' seems to already exist. Cannot continue.");
         return Err(CommandError::refusal(ErrorCode::SiteExists, &[line]));
     }
-    let configs = SiteConfigs::inspect(&config.nginx_config_file_path);
-    match deactivated_spawn_refusal(site_name, &configs) {
-        None => Ok(()),
-        Some(lines) => Err(CommandError::refusal(ErrorCode::SiteDeactivated, &lines)),
-    }
+    Ok(())
 }
 
 /// `spawn --setup` preflight, before any mutation: resolves `profile` for
@@ -394,12 +397,12 @@ fn announce(plan: &SpawnPlan) {
     }
 }
 
-/// Why [`provision`] stopped. Its text is already printed.
+/// Why [`provision`] stopped. Already printed.
 #[derive(Debug)]
 struct ProvisionError {
     /// Stable code.
     code: ErrorCode,
-    /// The printed text.
+    /// The printed text, with nginx's output if that was printed apart.
     text: String,
     /// What the failed step left although it is not in the recorded steps.
     left: Option<Left>,
@@ -609,7 +612,7 @@ fn record_first_reload(
     reloaded: Result<(), ReloadError>,
     steps: &mut Vec<SpawnSteps>,
 ) -> Result<(), ProvisionError> {
-    if !matches!(reloaded, Err(ReloadError::Failed(_))) {
+    if matches!(reloaded, Ok(()) | Err(ReloadError::TimedOut(_))) {
         steps.push(SpawnSteps::NginxReloaded);
     }
     reloaded.map_err(|e| reload_failed(&e))
@@ -636,10 +639,15 @@ fn config_failed(block: &str, error: &ConfigCheckError) -> ProvisionError {
     ProvisionError::report(ErrorCode::NginxConfigFailed, text)
 }
 
-/// The error for a failed reload: `nginx_reload_failed`.
+/// The error for a failed reload: `nginx_reload_failed`. nginx's output is
+/// already printed, so only the document gets it.
 fn reload_failed(error: &ReloadError) -> ProvisionError {
-    let text = format!("✗ Failed to reload Nginx: {error}");
-    ProvisionError::report(ErrorCode::NginxReloadFailed, text)
+    let text = |error: &str| format!("✗ Failed to reload Nginx: {error}");
+    let printed = ProvisionError::report(ErrorCode::NginxReloadFailed, text(&error.to_string()));
+    ProvisionError {
+        text: text(&error.with_output()),
+        ..printed
+    }
 }
 
 /// Gets a certificate and adds the HTTPS block. acme.sh reloads nginx.
@@ -858,12 +866,17 @@ fn write_wp_config(
 /// Creates the page of a static site. A failure is only a warning: the site is
 /// served, it just has no page yet.
 fn create_default_page(config: &NginxConfig) {
-    let path = format!("{}/index.html", config.root);
+    let path = default_page(&config.root);
     let created =
         sites::create_file_with_content_if_not_exists(&path, HTML_DEFAULT_INDEX_FILE, None);
     if let Err(e) = created {
         warn_about_default_page(&e, &config.root);
     }
+}
+
+/// Path of the page of the static site in `root`.
+fn default_page(root: &str) -> String {
+    format!("{root}/index.html")
 }
 
 /// Warns that a static site has no page.
@@ -879,11 +892,9 @@ fn warn_about_default_page(error: &FileCreationError, root: &str) {
         .into_iter()
         .flatten()
         .collect();
-    let left = match error {
-        FileCreationError::Leftover { path, .. } => Some(Path::new(path)),
-        _ => None,
-    };
-    diag::warn(WarningCode::IndexNotCreated, left, &lines.join("\n"));
+    let page = default_page(root);
+    let text = lines.join("\n");
+    diag::warn(WarningCode::IndexNotCreated, Some(Path::new(&page)), &text);
 }
 
 /// Hands the finished tree to the web server. Everything in it was written by
@@ -1143,7 +1154,7 @@ mod tests {
         let warnings = serde_json::to_value(diag::take()).unwrap();
         let message = |n: usize| warnings[n]["message"].as_str().unwrap();
         assert_eq!(warnings[0]["code"], "index_not_created");
-        assert!(warnings[0]["path"].is_null());
+        assert_eq!(warnings[0]["path"], "/site/index.html");
         assert!(message(0).starts_with("the default page was not created: "));
         assert!(message(0).ends_with("full The site works; add your own index file to '/site'."));
         assert_eq!(warnings[1]["path"], "/site/index.html");
@@ -1251,6 +1262,23 @@ mod tests {
         }
     }
 
+    /// A reload nginx refused.
+    fn refused_reload() -> ReloadError {
+        ReloadError::Refused {
+            message: "status 1".into(),
+            output: "\n    | [emerg] y".into(),
+        }
+    }
+
+    /// The document is read without the log, so it needs nginx's words.
+    #[test]
+    fn a_refused_reload_is_told_with_nginx_output() {
+        let error = reload_failed(&refused_reload());
+        let text = "✗ Failed to reload Nginx: status 1\n    | [emerg] y";
+        assert_eq!(error.text, text);
+        assert_eq!(error.code, ErrorCode::NginxReloadFailed);
+    }
+
     /// Nginx may have got the signal before the time limit; any other failure
     /// counts as "not reloaded".
     #[test]
@@ -1259,6 +1287,7 @@ mod tests {
             (Ok(()), true),
             (Err(ReloadError::TimedOut("x".into())), true),
             (Err(ReloadError::Failed("x".into())), false),
+            (Err(refused_reload()), false),
         ] {
             let mut steps = Vec::new();
             let result = record_first_reload(reloaded.clone(), &mut steps);
@@ -1348,8 +1377,22 @@ mod tests {
         let refused = check_name_unused(&config).unwrap_err();
         assert_eq!(refused.code(), ErrorCode::SiteDeactivated);
 
+        // Its directory is still there: the normal case.
+        let code = |config| check_name_unused(config).unwrap_err().code();
         std::fs::create_dir(&config.root).unwrap();
-        let refused = check_name_unused(&config).unwrap_err();
-        assert_eq!(refused.code(), ErrorCode::SiteExists);
+        assert_eq!(code(&config), ErrorCode::SiteDeactivated);
+
+        // Next to an active config, whatever else exists.
+        std::fs::write(&config.nginx_config_file_path, "").unwrap();
+        assert_eq!(code(&config), ErrorCode::SiteExists);
+        std::fs::remove_dir(&config.root).unwrap();
+        assert_eq!(code(&config), ErrorCode::SiteExists);
+
+        std::fs::remove_file(&deactivated).unwrap();
+        assert_eq!(code(&config), ErrorCode::SiteExists);
+
+        std::fs::remove_file(&config.nginx_config_file_path).unwrap();
+        std::fs::create_dir(&config.root).unwrap();
+        assert_eq!(code(&config), ErrorCode::SiteExists);
     }
 }

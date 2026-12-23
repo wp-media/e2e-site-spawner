@@ -163,7 +163,7 @@ fn not_root_is_a_document() {
     assert!(!log.contains('\u{1b}'), "{log}");
 
     let lost = into_full_disk(&args);
-    assert_eq!(lost.status.code(), Some(1));
+    assert_eq!(lost.status.code(), Some(3));
     let log = self::log(&lost);
     assert!(log.contains("could not be written"), "{log}");
 }
@@ -186,20 +186,25 @@ fn usage_errors_are_documents() {
 
 /// Runs `e2sp <args>` on a stdout where every write fails.
 fn into_full_disk(args: &[&str]) -> Output {
-    let full = File::options().write(true).open("/dev/full").unwrap();
-    run_into(args, full)
+    run_into(args, &[], full_disk())
+}
+
+/// A file where every write fails.
+fn full_disk() -> File {
+    File::options().write(true).open("/dev/full").unwrap()
 }
 
 /// Runs `e2sp <args>` on a pipe whose reader has left.
 fn into_closed_pipe(args: &[&str]) -> Output {
     let (_, writer) = std::io::pipe().unwrap();
-    run_into(args, writer)
+    run_into(args, &[], writer)
 }
 
-/// Runs `e2sp <args>` with `stdout`.
-fn run_into(args: &[&str], stdout: impl Into<Stdio>) -> Output {
+/// Runs `e2sp <args>` with `stdout` and, on top of the environment, `env`.
+fn run_into(args: &[&str], env: &[(&str, &str)], stdout: impl Into<Stdio>) -> Output {
     let mut command = Command::new(E2SP);
-    command.args(args).stdout(stdout).stderr(Stdio::piped());
+    command.envs(env.iter().copied()).args(args);
+    command.stdout(stdout).stderr(Stdio::piped());
     command.spawn().unwrap().wait_with_output().unwrap()
 }
 
@@ -234,7 +239,8 @@ struct WpCliCall {
 
 impl RecordingWpCli {
     /// Installs the script. A call of `fails` (e.g. `user create`; empty: none)
-    /// quotes its stdin on stderr and stdout, and fails.
+    /// quotes its stdin on stderr and stdout, and fails. On stderr as WP-CLI
+    /// has the value: without the line end.
     fn install(fails: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(0o755)).unwrap();
@@ -252,7 +258,7 @@ $call = ['visible' => print_r([$argv, getenv()], true), 'command' => $command, '
 file_put_contents('{}', json_encode($call, JSON_THROW_ON_ERROR) . "\n", FILE_APPEND);
 if ($command === '{fails}') {{
     echo $stdin;
-    fwrite(STDERR, "Error: injected for '$stdin'\n");
+    fwrite(STDERR, "Error: injected for '" . rtrim($stdin, "\n") . "'\n");
     exit(1);
 }}
 $child = proc_open([PHP_BINARY, '{REAL_WP_CLI}', ...$args], [['pipe', 'r'], STDOUT, STDERR], $pipes);
@@ -327,7 +333,9 @@ fn contains(text: &[u8], secret: &str) -> bool {
         .any(|part| part == secret.as_bytes())
 }
 
-/// Files of the host that contain `secret`, `except` for a directory name.
+/// Files of the host that contain `secret`, `except` for a directory name and
+/// the repo and build directory: the tests know some secrets themselves, and
+/// both may lie in a searched directory.
 fn files_with(secret: &str, except: &Path) -> String {
     let except = except.file_name().unwrap().to_str().unwrap();
     let out = Command::new("grep")
@@ -337,7 +345,15 @@ fn files_with(secret: &str, except: &Path) -> String {
         .args(["/etc", "/var", "/root", "/tmp", "/run", "/usr/local"])
         .output()
         .unwrap();
-    String::from_utf8(out.stdout).unwrap()
+    let build = Path::new(E2SP).parent().unwrap();
+    let own = [Path::new(env!("CARGO_MANIFEST_DIR")), build];
+    let found = String::from_utf8(out.stdout).unwrap();
+    let of_the_host = |file: &&str| !own.iter().any(|dir| Path::new(file).starts_with(dir));
+    found
+        .lines()
+        .filter(of_the_host)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Asserts that a run left none of `secrets` in its log, in the arguments or
@@ -484,6 +500,10 @@ fn spawn_static_sites_as_root() {
         assert_eq!(warning_codes(&document), codes);
         let ssl_root = format!("/etc/nginx/ssl/{}", warned.0);
         assert_eq!(document.warnings[0].path, Some(ssl_root));
+        assert_eq!(
+            document.warnings[1].path,
+            Some(format!("{root}/index.html"))
+        );
         assert!(created(document).ssl);
     });
     for (name, run) in [
@@ -495,7 +515,7 @@ fn spawn_static_sites_as_root() {
     ] {
         let site = Site::fresh(name);
         let out = run(&["spawn", site.0, "--no-wp", "--json"]);
-        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(out.status.code(), Some(3));
         let log = log(&out);
         let lost = format!("  Site '{name}' was created and works; nothing is reverted.\n");
         assert!(log.ends_with(&lost), "{log}");
@@ -522,12 +542,12 @@ fn spawn_wordpress_without_setup_as_root() {
     });
 }
 
-/// Spawns `site` with the default profile. Asserts that both logins work with
+/// Spawns `site` with the default profile, under umask 077. Asserts that both logins work with
 /// the returned passwords, and that these are nowhere else.
 fn spawn_with_logins(site: &Site, flags: &[&str]) -> Output {
     let args = [&["spawn", site.0, "--setup", "--json"], flags].concat();
     let wp_cli = RecordingWpCli::install("");
-    let (out, processes) = watching_processes(|| e2sp(&args));
+    let (out, processes) = watching_processes(|| e2sp_limited(&UMASK_077, &args, &[]));
     let result = created(document(&out));
     assert_wordpress(site, &result, Some("default"));
     let users = &result.wordpress.as_ref().unwrap().users;
@@ -655,7 +675,7 @@ fn spawn_setup_with_a_lost_document_as_root() {
             let log = log(&out);
             (out, log)
         };
-        assert_eq!(out.status.code(), Some(1), "{log}");
+        assert_eq!(out.status.code(), Some(3), "{log}");
         assert!(log.contains("generated passwords are lost"), "{log}");
         assert!(!log.contains("revert "), "{log}");
         for user in ["test", "non-admin"] {
@@ -748,6 +768,12 @@ fn spawn_refusals_as_root() {
     {
         let _deactivated = conf("json-no.e2sp.test.conf.deactivated");
         assert_refused(&spawn(&[]), "site_deactivated");
+        // Normally its directory exists; next to an active config, `activate`
+        // would not help.
+        let _directory = TestFile::create(format!("/var/www/html/{}", site.0), "");
+        assert_refused(&spawn(&[]), "site_deactivated");
+        let _active = conf("json-no.e2sp.test.conf");
+        assert_refused(&spawn(&[]), "site_exists");
     }
     for other in ["Json-No.e2sp.test.conf", "json.no.e2sp.test.conf"] {
         let _conflict = conf(other);
@@ -805,7 +831,9 @@ fn spawn_steps_fail_as_root() {
         ("-s reload", 2, "nginx_reload_failed", &LOADED),
     ] {
         let out = Stubs::nginx(command, run, NGINX_FAILS).e2sp(&args);
-        assert_rolled_back(&out, code, rollback);
+        let error = assert_rolled_back(&out, code, rollback).error.unwrap();
+        // What nginx said, not only that it failed.
+        assert_eq!(error.details.last().unwrap(), "| nginx: injected");
         assert_nothing_left(&site);
     }
 }
@@ -941,7 +969,7 @@ fn spawn_setup_steps_fail_without_showing_a_password_as_root() {
         let document = assert_rolled_back(&out, "wordpress_setup_failed", &rollback);
         let error = document.error.unwrap();
         let text = [&[error.message][..], &error.details].concat().join("\n");
-        assert!(text.contains("injected for '***"), "{text}");
+        assert!(text.contains("injected for '***'"), "{text}");
         let secrets = wp_cli.passwords();
         assert_eq!(secrets.len(), passwords);
         for secret in &secrets {
@@ -1010,6 +1038,53 @@ fn spawn_rollback_fails_as_root() {
     }
     assert_unregistered(&site);
     assert_nothing_left(&site);
+}
+
+/// nginx breaks for good at the last step, so the rollback cannot reload it.
+/// The document has nginx's words for both; if it is lost, the log has the
+/// command that is left to run.
+#[test]
+#[ignore]
+fn spawn_ends_partial_when_nginx_stays_broken_as_root() {
+    let _root = root_test_lock();
+    if !image_or_skip("spawn_ends_partial_when_nginx_stays_broken_as_root") {
+        return;
+    }
+    const RECOVERY: &str = "nginx -t && nginx -s reload";
+    // From its second reload on, every nginx command fails.
+    let broken =
+        "{ printf '#!/bin/sh\\necho nginx: injected >&2; exit 1\\n' >\"$0\"; exec \"$0\"; }";
+    let site = Site::fresh("json-broken.e2sp.test");
+    let args = ["spawn", site.0, "--no-wp", "--json"];
+    let recover = || {
+        let run = Command::new("sh").args(["-c", RECOVERY]).output().unwrap();
+        assert!(run.status.success(), "{run:?}");
+        assert_nothing_left(&site);
+    };
+
+    let error = document(&Stubs::nginx("-s reload", 2, broken).e2sp(&args)).error;
+    let error = error.expect("error");
+    assert_eq!(
+        (&*error.code, &*error.state),
+        ("nginx_reload_failed", "partial")
+    );
+    assert_eq!(error.details, ["| nginx: injected"]);
+    let rollback = error.rollback.expect("rollback");
+    let reload = rollback.last().expect("a step");
+    let message = "Nginx may still serve the site: \
+                   Nginx configuration validation failed: | nginx: injected";
+    assert_eq!((&*reload.step, reload.ok), ("nginx_reload", false));
+    assert_eq!(reload.message.as_deref(), Some(message));
+    assert_eq!(error.recovery, [RECOVERY]);
+    recover();
+
+    let stubs = Stubs::nginx("-s reload", 2, broken);
+    let lost = run_into(&args, &[("PATH", &stubs.path())], full_disk());
+    assert_eq!(lost.status.code(), Some(3));
+    let log = log(&lost);
+    let end = format!("as root, in this order:\n    {RECOVERY}\n");
+    assert!(log.ends_with(&end), "{log}");
+    recover();
 }
 
 /// The first reload is killed at its (real) 60 s limit: nginx may have loaded

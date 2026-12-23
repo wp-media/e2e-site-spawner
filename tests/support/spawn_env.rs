@@ -254,6 +254,10 @@ pub const FILES_OF_512_BYTES: [&str; 4] =
 pub const FILES_OF_1536_BYTES: [&str; 4] =
     ["sh", "-c", r#"trap '' XFSZ; ulimit -f 3; exec "$@""#, "sh"];
 
+/// Runs a command as the README tells callers of `--json` to: the files they
+/// make are private.
+pub const UMASK_077: [&str; 4] = ["sh", "-c", r#"umask 077; exec "$@""#, "sh"];
+
 /// The MySQL server's socket.
 pub const DB_SOCKET: &str = "/var/run/mysqld/mysqld.sock";
 

@@ -363,7 +363,7 @@ sudo e2sp list
 `list --json` prints the same as [one JSON document](#use-from-scripts-and-agents):
 
 ```bash
-sudo -n e2sp list --json 2>/dev/null | jq -r '.result.sites[] | select(.managed) | .name'
+sudo -n e2sp list --json >list.json 2>e2sp.log && jq -r '.result.sites[] | select(.managed) | .name' list.json
 ```
 
 ```json
@@ -385,7 +385,7 @@ sudo -n e2sp list --json 2>/dev/null | jq -r '.result.sites[] | select(.managed)
 }
 ```
 
-`null` in a site: not inspected (unmanaged), or it cannot be determined. Error codes: `not_root`, `filesystem_failed`, `internal_error`. Warnings:
+`null` in a site: not inspected (unmanaged), or it cannot be determined. `has_wordpress`: `wp-config.php` exists; WordPress may still need its wizard. Error codes: `not_root`, `filesystem_failed`, `internal_error`. Warnings:
 
 | Code | Meaning |
 | --- | --- |
@@ -404,9 +404,10 @@ Directories and special files named `*.conf` are left out without a warning.
 
 ```bash
 umask 077   # result.json will hold passwords
-sudo -n e2sp spawn "$site" --setup --json >result.json 2>e2sp.log
+status=0
+sudo -n e2sp spawn "$site" --setup --json >result.json 2>e2sp.log || status=$?
 if ! jq -e . result.json >/dev/null 2>&1; then
-  echo "outcome unknown, see e2sp.log" >&2
+  echo "no result (exit $status), see e2sp.log" >&2
 elif jq -e .ok result.json >/dev/null; then
   jq -r '.result.wordpress.users[] | select(.role == "administrator") | .username, .password' result.json
 else
@@ -414,19 +415,23 @@ else
 fi
 ```
 
-- **stdout** gets exactly one line, a JSON document (UTF-8), when everything else is done. **stderr** gets the usual text as a live log, without colours and passwords. Keep them apart (no `2>&1`, no `ssh -t`), and read both or send stderr to a file: a full pipe that nobody reads blocks e2sp.
+- **stdout** gets exactly one line, a JSON document (UTF-8), when everything else is done. **stderr** gets the usual text as a live log, without colours and passwords. Keep them apart (no `2>&1`, no `ssh -t`), and read both or send stderr to a file: a full pipe that nobody reads blocks e2sp. Never close stdout (`>&-`): the document is then lost without any notice.
 - **Nothing asks for input**; `sudo -n` fails instead of asking for a password.
-- **Do not kill a running `spawn`**: nothing is rolled back then. It normally takes seconds to minutes. Each step has its own time limit; the longest, a certificate request or a language download, has 900 s.
+- **One command per site at a time**, a run you gave up on included.
+- **Killing a `spawn` rolls nothing back.** It normally takes seconds to minutes. If you need a timeout, allow at least 40 minutes: the longest step (900 s) and then a rollback in which everything hangs (1320 s) take 37. Send SIGTERM to `sudo`, which passes it on (`timeout` or Python's `Popen.terminate()` do). SIGKILL (`timeout -s KILL`, `Popen.kill()`, Python's `subprocess.run(timeout=…)`) ends only `sudo`: **e2sp runs on**. Before you touch the site, wait until `pgrep -x e2sp` finds nothing.
 
 | Exit code | Meaning | stdout |
 | --- | --- | --- |
 | 0 | Done | document, `ok: true` |
 | 1 | Refused or failed | document, `ok: false` |
-| 1 | The document could not be written (reader gone, disk full); stderr says so | empty or cut |
-| 2 | The command line is wrong | document, code `usage`, `command: null` |
-| other, or a signal | e2sp was killed | empty or cut |
+| 1 | Nothing ran: `sudo` refused or did not find e2sp, or stdout cannot be used; stderr says which | empty |
+| 2 | The command line is wrong | document, code `usage`, `command: null`; empty from an e2sp without `--json` |
+| 3 | The document could not be written (reader gone, disk full), whatever the run did. stderr says so, and what is left to do | empty or cut |
+| other, or a signal | e2sp or `sudo` was killed | empty or cut |
 
-**Empty or unparsable stdout means "outcome unknown"**: the site may exist, half or complete. Look at the log and `e2sp list --json`; never delete anything automatically, unless you know that the name was free before the run. `--help` and `--version` print text and exit 0.
+**No complete document, and neither exit 1 nor 2: the outcome is unknown.** The site may exist, half or complete; look at the log and `list --json`. Clean up automatically only if the name was free before the run: `list --json` had neither the site nor a warning about its config, and `/var/www/html/<site>` and `/etc/nginx/ssl/<site>` did not exist. Then, once e2sp has ended, `sudo -n e2sp delete <site>` removes what the run created (and an older acme.sh registration of the name). It never asks. Do not add `--force`: if `delete` refuses, a person must look.
+
+`--help` and `--version` print text and exit 0.
 
 ### Success
 
@@ -461,6 +466,7 @@ fi
 }
 ```
 
+- **nginx applies the new configuration a moment after e2sp ends**: a new site can refuse the connection or answer 404 at first. Poll `url` for a few seconds before you use it.
 - `--no-wp`: `wordpress` is `null`. Without `--setup`: `installed` is `false`, `profile` is `null`, `users` is `[]`, and `login_url` leads to the install wizard.
 - `users`: select by `role`, not by position. A [profile](#setup-profiles) can change both users, set their passwords (`password_source` is then `profile`) or leave out the second one.
 - `installed` and `created` can be `null` (unknown) in later versions.
@@ -501,17 +507,22 @@ fi
 | `partial` | Something remains, or e2sp cannot prove otherwise. | Run the commands in `recovery` **at once, as root, in this order**. If it is `[]`, a person must look: `message`, `details` and the log say what remains. |
 
 ```bash
-jq -r '.error.recovery[]' result.json | while IFS= read -r command; do
-  sudo -n sh -c "$command" </dev/null || { echo "failed: $command" >&2; break; }
-done
+set -o pipefail   # with `jq -e`: no commands is a failure too
+jq -er '.error.recovery[]' result.json | while IFS= read -r command; do
+  sudo -n sh -c "$command" </dev/null || { echo "failed: $command" >&2; exit 1; }
+done || { echo "not cleaned up, a person must look" >&2; exit 1; }
 ```
 
-`recovery` removes only what this run created, never anything older, e.g. `rm -r /var/www/html/shop.example.com`. Do not keep it for later: by then the same path or database can belong to a new site. `rollback` is `null` when none ran. The shared WP-CLI state directory, which `--setup` creates on first use, never counts as a change.
+If all of them work, nothing of the run is left and you can `spawn` again. If one fails (e.g. MySQL is down), fix the cause and go on with that command, but only while nobody has used the name again: `recovery` removes only what this run created, e.g. `rm -r /var/www/html/shop.example.com`, but later the same path or database can belong to a new site.
+
+Retry automatically only after `wordpress_download_failed` and `database_failed`, a few times with a pause, and never while the state is `partial`. Do not loop on `ssl_failed`: Let's Encrypt limits failed attempts.
+
+`rollback` is `null` when none ran; a `step` is `nginx_config`, `site_directory`, `ssl_directory`, `acme_registration`, `database` or `nginx_reload`. A `message` that ends with a colon goes on in `details`. The shared WP-CLI state directory, which `--setup` creates on first use, never counts as a change.
 
 | `error.code` of `spawn` | Cause |
 | --- | --- |
 | `usage`, `not_root` | Wrong command line; not started as root |
-| `site_exists`, `site_deactivated`, `name_conflict` | The name is taken, belongs to a deactivated site, or clashes with another site (letter case, database name) |
+| `site_exists`, `site_deactivated`, `name_conflict` | The name is taken, belongs to a deactivated site (`activate` serves it again), or clashes with another site (letter case, database name) |
 | `leftovers_found`, `database_exists` | The SSL directory or the database of that name exists already |
 | `invalid_site_name` | No valid domain name, or too long for a database name |
 | `config_invalid`, `profile_invalid` | `/etc/e2sp/config.toml` is unusable; the requested profile is missing or one of its values is |
@@ -532,7 +543,8 @@ done
 ### Passwords
 
 - **stdout holds secrets.** With `--setup` the document has the password of every user, exactly as it is, **also the ones set in `/etc/e2sp/config.toml`**: whoever may run e2sp with `sudo`, and every log that stores the document, gets them. They are only in the `password` fields, never on stderr, in messages or in process arguments.
-- **A generated password is nowhere else.** If the document could not be written, stderr has a command per user that sets a new one.
+- **`***` in a message or on stderr** (without `--json` too) is a password or option value that WordPress or WP-CLI printed in an error. Only the exact value is hidden, from 8 characters on: an escaped or cut one stays visible.
+- **A generated password is nowhere else.** After exit 3, stderr has a command per user that sets a new one.
 - Store the document with mode 0600, and do not print it in CI. In GitHub Actions, mask the passwords before any step can show them:
 
   ```bash
@@ -544,9 +556,10 @@ done
 - Decide by `ok`, `error.code` and `error.state`, never by `message`, `details` or stderr: their text can change, and is cut after 4 KiB per line and 64 KiB in total, ending with `[truncated]`.
 - Every field shown here is always present; "none" or "not known" is `null` or `[]`.
 - New fields, codes and values can appear at any time. Ignore unknown fields; treat an unknown error code as a failure, an unknown `state` as `partial`, and an unknown warning as information.
+- A situation keeps its `error.code`: finer detail comes in new fields, new codes are for new situations.
 - Read `result` even when `ok` is `false`: with later commands it can hold the only copy of a password.
-- A removal, a new meaning, or another exit code for the same situation raises `schema_version`.
-- `path` and `password` are exact and can hold any character, line breaks included. Bytes of a `path` that are not UTF-8 appear as `U+FFFD`, so do not open such a path.
+- A removal, a new meaning, or another code or exit code for the same situation raises `schema_version`. It is one number for all commands: stop on a higher one.
+- `path` and `password` are exact and can hold any character, except that a `password` has no line feed, carriage return or NUL. Bytes of a `path` that are not UTF-8 appear as `U+FFFD`, so do not open such a path.
 
 ## What gets provisioned?
 
