@@ -1,0 +1,4 @@
+Attempting to deactivate site: toggle-broken.e2sp.test
+✓ Site 'toggle-broken.e2sp.test' deactivated successfully.
+nginx: injected
+✗ Failed to reload Nginx: Nginx reload failed with status: exit status: 1

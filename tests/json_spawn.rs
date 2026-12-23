@@ -20,16 +20,14 @@ mod spawn_env;
 mod support;
 
 use std::collections::BTreeSet;
-use std::fs::File;
-use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use nix::sys::signal::{SigHandler, Signal, kill, signal};
+use nix::sys::signal::Signal;
 
 use golden::{directory_problems, golden_test};
 use json::{Document, PasswordSource, SpawnResult, User, Wordpress};
@@ -184,28 +182,10 @@ fn usage_errors_are_documents() {
 
 // ===== Tools of the root tests =====
 
-/// Runs `e2sp <args>` on a stdout where every write fails.
-fn into_full_disk(args: &[&str]) -> Output {
-    run_into(args, &[], full_disk())
-}
-
-/// A file where every write fails.
-fn full_disk() -> File {
-    File::options().write(true).open("/dev/full").unwrap()
-}
-
 /// Runs `e2sp <args>` on a pipe whose reader has left.
 fn into_closed_pipe(args: &[&str]) -> Output {
     let (_, writer) = std::io::pipe().unwrap();
     run_into(args, &[], writer)
-}
-
-/// Runs `e2sp <args>` with `stdout` and, on top of the environment, `env`.
-fn run_into(args: &[&str], env: &[(&str, &str)], stdout: impl Into<Stdio>) -> Output {
-    let mut command = Command::new(E2SP);
-    command.envs(env.iter().copied()).args(args);
-    command.stdout(stdout).stderr(Stdio::piped());
-    command.spawn().unwrap().wait_with_output().unwrap()
 }
 
 /// [`e2e_image_or_skip`] for tests that replace programs or write the config.
@@ -1146,29 +1126,8 @@ fn sigint_leaves_stdout_empty_as_root() {
     let mut command = Command::new(E2SP);
     command.args(["spawn", site.0, "--no-wp", "--ssl", "--json"]);
     command.env("E2SP_FAKE_ACME_FAIL", "hang");
-    command.stdout(Stdio::piped()).stderr(Stdio::null());
-    // The tests may have been started with SIGINT ignored.
-    // SAFETY: only calls sigaction, which is async-signal-safe.
-    unsafe {
-        command.pre_exec(|| {
-            signal(Signal::SIGINT, SigHandler::SigDfl)?;
-            Ok(())
-        });
-    }
-    let mut child = command.spawn().unwrap();
     let hangs = PathBuf::from(format!("{}/hang.pid", Site::acme_dir(site.0)));
-    let started = Instant::now();
-    while !hangs.exists() && started.elapsed() < Duration::from_secs(60) {
-        assert!(child.try_wait().unwrap().is_none(), "ended early");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let hung = hangs.exists();
-    let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id()).unwrap());
-    kill(pid, Signal::SIGINT).unwrap();
-    let status = child.wait().unwrap();
-    let mut stdout = Vec::new();
-    child.stdout.unwrap().read_to_end(&mut stdout).unwrap();
-    assert!(hung, "acme.sh never hung");
+    let (status, stdout) = interrupt_when(command, &hangs);
     assert_eq!(status.signal(), Some(Signal::SIGINT as i32));
     assert!(stdout.is_empty(), "{stdout:?}");
     // Nothing was reverted: that is why "outcome unknown" is all one can say.

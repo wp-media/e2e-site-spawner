@@ -1,0 +1,4 @@
+Attempting to activate site: toggle-reload.e2sp.test
+✓ Site 'toggle-reload.e2sp.test' activated successfully.
+nginx: injected
+✗ Failed to reload Nginx: Nginx reload failed with status: exit status: 1

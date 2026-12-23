@@ -1,11 +1,17 @@
-//! What the root tests with injected failures share (`human_golden.rs`, `json_spawn.rs`):
+//! What the root tests with injected failures share (`human_golden.rs`, `json_*.rs`):
 //! runs of e2sp in a known environment, guards that remove what a test leaves,
 //! and ways to make each step fail offline.
 
 #![allow(dead_code, reason = "each including test crate uses a subset")]
 
+use std::fs::File;
+use std::io::Read;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, ExitStatus, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use nix::sys::signal::{SigHandler, Signal, kill, signal};
 
 use crate::support::{db_client, write_executable};
 
@@ -53,6 +59,56 @@ pub fn e2sp_limited(wrapper: &[&str], args: &[&str], env: &[(&str, &str)]) -> Ou
     command.args(&wrapper[1..]).arg(E2SP).args(args);
     command.env_clear().envs(kept).envs(env.iter().copied());
     command.output().unwrap()
+}
+
+/// Runs `e2sp <args>` on a stdout where every write fails.
+pub fn into_full_disk(args: &[&str]) -> Output {
+    run_into(args, &[], full_disk())
+}
+
+/// A file where every write fails.
+pub fn full_disk() -> File {
+    File::options().write(true).open("/dev/full").unwrap()
+}
+
+/// Runs `e2sp <args>` with `stdout` and, on top of the environment, `env`.
+pub fn run_into(args: &[&str], env: &[(&str, &str)], stdout: impl Into<Stdio>) -> Output {
+    let mut command = Command::new(E2SP);
+    command.envs(env.iter().copied()).args(args);
+    command.stdout(stdout).stderr(Stdio::piped());
+    command.spawn().unwrap().wait_with_output().unwrap()
+}
+
+/// Starts `command`, an e2sp that is going to hang, and sends it SIGINT as soon
+/// as the file `hangs` exists, i.e. as by Ctrl-C. Returns how it ended and its
+/// stdout.
+///
+/// # Panics
+/// If it ends before that, or the file does not appear within 60 s.
+pub fn interrupt_when(mut command: Command, hangs: &Path) -> (ExitStatus, Vec<u8>) {
+    command.stdout(Stdio::piped()).stderr(Stdio::null());
+    // The tests may have been started with SIGINT ignored.
+    // SAFETY: only calls sigaction, which is async-signal-safe.
+    unsafe {
+        command.pre_exec(|| {
+            signal(Signal::SIGINT, SigHandler::SigDfl)?;
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().unwrap();
+    let started = Instant::now();
+    while !hangs.exists() && started.elapsed() < Duration::from_secs(60) {
+        assert!(child.try_wait().unwrap().is_none(), "ended early");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let hung = hangs.exists();
+    let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id()).unwrap());
+    kill(pid, Signal::SIGINT).unwrap();
+    let status = child.wait().unwrap();
+    let mut stdout = Vec::new();
+    child.stdout.unwrap().read_to_end(&mut stdout).unwrap();
+    assert!(hung, "it never hung");
+    (status, stdout)
 }
 
 /// Removes what one test leaves of its site, also after a panic.

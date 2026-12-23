@@ -377,6 +377,20 @@ fn plain<S: Serializer>(password: &Secret, serializer: S) -> Result<S::Ok, S::Er
     serializer.serialize_str(password.expose())
 }
 
+/// `result` of `activate` and `deactivate`.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct ToggleReport {
+    /// Site name.
+    pub site: String,
+    /// Whether the site has an nginx config, active or deactivated.
+    pub exists: bool,
+    /// Whether its config is the active one, as in [`SiteReport::active`];
+    /// `None` if there is no such site.
+    pub active: Option<bool>,
+    /// Whether this run renamed the config.
+    pub changed: bool,
+}
+
 /// `result`, by command.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
@@ -388,6 +402,8 @@ pub enum Report {
         /// Every listed config, sorted by name.
         sites: Vec<SiteReport>,
     },
+    /// `activate` and `deactivate`.
+    Toggle(ToggleReport),
 }
 
 /// What a command reports besides an error: also a part of [`CommandError`].
@@ -527,10 +543,6 @@ impl CommandError {
 
     /// The same error with what the document has outside `error`, for a run
     /// that got past its checks: `result` says what exists now.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "until J4.1 converts the toggles")
-    )]
     pub fn with_output(mut self, output: CommandOutput) -> Self {
         *self.output = output;
         self
@@ -538,10 +550,6 @@ impl CommandError {
 
     /// The same error with the shell `commands` that finish or undo what this
     /// run touched, in order.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "until J4.1 converts the toggles")
-    )]
     pub fn with_recovery(mut self, commands: Vec<String>) -> Self {
         self.recovery = commands;
         self

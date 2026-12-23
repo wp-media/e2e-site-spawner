@@ -1,0 +1,1 @@
+{"schema_version":1,"e2sp_version":"<VERSION>","command":"activate","ok":true,"result":{"site":"toggle.e2sp.test","exists":true,"active":true,"changed":true},"error":null,"warnings":[]}
