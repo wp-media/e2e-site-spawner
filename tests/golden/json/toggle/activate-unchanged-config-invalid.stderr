@@ -1,0 +1,6 @@
+Attempting to activate site: toggle-same.e2sp.test
+✗ Site 'toggle-same.e2sp.test' is active already, but Nginx could not be reloaded and may not serve it yet.
+Nginx error: 
+Nginx configuration validation failed:
+    | nginx: injected
+  Fix the cause, then run: sudo nginx -t && sudo systemctl reload nginx

@@ -1,0 +1,4 @@
+Preparing to delete site: json-orphan.e2sp.test
+Validating Nginx configuration... ok
+✓ Site 'json-orphan.e2sp.test' does not exist; nothing to delete.
+  Note: Database 'wp_json_orphan_e2sp_test' was gone already; the grant left on its name was revoked.

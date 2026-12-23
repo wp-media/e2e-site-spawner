@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use colored::*;
 
+use crate::cli::catch_up::catch_up;
 use crate::cli::commands::{check_case_variant, check_name_and_paths, unmanaged_refusal};
 use crate::cli::outcome::{
     CommandError, CommandOutput, DeleteReport, ErrorCode, KeepReason, Outcome, Report, SiteState,
@@ -28,6 +29,7 @@ use crate::nginx::config::{
 };
 use crate::nginx::managed::{ConfigRole, DeleteDecision, SiteConfigs, delete_decision};
 use crate::nginx::{ReloadError, reload_nginx, reload_nginx_quietly};
+use crate::utils::db::DroppedDatabase;
 use crate::utils::leftovers::{
     Leftover, NoConfigDelete, find_leftovers, no_config_delete_decision,
 };
@@ -76,7 +78,7 @@ pub fn delete_site(site_name: &str, force: bool) -> Outcome {
         }
         Checked::Nothing(shared) => {
             let lost = format!("  Site '{site_name}' did not exist; nothing was changed.");
-            (false, finish_absent_site(site_name, &shared), lost)
+            (false, finish_absent_site(&site, &shared), lost)
         }
     };
     match failure(&site, &steps) {
@@ -282,29 +284,63 @@ fn load_without_site(site_name: &str, step_failed: bool) -> Option<StepReport> {
     None
 }
 
-/// Ends the `delete` of a site of which nothing exists. nginx may still serve it
-/// from memory, if an earlier `delete` was killed or could not reload it: so
-/// nginx is reloaded here too, which is only shown if it fails.
+/// Ends the `delete` of a site of which nothing exists, after an earlier run that
+/// may have been killed: a grant left by its database is revoked, and nginx, which
+/// may still serve the site from memory, is reloaded ([`catch_up`]).
 ///
 /// # Arguments
 ///
-/// * `site_name` - The site.
+/// * `site` - The site.
 /// * `shared` - From [`Checked::Nothing`].
 ///
 /// # Returns
 ///
-/// An entry per kept database, and one if nginx was not reloaded.
-fn finish_absent_site(site_name: &str, shared: &[Leftover]) -> Vec<StepReport> {
+/// An entry for the database if it is kept or left a grant, and one if nginx was
+/// not reloaded.
+fn finish_absent_site(site: &Site, shared: &[Leftover]) -> Vec<StepReport> {
+    let site_name = site.name();
     let mut steps: Vec<StepReport> = shared.iter().filter_map(kept_leftover).collect();
-    if let Some(failed) = unload_absent_site(site_name) {
-        steps.push(failed);
+    let revoked = revoke_leftover_grant(site);
+    steps.extend(revoked.iter().map(|done| done.report(StepCode::Database)));
+    let problem = format!(
+        "Site '{site_name}' does not exist, but Nginx could not be reloaded and may still serve it."
+    );
+    let nginx = (validate_nginx_configuration, reload_nginx_quietly);
+    if let Err(failed) = catch_up(&problem, nginx) {
+        let step = StepCode::NginxReload;
+        steps.push(StepReport::failed(step, failed.code, &failed.text));
         return steps;
     }
     out!("✓ Site '{site_name}' does not exist; nothing to delete.");
     for leftover in shared {
         out!("  Note: {leftover}.");
     }
+    if let Some(note) = revoked.as_ref().and_then(StepDone::note) {
+        out!("  Note: {note}");
+    }
     steps
+}
+
+/// Revokes the grant that an earlier `delete`, killed after its `DROP DATABASE`,
+/// left for a site of which nothing else exists. Never touches a name that
+/// another site may use.
+///
+/// # Arguments
+///
+/// * `site` - The site.
+///
+/// # Returns
+///
+/// The outcome of the database step; `None` if there was no such grant.
+fn revoke_leftover_grant(site: &Site) -> Option<StepDone> {
+    let db_name = db::create_db_name(site.name());
+    db::validate_db_name(&db_name).ok()?;
+    match db_drop_decision(site.name(), &site.configured, site_may_use_db) {
+        DbDrop::Drop => {
+            db::revoke_orphaned_grant(&db_name).then(|| absent_database(&db_name, true))
+        }
+        DbDrop::KeepShared(_) | DbDrop::KeepUnknown(_) => None,
+    }
 }
 
 /// The entry of a leftover that `delete` keeps for another site; `None` for any
@@ -316,46 +352,6 @@ fn kept_leftover(leftover: &Leftover) -> Option<StepReport> {
         }
         _ => None,
     }
-}
-
-/// Checks the configuration and reloads nginx, without output if both work. The
-/// check at the start of the run can be minutes old (acme.sh is asked since).
-///
-/// # Arguments
-///
-/// * `site_name` - The site, of which nothing exists.
-///
-/// # Returns
-///
-/// The entry of what failed, printed.
-fn unload_absent_site(site_name: &str) -> Option<StepReport> {
-    if let Err(e) = validate_nginx_configuration() {
-        let text = absent_not_unloaded_text(site_name, &e.to_string());
-        err!("{text}");
-        let code = ErrorCode::NginxConfigFailed;
-        return Some(StepReport::failed(StepCode::NginxReload, code, &text));
-    }
-    let e = reload_nginx_quietly().err()?;
-    // nginx's own output is already printed.
-    err!("{}", absent_not_unloaded_text(site_name, &e.to_string()));
-    let text = absent_not_unloaded_text(site_name, &e.with_output());
-    let code = ErrorCode::NginxReloadFailed;
-    Some(StepReport::failed(StepCode::NginxReload, code, &text))
-}
-
-/// Message for a site of which nothing exists, but that nginx may still serve
-/// (pure).
-///
-/// # Arguments
-///
-/// * `site_name` - The site.
-/// * `cause` - Why nginx was not reloaded.
-fn absent_not_unloaded_text(site_name: &str, cause: &str) -> String {
-    format!(
-        "✗ Site '{site_name}' does not exist, but Nginx could not be reloaded and may still serve it.\n\
-         Nginx error: \n{cause}\n  \
-         Fix the cause, then run: sudo nginx -t && sudo systemctl reload nginx"
-    )
 }
 
 /// The entry of a final `nginx -t` that did not succeed.
@@ -852,12 +848,29 @@ fn drop_database_step(
     }
     match db_drop_decision(site_name, configured, site_may_use_db) {
         DbDrop::Drop => db::drop_database_if_present(db_name)
-            .map(StepDone::by_presence)
+            .map(|dropped| match dropped {
+                DroppedDatabase::Dropped => StepDone::Removed,
+                DroppedDatabase::Absent { grant_revoked } => {
+                    absent_database(db_name, grant_revoked)
+                }
+            })
             .map_err(|e| format!("Failed to drop database '{db_name}': {e}")),
         DbDrop::KeepShared(sites) => Ok(kept_for_other_sites(db_name, &sites)),
         DbDrop::KeepUnknown(e) => Err(format!(
             "Database '{db_name}' not dropped: cannot check which sites use it: {e}"
         )),
+    }
+}
+
+/// The database `db_name` that was not there. A grant on its name that had to be
+/// revoked does not make it `removed`: no data was there.
+fn absent_database(db_name: &str, grant_revoked: bool) -> StepDone {
+    if grant_revoked {
+        StepDone::absent(format!(
+            "Database '{db_name}' was gone already; the grant left on its name was revoked."
+        ))
+    } else {
+        StepDone::Absent(None)
     }
 }
 
@@ -1289,14 +1302,25 @@ mod tests {
         assert_eq!(kept_leftover(&Leftover::Database("wp_a".into())), None);
     }
 
+    /// Only a revoked grant is worth a line.
     #[test]
-    fn absent_not_unloaded_text_has_the_cause_and_the_way_out() {
-        assert_eq!(
-            absent_not_unloaded_text("a.test", "status 1\n    | boom"),
-            "✗ Site 'a.test' does not exist, but Nginx could not be reloaded and may still serve it.\n\
-             Nginx error: \nstatus 1\n    | boom\n  \
-             Fix the cause, then run: sudo nginx -t && sudo systemctl reload nginx"
-        );
+    fn absent_database_tells_of_a_revoked_grant() {
+        assert_eq!(absent_database("wp_a", false), StepDone::Absent(None));
+        let note = "Database 'wp_a' was gone already; the grant left on its name was revoked.";
+        assert_eq!(absent_database("wp_a", true), StepDone::absent(note));
+    }
+
+    /// No server is asked about a name that another site uses or may use, or
+    /// that no database can have.
+    #[test]
+    fn revoke_leftover_grant_spares_the_names_of_other_sites() {
+        let other = Ok(vec!["a-test".to_string()]);
+        for configured in [other, Err("denied".to_string())] {
+            assert_eq!(revoke_leftover_grant(&site(configured)), None);
+        }
+        let mut long = site(Ok(Vec::new()));
+        long.nginx.site_name = "a".repeat(62);
+        assert_eq!(revoke_leftover_grant(&long), None);
     }
 
     // ===== The error at the end =====
