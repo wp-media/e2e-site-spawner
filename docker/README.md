@@ -190,7 +190,7 @@ Not covered: public DNS, Let's Encrypt's own limits and wording, IPv6 validation
 
 ## Host lock tests
 
-`*_as_root` in `tests/json_lock.rs` (domains `lock-*.e2sp.test`, `E2SP_E2E=1` only, two need the fake acme.sh): the test itself or a slowed-down run has `/run/e2sp.lock`. A `spawn` waits, changes nothing and goes on after the release; two spawns of one name; `--wait 0` and an expired wait for every command; Ctrl-C while waiting; `kill -9` during `acme.sh --issue` (only e2sp has the file open, the lock is free while a grandchild lives on); the rollback has the lock, writing the document does not; a symlink or directory as lock file.
+`*_as_root` in `tests/json_lock.rs` (domains `lock-*.e2sp.test`, `E2SP_E2E=1` only, three need the fake acme.sh): the test itself or a slowed-down run has `/run/e2sp.lock`. A `spawn` waits, changes nothing and goes on after the release; two spawns of one name; `--wait 0` and an expired wait for every command; Ctrl-C while waiting; `kill -9` during `acme.sh --issue` (only e2sp has the file open, the lock is free while a grandchild lives on); the rollback has the lock, writing the login or the document does not; a symlink, a directory, a file open to others or of another user as lock file. `every_command_works_under_the_lock` runs `spawn`, `deactivate`, `activate`, `update` and `delete`, the first four also with a failure to undo: stubs of nginx, acme.sh and curl note for each call whether the lock is held, and a process that waits for the lock records the site's files and database at the release, which must be the final state.
 
 ## Golden output tests
 

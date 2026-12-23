@@ -520,3 +520,251 @@ fn host_checks_come_before_the_lock_as_root() {
     let out = e2sp(&["spawn", "not_a_name", "--json", "--wait", "0"]);
     assert_refused(&out, "busy");
 }
+
+/// State of a site as one text: its config files with their content, its other
+/// paths, and its database. A shell command; `$site` and `$db` are set.
+const STATE: &str = r#"cd /etc/nginx/conf.d && grep -H '' "$site".conf*
+    ls -d "/var/www/html/$site"* "/etc/nginx/ssl/$site" "/root/.acme.sh/${site}_ecc/$site.conf"
+    $(command -v mariadb || command -v mysql) -N -e "SHOW DATABASES LIKE '$db'""#;
+
+/// Programs on `PATH` that note for every call whether anybody has the lock,
+/// then run the real one. One of them also waits in the background for the lock
+/// and records the site's [`STATE`] at that moment.
+struct LockWatch {
+    stubs: Stubs,
+    site: &'static str,
+    /// Name of the site's database.
+    db: String,
+}
+
+impl LockWatch {
+    /// Watches runs for `site`.
+    fn new(site: &'static str) -> Self {
+        let db = format!("wp_{}", site.replace(['.', '-'], "_"));
+        let note = r#"flock -n -E 9 /run/e2sp.lock true
+case $? in 9) held=held ;; 0) held=free ;; *) held=error ;; esac
+echo "$held $(basename "$0") $*" >> "$dir/calls"
+"#;
+        // Its own session and no open pipes: e2sp neither kills nor awaits it.
+        let nginx = format!(
+            r#"{note}
+record() {{
+    site='{site}' db='{db}' setsid flock -w 120 /run/e2sp.lock \
+        sh -c '({STATE_QUOTED}) > "$1/tmp" 2>/dev/null; mv "$1/tmp" "$1/released"' sh "$dir" \
+        </dev/null >/dev/null 2>&1 &
+}}
+[ "$*" != -t ] || echo run >> "$dir/checks"
+if [ -e "$dir/fail" ]; then
+    if [ "$*" = -t ] && [ "$(wc -l < "$dir/checks")" -eq 2 ]; then
+        record; sleep 1
+        echo 'nginx: injected' >&2; exit 1
+    fi
+elif [ ! -e "$dir/recording" ]; then
+    : > "$dir/recording"; record
+fi
+exec /usr/sbin/nginx "$@""#,
+            STATE_QUOTED = STATE.replace('\'', r"'\''"),
+        );
+        let stubs = Stubs::new()
+            .wordpress(&WORDPRESS_FILES, note)
+            .with("nginx", &nginx)
+            .with(
+                "acme.sh",
+                &format!("{note}exec /usr/local/bin/acme.sh \"$@\""),
+            );
+        Self { stubs, site, db }
+    }
+
+    /// Path of the file `name` of the scripts.
+    fn file(&self, name: &str) -> PathBuf {
+        self.stubs.0.path().join(name)
+    }
+
+    /// The site's [`STATE`] now.
+    fn state(&self) -> String {
+        let mut shell = Command::new("sh");
+        shell.args(["-c", STATE]).env("site", self.site);
+        let out = shell.env("db", &self.db).output().unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// Runs `e2sp <args>`; with `fail` its second `nginx -t` fails, slowly.
+    /// Asserts that every program ran under the lock, among them `expected`,
+    /// and that nothing of the site changed once the lock was free.
+    fn run(&self, args: &[&str], fail: bool, expected: &[&str]) -> Output {
+        for name in ["calls", "checks", "fail", "recording", "released"] {
+            let _ = std::fs::remove_file(self.file(name));
+        }
+        if fail {
+            std::fs::write(self.file("fail"), "").unwrap();
+        }
+        let out = self.stubs.e2sp(args);
+        assert_eq!(out.status.success(), !fail, "{args:?}: {out:?}");
+        wait_until("the state at the release", || {
+            self.file("released").exists()
+        });
+        let calls = std::fs::read_to_string(self.file("calls")).unwrap();
+        // The check of acme.sh itself comes before the lock.
+        let unlocked =
+            |line: &&str| !line.starts_with("held ") && *line != "free acme.sh --version";
+        let unlocked: Vec<&str> = calls.lines().filter(unlocked).collect();
+        assert!(unlocked.is_empty(), "{args:?}: {unlocked:?}");
+        for call in expected {
+            assert!(calls.contains(&format!("held {call}")), "{call}: {calls}");
+        }
+        let released = std::fs::read_to_string(self.file("released")).unwrap();
+        assert_eq!(
+            released,
+            self.state(),
+            "{args:?} changed it without the lock"
+        );
+        out
+    }
+}
+
+/// Every command has the lock from its first program to its last change, also
+/// when it undoes what it did.
+#[test]
+#[ignore]
+fn every_command_works_under_the_lock_as_root() {
+    let _root = root_test_lock();
+    let test = "every_command_works_under_the_lock_as_root";
+    if !image_or_skip(test) || !fake_acme_or_skip(test) {
+        return;
+    }
+    let site = Site::fresh("lock-held.e2sp.test");
+    let name = site.0;
+    let watch = LockWatch::new(name);
+    let run = |args: &[&str], expected: &[&str]| watch.run(args, false, expected);
+    let undone = |args: &[&str]| {
+        let before = watch.state();
+        watch.run(args, true, &["nginx -t"]);
+        assert_eq!(watch.state(), before, "{args:?} was not undone");
+    };
+    let switch = ["nginx -t", "nginx -s reload"];
+
+    watch.run(&["spawn", name, "--no-wp"], true, &switch[..1]);
+    assert_eq!(watch.state(), "", "the spawn was not reverted");
+    run(&["spawn", name, "--no-wp"], &switch);
+    undone(&["deactivate", name]);
+    run(&["deactivate", name], &switch);
+    undone(&["activate", name]);
+    run(&["activate", name], &switch);
+    undone(&["update", name, "--php", "8.3"]);
+    let issue = [
+        "nginx -t",
+        "nginx -s reload",
+        "curl ",
+        "acme.sh --issue",
+        "acme.sh --install-cert",
+    ];
+    run(&["update", name, "--php", "8.3", "--wp", "--ssl"], &issue);
+    let state = watch.state();
+    for part in [
+        "php8.3-fpm",
+        "/etc/nginx/ssl/",
+        "\nwp_lock_held_e2sp_test\n",
+    ] {
+        assert!(state.contains(part), "{part}: {state}");
+    }
+    let removal = ["nginx -T", "nginx -s reload", "acme.sh --remove"];
+    run(&["delete", name], &removal);
+    assert_eq!(watch.state(), "", "the delete left something");
+    assert_unregistered(&site);
+}
+
+/// Fills `pipe`, whose other users do not write now, so that the next write to
+/// it blocks.
+fn fill(mut pipe: &std::io::PipeWriter) {
+    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+    fcntl(pipe, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).unwrap();
+    // Single bytes at the end: a larger write needs room for all of it.
+    for chunk in [4096, 1] {
+        while pipe.write(&vec![b'x'; chunk]).is_ok() {}
+    }
+    fcntl(pipe, FcntlArg::F_SETFL(OFlag::empty())).unwrap();
+}
+
+/// A reader that does not read the login summary yet blocks no other run.
+#[test]
+#[ignore]
+fn the_login_is_printed_without_the_lock_as_root() {
+    let _root = root_test_lock();
+    if !image_or_skip("the_login_is_printed_without_the_lock_as_root") {
+        return;
+    }
+    let site = Site::fresh("lock-login.e2sp.test");
+    // The last reload is the last step; nothing is printed after it.
+    let pause = ": > \"$dir/last\"; while [ ! -e \"$dir/go\" ]; do sleep 0.05; done";
+    let stubs = Stubs::nginx("-s reload", 2, pause);
+    let (mut reader, stdout) = std::io::pipe().unwrap();
+    let mut run = Running::start_into(
+        &["spawn", site.0, "--setup"],
+        &[("PATH", &stubs.path())],
+        stdout.try_clone().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    wait_until("the last step", || {
+        assert!(run.runs(), "{}", run.log());
+        stubs.0.path().join("last").exists()
+    });
+    fill(&stdout);
+    std::fs::write(stubs.0.path().join("go"), "").unwrap();
+    let next = e2sp(&["deactivate", "lock-none.e2sp.test", "--wait", "30"]);
+    let blocked = run.runs();
+    drop(stdout);
+    let mut printed = String::new();
+    reader.read_to_string(&mut printed).unwrap();
+    assert!(next.status.success(), "{next:?}");
+    assert!(blocked, "it did not wait for its reader");
+    assert!(run.child.wait().unwrap().success(), "{}", run.log());
+    let after_filling = printed.rsplit_once("xx").unwrap().1;
+    assert!(after_filling.contains("\n  Password: "), "{after_filling}");
+}
+
+/// A lock file open to others, e.g. made by `sudo touch`, is tightened and
+/// used: afterwards no other user can lock it. One of another user is refused,
+/// and the advice works.
+#[test]
+#[ignore]
+fn only_root_can_use_the_lock_file_as_root() {
+    let _root = root_test_lock();
+    if !image_or_skip("only_root_can_use_the_lock_file_as_root") {
+        return;
+    }
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let _odd = OddLock;
+    let deactivate = || e2sp(&["deactivate", "lock-none.e2sp.test", "--wait", "0"]);
+    let foreign_lock = || {
+        let args = ["-u", "www-data", "--", "flock", "-n", LOCK, "true"];
+        Command::new("runuser").args(args).status().unwrap()
+    };
+    let mode = |mode| std::fs::set_permissions(LOCK, PermissionsExt::from_mode(mode)).unwrap();
+    drop(OddLock);
+    std::fs::write(LOCK, "").unwrap();
+    mode(0o644);
+    assert!(foreign_lock().success(), "the test proves nothing");
+    let out = deactivate();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(std::fs::metadata(LOCK).unwrap().mode() & 0o7777, 0o600);
+    assert!(!foreign_lock().success());
+
+    for bits in [0o600, 0o644] {
+        std::os::unix::fs::chown(LOCK, Some(65534), Some(65534)).unwrap();
+        mode(bits);
+        assert_human_refusal(
+            &deactivate(),
+            &format!(
+                "✗ Cannot use the lock file {LOCK}: it belongs to uid 65534, not to uid 0.\n  \
+                 Nothing was changed. While no e2sp runs, remove what is at that path (e2sp makes \
+                 a new file); its directory must exist and be writable.\n"
+            ),
+        );
+        let metadata = std::fs::metadata(LOCK).unwrap();
+        assert_eq!((metadata.uid(), metadata.mode() & 0o7777), (65534, bits));
+    }
+    std::fs::remove_file(LOCK).unwrap();
+    assert!(deactivate().status.success());
+    let metadata = std::fs::metadata(LOCK).unwrap();
+    assert_eq!((metadata.uid(), metadata.mode() & 0o7777), (0, 0o600));
+}

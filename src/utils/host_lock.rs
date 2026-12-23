@@ -1,5 +1,5 @@
 //! One lock per host: e2sp runs that change something take turns
-//! ([`crate::utils::host_lock::acquire`]).
+//! ([`crate::utils::host_lock::with_lock`]).
 //!
 //! The lock is `flock` on an open file, never the file itself or its content:
 //! the kernel frees it when the owner ends, however that happens (return,
@@ -10,9 +10,9 @@
 //! creates the next would both go on. Its content only tells people who is
 //! active. Nothing is decided from it, and it counts as untrusted text.
 
-use std::fs::{File, OpenOptions, TryLockError};
+use std::fs::{File, OpenOptions, Permissions, TryLockError};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -26,11 +26,11 @@ const POLL: Duration = Duration::from_millis(500);
 /// Most bytes read of the active run's [`Entry`].
 const ENTRY_LIMIT: u64 = 1024;
 
-/// The lock, held until this is dropped or the process ends. Bind it to a named
-/// variable: `let _ = …` drops it at once.
+/// The lock, held until this is dropped or the process ends. Private: outside
+/// this module only [`with_lock`] takes it, so nobody can drop it too early.
 #[derive(Debug)]
 #[must_use = "dropping it frees the lock"]
-pub struct HostLock {
+struct HostLock {
     /// The locked file. Closing it frees the lock.
     _file: File,
 }
@@ -75,6 +75,29 @@ impl std::fmt::Display for LockError {
 
 impl std::error::Error for LockError {}
 
+/// Runs `work` while this process has the lock, whatever `work` does; also a
+/// panic in it frees the lock.
+///
+/// # Arguments
+///
+/// * `path`, `task`, `wait` - See [`acquire`].
+/// * `work` - Everything that needs the lock.
+///
+/// # Errors
+///
+/// See [`acquire`]; `work` was not called then.
+pub fn with_lock<T>(
+    path: &Path,
+    task: &str,
+    wait: Duration,
+    work: impl FnOnce() -> T,
+) -> Result<T, LockError> {
+    let lock = acquire(path, task, wait)?;
+    let result = work();
+    drop(lock); // Said explicitly, so that `lock` must live until here.
+    Ok(result)
+}
+
 /// Takes the lock, waiting for its turn if another run has it. A run that waits
 /// says so once on stderr. Runs that wait are not served in order.
 ///
@@ -87,7 +110,7 @@ impl std::error::Error for LockError {}
 /// # Errors
 ///
 /// [`LockError::Busy`] after `wait`, [`LockError::Unusable`] at once.
-pub fn acquire(path: &Path, task: &str, wait: Duration) -> Result<HostLock, LockError> {
+fn acquire(path: &Path, task: &str, wait: Duration) -> Result<HostLock, LockError> {
     let since = Instant::now();
     if let Some(lock) = try_acquire(path, task)? {
         return Ok(lock);
@@ -141,13 +164,13 @@ fn try_acquire(path: &Path, task: &str) -> Result<Option<HostLock>, LockError> {
     Ok(Some(HostLock { _file: file }))
 }
 
-/// Opens the lock file, readable for root only if it is created here. Never
+/// Opens the lock file, or creates it, for root only ([`keep_private`]). Never
 /// follows a symlink, never blocks, and leaves the content alone: it may be
 /// another run's.
 ///
 /// # Errors
 ///
-/// The open error, or that it is not a regular file.
+/// The open error, or why the file cannot be trusted.
 fn open(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
@@ -162,10 +185,52 @@ fn open(path: &Path) -> io::Result<File> {
             Some(libc::ELOOP) => io::Error::other("it is a symbolic link"),
             _ => e,
         })?;
-    if !file.metadata()?.is_file() {
+    keep_private(&file)?;
+    Ok(file)
+}
+
+/// Makes sure that from now on nobody else can open the lock file: whoever can,
+/// even only to read, can lock it and block every run. Somebody who opened it
+/// before still can.
+///
+/// # Arguments
+///
+/// * `file` - The opened file. A wider mode is tightened to 0600, through the
+///   descriptor, so nothing else can be hit.
+///
+/// # Errors
+///
+/// It is not a regular file, belongs to another user ([`check_owner`]), or its
+/// mode cannot be changed.
+fn keep_private(file: &File) -> io::Result<()> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
         return Err(io::Error::other("it is not a regular file"));
     }
-    Ok(file)
+    check_owner(metadata.uid(), nix::unistd::geteuid().as_raw())?;
+    if metadata.mode() & 0o077 != 0 {
+        file.set_permissions(Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+/// Refuses a file whose owner could open it, or widen its mode, at any time
+/// (pure).
+///
+/// # Arguments
+///
+/// * `owner` - Uid of the file.
+/// * `this_run` - Effective uid of this process, i.e. root.
+///
+/// # Errors
+///
+/// They differ.
+fn check_owner(owner: u32, this_run: u32) -> io::Result<()> {
+    if owner == this_run {
+        return Ok(());
+    }
+    let text = format!("it belongs to uid {owner}, not to uid {this_run}");
+    Err(io::Error::other(text))
 }
 
 /// The run that has the lock, for messages: ` (pid …, …, running for … s)`, or
@@ -252,7 +317,7 @@ impl Entry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::symlink;
     use std::process::{Command, Stdio};
 
     /// Long enough for a lock that is free or about to be. Not zero after a
@@ -325,6 +390,36 @@ mod tests {
             drop(lock);
             let _lock = waiting.join().unwrap().unwrap();
         });
+    }
+
+    /// `work` runs with the lock, and only with it.
+    #[test]
+    fn work_has_the_lock_until_it_returns() {
+        let (_dir, path) = lock_path();
+        let try_it = || acquire(&path, "y", Duration::ZERO);
+        let during = with_lock(&path, "x", Duration::ZERO, try_it).unwrap();
+        assert!(matches!(during, Err(LockError::Busy { .. })), "{during:?}");
+        let _lock = acquire(&path, "y", SOON).unwrap();
+        let refused = with_lock(&path, "z", Duration::ZERO, || unreachable!("no lock"));
+        assert!(matches!(refused, Err(LockError::Busy { .. })));
+    }
+
+    #[test]
+    fn a_file_open_to_others_is_tightened() {
+        let (_dir, path) = lock_path();
+        for mode in [0o644, 0o666, 0o604, 0o620] {
+            std::fs::write(&path, "").unwrap();
+            std::fs::set_permissions(&path, Permissions::from_mode(mode)).unwrap();
+            let _lock = acquire(&path, "x", SOON).unwrap();
+            assert_eq!(path.metadata().unwrap().mode() & 0o7777, 0o600, "{mode:o}");
+        }
+    }
+
+    #[test]
+    fn a_file_of_another_user_is_refused() {
+        check_owner(0, 0).unwrap();
+        let error = check_owner(65534, 0).unwrap_err();
+        assert_eq!(error.to_string(), "it belongs to uid 65534, not to uid 0");
     }
 
     #[test]

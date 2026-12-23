@@ -8,27 +8,30 @@ use clap::ArgMatches;
 use crate::cli::args::{lock_wait, site_name};
 use crate::cli::outcome::{CommandError, ErrorCode};
 use crate::constants::HOST_LOCK_PATH;
-use crate::utils::host_lock::{HostLock, LockError, acquire};
+use crate::utils::host_lock::{LockError, with_lock};
 
-/// Takes the host lock for `command`. Call it after the checks of the host that
-/// need no lock and before anything about the site is looked at: what was true
-/// before the wait may be wrong after it.
+/// Runs `work` under the host lock, i.e. while no other command does. Call it
+/// after the checks of the host that need no lock and before anything about the
+/// site is looked at: what was true before the wait may be wrong after it.
 ///
 /// # Arguments
 ///
 /// * `command` - Subcommand.
 /// * `args` - Its matches.
-///
-/// # Returns
-///
-/// The lock; keep it until everything is done, a rollback included.
+/// * `work` - Everything about the site, a rollback included.
 ///
 /// # Errors
 ///
-/// `busy` or `lock_failed`, already printed; nothing was changed.
-pub fn lock_host(command: &str, args: &ArgMatches) -> Result<HostLock, CommandError> {
+/// `busy` or `lock_failed`, already printed, without calling `work`: nothing
+/// was changed. Else the error of `work`.
+pub fn with_host_lock<T>(
+    command: &str,
+    args: &ArgMatches,
+    work: impl FnOnce() -> Result<T, CommandError>,
+) -> Result<T, CommandError> {
     let task = format!("{command} {}", site_name(args));
-    acquire(Path::new(HOST_LOCK_PATH), &task, lock_wait(args)).map_err(|e| refusal(&e))
+    let path = Path::new(HOST_LOCK_PATH);
+    with_lock(path, &task, lock_wait(args), work).unwrap_or_else(|e| Err(refusal(&e)))
 }
 
 /// Prints and returns the refusal of a run that did not get the lock.
@@ -40,7 +43,7 @@ fn refusal(error: &LockError) -> CommandError {
         ),
         LockError::Unusable { .. } => (
             ErrorCode::LockFailed,
-            "Nothing was changed. e2sp needs it to keep two runs apart: it must be a regular file, or absent in a writable directory.",
+            "Nothing was changed. While no e2sp runs, remove what is at that path (e2sp makes a new file); its directory must exist and be writable.",
         ),
     };
     CommandError::refusal(code, &[format!("✗ {error}."), format!("  {advice}")])

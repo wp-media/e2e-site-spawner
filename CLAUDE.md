@@ -47,7 +47,7 @@ src/
 │   └── default-index.html   #   static-site landing page (--no-wp)
 ├── cli/                     # mod.rs also holds or_exit, the shim for commands that do not return errors yet
 │   ├── args.rs              # CLI definition (subcommands, flags, help, styling)
-│   ├── locking.rs           # lock_host: a command's turn on the host, or `busy` / `lock_failed`
+│   ├── locking.rs           # with_host_lock: runs a command when it is its turn on the host, else `busy` / `lock_failed`
 │   ├── json_output.rs       # --json I/O: StdoutGuard (stdout only for the document, all else to stderr; also completes on a non-blocking pipe), argv scan
 │   ├── outcome.rs           # what commands return (CommandOutput / CommandError, stable codes) and the --json document (pure)
 │   ├── panic_guard.rs       # panic hook (hides run-time text) and guarded(): a panic becomes `internal_error`, exit 1
@@ -119,8 +119,8 @@ Design and decisions of `--setup`: `docs/plans/wp-auto-setup.md`.
 ### Key patterns to preserve
 
 - **Host lock.** Every command but `list` holds it from before the first look at
-  the site until its rollback is done (`cli::locking::lock_host`, called in
-  `main.rs`). Only checks of the host may come before it: an answer about the
+  the site until its rollback is done: it runs inside `cli::locking::with_host_lock`
+  (called in `main.rs`). Only checks of the host may come before it: an answer about the
   site can be stale after the wait. `HOST_LOCK_WAIT` must outlast a hanging run;
   `constants.rs` checks that at compile time.
 - **Transactional rollback.** `cli::spawn::provision` records each completed
@@ -339,8 +339,8 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 1162 unit + 66 integration + 33 golden + 109 JSON + 29 e2e-shard
-pass; 214 are `#[ignore]`d (44 unit + 116 integration + 17 golden + 37 JSON: root / Nginx / MySQL / WP-CLI /
+**zero warnings**. `cargo test --locked`: 1165 unit + 66 integration + 33 golden + 109 JSON + 29 e2e-shard
+pass; 217 are `#[ignore]`d (44 unit + 116 integration + 17 golden + 40 JSON: root / Nginx / MySQL / WP-CLI /
 network / acme.sh), all green in the Docker e2e stack on both databases (the 10
 `test_pebble_*` ones in its Pebble leg, skipped elsewhere).
 **Keep it green — do not introduce new fmt/clippy violations, test failures, or
