@@ -1079,6 +1079,24 @@ pub fn drop_database(db_name: &str) -> Result<DropOutcome, DbError> {
     drop_database_with(db_name, &DbLimits::PRODUCTION)
 }
 
+/// [`drop_database`] for `delete`, which tells its user whether there was one.
+/// A grant that stays is only a warning, already recorded.
+///
+/// # Arguments
+///
+/// * `db_name` - The database to drop.
+///
+/// # Returns
+///
+/// Whether the database existed; also `true` if the server does not say.
+///
+/// # Errors
+///
+/// See [`drop_database`].
+pub fn drop_database_if_present(db_name: &str) -> Result<bool, DbError> {
+    drop_and_revoke(db_name, &DbLimits::PRODUCTION).map(|(existed, _)| existed)
+}
+
 /// What [`drop_database`] did to the grant of a dropped database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DropOutcome {
@@ -1100,22 +1118,55 @@ pub enum DropOutcome {
 ///
 /// See [`drop_database`].
 fn drop_database_with(db_name: &str, limits: &DbLimits) -> Result<DropOutcome, DbError> {
+    drop_and_revoke(db_name, limits).map(|(_, outcome)| outcome)
+}
+
+/// Does what [`drop_database`] describes.
+///
+/// # Arguments
+///
+/// See [`drop_database_with`].
+///
+/// # Returns
+///
+/// Whether the database existed ([`was_absent`]), and what became of its grant.
+///
+/// # Errors
+///
+/// See [`drop_database`].
+fn drop_and_revoke(db_name: &str, limits: &DbLimits) -> Result<(bool, DropOutcome), DbError> {
     validate_db_name(db_name)?;
     let mut conn = create_connection_with(&DbConfig::default(), limits)?;
     let drop_query = drop_statement(db_name);
     let hint = TimeoutHint::MaybeDropped {
         db_name: db_name.to_string(),
     };
-    run_bounded(&mut conn, limits, hint, |c| c.exec_drop(&drop_query, ()))?;
+    let existed = run_bounded(&mut conn, limits, hint, |c| {
+        c.exec_drop(&drop_query, ())?;
+        Ok(!was_absent(c))
+    })?;
     if let Err(e) = revoke_wordpress_grant(&mut conn, db_name, limits) {
         let text = format!(
             "⚠ Database '{db_name}' was dropped, but revoking its grant failed ({e}). As MySQL root, run: {}",
             revoke_statement(db_name)
         );
         diag::warn(WarningCode::GrantNotRevoked, None, &text);
-        return Ok(DropOutcome::GrantLeft);
+        return Ok((existed, DropOutcome::GrantLeft));
     }
-    Ok(DropOutcome::Clean)
+    Ok((existed, DropOutcome::Clean))
+}
+
+/// `DROP DATABASE IF EXISTS` of a database that does not exist; only a note.
+const ER_DB_DROP_EXISTS: u16 = 1008;
+
+/// Whether the `DROP DATABASE IF EXISTS` that just ran on `conn` found no
+/// database. `false` whenever the server does not clearly say so.
+fn was_absent(conn: &mut Conn) -> bool {
+    if conn.warnings() == 0 {
+        return false;
+    }
+    let notes = conn.query::<(String, u16, String), _>("SHOW WARNINGS");
+    notes.is_ok_and(|notes| notes.iter().any(|(_, code, _)| *code == ER_DB_DROP_EXISTS))
 }
 
 /// SQL that drops the database `db_name`, whether it exists or not.
@@ -2760,6 +2811,28 @@ mod tests {
         assert!(wordpress_grant_exists(&db_name));
         assert_eq!(drop_database(&db_name), Ok(DropOutcome::Clean));
         assert!(!wordpress_grant_exists(&db_name));
+    }
+
+    /// Told apart by the note of `IF EXISTS`; other warnings do not count.
+    #[test]
+    #[ignore] // Requires root + MySQL server
+    fn test_drop_database_if_present_tells_whether_there_was_one() {
+        let _root = root_test_lock();
+        let db_name = unique_test_db_name("wp_test_present");
+        let _cleanup = DropDbs(vec![db_name.clone()]);
+        create_wordpress_database(&db_name, false).unwrap();
+        assert_eq!(drop_database_if_present(&db_name), Ok(true));
+        assert!(!database_exists(&db_name, None).unwrap());
+        assert!(!wordpress_grant_exists(&db_name));
+        assert_eq!(drop_database_if_present(&db_name), Ok(false));
+
+        let mut conn = create_connection(&DbConfig::default()).unwrap();
+        conn.query_drop("SELECT 1").unwrap();
+        assert!(!was_absent(&mut conn));
+        conn.query_drop("DROP TABLE IF EXISTS mysql.e2sp_no_such_table")
+            .unwrap();
+        assert_eq!(conn.warnings(), 1);
+        assert!(!was_absent(&mut conn));
     }
 
     /// What a failed creation may leave: a grant that could not be revoked, or

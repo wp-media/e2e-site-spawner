@@ -1,0 +1,20 @@
+Preparing to delete site: json-none.e2sp.test
+Validating Nginx configuration... ok
+Attempting to delete site resources... failed
+✗ Failed to remove site directory: Failed to create directory: Cannot remove directory '/var/www/html/json-none.e2sp.test': Permission denied (os error 13)
+Attempting to remove Nginx configuration '/etc/nginx/conf.d/json-none.e2sp.test.conf'... failed
+✗ Failed to remove Nginx configuration file: Failed to write file: Cannot remove file '/etc/nginx/conf.d/json-none.e2sp.test.conf': Permission denied (os error 13)
+Attempting to remove site from acme (Deactivate SSL renewal)... failed
+✗ Failed to remove site from acme: Failed to remove site json-none.e2sp.test from acme:
+Error output:
+    | acme.sh: injected
+Attempting to remove SSL files... failed
+✗ Failed to remove SSL directory: Failed to create directory: Cannot remove directory '/etc/nginx/ssl/json-none.e2sp.test': Permission denied (os error 13)
+Attempting to drop database 'wp_json_none_e2sp_test'... failed
+✗ Failed to drop database 'wp_json_none_e2sp_test': Connection failed: DriverError { Could not connect to address `/var/run/mysqld/mysqld.sock': Connection refused (os error 111) }
+✗ Nginx configuration is invalid after deleting site 'json-none.e2sp.test'; Nginx was not reloaded.
+Nginx error: 
+Nginx configuration validation failed:
+    | nginx: injected
+  Fix the configuration until `nginx -t` passes, then reload Nginx.
+✗ Site 'json-none.e2sp.test' was only partially deleted: fix the errors above and re-run `e2sp delete json-none.e2sp.test` (add --force once its config is gone).

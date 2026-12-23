@@ -1,6 +1,6 @@
 //! What the root tests of `spawn` and `delete` share (`human_golden.rs`,
-//! `json_*.rs`): runs of e2sp in a known environment, guards that remove what a test leaves,
-//! and ways to make each step fail offline.
+//! `json_*.rs`): runs of e2sp in a known environment, guards that remove what a
+//! test leaves, and ways to make each step fail offline.
 
 #![allow(dead_code, reason = "each including test crate uses a subset")]
 
@@ -134,8 +134,8 @@ impl Drop for TestFile {
     }
 }
 
-/// Drops its database when it goes out of scope. The tuple is public for a
-/// database e2sp created.
+/// Drops its database when it goes out of scope. Build it directly for one that
+/// e2sp created.
 pub struct Database(pub &'static str);
 
 impl Database {

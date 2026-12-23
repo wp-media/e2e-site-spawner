@@ -40,7 +40,8 @@ use crate::utils::setup_config::{ConfigError, LoadedConfig, load_config};
 use crate::utils::setup_profile::NamedProfile;
 use crate::utils::term::{err, out};
 use crate::utils::wp_cli::{ParentFault, WpCliError, check_phar};
-use cli::commands::{activate_site, deactivate_site, delete_site, list_sites, update_site};
+use cli::commands::{activate_site, deactivate_site, list_sites, update_site};
+use cli::delete::delete_site;
 use cli::json_output::{StdoutGuard, asks_for_json};
 use cli::outcome::{
     CommandError, CommandOutput, ErrorCode, Outcome, SiteState, exit_code, with_warnings,
@@ -195,13 +196,13 @@ fn with_document(command: Option<&str>, run: impl FnOnce() -> Outcome) -> ExitCo
 ///
 /// # Errors
 ///
-/// Why the command was refused or failed. Only `list`, `spawn` and the checks
-/// before `update` report that way so far; the rest ends the process itself.
+/// Why the command was refused or failed. Only `list`, `spawn`, `delete` and the
+/// checks before `update` report that way so far; the rest ends the process itself.
 fn run_command(command: &str, args: &clap::ArgMatches) -> Outcome {
     require_elevated_privileges()?;
     match command {
         "spawn" => return run_spawn(args),
-        "delete" => delete_site(site_name(args), args.get_flag("force")),
+        "delete" => return delete_site(site_name(args), args.get_flag("force")),
         "deactivate" => deactivate_site(site_name(args)),
         "activate" => activate_site(site_name(args)),
         "update" => run_update(args)?,

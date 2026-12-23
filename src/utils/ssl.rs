@@ -25,12 +25,14 @@
 //! outlives its limit is killed with everything it started and fails like
 //! any other acme.sh error, so callers roll back as usual.
 
+use crate::cli::outcome::WarningCode;
 use crate::constants::{
     ACME_CONFIG_HOME, ACME_ISSUE_TIMEOUT, ACME_LOCAL_TIMEOUT, ACME_SH_FALLBACK_PATH, NGINX_TIMEOUT,
 };
 use crate::nginx;
 use crate::utils::acme_bin::{AcmeBinary, acme_binary, acme_command};
 use crate::utils::bounded_process::{self, Input};
+use crate::utils::diag;
 use crate::utils::fs_atomic::rename_noreplace;
 use crate::utils::sites::get_sudo_user;
 use crate::utils::term::{err, out};
@@ -1120,7 +1122,8 @@ pub fn is_registered_with_acme(site_name: &str) -> Result<bool, String> {
 /// holds its domain conf: then a registration exists that e2sp cannot
 /// remove, so this fails closed instead of letting `delete` report it as
 /// absent (see [`registration_without_usable_acme`]). Without a domain conf,
-/// an untrusted, unstartable or hung acme.sh only prints a warning.
+/// an untrusted, unstartable or hung acme.sh is only a warning
+/// ([`WarningCode::AcmeUnusable`]).
 ///
 /// # Arguments
 ///
@@ -1140,7 +1143,8 @@ pub fn is_registered_with_acme_if_installed(site_name: &str) -> Result<bool, Str
     };
     let orphan = orphaned_domain_conf(Path::new(ACME_CONFIG_HOME), site_name);
     if let Some(warning) = registration_without_usable_acme(&cause, orphan.as_deref(), site_name)? {
-        err!("{} {}", "⚠".bright_yellow(), warning);
+        let text = format!("{} {warning}", "⚠".bright_yellow());
+        diag::warn(WarningCode::AcmeUnusable, None, &text);
     }
     Ok(false)
 }
@@ -1476,7 +1480,7 @@ pub fn print_acme_tracking_note(site_name: &str, command: &str) {
 /// - [`generate_ssl`] - Creates the certificates this function checks for
 /// - [`crate::cli::commands::update_site`] - Its `update_with_ssl` step uses this to
 ///   prevent duplicate SSL setup
-/// - [`crate::cli::commands::delete_site`] - Should remove files this function checks
+/// - [`crate::cli::delete::delete_site`] - Should remove files this function checks
 ///
 /// # Implementation Note
 ///

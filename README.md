@@ -133,7 +133,7 @@ Database names fold `.` and `-` to `_` (`wp_<site>`), so `a-b.example.com` and `
 | Command | Description |
 | --- | --- |
 | `spawn <site> [--ssl] [--no-wp] [--php X.Y] [--setup [--profile NAME]] [--json]` | Creates a new site, sets up nginx, filesystem, default WordPress install, optional SSL. `--php` picks the PHP-FPM version (default `8.5`). `--setup` finishes the WordPress install (no wizard), with values from a [setup profile](#setup-profiles). `--json` prints the result, passwords included, as [one JSON document](#use-from-scripts-and-agents). |
-| `delete <site> [--force]` | Removes nginx configs (`.conf` and/or `.conf.deactivated`), site files, SSL certificates, and the MySQL database. Refuses sites not managed by e2sp; `--force` only cleans leftovers of a site with no e2sp config. |
+| `delete <site> [--force] [--json]` | Removes nginx configs (`.conf` and/or `.conf.deactivated`), site files, SSL certificates, and the MySQL database. Refuses sites not managed by e2sp; `--force` only cleans leftovers of a site with no e2sp config. `--json`: [for programs](#delete-from-a-program). |
 | `deactivate <site>` | Renames the nginx config to `.conf.deactivated` to take the site offline without deleting assets. Refuses sites not managed by e2sp. |
 | `activate <site>` | Reverts the `.deactivated` config back to `.conf` and reloads nginx. Refuses sites not managed by e2sp. |
 | `update <site> [--wp] [--ssl] [--php X.Y] [--setup [--profile NAME]]` | Switches an existing site's PHP-FPM version, adds WordPress to a static site and/or enables SSL on an HTTP-only deployment (an installed WordPress is switched to `https` URLs). `--php` has no default (omitted = keep the current version). `--setup` then finishes a not-yet-installed WordPress (no wizard), with values from a [setup profile](#setup-profiles). |
@@ -398,7 +398,7 @@ Directories and special files named `*.conf` are left out without a warning.
 
 ## Use from scripts and agents
 
-`spawn` and `list` accept `--json`; the other commands answer it with a usage error (exit 2) and do nothing.
+`spawn`, `delete` and `list` accept `--json`; the other commands answer it with a usage error (exit 2) and do nothing.
 
 ### Calling it
 
@@ -539,6 +539,65 @@ Retry automatically only after `wordpress_download_failed` and `database_failed`
 | `ssl_ownership_failed` | The certificate directory belongs to root alone. Harmless |
 | `grant_not_revoked` | The database is gone, but the MySQL user keeps its grant on the name; `message` has the statement |
 | `mysql_session_not_ended` | A MySQL statement that e2sp gave up on may still take effect |
+
+### `delete` from a program
+
+`delete shop.example.com --json`, wrapped here, `steps` shortened:
+
+```json
+{
+  "schema_version": 1,
+  "e2sp_version": "0.2.0",
+  "command": "delete",
+  "ok": false,
+  "result": {
+    "site": "shop.example.com",
+    "existed": true,
+    "steps": [
+      {"step": "site_directory", "status": "removed", "code": null, "messages": []},
+      {"step": "ssl_directory", "status": "skipped", "code": null, "messages": ["No SSL directory found, skipping removal."]},
+      {"step": "database", "status": "failed", "code": "database_failed", "messages": ["Failed to drop database 'wp_shop_example_com': …"]}
+    ]
+  },
+  "error": {
+    "code": "delete_incomplete",
+    "message": "Site 'shop.example.com' was only partially deleted",
+    "details": ["Failed to drop database 'wp_shop_example_com': …"],
+    "state": "partial",
+    "recovery": ["e2sp delete shop.example.com --force"],
+    "rollback": null
+  },
+  "warnings": []
+}
+```
+
+- **Repeating it is safe while the name is unused.** A site that does not exist is a success: `ok: true`, `existed: false`, `steps: []`.
+- **It goes by the name alone:** a site created under this name in the meantime is deleted like the old one, with or without `--force`. So run `recovery` at once and never keep it for later, and never repeat a `delete` after someone may have used the name again.
+- **Never add `--force` yourself.** `leftovers_found` means that the name has no e2sp config and that `details` lists things that may belong to someone else: a person decides. The `--force` in `recovery` only finishes the run that printed it.
+- `result` is `null` when the run was refused (`state` is `unchanged`) or hit a bug (`internal_error`). Otherwise `steps` has every part in order, also when `ok` is `false`. There is no rollback: what is removed stays removed.
+
+| `status` | Meaning | `code` |
+| --- | --- | --- |
+| `removed` | It was there and is gone | `null` |
+| `skipped` | There was nothing to remove | `null` |
+| `kept` | Left alone on purpose, so no failure (`ok` can be `true`): it is, or may be, still there | The reason. `used_by_other_site`: the database name belongs to another site too |
+| `failed` | It did not work | An error code |
+
+**If nothing may be left, check for `kept` too**: `jq -e '.ok and all(.result.steps[]; .status != "kept")'`. Later versions may keep more, with new reasons; treat an unknown one as "still there, a person decides". A `step` can appear twice (an active and a deactivated config), and `nginx_reload` appears only if it failed.
+
+| `error.code` of `delete` | Cause, and what `recovery` holds |
+| --- | --- |
+| `delete_incomplete` | At least one part is left. The command that removes the rest; `[]` if nginx rejects its configuration or another site's name differs only in letter case: a person must look first |
+| `nginx_config_failed` | Everything is removed, but nginx rejects its configuration, or could not check it, and was not reloaded: `[]`, a person must repair it |
+| `nginx_reload_failed` | Everything is removed, but nginx may still serve the site: the reload |
+| `leftovers_found`, `site_not_managed`, `name_conflict` | Refused: no e2sp config, see above; a config that is not e2sp's; another site whose name differs only in letter case |
+| `files_in_use` | Refused: another nginx config uses the site's files, or that cannot be checked |
+| `acme_unavailable` | Refused: acme.sh has the domain, but cannot be run to remove it |
+| `nginx_invalid`, `invalid_site_name`, `filesystem_failed`, `usage`, `not_root`, `internal_error` | As for `spawn`; `filesystem_failed`: a directory e2sp needs is missing |
+
+Warnings: `acme_unusable` (acme.sh cannot be asked, but nothing on the disk says that it knows the domain), `grant_not_revoked` and `mysql_session_not_ended` as above.
+
+**No complete document:** `delete` stops where it was killed. Run it again; if it then answers `leftovers_found`, and only if you know that the site was yours and the name was not used again, finish with `--force`. The 40 minutes above are enough for `delete` too.
 
 ### Passwords
 

@@ -1,0 +1,1 @@
+{"schema_version":1,"e2sp_version":"<VERSION>","command":"delete","ok":true,"result":{"site":"json-del.e2sp.test","existed":false,"steps":[]},"error":null,"warnings":[]}

@@ -100,7 +100,7 @@ const JSON_ARG: &str = "json";
 /// - **Removes**: Files, database, nginx config (active and/or deactivated),
 ///   SSL certs; refuses sites not managed by e2sp
 /// - **Options**: `--force` (no e2sp config: remove leftovers instead of
-///   refusing)
+///   refusing), `--json` (machine-readable)
 ///
 /// #### `deactivate`
 /// Temporarily disables sites:
@@ -256,14 +256,22 @@ pub fn build_cli() -> Command {
                 .long_about("Completely removes a site including: site files, database, Nginx configuration (active or deactivated), and SSL certificates (if present). Refuses (exit 1, nothing removed) a site whose Nginx config is not managed by e2sp. When the site has no e2sp config, exits 0 if nothing of it exists, otherwise lists the leftovers (site dir, SSL dir, database, acme.sh registration) and exits 1 unless --force. A database another configured site maps to ('.' and '-' both become '_') is never dropped, unless that site is a static e2sp site. Refuses (exit 1, nothing removed) when another Nginx config references the site dir or SSL dir. Exits 1 if any removal step failed")
                 .after_help("EXAMPLES:\n    \
                     e2sp delete example.e2e.rocketlabsqa.ovh          # Delete site and all associated resources\n    \
-                    e2sp delete example.e2e.rocketlabsqa.ovh --force  # No e2sp config left: remove its leftovers anyway")
+                    e2sp delete example.e2e.rocketlabsqa.ovh --force  # No e2sp config left: remove its leftovers anyway\n    \
+                    e2sp delete example.e2e.rocketlabsqa.ovh --json   # For scripts: one JSON document on stdout\n\n\
+                    JSON OUTPUT (--json):\n    \
+                    result.existed  false: nothing of the site was there (ok is true, exit 0), so repeating a delete is safe\n    \
+                    result.steps    what happened to each part: removed | skipped (nothing there) | kept (left on purpose) | failed\n    \
+                    error.recovery  commands that finish an incomplete delete; run them at once, as root, in order\n    \
+                    A delete goes by the name alone: repeated later, it removes a new site of that name\n    \
+                    Full reference: README, \"Use from scripts and agents\"")
                 .arg(site_name_arg("The name of the site to delete"))
                 .arg(
                     Arg::new("force")
                         .long("force")
                         .help("Only when the site has no e2sp Nginx config: remove its leftovers (site dir, SSL dir, database, acme.sh registration) instead of refusing. Never overrides the refusal of a config not managed by e2sp (or differing only in letter case) and never drops a database another configured site maps to (unless that site is a static e2sp site), nor a directory another Nginx config uses")
                         .action(clap::ArgAction::SetTrue),
-                ),
+                )
+                .arg(json_arg()),
         )
         .subcommand(
             Command::new("deactivate")
@@ -835,11 +843,12 @@ mod tests {
         assert!(requested(&["list", "--json"]));
         assert!(!requested(&["list"]));
         assert!(!requested(&["delete", "x.com"]));
+        assert!(requested(&["delete", "x.com", "--force", "--json"]));
         for (args, kind) in [
             (&["list", "--json=true"][..], ErrorKind::TooManyValues),
             (&["list", "--json", "--json"], ErrorKind::ArgumentConflict),
             (&["--json", "list"], ErrorKind::UnknownArgument),
-            (&["delete", "x.com", "--json"], ErrorKind::UnknownArgument),
+            (&["update", "x.com", "--json"], ErrorKind::UnknownArgument),
         ] {
             assert_eq!(parse(args).expect_err("rejected").kind(), kind, "{args:?}");
         }

@@ -1980,7 +1980,7 @@ pub fn remove_directory_if_present(dir_path: &str) -> Result<bool, FileCreationE
 ///
 /// Works in conjunction with:
 /// - [`crate::cli::spawn::spawn_site`] - Uses this to prevent duplicate sites
-/// - [`crate::cli::commands::delete_site`] - Should make this return false after cleanup
+/// - [`crate::cli::delete::delete_site`] - Should make this return false after cleanup
 /// - [`crate::cli::commands::update_site`] - Requires this to return true for updates
 /// - [`revert_site_spawn`] - Cleans up paths this function checks
 ///

@@ -129,8 +129,9 @@ impl Left {
     }
 }
 
-/// Makes nginx drop a site whose config is gone; always the last command.
-const RELOAD_NGINX: &str = "nginx -t && nginx -s reload";
+/// Makes nginx load the configuration as it is now, e.g. drop a site whose
+/// config is gone; always the last command.
+pub const RELOAD_NGINX: &str = "nginx -t && nginx -s reload";
 
 /// What a rollback did.
 #[derive(Debug, Default, PartialEq, Eq)]

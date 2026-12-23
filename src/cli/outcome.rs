@@ -121,7 +121,16 @@ codes! {
 }
 
 codes! {
-    /// A part of a site, as `error.rollback` names it.
+    /// Why `delete` kept something on purpose (`code` of a step whose `status`
+    /// is `kept`).
+    KeepReason {
+        /// Another configured site uses it, or may.
+        UsedByOtherSite = "used_by_other_site",
+    }
+}
+
+codes! {
+    /// A part of a site, as `error.rollback` and `result.steps` name it.
     StepCode {
         /// The site's nginx config file.
         NginxConfig = "nginx_config",
@@ -160,6 +169,9 @@ codes! {
         SslOwnershipFailed = "ssl_ownership_failed",
         /// A static site has no page yet.
         IndexNotCreated = "index_not_created",
+        /// acme.sh cannot be asked whether it knows the domain; no trace of it
+        /// was found on the disk.
+        AcmeUnusable = "acme_unusable",
     }
 }
 
@@ -377,6 +389,113 @@ fn plain<S: Serializer>(password: &Secret, serializer: S) -> Result<S::Ok, S::Er
     serializer.serialize_str(password.expose())
 }
 
+/// `result` of `delete`.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct DeleteReport {
+    /// Site name.
+    pub site: String,
+    /// Whether there was anything to delete.
+    pub existed: bool,
+    /// What happened to each part, in the order of the run; empty if there was
+    /// nothing to delete.
+    pub steps: Vec<StepReport>,
+}
+
+/// One entry of `result.steps`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StepReport {
+    /// The part of the site it is about.
+    step: StepCode,
+    /// How it ended.
+    status: StepStatus,
+    /// Why it `failed` or was `kept`; `None` for every other status.
+    code: Option<StepReason>,
+    /// The same for people.
+    messages: Vec<SafeText>,
+}
+
+/// How a step ended (`status`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepStatus {
+    /// It was there and is gone.
+    Removed,
+    /// There was nothing to remove.
+    Skipped,
+    /// Left alone on purpose, which is no failure: it is, or may be, there.
+    Kept,
+    /// It did not work.
+    Failed,
+}
+
+/// `code` of a step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+enum StepReason {
+    /// Of a `failed` step.
+    Error(ErrorCode),
+    /// Of a `kept` one.
+    Kept(KeepReason),
+}
+
+impl StepReport {
+    /// A step that removed its thing.
+    pub fn removed(step: StepCode) -> Self {
+        Self::new(step, StepStatus::Removed, None, "")
+    }
+
+    /// A step without anything to remove. `note` tells more, if not empty.
+    pub fn skipped(step: StepCode, note: &str) -> Self {
+        Self::new(step, StepStatus::Skipped, None, note)
+    }
+
+    /// A step that kept its thing for `reason`, which `note` explains.
+    pub fn kept(step: StepCode, reason: KeepReason, note: &str) -> Self {
+        let reason = Some(StepReason::Kept(reason));
+        Self::new(step, StepStatus::Kept, reason, note)
+    }
+
+    /// A step that failed with `code` because of `cause`, maybe untrusted text.
+    pub fn failed(step: StepCode, code: ErrorCode, cause: &str) -> Self {
+        let reason = Some(StepReason::Error(code));
+        Self::new(step, StepStatus::Failed, reason, cause)
+    }
+
+    /// An entry whose `text` becomes `messages`, without a leading `✗ `.
+    fn new(step: StepCode, status: StepStatus, code: Option<StepReason>, text: &str) -> Self {
+        Self {
+            step,
+            status,
+            code,
+            messages: SafeText::lines(text.strip_prefix("✗ ").unwrap_or(text)),
+        }
+    }
+
+    /// The part of the site it is about.
+    pub fn step(&self) -> StepCode {
+        self.step
+    }
+
+    /// How it ended.
+    pub fn status(&self) -> StepStatus {
+        self.status
+    }
+
+    /// The error code of a failed step.
+    pub fn error_code(&self) -> Option<ErrorCode> {
+        match self.code {
+            Some(StepReason::Error(code)) => Some(code),
+            Some(StepReason::Kept(_)) | None => None,
+        }
+    }
+
+    /// `messages` as one text.
+    pub fn text(&self) -> String {
+        let lines: Vec<&str> = self.messages.iter().map(|line| line.0.as_str()).collect();
+        lines.join("\n")
+    }
+}
+
 /// `result`, by command.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
@@ -388,6 +507,8 @@ pub enum Report {
         /// Every listed config, sorted by name.
         sites: Vec<SiteReport>,
     },
+    /// `delete`.
+    Delete(DeleteReport),
 }
 
 /// What a command reports besides an error: also a part of [`CommandError`].
@@ -527,10 +648,6 @@ impl CommandError {
 
     /// The same error with what the document has outside `error`, for a run
     /// that got past its checks: `result` says what exists now.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "until J4.1 converts the toggles")
-    )]
     pub fn with_output(mut self, output: CommandOutput) -> Self {
         *self.output = output;
         self
@@ -538,10 +655,6 @@ impl CommandError {
 
     /// The same error with the shell `commands` that finish or undo what this
     /// run touched, in order.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "until J4.1 converts the toggles")
-    )]
     pub fn with_recovery(mut self, commands: Vec<String>) -> Self {
         self.recovery = commands;
         self
@@ -746,6 +859,47 @@ mod tests {
                 r#""error":null,"#,
                 r#""warnings":[{"code":"config_unreadable","path":"/a\u001b\"b","#,
                 r#""message":"x \"y\" \\ z"}]}"#,
+                "\n"
+            )
+        );
+    }
+
+    /// Every kind of step entry, byte for byte.
+    #[test]
+    fn document_of_a_delete() {
+        let shared = KeepReason::UsedByOtherSite;
+        let steps = vec![
+            StepReport::removed(StepCode::SiteDirectory),
+            StepReport::skipped(StepCode::SslDirectory, ""),
+            StepReport::kept(StepCode::Database, shared, "used by\n b.test"),
+            StepReport::failed(
+                StepCode::AcmeRegistration,
+                ErrorCode::SslFailed,
+                "✗ \u{1b}[31mbusy",
+            ),
+        ];
+        assert_eq!(steps[2].text(), "used by\nb.test");
+        assert_eq!(steps[2].error_code(), None);
+        let report = DeleteReport {
+            site: "a.test".into(),
+            existed: true,
+            steps,
+        };
+        let outcome = Ok(CommandOutput {
+            result: Some(Report::Delete(report)),
+            ..CommandOutput::default()
+        });
+        assert_eq!(
+            rendered(Some("delete"), &outcome),
+            concat!(
+                r#"{"schema_version":1,"e2sp_version":"V","command":"delete","ok":true,"#,
+                r#""result":{"site":"a.test","existed":true,"steps":["#,
+                r#"{"step":"site_directory","status":"removed","code":null,"messages":[]},"#,
+                r#"{"step":"ssl_directory","status":"skipped","code":null,"messages":[]},"#,
+                r#"{"step":"database","status":"kept","code":"used_by_other_site","#,
+                r#""messages":["used by","b.test"]},"#,
+                r#"{"step":"acme_registration","status":"failed","code":"ssl_failed","#,
+                r#""messages":["busy"]}]},"error":null,"warnings":[]}"#,
                 "\n"
             )
         );
@@ -1099,6 +1253,7 @@ mod tests {
         let mut source = named("error", ErrorCode::ALL);
         source.extend(named("warning", WarningCode::ALL));
         source.extend(named("step", StepCode::ALL));
+        source.extend(named("kept", KeepReason::ALL));
 
         let unique: BTreeSet<&str> = published.iter().copied().collect();
         assert_eq!(unique.len(), published.len(), "duplicate line");

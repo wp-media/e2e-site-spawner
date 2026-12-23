@@ -18,6 +18,9 @@ pub mod args;
 /// Contains the logic behind each CLI subcommand (spawn, delete, etc.).
 pub mod commands;
 
+/// `delete`: checks, removal of everything a site has, final nginx reload.
+pub mod delete;
+
 /// `--json` I/O: reserves stdout for the document and writes it.
 pub mod json_output;
 
