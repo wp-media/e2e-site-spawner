@@ -8,6 +8,7 @@
 use std::io;
 use std::path::Path;
 
+use crate::cli::catch_up::catch_up;
 use crate::cli::commands::{
     check_case_variant, check_name_and_paths, check_nginx_configuration, unmanaged_refusal,
 };
@@ -23,7 +24,7 @@ use crate::nginx::config::{ConfigCheckError, NginxConfig, validate_nginx_configu
 use crate::nginx::managed::{
     ConfigFileState, ConfigRole, RenameDecision, SiteConfigs, rename_decision,
 };
-use crate::nginx::{ReloadError, reload_nginx};
+use crate::nginx::{ReloadError, reload_nginx, reload_nginx_quietly};
 use crate::utils::fs_atomic::rename_noreplace;
 use crate::utils::term::{err, out};
 
@@ -68,12 +69,17 @@ impl SiteToggle {
             Self::Activate => ConfigRole::Active,
         }
     }
+
+    /// What to do with the site's `configs`.
+    fn decision(self, configs: &SiteConfigs) -> RenameDecision {
+        rename_decision(configs.state(self.source()), configs.state(self.target()))
+    }
 }
 
 /// Takes a site offline without deleting anything of it.
 ///
-/// Nothing to do, and no error, if it has no active config: it is deactivated
-/// already, or does not exist.
+/// Nothing to do but a reload, and no error, if it has no active config: it is
+/// deactivated already, or does not exist.
 ///
 /// # Arguments
 ///
@@ -87,14 +93,15 @@ impl SiteToggle {
 ///
 /// Printed. Before any change: the nginx configuration is invalid already, the
 /// name is not valid or differs from a configured site only in letter case, the
-/// config is not e2sp's, or both configs exist. Later: see [`Rename::run`].
+/// config is not e2sp's, or both configs exist. Later: see [`Rename::run`]
+/// and [`nothing_to_do`].
 pub fn deactivate_site(site_name: &str) -> Outcome {
     toggle_site(site_name, SiteToggle::Deactivate)
 }
 
 /// Puts a deactivated site back online.
 ///
-/// Nothing to do, and no error, if it is active already.
+/// Nothing to do but a reload, and no error, if it is active already.
 ///
 /// # Arguments
 ///
@@ -132,7 +139,12 @@ fn toggle_site(site_name: &str, toggle: SiteToggle) -> Outcome {
     );
     check_name_and_paths(&nginx_config)?;
     let configs = SiteConfigs::inspect(&nginx_config.nginx_config_file_path);
-    let nginx = (validate_nginx_configuration, reload_nginx);
+    // Without a change nobody expects nginx's notices about a reload.
+    let reload = match toggle.decision(&configs) {
+        RenameDecision::NothingToDo => reload_nginx_quietly,
+        _ => reload_nginx,
+    };
+    let nginx = (validate_nginx_configuration, reload);
     toggle_site_config(site_name, &configs, toggle, nginx).map(output)
 }
 
@@ -203,12 +215,9 @@ fn toggle_site_config(
         configs,
         toggle,
     };
-    match rename_decision(
-        configs.state(toggle.source()),
-        configs.state(toggle.target()),
-    ) {
+    match toggle.decision(configs) {
         RenameDecision::Rename => rename.run(nginx),
-        RenameDecision::NothingToDo => nothing_to_do(site_name, configs, toggle),
+        RenameDecision::NothingToDo => nothing_to_do(site_name, configs, toggle, nginx),
         RenameDecision::RefuseUnmanaged => {
             let lines = unmanaged_refusal(site_name, toggle.verb(), rename.source());
             Err(CommandError::refusal(ErrorCode::SiteNotManaged, &lines))
@@ -217,8 +226,10 @@ fn toggle_site_config(
     }
 }
 
-/// Reports a site that is in the wanted state already. A site that does not
-/// exist is not active, so only `activate` refuses it.
+/// Reports a site that is in the wanted state already, once nginx has loaded that
+/// state ([`catch_up`]): an earlier run may have been killed after its rename, or
+/// failed to reload. A site that does not exist is not active, so only `activate`
+/// refuses it.
 ///
 /// # Arguments
 ///
@@ -227,11 +238,16 @@ fn toggle_site_config(
 /// # Errors
 ///
 /// Printed: `name_conflict` (no config, but one of a legacy site whose name
-/// differs only in letter case), `site_not_found`.
+/// differs only in letter case), `site_not_found`. `partial`, with the report:
+/// `nginx_config_failed`, `nginx_reload_failed`.
 fn nothing_to_do(
     site_name: &str,
     configs: &SiteConfigs,
     toggle: SiteToggle,
+    nginx: (
+        impl FnOnce() -> Result<(), ConfigCheckError>,
+        impl FnOnce() -> Result<(), ReloadError>,
+    ),
 ) -> Result<ToggleReport, CommandError> {
     if has_no_config(configs) {
         check_case_variant(site_name, &config_site_names(NGINX_CONF_D_PATH))?;
@@ -240,8 +256,31 @@ fn nothing_to_do(
             return Err(CommandError::refusal(ErrorCode::SiteNotFound, &lines));
         }
     }
-    out!("Nothing to {} for site '{site_name}'.", toggle.verb());
-    Ok(report(site_name, configs, false))
+    let found = report(site_name, configs, false);
+    match catch_up(&not_loaded_problem(&found), nginx) {
+        Ok(()) => {
+            out!("Nothing to {} for site '{site_name}'.", toggle.verb());
+            Ok(found)
+        }
+        Err(e) => Err(CommandError::new(e.code, SiteState::Partial, &e.text)
+            .with_recovery(e.recovery)
+            .with_output(output(found))),
+    }
+}
+
+/// What a failed reload means for a site that needed no change (pure).
+///
+/// # Arguments
+///
+/// * `found` - The site.
+fn not_loaded_problem(found: &ToggleReport) -> String {
+    let (state, effect) = match found.active {
+        Some(true) => ("is active already", "may not serve it yet"),
+        Some(false) => ("is deactivated already", "may still serve it"),
+        None => ("does not exist", "may still serve it"),
+    };
+    let site_name = &found.site;
+    format!("Site '{site_name}' {state}, but Nginx could not be reloaded and {effect}.")
 }
 
 /// Message for `activate` of a site without a config.
@@ -610,6 +649,57 @@ mod tests {
         fs::rename(&active, &deactivated).unwrap();
         let unchanged = run(&active, SiteToggle::Deactivate);
         assert_eq!(unchanged, Ok(report(Some(false), false)));
+    }
+
+    /// Without a change nginx is checked and reloaded all the same; if that
+    /// fails, the result still tells what is on the disk.
+    #[test]
+    fn nothing_to_do_is_partial_if_nginx_cannot_catch_up() {
+        for (toggle, exists, active, effect) in [
+            (
+                SiteToggle::Activate,
+                true,
+                Some(true),
+                "is active already, but Nginx could not be reloaded and may not serve it yet.",
+            ),
+            (
+                SiteToggle::Deactivate,
+                true,
+                Some(false),
+                "is deactivated already, but Nginx could not be reloaded and may still serve it.",
+            ),
+            (
+                SiteToggle::Deactivate,
+                false,
+                None,
+                "does not exist, but Nginx could not be reloaded and may still serve it.",
+            ),
+        ] {
+            let (_tmp, on, off) = config_paths();
+            if exists {
+                write_managed(ends(toggle, &on, &off).1);
+            }
+            let configs = inspect(&on);
+            let failed = |error: CommandError, code, recovery: &[&str]| {
+                assert_eq!((error.code(), error.state()), (code, SiteState::Partial));
+                let document = shown(error, "");
+                assert_eq!(document["result"], result(active, false));
+                assert_eq!(
+                    document["error"]["message"],
+                    format!("Site 'x.com' {effect}")
+                );
+                assert_eq!(document["error"]["recovery"], serde_json::json!(recovery));
+                assert!(document["error"]["rollback"].is_null());
+            };
+            let bad = || Err(ConfigCheckError::Invalid("bad".into()));
+            let error = run_on(&configs, toggle, bad).unwrap_err();
+            failed(error, ErrorCode::NginxConfigFailed, &[]);
+
+            let refuse = || Err(ReloadError::TimedOut("hung".into()));
+            let nginx = (|| Ok(()), refuse);
+            let error = toggle_site_config("x.com", &configs, toggle, nginx).unwrap_err();
+            failed(error, ErrorCode::NginxReloadFailed, &[RELOAD_NGINX]);
+        }
     }
 
     #[test]

@@ -55,8 +55,13 @@ fn document(out: &Output) -> Document<DeleteResult> {
         failed |= step.status == "failed";
     }
     if let Some(result) = document.result.as_ref().filter(|result| !result.existed) {
-        // Nothing was removed: only what is still there, or served, is named.
-        let named = |step: &Step| step.status == "kept" || step.step == "nginx_reload";
+        // Nothing was removed: only what is still there, or served, is named, or
+        // a grant that was left.
+        let named = |step: &Step| {
+            step.status == "kept"
+                || step.step == "nginx_reload"
+                || (&*step.step, &*step.status, step.messages.len()) == ("database", "absent", 1)
+        };
         assert!(result.steps.iter().all(named), "{result:?}");
     }
     // A refusal has no result; every other error has a failed step.
@@ -780,6 +785,68 @@ fn grant_that_stays_is_a_warning_as_root() {
     assert_nothing_left(&site);
 }
 
+/// Whether the WordPress user has a grant on the database `name`.
+fn has_grant(name: &str) -> bool {
+    let query = format!("SELECT User FROM mysql.db WHERE Db = '{name}'");
+    let out = db_client().args(["-N", "-e", &query]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    out.stdout == b"wordpress\n"
+}
+
+/// A `delete` killed between its `DROP` and its `REVOKE` leaves only the grant.
+/// The next one revokes it and says so, unless another site uses the name.
+#[test]
+#[ignore]
+fn grant_without_a_database_is_revoked_as_root() {
+    let _root = root_test_lock();
+    if !image_or_skip("grant_without_a_database_is_revoked_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-orphan.e2sp.test");
+    let name = "wp_json_orphan_e2sp_test";
+    let grant = || {
+        let grant = format!("GRANT ALL ON `{name}`.* TO 'wordpress'@'localhost'");
+        assert!(Database::sql(&grant));
+        assert!(has_grant(name));
+    };
+    grant();
+    {
+        let other = format!("{CONF_D}/json.orphan.e2sp.test.conf");
+        let _other = TestFile::create(other, "server {}\n");
+        let result = deleted(&delete(&site, &["--force"]));
+        assert!(!result.existed && result.steps.is_empty(), "{result:?}");
+        assert!(has_grant(name));
+    }
+    {
+        let _no_grant = NoGrantOption::take();
+        let document = document(&delete(&site, &[]));
+        assert!(document.ok && document.result.unwrap().steps.is_empty());
+        assert_eq!(document.warnings.len(), 1);
+        assert_eq!(document.warnings[0].code, "grant_not_revoked");
+        assert!(has_grant(name));
+    }
+    let revoked = |out: &Output, existed: bool| {
+        let result = deleted(out);
+        assert_eq!(result.existed, existed);
+        let step = result.steps.last().unwrap();
+        assert_eq!((&*step.step, &*step.status), ("database", "absent"));
+        assert!(step.messages[0].contains("grant left on its name was revoked"));
+        assert!(!has_grant(name));
+    };
+    golden_test(&golden_dir(), E2SP, |golden| {
+        let out = delete(&site, &[]);
+        golden.check("nothing-but-a-grant", 0, &out);
+        revoked(&out, false);
+        assert_eq!(deleted(&delete(&site, &[])).steps, []);
+
+        spawn_static(&site);
+        grant();
+        let out = delete(&site, &[]);
+        golden.check("static-with-a-grant", 0, &out);
+        revoked(&out, true);
+    });
+}
+
 // ===== Signals =====
 
 /// Ctrl-C while acme.sh hangs: no document. What was not reached is still
@@ -806,7 +873,8 @@ fn sigint_leaves_stdout_empty_as_root() {
 }
 
 /// Killed in its last step, the reload: everything is removed, but nginx still
-/// serves the site from memory. The repeat finds nothing and ends that too.
+/// serves the site from memory. The repeat finds nothing and ends that too, and
+/// so does a `deactivate`.
 #[test]
 #[ignore]
 fn repeat_of_a_killed_delete_unloads_the_site_as_root() {
@@ -815,15 +883,20 @@ fn repeat_of_a_killed_delete_unloads_the_site_as_root() {
         return;
     }
     let site = Site::fresh("json-del-kill.e2sp.test");
-    spawn_complete(&site);
-    assert_served(&site, (true, true));
-    let hangs = "[ \"$1\" != -s ] || { : > \"$dir/hangs\"; exec sleep 600; }\n\
-                 exec /usr/sbin/nginx \"$@\"";
-    interrupted(&site, &Stubs::new().with("nginx", hangs));
-    assert_nothing_left(&site);
-    assert_served(&site, (true, true));
-
+    let kill = || {
+        spawn_complete(&site);
+        assert_served(&site, (true, true));
+        interrupted(&site, &Stubs::hanging_reload());
+        assert_nothing_left(&site);
+        assert_served(&site, (true, true));
+    };
+    kill();
     let again = deleted(&delete(&site, &[]));
     assert!(!again.existed && again.steps.is_empty(), "{again:?}");
+    assert_served(&site, (false, false));
+
+    kill();
+    let out = e2sp(&["deactivate", site.0]);
+    assert!(out.status.success(), "{out:?}");
     assert_served(&site, (false, false));
 }

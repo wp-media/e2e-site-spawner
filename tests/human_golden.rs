@@ -859,6 +859,10 @@ fn golden_toggle_refusals_as_root() {
         golden.check("activate-active-site", 0, &activate(site.0));
         assert!(deactivate(site.0).status.success());
         golden.check("deactivate-deactivated-site", 0, &deactivate(site.0));
+        let refused = Stubs::nginx("-s reload", 1, NGINX_FAILS).e2sp(&["deactivate", site.0]);
+        golden.check("deactivate-deactivated-reload-fails", 1, &refused);
+        let not_valid = Stubs::nginx("-t", 2, NGINX_FAILS).e2sp(&["deactivate", unknown]);
+        golden.check("deactivate-unknown-config-invalid", 1, &not_valid);
     });
     let deactivated = std::fs::read_to_string(format!("{config}.deactivated"));
     assert_eq!(deactivated.unwrap(), content);

@@ -279,7 +279,7 @@ Destroys everything created by `spawn`, including SSL directories and databases,
 
 Like `deactivate`, `activate` and `update`, it only acts on sites managed by e2sp: if `<site>.conf` or `<site>.conf.deactivated` exists without e2sp's marker comment (a hand-written config) or cannot be read, it exits 1 with `✗ Site '<site>' is not managed by e2sp. Cannot delete.` and changes nothing (files, SSL, acme.sh and database included). A symlinked config counts as unmanaged (e2sp never creates one).
 
-When neither config exists, e2sp cannot tell whose the name's remaining resources are (e.g. a site served by a differently named config). If nothing exists (site dir, SSL dir, database `wp_<site>`, acme.sh registration) it reloads nginx, which may still serve the site from memory after an interrupted `delete`, prints `✓ Site '<site>' does not exist; nothing to delete.` and exits 0 (1 if nginx cannot be reloaded, e.g. because it is stopped); a database that belongs to another site is only noted (`Note: database … is used by site …`). On a host without acme.sh (it is only needed for `--ssl`), nothing counts as registered with it, unless `/root/.acme.sh/<site>[_ecc]/<site>.conf` exists (see below). Otherwise it exits 1 with `✗ Site '<site>' does not exist (no e2sp Nginx config), but leftovers were found:`, one line per leftover (a check that could not run, e.g. MySQL down, is listed as `(could not check: …)`), and changes nothing. `e2sp delete <site> --force` removes those leftovers anyway; it never removes or overrides a config not managed by e2sp, nor a database used by another site, nor a config differing only in letter case.
+When neither config exists, e2sp cannot tell whose the name's remaining resources are (e.g. a site served by a differently named config). If nothing exists (site dir, SSL dir, database `wp_<site>`, acme.sh registration) it reloads nginx, which may still serve the site from memory after an interrupted `delete`, prints `✓ Site '<site>' does not exist; nothing to delete.` and exits 0 (1 if nginx cannot be reloaded, e.g. because it is stopped); a database that belongs to another site is only noted (`Note: database … is used by site …`), and a grant that an interrupted `delete` left on the name of the missing database is revoked, unless another site may use that name. On a host without acme.sh (it is only needed for `--ssl`), nothing counts as registered with it, unless `/root/.acme.sh/<site>[_ecc]/<site>.conf` exists (see below). Otherwise it exits 1 with `✗ Site '<site>' does not exist (no e2sp Nginx config), but leftovers were found:`, one line per leftover (a check that could not run, e.g. MySQL down, is listed as `(could not check: …)`), and changes nothing. `e2sp delete <site> --force` removes those leftovers anyway; it never removes or overrides a config not managed by e2sp, nor a database used by another site, nor a config differing only in letter case.
 
 Before removing anything, `delete` (with or without `--force`) refuses when another config uses the site directory or `/etc/nginx/ssl/<site>`: anything nginx loads (`nginx -T`: `conf.d`, `sites-enabled`, `include`d files; paths relative to `/etc/nginx` such as `ssl/<site>/…` and spellings like `./ssl/<site>` or `/etc/nginx//ssl/<site>` count; paths built from variables cannot be detected) plus deactivated `conf.d` configs. Removing them would break that config. It exits 1 with `✗ Cannot delete site '<site>': another Nginx config uses its files:` plus one `- <dir> is used by <file>` line each and changes nothing. If `nginx -T` fails or a config cannot be read, it refuses too (`… cannot check whether another Nginx config uses its files:`). A symlink at either path is removed as a link, never followed.
 
@@ -289,9 +289,11 @@ It also refuses up front, `--force` included, when the site's acme.sh registrati
 
 #### `deactivate` / `activate`
 
-Toggle site availability by renaming the nginx configuration (`example.conf` ↔ `example.conf.deactivated`). Site files, SSL assets, and databases remain untouched. A site already in that state prints `Nothing to deactivate/activate …` and exits 0. So does `deactivate` of a site that does not exist; `activate` of one exits 1. Both exit 1 without renaming when the config is not managed by e2sp (a symlink included), or when the other name already exists (the rename is atomic and never overwrites it).
+Toggle site availability by renaming the nginx configuration (`example.conf` ↔ `example.conf.deactivated`). Site files, SSL assets, and databases remain untouched. A site already in that state prints `Nothing to deactivate/activate …` and exits 0. So does `deactivate` of a site that does not exist; `activate` of one exits 1. Before that answer nginx is checked and reloaded too, as an earlier run may have been interrupted before its reload; if that fails (e.g. nginx is stopped), the exit code is 1. Both exit 1 without renaming when the config is not managed by e2sp (a symlink included), or when the other name already exists (the rename is atomic and never overwrites it).
 
 nginx must accept the configuration after the rename (`nginx -t`): if not, e.g. because another config uses a zone that this one defines, the rename is undone and the exit code is 1. If only the reload fails, the rename stays (exit 1): start nginx if it is stopped, else reload it.
+
+**Killed between the rename and its undo** (`kill -9`, Ctrl-C), such a rename leaves a configuration that nginx rejects, and every e2sp command but `list` then refuses with `nginx_invalid`. Rename the file back by hand, here after a `deactivate`: `sudo mv -nT /etc/nginx/conf.d/<site>.conf.deactivated /etc/nginx/conf.d/<site>.conf`, then check with `sudo nginx -t`.
 
 ##### Toggle JSON output
 
@@ -311,7 +313,8 @@ nginx must accept the configuration after the rename (`nginx -t`): if not, e.g. 
 
 - `exists`: `<site>.conf` or `<site>.conf.deactivated` exists, whatever it is; `list` leaves out what is no site config, e.g. a directory of that name. `deactivate` of an unknown site is no error: `ok: true`, `exists: false`, `active: null`.
 - `active`: the `.conf` name exists now. nginx follows a moment after e2sp has ended. `ok: true` means that `nginx -t` and the reload command worked, not that the running nginx took it over: what neither can see, e.g. a `listen` port held by another program, is only in nginx's error log.
-- `changed`: this run renamed the config, and that was not undone. `false` with `ok: true`: it was in that state already.
+- `changed`: this run renamed the config, and that was not undone. `false` with `ok: true`: it had the wanted name already, and nginx was reloaded all the same.
+- **No complete document** (the run was killed): run the same command again. It finishes the job, or says what is wrong.
 
 | `error.code` | `state` | `result` | Meaning |
 | --- | --- | --- | --- |
@@ -319,9 +322,9 @@ nginx must accept the configuration after the rename (`nginx -t`): if not, e.g. 
 | `site_not_found` | `unchanged` | `null` | `activate` only: there is no such site |
 | `site_not_managed`, `target_exists`, `name_conflict` | `unchanged` | `null` | The config is not e2sp's; both config names exist; only a site whose name differs in letter case exists |
 | `filesystem_failed` | `unchanged`, `partial` | set, or `null` if a directory e2sp needs is missing | The rename failed; `result` says what exists now. `partial`, `recovery: []`: both names exist, a person must compare them |
-| `nginx_reload_failed` | `partial` | `changed: true` | Renamed and valid, but maybe not loaded. `recovery` reloads nginx, which finishes the job. It fails while nginx is stopped: starting nginx is enough then |
+| `nginx_reload_failed` | `partial` | set | The config has the wanted name (`changed`: since this run) and is valid, but maybe not loaded. `recovery` reloads nginx, which finishes the job. It fails while nginx is stopped: starting nginx is enough then |
 | `nginx_config_failed` | `rolled_back` | `changed: false` | `nginx -t` does not accept the result, or could not run. The rename is undone; fix the cause (`details`), then run the command again |
-| `nginx_config_failed` | `partial` | set | The same, but the undo failed too. `recovery` finishes it; if it is `[]`, something else changed the files, and a person must look |
+| `nginx_config_failed` | `partial` | set | `rollback` is set: the same, but the undo failed too. `recovery` finishes it; if it is `[]`, something else changed the files, and a person must look. `rollback` is `null`: there was nothing to rename, but nginx may still run an older state; fix the cause, then run the command again |
 | `internal_error` | `partial` | `null` | A bug in e2sp |
 
 #### `update`
@@ -476,7 +479,7 @@ fi
 | 3 | The document could not be written (reader gone, disk full), whatever the run did. stderr says so, and what is left to do | empty or cut |
 | other, or a signal | e2sp or `sudo` was killed | empty or cut |
 
-**No complete document, and neither exit 1 nor 2: the outcome is unknown.** The site may exist, half or complete; look at the log and `list --json`. Clean up automatically only if the name was free before the run: `list --json` had neither the site nor a warning about its config, and `/var/www/html/<site>` and `/etc/nginx/ssl/<site>` did not exist, and if nobody else can have used it since (your run may have been killed while it waited for theirs). Then `sudo -n e2sp delete <site>` removes what the run created (and an older acme.sh registration of the name). It never asks. Do not add `--force`: if `delete` refuses, a person must look.
+**No complete document, and neither exit 1 nor 2: the outcome is unknown.** The site may exist, half or complete; look at the log and `list --json`. Clean up automatically only if the name was free before the run: `list --json` had neither the site nor a warning about its config, and `/var/www/html/<site>` and `/etc/nginx/ssl/<site>` did not exist, and if nobody else can have used it since (your run may have been killed while it waited for theirs). Then `sudo -n e2sp delete <site>` removes what the run created (and an older acme.sh registration of the name), except for the WordPress download: a killed `spawn` can leave a root-only `/tmp/e2sp-wp-download-*` (the archive alone is about 40 MB); remove such directories while no e2sp runs. After `activate`, `deactivate` or `delete`, just run the same command again ([toggles](#toggle-json-output), [`delete`](#delete-from-a-program)). It never asks. Do not add `--force`: if `delete` refuses, a person must look.
 
 `--help` and `--version` print text and exit 0.
 
@@ -620,7 +623,7 @@ Retry automatically only after `busy`, `wordpress_download_failed` and `database
 }
 ```
 
-- **Repeating it is safe while the name is unused.** A site that does not exist is a success: `ok: true`, `existed: false`. nginx is reloaded then too, so a repeat also finishes a `delete` that was killed before its reload. `steps` holds only what is still there: a `kept` database, or a failed `nginx_reload`.
+- **Repeating it is safe while the name is unused.** A site that does not exist is a success: `ok: true`, `existed: false`. nginx is reloaded then too, so a repeat also finishes a `delete` that was killed before its reload. `steps` holds only what is still there, a `kept` database or a failed `nginx_reload`, and an `absent` database whose leftover grant was revoked.
 - **A repeat can be refused in later versions:** if they keep more (`kept`, below), a repeat after a successful `delete` finds what was kept and answers `leftovers_found`, exit 1, instead of `existed: false`. Nothing is lost then; a person decides.
 - **It goes by the name alone:** a site created under this name in the meantime is deleted like the old one, with or without `--force`. So run `recovery` at once and never keep it for later, and never repeat a `delete` after someone may have used the name again.
 - **Never add `--force` yourself.** `leftovers_found` means that the name has no e2sp config and that `details` lists things that may belong to someone else: a person decides. The `--force` in `recovery` only finishes the run that printed it.
@@ -629,7 +632,7 @@ Retry automatically only after `busy`, `wordpress_download_failed` and `database
 | `status` | Meaning | `code` |
 | --- | --- | --- |
 | `removed` | It was there and is gone | `null` |
-| `absent` | It was not there, so there is nothing to do | `null` |
+| `absent` | It was not there. A `database` can have left a grant for its name (after a killed `delete`): it is revoked, and `messages` says so | `null` |
 | `kept` | Left alone on purpose, so no failure (`ok` can be `true`): it is, or may be, still there | The reason. `used_by_other_site`: the database name belongs to another site too |
 | `failed` | It did not work | An error code |
 
@@ -666,7 +669,7 @@ Warnings: `acme_unusable` (acme.sh cannot be asked, but nothing on the disk says
 - Every field shown here is always present; "none" or "not known" is `null` or `[]`.
 - New fields, codes and values can appear at any time. Ignore unknown fields; treat an unknown error code as a failure, an unknown `state` as `partial`, and an unknown warning as information.
 - A situation keeps its `error.code`: finer detail comes in new fields, new codes are for new situations.
-- Read `result` even when `ok` is `false`: `activate` and `deactivate` then say what exists now, and with later commands it can hold the only copy of a password.
+- Read `result` even when `ok` is `false`: `activate` and `deactivate` then say what exists now, `delete` what happened to each part, and with later commands it can hold the only copy of a password.
 - A removal, a new meaning, or another code or exit code for the same situation raises `schema_version`. It is one number for all commands: stop on a higher one.
 - `path` and `password` are exact and can hold any character, except that a `password` has no line feed, carriage return or NUL. Bytes of a `path` that are not UTF-8 appear as `U+FFFD`, so do not open such a path.
 

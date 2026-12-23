@@ -580,3 +580,83 @@ fn sigint_leaves_stdout_empty_as_root() {
     assert!(stdout.is_empty(), "{stdout:?}");
     assert_eq!(listed(site.0), Some(false));
 }
+
+/// Runs `command` until its reload, which never reaches nginx: `kill` ends it
+/// there, else the reload fails. The config is renamed and nginx does not know.
+fn renamed_only(command: &str, site: &Site, kill: bool) {
+    if kill {
+        let stubs = Stubs::hanging_reload();
+        let mut e2sp = Command::new(E2SP);
+        e2sp.args([command, site.0, "--json"])
+            .env("PATH", stubs.path());
+        let (status, stdout) = interrupt_when(e2sp, &stubs.0.path().join("hangs"));
+        assert!(!status.success() && stdout.is_empty(), "{status:?}");
+    } else {
+        let nginx = Stubs::nginx("-s reload", 1, NGINX_FAILS);
+        let out = nginx.e2sp(&[command, site.0, "--json"]);
+        failed(command, &out, "nginx_reload_failed", "partial");
+    }
+    let active = command == "activate";
+    assert_eq!(listed(site.0), Some(active));
+    assert_served(site.0, !active);
+}
+
+/// A run that ended between its rename and nginx's reload, killed or not: the
+/// repeat finds the config in place, but reports success only once nginx follows.
+#[test]
+#[ignore]
+fn repeat_of_an_unfinished_toggle_reaches_nginx_as_root() {
+    let _root = root_test_lock();
+    if !image_or_skip("repeat_of_an_unfinished_toggle_reaches_nginx_as_root") {
+        return;
+    }
+    let site = spawn_static("toggle-again.e2sp.test");
+    for kill in [true, false] {
+        for (command, active) in COMMANDS.into_iter().zip([false, true]) {
+            renamed_only(command, &site, kill);
+            let out = toggle(command, site.0);
+            assert_done(command, &out, result(site.0, Some(active), false));
+            assert_served(site.0, active);
+        }
+    }
+}
+
+/// Nothing to rename, and nginx cannot be checked or reloaded: `partial`, with
+/// what is on the disk, and `recovery` makes nginx follow.
+#[test]
+#[ignore]
+fn unchanged_toggle_is_partial_when_nginx_fails_as_root() {
+    let _root = root_test_lock();
+    if !image_or_skip("unchanged_toggle_is_partial_when_nginx_fails_as_root") {
+        return;
+    }
+    let site = spawn_static("toggle-same.e2sp.test");
+    let fails = |command: &str, name: &str, active, args: &str, run| {
+        let out = Stubs::nginx(args, run, NGINX_FAILS).e2sp(&[command, name, "--json"]);
+        let code = if run == 2 {
+            "nginx_config_failed"
+        } else {
+            "nginx_reload_failed"
+        };
+        let (error, found) = failed(command, &out, code, "partial");
+        assert_eq!(found, Some(result(name, active, false)));
+        assert_eq!(error.rollback, None);
+        assert!(error.details.iter().any(|line| line == "| nginx: injected"));
+        let expected: &[&str] = if run == 2 { &[] } else { &[RELOAD] };
+        assert_eq!(error.recovery, expected);
+        (out, error)
+    };
+    let none = "toggle-none.e2sp.test";
+    golden_test(&golden_dir(), E2SP, |golden| {
+        let (out, _) = fails("activate", site.0, Some(true), "-t", 2);
+        golden.check("activate-unchanged-config-invalid", 1, &out);
+        let (out, _) = fails("deactivate", none, None, "-s reload", 1);
+        golden.check("deactivate-unknown-reload-fails", 1, &out);
+        renamed_only("deactivate", &site, false);
+        let (out, error) = fails("deactivate", site.0, Some(false), "-s reload", 1);
+        golden.check("deactivate-unchanged-reload-fails", 1, &out);
+        assert_served(site.0, true);
+        recover(&error);
+        assert_served(site.0, false);
+    });
+}

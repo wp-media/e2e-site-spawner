@@ -332,6 +332,7 @@ main() -> ExitCode
 | `src/cli/delete.rs` | `check_delete`, `remove_everything`, final nginx result, error and `recovery` of `delete` |
 | `src/cli/toggle.rs` | `activate`, `deactivate` |
 | `src/cli/update.rs`, `src/cli/update/*.rs` | `check_update`, `apply_update`, the steps; `failure.rs` (pure): the error of a failed run |
+| `src/cli/catch_up.rs` | Check and reload of nginx when nothing had to be changed on the disk |
 | `src/cli/recovery.rs` (pure) | `state`, `recovery` and rollback report of a failed `spawn` |
 | `src/utils/term.rs` (J0.6) | `out!`, `out_part!`, `err!` macros |
 | `src/utils/diag.rs` | Thread-local recorder of warnings and of error lines |
@@ -540,6 +541,8 @@ This is the worst case: a language download that hangs after the database exists
 - **No check after the reload:** the one before it sees the same files. It is needed because `nginx -s reload` exits 0 for faults that only the running nginx finds (seen: `limit_req` with a zone that the deactivated config defined). A `listen` port held by another program escapes both; the README says so.
 - **A failed reload is not undone:** the configuration is valid and what the user asked for; only the reload, or a start of nginx, is missing.
 - **Unknown site (decided):** `activate` fails with `site_not_found`, as `update` does, also in human mode (was exit 0, "Nothing to activate"): the caller wants an active site and there is none. `deactivate` stays exit 0: the site is not active.
+- **Nothing to rename reloads too** (`cli::catch_up`, shared with `delete`; `nginx -t`, then a reload; silent if both work), also for `deactivate` of an unknown site: a run killed between rename and reload, or a failed reload whose `recovery` nobody ran, leaves the right name on the disk and the old state in nginx. Without it the repeat said `ok: true` and nginx did the opposite. If it fails: `nginx_config_failed` (`recovery: []`) or `nginx_reload_failed` (the reload), `partial`, `changed: false`, `rollback: null`; exit 1 in human mode too.
+- **Not handled:** killed between a rename that nginx rejects and its undo, the configuration stays invalid and every command refuses with `nginx_invalid`. The README has the way back.
 - **`result` is read from the disk** after a success and after every failure from the rename on, never derived from what should be there.
 - **Recovery** checks that the old name is free: `mv -n` alone skips an existing one and exits 0.
 - **Human output changed on purpose:** the undo; a hint after a failed reload; no `✓` before a failure.
@@ -553,7 +556,8 @@ This is the worst case: a language download that hangs after the database exists
   - **`recovery` must differ:** `delete <site> --force` would remove what this run kept because it was not proven. After such a run `recovery` must not contain `--force`: name the exact rest, or `[]`.
 - **`removed` is never said of something that was not there,** or the rule above would later turn it into another status. So the document tells a missing site directory and a missing database as `absent`, although the text only says `ok`. `db::drop_database_if_present` asks before the drop: the note of `DROP DATABASE IF EXISTS` is missing with `sql_notes = 0` or `max_error_count = 0`, and MariaDB is going to remove `sql_notes`.
 - Codes of failed steps: `site_directory`, `nginx_config`, `ssl_directory` → `filesystem_failed`; `acme_registration` → `ssl_failed`; `database` → `database_failed`, also when it is not dropped because nobody can tell which sites use it. A grant that stays is only the warning `grant_not_revoked`, exit 0.
-- Nothing to delete → `ok: true`, `existed: false`. `steps` has only a `kept` database that another site uses, so that "is anything left?" has the same answer in every run, and a failed `nginx_reload`.
+- Nothing to delete → `ok: true`, `existed: false`. `steps` has only a `kept` database that another site uses, so that "is anything left?" has the same answer in every run, a failed `nginx_reload`, and the `absent` database of the next line.
+- **A grant without its database** (a run killed between `DROP` and `REVOKE`) is revoked in every `delete`, also when nothing else of the site exists, but never if another configured site may use the name, or if the database exists. The `database` step is then `absent` with a message, **not `removed`**: no data was there. `existed` stays `false`: a grant alone is no site. If the revoke fails: warning `grant_not_revoked`, exit 0.
 - **Nothing to delete reloads nginx too** (`nginx -t`, reload; silent if both work): after a `delete` killed before its reload nothing is left on the disk, but nginx still serves the site, HTTPS included, and a repeat must end that. If it fails: rows 1 and 2 below with `existed: false`, also `partial`: this run changed nothing, but e2sp cannot prove that nothing of the site remains. In human mode this is exit 1 as well (was 0), also with a stopped nginx.
 - Outcome after the removals (state always `partial`):
 
@@ -610,14 +614,19 @@ This is the worst case: a language download that hangs after the database exists
 | `ssl` | config not read or not extended | `filesystem_failed` | as above; partial if the restore failed |
 | `ssl` | `nginx -t` fails with the HTTPS block | `nginx_config_failed` | same |
 
-- PHP already at that version: `unchanged`, no error. SSL not tried because PHP failed: `skipped`, not a failure of its own.
+- PHP already at that version: `unchanged`, no error, but see the next point. SSL not tried because PHP failed: `skipped`, not a failure of its own.
+- **`ok: true` needs a reload in this run.** Today a failed or killed reload is forgotten: `update --php 8.5` fails its reload (exit 1), the repeat exits 0 with "nothing to change", and the old PHP goes on answering (verified). So if nothing failed and nginx was not reloaded (`NginxApply::NotNeeded`), run `cli::catch_up` as `delete` and the toggles do: silent if it works, human mode too, not for "no update requested". If it fails: step `nginx_reload`, `failed`, with its code; state `partial`; its `recovery`.
+  - **With `--ssl` on an existing HTTPS block, reload before `check_site_https`** (`UrlSwitch::prepare` asks it before any step): else the repeat of a run that ended before its reload is refused as "not live", because nginx never loaded the block (from the code, not run).
+  - Before `wordpress_urls` and `setup`, which need the site as it is on the disk.
+- **`StepReport`/`StepStatus` exist since J4.2:** add the statuses `changed`, `unchanged`, `undone`, `skipped` and the step codes `php`, `wordpress`, `ssl`, `wordpress_urls`, `setup`. New step codes break the exhaustive `match` in `delete::failure_code`: give `delete` a step type of its own, or move the code to the caller; no wildcard.
 - **`--ssl` on a site that already serves HTTPS is a no-op** (exit 0, `UrlSwitch::AlreadyEnabled`): `ssl` is `unchanged`, `ok: true`. Same with other flags, `--setup` included. Only the refusals in the table give `already_enabled` (exit 1).
 
 **Final nginx result** (`NginxApply`):
 
 | Result | Effect on the document |
 |---|---|
-| `NotNeeded`, `Reloaded` | none |
+| `Reloaded` | none |
+| `NotNeeded` | none if the reload described above works, or a step failed |
 | `ReloadFailed` | steps stay `changed` (it is on disk, not live); add `nginx_reload`, `failed`, `nginx_reload_failed` |
 | `Restored`, `RestoreFailed` after the combined `nginx -t` failed | add `nginx_reload`, `failed`, `nginx_config_failed` |
 | `Restored`, `RestoreFailed` because a step left the config modified | no extra entry: that step is already `failed` |
@@ -633,8 +642,8 @@ This is the worst case: a language download that hangs after the database exists
 | All switchable URLs switched | `changed` | warning `wordpress_url_kept` per URL left on purpose |
 | Nothing to switch | `unchanged` | same warnings |
 | Multisite | `unchanged` | warning `wordpress_multisite` |
-| WordPress not installed yet | `skipped` | |
-| Site or WP-CLI cannot be asked | `skipped` | warning `wordpress_urls_unknown`; exit 0 as today |
+| WordPress not installed yet | `unchanged` | there is nothing to switch yet |
+| Site or WP-CLI cannot be asked | `skipped` | warning `wordpress_urls_unknown`; `ok: true`, exit 0 as today (decided): consumers check for `skipped`, see J6 |
 | Postponed because the reload failed | `skipped` | |
 | HTTPS not live (expired certificate included), or any URL not switched (write failed, read-back failed, a plugin overrides it) | `failed` | `wordpress_urls_failed`, state unchanged only if HTTPS is not live, or every write failed and no option holds its new value; else partial (also for an overridden value: the option was written) |
 
@@ -646,6 +655,14 @@ In a **resumed** switch and in the no-op the SSL step does not run (`UrlSwitch::
 - `message`: the first line of the first `failed` entry; `details`: the other error lines in order.
 - `state`: `partial` if any entry is `changed`, if a failed one is `partial`, if `ssl` was undone (its files stay), if the restore failed or with `MaybeNewPhp` after a restore; else `rolled_back` if anything was undone or rolled back; else `unchanged`.
 - `recovery`: after `ReloadFailed`, or `Restored` with `MaybeNewPhp`, `nginx -t && nginx -s reload`. After `Restored` with an undone `ssl` step, `rm -r /etc/nginx/ssl/<site>`, but only if the config no longer refers to it (`ssl_dir_referenced`). Else `[]`.
+- `error.rollback`: what was taken back, in execution order; `null` if nothing was tried. `rolled_back` never comes with `null`, as in the other commands. The same shape and step codes as for `spawn`:
+
+| What ran | Entries |
+|---|---|
+| A step restored the config itself (`php`, `ssl`) | `nginx_config`, `ok` by the result |
+| Failed `ssl`: new SSL directory and new registration removed | `ssl_directory`, `acme_registration`, each only if tried; a registration from before the update is not touched and has no entry |
+| `NginxApply::Restored` / `RestoreFailed` | `nginx_config`, `ok: true` / `false` with the cause. A second try after a step's own failed restore is a second entry |
+| Reload after a restore | `nginx_reload`, only if one ran. None runs today: with `MaybeNewPhp` it is in `recovery` instead |
 
 **Tests:** the combining rules as pure functions, one case per table row; golden JSON for one failed, two failed and an undone run; root e2e for a resumed switch.
 
@@ -677,7 +694,9 @@ Entry `setup`. `installed` and `users`:
 ### J6: Wrap-up
 
 - One test runs every subcommand of `build_cli()` with `--json` as non-root and checks the document, so a new command without `--json` fails.
-- README "Use from scripts and agents" (exists since J2.2 for `spawn` and `list`): add the other commands.
+- README "Use from scripts and agents": only `update` is still missing. Also add:
+  - **The check for `skipped`**, next to the one for `kept`: `ok: true` can come with something wanted that was not done. `jq -e '.ok and all(.result.steps[]; .status != "skipped")'`.
+  - **Two rules for `error.code`** (decided, both stay): a failed removal in `delete` is always `delete_incomplete`, whose steps have the causes; one failed step in `update` gives its own code, several give `update_failed`.
 
 **Done when:** the README examples run as written in Docker, each branch of them.
 

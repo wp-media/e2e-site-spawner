@@ -44,6 +44,9 @@ pub mod toggle;
 /// `update`: checks, steps, final nginx result, switch to https URLs, setup.
 pub mod update;
 
+/// Reloads nginx when nothing had to be changed on the disk.
+mod catch_up;
+
 /// `update` sub-steps and their outcomes, shared by [`update`] and
 /// [`setup::update`].
 mod update_steps;
