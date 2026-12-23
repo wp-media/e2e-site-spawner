@@ -6,8 +6,8 @@
 //! - **New** (the current templates): both blocks look in
 //!   [`crate::constants::ACME_CHALLENGE_ROOT`] first, then in the site directory.
 //!
-//! Only the exact text counts, once, with no other mention of challenges in the
-//! same block. Whatever else is found (edited, commented out, repeated, other
+//! Only the exact text counts, once, with no other mention of `.well-known` in
+//! the same block. Whatever else is found (edited, commented out, repeated, other
 //! line ends) is [`crate::nginx::challenge::LocationText::Unknown`] and never
 //! touched. Text that matches may still sit in the wrong place, so `nginx -t`
 //! must follow every change.
@@ -24,8 +24,9 @@ const HTTPS_INDENT: &str = "    ";
 /// version of the template.
 const HTTPS_ANCHOR: &str = "    # Your original locations\n";
 
-/// In every location that serves challenges.
-const CHALLENGE_WORD: &str = "acme-challenge";
+/// In every location that serves challenges: also in one for the directory above
+/// them, which the new, more specific location would take them from.
+const CHALLENGE_WORD: &str = ".well-known";
 
 /// Name of the location that serves challenges from the site directory.
 const FALLBACK_NAME: &str = "@e2sp_site_challenge";
@@ -46,7 +47,9 @@ pub enum LocationText {
 pub struct ChallengeLocations {
     /// Port 80 block: everything before the HTTPS marker.
     pub http: LocationText,
-    /// HTTPS block: from its marker on; `None` without the marker.
+    /// HTTPS block: from its marker on. `None`: no marker, i.e. no block of
+    /// e2sp's. That does **not** mean no HTTPS, as an admin may have written a
+    /// block: ask [`crate::nginx::https_block::has_tls`].
     pub https: Option<LocationText>,
 }
 
@@ -65,9 +68,10 @@ impl ChallengeLocations {
         }
     }
 
-    /// The state to migrate to: every old text becomes the new one. An unknown
-    /// HTTPS block stays as it is (the caller warns: a redirect to HTTPS added
-    /// later would break the renewal).
+    /// The state to migrate to: every old text becomes the new one. An HTTPS
+    /// block that is unknown or not e2sp's stays as it is, and tokens in
+    /// [`ACME_CHALLENGE_ROOT`] are not served there: a renewal that reaches it
+    /// (through a redirect or a proxy) then fails. The caller must check that.
     ///
     /// # Returns
     ///
@@ -192,7 +196,7 @@ impl BlockTexts {
 /// # Returns
 ///
 /// `None` unless `text` is there exactly once, from the start of a line, and the
-/// rest of `block` neither mentions challenges, not even in a comment, nor has
+/// rest of `block` neither mentions `.well-known`, not even in a comment, nor has
 /// another [`HTTPS_ANCHOR`].
 fn split_at_only<'a>(block: &'a str, text: &str) -> Option<(&'a str, &'a str)> {
     let (before, after) = block.split_once(text)?;
@@ -424,6 +428,12 @@ mod tests {
                     )),
                 ),
                 (
+                    "location for the directory above",
+                    with(&format!(
+                        "{lines}   location ^~ /.well-known/ {{ root /srv; }}\n"
+                    )),
+                ),
+                (
                     "fallback name in use",
                     with(&format!("{lines}   location @e2sp_site_challenge {{ }}\n")),
                 ),
@@ -453,6 +463,20 @@ mod tests {
                     https.replace("    ssl_protocols", "    location /.well-known/acme-challenge/ { root /srv; }\n    ssl_protocols"),
                 ),
                 (
+                    "location for the directory above",
+                    https.replace(
+                        "    ssl_protocols",
+                        "    location ^~ /.well-known/ { root /srv; }\n    ssl_protocols",
+                    ),
+                ),
+                (
+                    "regex location",
+                    https.replace(
+                        "    ssl_protocols",
+                        "    location ~ ^/\\.well-known/ { root /srv; }\n    ssl_protocols",
+                    ),
+                ),
+                (
                     "location in a server after the block",
                     format!("{https}\nserver {{ location /.well-known/acme-challenge/ {{ }} }}\n"),
                 ),
@@ -468,6 +492,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The usual rule against dotfiles spares `.well-known`: it can not take
+    /// anything from the new location, nor lose anything to it.
+    #[test]
+    fn a_rule_that_denies_other_dotfiles_does_not_matter() {
+        let deny = "    location ~ /\\.(?!well-known) { deny all; }\n";
+        let https =
+            legacy_https().replace("    ssl_protocols", &format!("{deny}    ssl_protocols"));
+        let config = joined(&legacy_http(), Some(&https));
+        assert!(config.contains(deny));
+        assert_eq!(
+            ChallengeLocations::of(&config, ROOT),
+            locations(Old, Some(Old))
+        );
+    }
+
+    #[test]
+    fn an_https_block_that_is_not_e2sps_is_not_seen() {
+        let own = "server { listen 443 ssl; root /var/www/html/example.com; }\n";
+        let config = format!("{}\n{own}", legacy_http());
+        assert_eq!(ChallengeLocations::of(&config, ROOT), locations(Old, None));
+        assert!(crate::nginx::https_block::has_tls(&config));
     }
 
     #[test]
