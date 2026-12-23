@@ -19,14 +19,14 @@ use crate::cli::outcome::{
 };
 use crate::cli::recovery::RELOAD_NGINX;
 use crate::cli::setup::update::shell_quote;
-use crate::constants::{NGINX_CONF_D_PATH, NGINX_CONF_PREFIX, SITES_PATH};
+use crate::constants::{NGINX_CONF_D_PATH, SITES_PATH};
 use crate::nginx::conf_scan::{
-    DbDrop, case_variants, config_site_names, configs_referencing, db_drop_decision,
-    dump_files_referencing, site_may_use_db,
+    DbDrop, case_variants, config_site_names, db_drop_decision, site_may_use_db,
 };
 use crate::nginx::config::{
     ConfigCheckError, NginxConfig, dump_nginx_configuration, validate_nginx_configuration,
 };
+use crate::nginx::dir_use::dir_users;
 use crate::nginx::managed::{ConfigRole, DeleteDecision, SiteConfigs, delete_decision};
 use crate::nginx::{ReloadError, reload_nginx, reload_nginx_quietly};
 use crate::utils::db::DroppedDatabase;
@@ -961,39 +961,6 @@ fn check_dirs_unused_elsewhere(
         None => Ok(()),
         Some(lines) => Err(CommandError::refusal(ErrorCode::FilesInUse, &lines)),
     }
-}
-
-/// The configs that use `dir`: files in the `nginx -T` dump (the site's own
-/// active config skipped) and other sites' configs in `conf.d`, sorted and
-/// deduplicated.
-///
-/// # Arguments
-///
-/// * `site_name` - The site.
-/// * `dir` - The directory about to be removed.
-/// * `dump` - [`dump_nginx_configuration`]'s result.
-/// * `own` - The site's own active config `(path, content)`, if readable.
-///
-/// # Errors
-///
-/// `nginx -T` failed or a `conf.d` config could not be read.
-fn dir_users(
-    site_name: &str,
-    dir: &str,
-    dump: &Result<String, String>,
-    own: Option<(&str, &str)>,
-) -> Result<Vec<String>, String> {
-    let dump = dump.as_ref().map_err(|e| e.replace('\n', " "))?;
-    let mut users = dump_files_referencing(dump, own, dir, NGINX_CONF_PREFIX);
-    users.extend(configs_referencing(
-        NGINX_CONF_D_PATH,
-        site_name,
-        dir,
-        NGINX_CONF_PREFIX,
-    )?);
-    users.sort();
-    users.dedup();
-    Ok(users)
 }
 
 /// Message for [`check_dirs_unused_elsewhere`] (pure).

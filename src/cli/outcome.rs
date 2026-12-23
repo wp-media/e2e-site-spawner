@@ -96,12 +96,13 @@ codes! {
         /// Another site has this name in other letter case, or the same
         /// database name.
         NameConflict = "name_conflict",
-        /// Something of a site without config is there already.
+        /// Something of the site is there already although no nginx config
+        /// uses it.
         LeftoversFound = "leftovers_found",
         /// The site's database exists.
         DatabaseExists = "database_exists",
-        /// Another nginx config uses files `delete` would remove, or that
-        /// cannot be checked.
+        /// Another nginx config uses files that `delete` would remove, or that
+        /// are in the way of `--ssl`; or that cannot be checked.
         FilesInUse = "files_in_use",
         /// `activate` or `deactivate` would overwrite a config.
         TargetExists = "target_exists",

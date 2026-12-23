@@ -13,6 +13,9 @@ pub mod config;
 /// variants of legacy sites).
 pub mod conf_scan;
 
+/// Which configs use a directory that is to be removed.
+pub mod dir_use;
+
 /// Whether e2sp's HTTPS block in a site config is active (parsed, not
 /// searched).
 pub mod https_block;

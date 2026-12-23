@@ -12,6 +12,7 @@
 
 use std::io::ErrorKind;
 
+use crate::cli::commands::ssl_dir_in_use_lines;
 use crate::cli::outcome::ErrorCode;
 use crate::constants::SITES_PATH;
 use crate::utils::db::{DbError, create_db_name, validate_db_name};
@@ -31,6 +32,14 @@ pub(super) enum SpawnObstacle {
     SslDirectory {
         /// The path.
         path: String,
+    },
+    /// [`Self::SslDirectory`], but an Nginx config uses it, or that cannot be
+    /// ruled out: nobody may be told to remove it.
+    SslDirectoryInUse {
+        /// The path.
+        path: String,
+        /// What [`ssl_dir_in_use_lines`] says about it.
+        why: Vec<String>,
     },
     /// The SSL directory's path could not be checked.
     SslDirectoryUnknown {
@@ -162,11 +171,33 @@ fn check_database(
 }
 
 impl SpawnObstacle {
+    /// This obstacle, once it is known who uses an SSL directory that is in the
+    /// way.
+    ///
+    /// # Arguments
+    ///
+    /// * `users` - Finds the configs that use a directory
+    ///   ([`crate::nginx::dir_use::all_dir_users`]); asked only for
+    ///   [`Self::SslDirectory`].
+    pub(super) fn with_ssl_users(
+        self,
+        users: impl FnOnce(&str) -> Result<Vec<String>, String>,
+    ) -> Self {
+        let Self::SslDirectory { path } = self else {
+            return self;
+        };
+        match ssl_dir_in_use_lines(&users(&path)) {
+            Some(why) => Self::SslDirectoryInUse { path, why },
+            None => Self::SslDirectory { path },
+        }
+    }
+
     /// The stable code of this obstacle.
     pub(super) fn code(&self) -> ErrorCode {
         match self {
             Self::DatabaseName { .. } => ErrorCode::InvalidSiteName,
             Self::SslDirectory { .. } => ErrorCode::LeftoversFound,
+            Self::SslDirectoryInUse { .. } => ErrorCode::FilesInUse,
             Self::SslDirectoryUnknown { .. } => ErrorCode::FilesystemFailed,
             Self::Database { .. } => ErrorCode::DatabaseExists,
             Self::DatabaseUnknown { .. } => ErrorCode::DatabaseFailed,
@@ -193,6 +224,14 @@ impl SpawnObstacle {
                 format!("  If nobody needs it, remove only it and retry: sudo rm -r {path}"),
                 force_delete_note(site_name),
             ],
+            Self::SslDirectoryInUse { path, why } => {
+                let mut lines = vec![
+                    because(format!("its SSL directory '{path}' already exists.")),
+                    "  Nothing was changed.".to_string(),
+                ];
+                lines.extend_from_slice(why);
+                lines
+            }
             Self::SslDirectoryUnknown { path, error } => vec![
                 because(format!("cannot check whether its SSL directory '{path}' already exists: {error}")),
                 "  Nothing was changed.".to_string(),
@@ -400,6 +439,10 @@ mod tests {
                 error: error.clone(),
             },
             SpawnObstacle::SslDirectory { path: path.clone() },
+            SpawnObstacle::SslDirectoryInUse {
+                path: path.clone(),
+                why: vec![],
+            },
             SpawnObstacle::SslDirectoryUnknown {
                 path: path.clone(),
                 error: error.clone(),
@@ -469,6 +512,39 @@ mod tests {
     }
 
     #[test]
+    fn an_ssl_directory_that_may_be_in_use_gets_no_removal_command() {
+        let obstacle = || SpawnObstacle::SslDirectory {
+            path: "/s/x".into(),
+        };
+        assert_eq!(obstacle().with_ssl_users(|_| Ok(vec![])), obstacle());
+        for (users, text) in [
+            (
+                Ok(vec!["/etc/nginx/other".to_string()]),
+                "\n  - /etc/nginx/other\n",
+            ),
+            (Err("no nginx".to_string()), "uses it: no nginx\n"),
+        ] {
+            let refused = obstacle().with_ssl_users(|path| {
+                assert_eq!(path, "/s/x");
+                users
+            });
+            let lines = refused.refusal(SITE).join("\n");
+            assert!(lines.contains("'/s/x' already exists"), "{lines}");
+            assert!(lines.contains(text), "{lines}");
+            for removal in ["rm -r", "--force"] {
+                assert!(!lines.contains(removal), "{lines}");
+            }
+        }
+        // Nobody asks about anything else.
+        let database = SpawnObstacle::DatabaseUnknown {
+            name: DB.into(),
+            error: "x".into(),
+        };
+        let same = database.with_ssl_users(|_| panic!("asked"));
+        assert!(matches!(same, SpawnObstacle::DatabaseUnknown { .. }));
+    }
+
+    #[test]
     fn obstacle_codes() {
         let text = String::new;
         let database = SpawnObstacle::Database {
@@ -486,6 +562,13 @@ mod tests {
             (
                 SpawnObstacle::SslDirectory { path: text() },
                 ErrorCode::LeftoversFound,
+            ),
+            (
+                SpawnObstacle::SslDirectoryInUse {
+                    path: text(),
+                    why: vec![],
+                },
+                ErrorCode::FilesInUse,
             ),
             (
                 SpawnObstacle::SslDirectoryUnknown {

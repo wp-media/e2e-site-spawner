@@ -754,12 +754,48 @@ fn update_ssl_never_advises_to_remove_used_certificates_as_root() {
         let nginx = Command::new("nginx").arg("-t").output().unwrap();
         assert!(nginx.status.success(), "{nginx:?}");
     }
-    // Now nothing uses them, and the advice clears the way.
-    write(&http_only);
-    let out = update(&site, &["--ssl"]);
-    failed(&out, "leftovers_found", "unchanged");
-    assert!(log(&out).contains(&format!("sudo rm -r {ssl_dir}")));
-    std::fs::remove_dir_all(&ssl_dir).unwrap();
+    let args = update_args(&site, &["--ssl"]);
+    let assert_in_use = |out: &Output, user: &str| {
+        let (error, _) = failed(out, "files_in_use", "unchanged");
+        assert!(error.recovery.is_empty() && !log(out).contains("rm -r"));
+        assert!(log(out).contains(user), "{error:?}");
+        assert!(Path::new(&ssl_dir).join("fullchain.pem").exists());
+    };
+    // The site's own config includes the file that uses them.
+    let tls = format!(
+        "listen 443 ssl; ssl_certificate {ssl_dir}/fullchain.pem; \
+         ssl_certificate_key {ssl_dir}/privkey.pem;"
+    );
+    {
+        let snippet = "/etc/nginx/snippets/json-up-port.conf";
+        let _snippet = TestFile::create(snippet, &tls);
+        let include = format!("server {{\n    include {snippet};");
+        write(&http_only.replacen("server {", &include, 1));
+        assert_in_use(&e2sp(&args), &format!("- {snippet}"));
+        write(&http_only);
+    }
+    // So does another config, active or not.
+    for suffix in ["conf", "conf.deactivated"] {
+        let other = format!("{CONF_D}/json-up-other.e2sp.test.{suffix}");
+        let _other = TestFile::create(&other, &format!("server {{ {tls} }}\n"));
+        assert_in_use(&e2sp(&args), &format!("- {other}"));
+    }
+    // Nobody can tell.
+    let blind = Stubs::nginx("-T", 1, NGINX_FAILS);
+    assert_in_use(&blind.e2sp(&args), "nginx: injected");
+
+    // Now nothing uses them, and the advice clears the way. The same without
+    // certificates, as a killed `--ssl` can leave it.
+    let remove = format!("rm -r {ssl_dir}");
+    for _ in 0..2 {
+        let out = e2sp(&args);
+        failed(&out, "leftovers_found", "unchanged");
+        assert!(log(&out).contains(&format!("sudo {remove}")));
+        let removed = Command::new("sh").args(["-c", &remove]).status();
+        assert!(removed.unwrap().success());
+        std::fs::create_dir(&ssl_dir).unwrap();
+    }
+    std::fs::remove_dir(&ssl_dir).unwrap();
     updated(&update(&site, &["--ssl"]));
 }
 

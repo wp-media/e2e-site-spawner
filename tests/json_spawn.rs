@@ -741,8 +741,23 @@ fn spawn_refusals_as_root() {
     }
     assert_refused(&spawn(&["--php", "7.4"]), "php_unavailable");
     {
-        let _ssl = TestFile::create(format!("/etc/nginx/ssl/{}", site.0), "");
-        assert_refused(&spawn(&["--ssl"]), "leftovers_found");
+        let ssl = format!("/etc/nginx/ssl/{}", site.0);
+        let _ssl = TestFile::create(&ssl, "");
+        let unused = spawn(&["--ssl"]);
+        assert_refused(&unused, "leftovers_found");
+        assert!(String::from_utf8_lossy(&unused.stderr).contains("rm -r"));
+        // Another config uses it, or may.
+        let blind = Stubs::nginx("-T", 1, NGINX_FAILS);
+        let unknown = blind.e2sp(&["spawn", site.0, "--ssl", "--json"]);
+        let uses = format!("# {ssl}/fullchain.pem\nserver {{}}\n");
+        let user = format!("{CONF_D}/json-user.e2sp.test.conf");
+        let _user = TestFile::create(&user, &uses);
+        let used = spawn(&["--ssl"]);
+        assert!(String::from_utf8_lossy(&used.stderr).contains(&user));
+        for out in [used, unknown] {
+            assert_refused(&out, "files_in_use");
+            assert!(!String::from_utf8_lossy(&out.stderr).contains("rm -r"));
+        }
     }
     {
         let _database = Database::create("wp_json_no_e2sp_test");
