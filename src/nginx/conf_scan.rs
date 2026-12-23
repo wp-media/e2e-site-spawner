@@ -233,6 +233,25 @@ pub fn config_uses_dir(config: &str, dir: &str, conf_prefix: &str) -> bool {
     config_tokens(config).any(goes_there) || words(config).any(|word| goes_there(&word))
 }
 
+/// Whether the config file `file` uses the directory `dir`: its text does
+/// ([`config_uses_dir`]), or it is itself a symlink into `dir`, so that nginx
+/// finds a dangling one once `dir` is removed.
+///
+/// A file whose own name is in `dir` goes away with it. That alone does no harm:
+/// whoever `include`s it by name has the path in its text, a pattern then matches
+/// nothing.
+///
+/// # Arguments
+///
+/// * `file` - Path of the config file; relative to `conf_prefix`, if it is.
+/// * `config`, `dir`, `conf_prefix` - See [`config_uses_path`].
+fn config_file_uses_dir(file: &Path, config: &str, dir: &str, conf_prefix: &str) -> bool {
+    let entry = entry_of(Path::new(dir));
+    let file = entry_of(&Path::new(conf_prefix).join(file));
+    let links_there = !file.starts_with(&entry) && passes(&file, &entry);
+    links_there || config_uses_dir(config, dir, conf_prefix)
+}
+
 /// The path-like tokens of `config` (pure): pieces between whitespace,
 /// `;`, `{`, `}` and quotes that contain a `/`, a leading comment `#`
 /// stripped.
@@ -327,7 +346,7 @@ pub fn dump_sections(dump: &str) -> Vec<(&str, &str)> {
         .collect()
 }
 
-/// Files in an `nginx -T` dump that use `path` ([`config_uses_dir`]),
+/// Files in an `nginx -T` dump that use `path` ([`config_file_uses_dir`]),
 /// sorted and deduplicated.
 ///
 /// The site's own active config is skipped only when its section is
@@ -350,7 +369,7 @@ pub fn dump_files_referencing(
     let mut found: Vec<String> = dump_sections(dump)
         .into_iter()
         .filter(|&(file, body)| own != Some((file, body)))
-        .filter(|&(_, body)| config_uses_dir(body, path, conf_prefix))
+        .filter(|&(file, body)| config_file_uses_dir(Path::new(file), body, path, conf_prefix))
         .map(|(file, _)| file.to_string())
         .collect();
     found.sort();
@@ -359,11 +378,11 @@ pub fn dump_files_referencing(
 }
 
 /// Config files in `conf_dir` (active or deactivated, symlinks followed)
-/// of sites other than `own_site` that use `path` ([`config_uses_dir`]),
+/// of sites other than `own_site` that use `path` ([`config_file_uses_dir`]),
 /// sorted. Covers the deactivated configs `nginx -T` does not load.
 ///
 /// A dangling symlink references nothing and is skipped; invalid UTF-8 is
-/// read lossily (paths are ASCII).
+/// read lossily, so a symlink whose name is not UTF-8 is not followed.
 ///
 /// # Arguments
 ///
@@ -396,13 +415,14 @@ pub fn configs_referencing(
         }
         let config_path = entry.path();
         let shown = config_path.display().to_string();
-        match fs::read(&config_path) {
+        let bytes = match fs::read(&config_path) {
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
             Err(e) => return Err(format!("cannot read '{shown}': {e}")),
-            Ok(bytes) if config_uses_dir(&String::from_utf8_lossy(&bytes), path, conf_prefix) => {
-                found.push(shown)
-            }
-            Ok(_) => {}
+            Ok(bytes) => bytes,
+        };
+        let config = String::from_utf8_lossy(&bytes);
+        if config_file_uses_dir(&config_path, &config, path, conf_prefix) {
+            found.push(shown);
         }
     }
     found.sort();
@@ -732,6 +752,48 @@ mod tests {
             format!("# configuration file /c/a:\n{uses}\n# configuration file /c/b:\n{uses}\n");
         let own = Some(("/c/a", uses));
         assert_eq!(dump_files_referencing(&dump, own, &dir, prefix), ["/c/b"]);
+    }
+
+    /// A config kept in the directory and linked into nginx: nginx would find a
+    /// dangling symlink. One that is only in the directory just goes away.
+    #[test]
+    fn a_config_that_is_a_symlink_into_the_directory_uses_it() {
+        let tmp = TempDir::new().unwrap();
+        let prefix = tmp.path().to_str().unwrap();
+        let link = |target: &str, name: &str| {
+            std::os::unix::fs::symlink(target, tmp.path().join(name)).unwrap();
+        };
+        for dir in ["www/a.x", "www/b.x", "conf.d", "extra"] {
+            fs::create_dir_all(tmp.path().join(dir)).unwrap();
+        }
+        for file in ["www/a.x/n.conf", "www/b.x/n.conf"] {
+            fs::write(tmp.path().join(file), "gzip on;").unwrap();
+        }
+        link("www", "sites");
+        link("../www/a.x/n.conf", "conf.d/direct.conf");
+        link("../sites/a.x/n.conf", "conf.d/through.conf.deactivated");
+        link("direct.conf", "conf.d/chain.conf");
+        link("../www/a.x/n.conf", "conf.d/a.x.conf");
+        link("../www/a.x/gone.conf", "conf.d/dangling.conf");
+        link("../www/b.x/n.conf", "conf.d/b.x.conf");
+        link("../www/a.x/n.conf", "extra/l");
+        let dir = format!("{prefix}/www/a.x");
+        let conf_d = format!("{prefix}/conf.d");
+        let expected = ["chain.conf", "direct.conf", "through.conf.deactivated"];
+        assert_eq!(
+            configs_referencing(&conf_d, "a.x", &dir, prefix),
+            Ok(expected.map(|name| format!("{conf_d}/{name}")).to_vec())
+        );
+        let users = |file: &str| {
+            let dump = format!("# configuration file {file}:\ngzip on;\n");
+            dump_files_referencing(&dump, None, &dir, prefix)
+        };
+        let linked = format!("{prefix}/extra/l");
+        assert_eq!(users(&linked), [linked]);
+        assert_eq!(users("extra/l"), ["extra/l"]);
+        for file in ["www/a.x/n.conf", "sites/a.x/n.conf", "conf.d/b.x.conf"] {
+            assert!(users(&format!("{prefix}/{file}")).is_empty(), "{file}");
+        }
     }
 
     #[test]

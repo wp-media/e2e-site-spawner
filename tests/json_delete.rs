@@ -470,6 +470,53 @@ fn delete_keeps_certificates_used_through_a_symlink_as_root() {
     );
 }
 
+/// A config kept in the site directory and linked into nginx: without the
+/// directory nginx would reject the configuration of the whole host. If only the
+/// site's own config `include`s it, nothing is in the way.
+#[test]
+#[ignore]
+fn delete_keeps_a_site_directory_with_a_linked_config_as_root() {
+    let _root = root_test_lock();
+    if !image_or_skip("delete_keeps_a_site_directory_with_a_linked_config_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-del-config.e2sp.test");
+    spawn_static(&site);
+    let accepted = || {
+        let nginx = Command::new("nginx").arg("-t").output().unwrap();
+        assert!(nginx.status.success(), "{nginx:?}");
+    };
+    let kept = format!("/var/www/html/{}/nginx.conf", site.0);
+    std::fs::write(&kept, "server { listen 81; }\n").unwrap();
+    for linked in [
+        // Only `nginx -T` knows the first one, only `conf.d` the last one.
+        "/etc/nginx/sites-enabled/json-del-config-other",
+        &format!("{CONF_D}/json-del-config-other.e2sp.test.conf"),
+        &format!("{CONF_D}/json-del-config-other.e2sp.test.conf.deactivated"),
+    ] {
+        let _link = TestLink::create(&kept, linked);
+        accepted();
+        for flags in [&[][..], &["--force"]] {
+            let error = refused(&delete(&site, flags), "files_in_use");
+            let users = error.details.iter().filter(|line| line.starts_with("- "));
+            assert_eq!(users.count(), 1, "{error:?}");
+            assert!(error.details[0].contains(linked), "{error:?}");
+        }
+        assert!(Path::new(&kept).exists());
+        accepted();
+    }
+
+    std::fs::write(&kept, "gzip on;\n").unwrap();
+    let config = std::fs::read_to_string(config_of(&site)).unwrap();
+    let include = format!("server {{\n    include {kept};");
+    let own = config.replacen("server {", &include, 1);
+    assert_ne!(own, config);
+    std::fs::write(config_of(&site), own).unwrap();
+    accepted();
+    deleted(&delete(&site, &[]));
+    accepted();
+}
+
 /// Without a config nobody knows whose the rest is: one entry of `details` per
 /// leftover, and no command. `--force` removes them.
 #[test]
