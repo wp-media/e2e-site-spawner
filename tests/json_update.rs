@@ -1966,6 +1966,56 @@ fn update_setup_after_an_interrupted_install_as_root() {
     );
     a_person_must_look("tables or views");
     sql_in(&site, "DROP VIEW wp_links");
+    // The reset would delete these too.
+    for (create, drop) in [
+        ("PROCEDURE keep() SELECT 1", "PROCEDURE keep"),
+        (
+            "FUNCTION keep() RETURNS INT DETERMINISTIC RETURN 1",
+            "FUNCTION keep",
+        ),
+        (
+            "EVENT keep ON SCHEDULE EVERY 1 YEAR DO SELECT 1",
+            "EVENT keep",
+        ),
+        (
+            "TRIGGER keep BEFORE INSERT ON wp_users FOR EACH ROW SET NEW.user_login = ''",
+            "TRIGGER keep",
+        ),
+    ] {
+        sql_in(&site, &format!("CREATE {create}"));
+        a_person_must_look("routines, events or triggers");
+        sql_in(&site, &format!("DROP {drop}"));
+    }
+    // Nor can anybody tell if the account of the site may not see them.
+    let on_database = format!("ON `{}`.*", database_of(&site));
+    for right in ["EXECUTE", "EVENT", "TRIGGER"] {
+        sql_in(
+            &site,
+            &format!("REVOKE {right} {on_database} FROM wordpress@localhost"),
+        );
+        a_person_must_look("than its user can see");
+        sql_in(
+            &site,
+            &format!("GRANT {right} {on_database} TO wordpress@localhost"),
+        );
+    }
+    // With rights on some tables only, the others are hidden too.
+    sql_in(
+        &site,
+        &format!(
+            "CREATE TABLE shop (id INT); REVOKE ALL PRIVILEGES {on_database} FROM wordpress@localhost; \
+             GRANT ALL ON wp_users TO wordpress@localhost; GRANT ALL ON wp_usermeta TO wordpress@localhost"
+        ),
+    );
+    a_person_must_look("than its user can see");
+    sql_in(
+        &site,
+        &format!(
+            "DROP TABLE shop; REVOKE ALL ON wp_users FROM wordpress@localhost; \
+             REVOKE ALL ON wp_usermeta FROM wordpress@localhost; \
+             GRANT ALL PRIVILEGES {on_database} TO wordpress@localhost"
+        ),
+    );
     let root = format!("/var/www/html/{}", other.0);
     std::fs::create_dir(&root).unwrap();
     let names_it = format!("<?php define('DB_NAME', '{}');", database_of(&site));

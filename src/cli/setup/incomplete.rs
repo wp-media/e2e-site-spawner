@@ -36,8 +36,8 @@ pub(super) struct Target<'a> {
 ///
 /// # Returns
 ///
-/// `wordpress_incomplete`, with the reset in `recovery` only if it is proven to
-/// lose nothing; else `unknown`.
+/// `wordpress_incomplete`, with the reset in `recovery` only if e2sp finds
+/// nothing that it would lose, and sees everything; else `unknown`.
 pub(super) fn refine(unknown: TargetRefusal, cli: &WpCli, target: Target) -> TargetRefusal {
     let Some(found) = find_unfinished(cli) else {
         return unknown;
@@ -143,8 +143,14 @@ fn doubt_text(doubt: Doubt) -> &'static str {
         Doubt::OtherTables => {
             "there are tables or views that are not from an installation of this site"
         }
+        Doubt::Programs => {
+            "there are routines, events or triggers, which no installation of WordPress makes"
+        }
         Doubt::Rows => "there is data in the tables",
         Doubt::Unknown => "e2sp cannot tell whether there is data in the tables",
+        Doubt::Hidden => {
+            "there may be more in the database than its user can see (it lacks EXECUTE, EVENT or TRIGGER on the whole database)"
+        }
     }
 }
 
@@ -201,8 +207,10 @@ mod tests {
     fn any_doubt_leaves_the_reset_to_a_person() {
         for (doubt, why) in [
             (Doubt::OtherTables, "not from an installation"),
+            (Doubt::Programs, "routines, events or triggers"),
             (Doubt::Rows, "there is data"),
             (Doubt::Unknown, "cannot tell"),
+            (Doubt::Hidden, "than its user can see"),
         ] {
             let refusal = refused(Some(doubt), None);
             assert!(refusal.recovery.is_empty(), "{doubt:?}");

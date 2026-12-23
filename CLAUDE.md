@@ -64,7 +64,7 @@ src/
 │   ├── setup.rs             # --setup preflight, spawn setup run, summary, failure hints
 │   ├── setup/end.rs         # how update --setup ended → code, state, `installed`, reported logins (pure); the credentials rule
 │   ├── setup/update.rs      # update --setup: context, guards, re-run plan, manual-finish commands
-│   ├── setup/incomplete.rs  # an interrupted install blocks --setup: `wordpress_incomplete`, reset in `recovery` only if nothing can be lost
+│   ├── setup/incomplete.rs  # an interrupted install blocks --setup: `wordpress_incomplete`, reset in `recovery` only if there is nothing but its empty tables
 │   └── update_steps.rs      # update sub-steps and Records: outcome, code, state, lines of every part (pure data shared by update, https_urls and setup/update)
 ├── nginx/
 │   ├── command.rs           # run_nginx: every nginx command, bounded in time and output

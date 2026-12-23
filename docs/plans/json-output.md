@@ -63,7 +63,7 @@ Every field listed in this contract is always present; "no value" is `null` or `
 
 **Invariant: e2sp's rollback and `recovery` never destroy anything this run did not create.** So a failed spawn names its exact leftovers, e.g. `rm -r /var/www/html/<site>`, and never `e2sp delete --force`: that removes everything carrying the name, including an acme.sh registration that existed before. (`delete` itself removes what the user asked for; its recovery may repeat that command.)
 
-**One exception (decided): `wordpress_incomplete`**, the only `unchanged` with `recovery`. The command deletes the tables that an earlier, interrupted `core install` left, as `--setup` can never work before that. Nothing can be lost: it is only given if the database has nothing but tables of WordPress itself, all proven empty, and no other site may use it ([J5.3](#j53-update---setup---json)). e2sp never runs it itself.
+**One exception (decided): `wordpress_incomplete`**, the only `unchanged` with `recovery`. The command deletes the tables that an earlier, interrupted `core install` left, as `--setup` can never work before that. It is only given if the database has nothing but tables of WordPress itself, all empty (no routine, event or trigger either), the site's account may see all of it, and no other site may use it ([J5.3](#j53-update---setup---json)). Not noticed, accepted: rows that another session has not committed yet, and rows of a MyISAM table whose index file is damaged. e2sp never runs it itself.
 
 **Run `recovery` immediately, before any other run for this name; otherwise discard it.** Later, the same path or database name can belong to a new site, and the database that `wordpress_incomplete` empties can hold a finished one.
 
@@ -554,7 +554,7 @@ Entry `setup`. `installed` and `users`:
 | before `siteurl` | the options have a row, e.g. only `cron` | `wordpress_incomplete`, `recovery: []` |
 | later | `siteurl` is there | `wordpress_already_installed` |
 
-  - `recovery` also needs: every table is one of WordPress's with the site's prefix (no view, no other table), the database is the one e2sp makes for this site, and no other site or `wp-config.php` may use it. On any doubt `[]`, and the text says why; if somebody else may use the database, it has no command at all.
+  - `recovery` also needs: every table is one of WordPress's with the site's prefix (no view, no other table), there is no routine, event or trigger, the site's account has the rights to see all that (`SEES_ALL_SQL`: a reset also deletes what it cannot see), the database is the one e2sp makes for this site, and no other site or `wp-config.php` may use it. On any doubt `[]`, and the text says why; if somebody else may use the database, it has no command at all.
   - Asked with `wp db query`: the account, server and client of the reset. `--defaults` in both: WP-CLI skips the host's MySQL option files otherwise, and in the MySQL image the client then looks for the wrong socket. If the database cannot be asked, `setup_preflight_failed` stays.
 - The state of a failed `setup` is `unchanged` if `core install` never started or did nothing, else `partial`.
 - Commands to finish by hand can need a secret on stdin, so they stay in `details`, not in `recovery`.
