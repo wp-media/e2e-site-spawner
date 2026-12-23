@@ -19,13 +19,13 @@
 //! - File and directory permission management
 
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::{fs, io};
 
 use crate::cli::commands::SpawnSteps;
 use crate::cli::commands::{REMOVE_NGINX_CONFIG, REMOVE_SITE_DIRECTORY, REMOVE_SSL_DIRECTORY};
-use crate::cli::outcome::StepCode;
+use crate::cli::outcome::{StepCode, WarningCode};
 use crate::cli::recovery::{Left, Rollback};
 use crate::constants::{
     ENV_BIN, RUNUSER_BIN, WEB_SERVER_GROUP, WEB_SERVER_USER, WORDPRESS_EXTRACT_TIMEOUT,
@@ -36,13 +36,14 @@ use crate::nginx::ReloadError;
 use crate::nginx::config::ConfigCheckError;
 use crate::utils::bounded_process::{self, Input, ProcError, timed_out_message};
 use crate::utils::db::{self, DropOutcome};
+use crate::utils::diag;
 use crate::utils::download_url::DownloadUrl;
 use crate::utils::fs_new;
-use crate::utils::safe_dir::{SafeDir, chown_tree};
+use crate::utils::safe_dir::{self, SafeDir, chown_tree, hand_over_tree, remove_site, remove_tree};
 use crate::utils::ssl;
 use crate::utils::term::{err, out};
-use crate::utils::untrusted::quoted;
-use nix::unistd::{Gid, Group, Uid};
+use crate::utils::untrusted::{inline, quoted};
+use nix::unistd::{Gid, Group, Uid, fchown};
 use rand::Rng;
 use std::env;
 use std::ffi::OsString;
@@ -242,13 +243,15 @@ pub fn revert_site_spawn(
                 }
             }
             SpawnSteps::CreateSiteDirectory | SpawnSteps::CreateWPConfigFile => {
-                match revert_directory(site_name, "site", Some(&nginx_config.root)) {
+                let remove = |dir: &str| remove_site_directory(dir).map(|_| ());
+                match revert_directory(site_name, "site", Some(&nginx_config.root), remove) {
                     Ok(()) => rollback.done(StepCode::SiteDirectory),
                     Err(e) => rollback.failed(StepCode::SiteDirectory, Left::SiteDirectory, &e),
                 }
             }
             SpawnSteps::CreateSSLDirectory | SpawnSteps::CreateSSL => {
-                match revert_directory(site_name, "SSL", nginx_config.ssl_root.as_deref()) {
+                let ssl_root = nginx_config.ssl_root.as_deref();
+                match revert_directory(site_name, "SSL", ssl_root, remove_directory) {
                     Ok(()) => rollback.done(StepCode::SslDirectory),
                     Err(e) => rollback.failed(StepCode::SslDirectory, Left::SslDirectory, &e),
                 }
@@ -425,14 +428,20 @@ fn still_served_message(site_name: &str, cause: &str) -> String {
 /// * `kind` - `site` or `SSL`, for the messages
 /// * `dir` - The directory; `None` (an SSL step without an SSL directory, a
 ///   programming error) is reported instead of panicking
+/// * `remove` - Removes it
 ///
 /// # Errors
 ///
 /// Why the directory stays, already printed.
-fn revert_directory(site_name: &str, kind: &str, dir: Option<&str>) -> Result<(), String> {
+fn revert_directory(
+    site_name: &str,
+    kind: &str,
+    dir: Option<&str>,
+    remove: impl Fn(&str) -> Result<(), FileCreationError>,
+) -> Result<(), String> {
     out!("Reverting: Deleting {kind} directory for site: {site_name}");
     dir.ok_or_else(|| format!("no {kind} directory is configured"))
-        .and_then(|dir| remove_directory(dir).map_err(|e| e.to_string()))
+        .and_then(|dir| remove(dir).map_err(|e| e.to_string()))
         .inspect_err(|e| err!("✗ Failed to delete {kind} directory for site: {site_name}: {e}"))
 }
 
@@ -1101,7 +1110,10 @@ pub fn create_wp_config_file(
     db_charset: &str,
 ) -> Result<(), FileCreationError> {
     let wp_config_sample_content = SafeDir::open(Path::new(site_path))
-        .and_then(|site| site.read_text_file("wp-config-sample.php", MAX_WP_CONFIG_SAMPLE_BYTES))
+        .and_then(|site| {
+            let (name, max) = ("wp-config-sample.php", MAX_WP_CONFIG_SAMPLE_BYTES);
+            site.read_shared_text_file(name, max, web_server_uid())
+        })
         .map_err(|e| {
             FileCreationError::FileWriteFailed(format!("Cannot read wp-config-sample.php: {}", e))
         })?;
@@ -1114,9 +1126,7 @@ pub fn create_wp_config_file(
         wp_config_sample_content,
     )?;
     let wp_config_path = format!("{}/wp-config.php", site_path);
-    create_file_with_content_if_not_exists(&wp_config_path, &wp_config_content, None)?;
-
-    Ok(())
+    create_site_file(&wp_config_path, &wp_config_content)
 }
 
 /// Generates WordPress configuration content from the sample template.
@@ -1529,6 +1539,44 @@ pub fn create_file_with_content_if_not_exists(
     content: &str,
     permissions: Option<u32>,
 ) -> Result<(), FileCreationError> {
+    create_file(path, content, permissions).map(|_| ())
+}
+
+/// Creates a file of a site and gives it to the web server at once.
+///
+/// [`set_web_server_ownership`] leaves out what is closed to others and not the web
+/// server's, which this file is too if root's umask is e.g. `077`. A failure is ignored
+/// here: the hand-over tries again, and reports it.
+///
+/// # Arguments
+///
+/// * `path` - The file, which must not exist
+/// * `content` - Its content
+///
+/// # Errors
+///
+/// See [`create_file_with_content_if_not_exists`].
+pub fn create_site_file(path: &str, content: &str) -> Result<(), FileCreationError> {
+    let file = create_file(path, content, None)?;
+    if let (Ok(uid), Ok(gid)) = (
+        resolve_uid(Some(WEB_SERVER_USER)),
+        resolve_gid(Some(WEB_SERVER_GROUP)),
+    ) {
+        let _ = fchown(&file, uid, gid);
+    }
+    Ok(())
+}
+
+/// See [`create_file_with_content_if_not_exists`].
+///
+/// # Returns
+///
+/// The new file, open.
+fn create_file(
+    path: &str,
+    content: &str,
+    permissions: Option<u32>,
+) -> Result<fs::File, FileCreationError> {
     let file = open_new_file(Path::new(path)).map_err(|e| {
         FileCreationError::FileWriteFailed(match e.kind() {
             io::ErrorKind::AlreadyExists => format!("File already exists: {}.", path),
@@ -1536,7 +1584,8 @@ pub fn create_file_with_content_if_not_exists(
         })
     })?;
 
-    fs_new::fill_new_file(&file, path, content, permissions)
+    fs_new::fill_new_file(&file, path, content, permissions)?;
+    Ok(file)
 }
 
 /// Creates `path`, which must not exist, inside its directory's handle (see
@@ -1544,17 +1593,15 @@ pub fn create_file_with_content_if_not_exists(
 ///
 /// # Arguments
 ///
-/// * `path` - The file; its directory must not be `/`
+/// * `path` - The file
 ///
 /// # Errors
 ///
 /// `AlreadyExists` if anything is at `path`, `InvalidInput` without a
 /// directory or name, or the error of opening either.
 fn open_new_file(path: &Path) -> io::Result<fs::File> {
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
-        return Err(io::ErrorKind::InvalidInput.into());
-    };
-    SafeDir::open(dir)?.create_file(name)
+    let (dir, name) = SafeDir::holder_of(path)?;
+    dir.create_file(&name)
 }
 
 /// Creates the WordPress media uploads directory.
@@ -1721,6 +1768,11 @@ fn resolve_uid(user_name: Option<&str>) -> Result<Option<Uid>, FileCreationError
     }
 }
 
+/// The web server user; `None` if there is no such user.
+fn web_server_uid() -> Option<Uid> {
+    resolve_uid(Some(WEB_SERVER_USER)).ok().flatten()
+}
+
 /// Resolves a group name to its GID.
 ///
 /// # Arguments
@@ -1800,7 +1852,7 @@ fn chown_path(path: &Path, uid: Option<Uid>, gid: Option<Gid>) -> Result<(), Fil
 /// - Sensitive files have restricted ownership
 /// - Group ownership aligns with collaboration needs
 /// # Symlinks
-/// `root` may be a symlink only where nobody but root can create one (see
+/// `path` may lead through symlinks only where nobody but root can create one (see
 /// [`crate::utils::safe_dir`]). Entries *below* `root` that reach outside the
 /// tree, i.e. symlinks and hard-linked files, are skipped, so their target
 /// keeps its owner; swapping one in during the walk does not change that.
@@ -1819,12 +1871,12 @@ pub fn set_path_owner_recursive(
     let uid = resolve_uid(user_name)?;
     let gid = resolve_gid(group_name)?;
 
-    chown_tree(Path::new(path), uid, gid).map_err(|e| {
-        FileCreationError::PermissionSetFailed(format!(
-            "Cannot set ownership below {}: {}",
-            path, e
-        ))
-    })
+    chown_tree(Path::new(path), uid, gid).map_err(|e| ownership_error(path, &e))
+}
+
+/// The error for a tree below `path` whose owner could not be changed.
+fn ownership_error(path: &str, error: &io::Error) -> FileCreationError {
+    FileCreationError::PermissionSetFailed(format!("Cannot set ownership below {path}: {error}"))
 }
 
 /// Hands a path and everything below it to the web server user and group.
@@ -1854,6 +1906,13 @@ pub fn set_path_owner_recursive(
 /// from a developer checkout therefore keeps its original ownership instead of
 /// having the checkout handed to the web server.
 ///
+/// # Files closed to others
+///
+/// What is closed to others and belongs to root or another user (e.g. a dump with
+/// mode `0600`) stays as it is, with a warning: in a directory open to all, somebody
+/// may have moved it into the site to get at it. A site root like that is refused
+/// ([`check_site_root`]).
+///
 /// # Examples
 ///
 /// ```ignore
@@ -1861,8 +1920,69 @@ pub fn set_path_owner_recursive(
 /// set_web_server_ownership("/var/www/html/example.com")?;
 /// ```
 pub fn set_web_server_ownership(path: &str) -> Result<(), FileCreationError> {
-    set_path_owner_recursive(Some(WEB_SERVER_USER), Some(WEB_SERVER_GROUP), path)
+    let uid = resolve_uid(Some(WEB_SERVER_USER))?;
+    let gid = resolve_gid(Some(WEB_SERVER_GROUP))?;
+    let kept = hand_over_tree(Path::new(path), uid, gid).map_err(|e| ownership_error(path, &e))?;
+    if !kept.is_empty() {
+        let text = not_handed_over_message(&kept);
+        diag::warn(
+            WarningCode::FilesNotHandedOver,
+            Some(Path::new(path)),
+            &text,
+        );
+    }
+    Ok(())
 }
+
+/// Checks, before anything is installed, that [`set_web_server_ownership`] would
+/// not refuse the site root: somebody's private directory that others may have
+/// moved there.
+///
+/// # Arguments
+///
+/// * `site_path` - Root directory of the site; if it is missing, that is no error
+///
+/// # Errors
+///
+/// [`FileCreationError::InvalidPath`], or [`FileCreationError::PermissionSetFailed`]
+/// if there is no web server user.
+pub fn check_site_root(site_path: &str) -> Result<(), FileCreationError> {
+    let uid = resolve_uid(Some(WEB_SERVER_USER))?;
+    match safe_dir::check_hand_over(Path::new(site_path), uid) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            Err(FileCreationError::InvalidPath(e.to_string()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Most paths [`not_handed_over_message`] names.
+const MAX_KEPT_SHOWN: usize = 5;
+
+/// The warning for files that keep their owner (pure).
+///
+/// It gives no command for root: whoever can write to the site can put another
+/// file at that path before somebody runs it. The `chmod` is for the owner, who
+/// can only open what is theirs.
+///
+/// # Arguments
+///
+/// * `kept` - What [`hand_over_tree`] left out, not empty
+fn not_handed_over_message(kept: &[PathBuf]) -> String {
+    let shown = kept
+        .iter()
+        .take(MAX_KEPT_SHOWN)
+        .map(|path| format!("\n    {}", inline(&path.to_string_lossy())));
+    let more = kept.len().saturating_sub(MAX_KEPT_SHOWN);
+    let more = (more > 0).then(|| format!("\n    and {more} more"));
+    format!(
+        "⚠️  Warning: these are closed to others and belong to root or another user, so they were not given to {WEB_SERVER_USER}:{}\n  \
+         If the site needs one, look at what it is, then let its owner open it without sudo (`chmod o+r`, a directory `o+rx`), or put a copy that belongs to {WEB_SERVER_USER} in its place.\n  \
+         If it is not the site's, somebody may have moved it there: move it back.",
+        shown.chain(more).collect::<String>()
+    )
+}
+
 /// Retrieves the effective sudo user or falls back to the current user.
 ///
 /// This function checks the `SUDO_USER` environment variable to determine
@@ -1914,10 +2034,10 @@ pub fn remove_directory(dir_path: &str) -> Result<(), FileCreationError> {
 
 /// Removes whatever is at `dir_path`, without following a symlink there.
 ///
-/// Uses `symlink_metadata`, so a symlink (dangling or not) is removed as a
-/// link and its target is never touched; a directory is removed recursively
-/// (`fs::remove_dir_all`, which does not follow links inside it); any other
-/// file is removed. **Destructive and non-recoverable.**
+/// A symlink (dangling or not) is removed as a link and its target is never
+/// touched; a directory is removed recursively without following links in it;
+/// any other file is removed (see [`crate::utils::safe_dir`], also for what is
+/// refused). **Destructive and non-recoverable.**
 ///
 /// # Arguments
 ///
@@ -1932,22 +2052,57 @@ pub fn remove_directory(dir_path: &str) -> Result<(), FileCreationError> {
 /// [`FileCreationError::DirectoryCreationFailed`] when the path cannot be
 /// inspected or removed.
 pub fn remove_directory_if_present(dir_path: &str) -> Result<bool, FileCreationError> {
-    let fail = |e: io::Error| {
-        FileCreationError::DirectoryCreationFailed(format!(
-            "Cannot remove directory '{dir_path}': {e}"
-        ))
-    };
-    let meta = match fs::symlink_metadata(dir_path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(fail(e)),
-        Ok(meta) => meta,
-    };
-    if meta.is_dir() {
-        fs::remove_dir_all(dir_path).map_err(fail)?;
-    } else {
-        fs::remove_file(dir_path).map_err(fail)?;
-    }
-    Ok(true)
+    remove_tree(Path::new(dir_path)).map_err(|e| not_removed(dir_path, &e))
+}
+
+/// The error for the directory `dir_path` that could not be removed.
+fn not_removed(dir_path: &str, error: &io::Error) -> FileCreationError {
+    FileCreationError::DirectoryCreationFailed(format!(
+        "Cannot remove directory '{dir_path}': {error}"
+    ))
+}
+
+/// [`remove_directory_if_present`] for a site root: refuses somebody's private
+/// directory that others may have moved there (see [`crate::utils::safe_dir`]).
+///
+/// # Arguments
+///
+/// * `site_path` - Root directory of the site
+///
+/// # Errors
+///
+/// As [`remove_directory_if_present`], or the refusal.
+pub fn remove_site_directory(site_path: &str) -> Result<bool, FileCreationError> {
+    remove_site(Path::new(site_path), web_server_uid()).map_err(|e| not_removed(site_path, &e))
+}
+
+/// Whether [`remove_site_directory`] would not refuse the site root. Also `true` if
+/// nothing is there.
+///
+/// # Arguments
+///
+/// * `site_path` - Root directory of the site
+pub fn may_remove_site(site_path: &str) -> bool {
+    safe_dir::may_remove_site(Path::new(site_path), web_server_uid())
+}
+
+/// Checks, before a command changes anything, that the directory holding the
+/// site roots can be reached without a symlink that others may have made.
+///
+/// The operations refuse such a link themselves; asked first, it stops the run
+/// before it is half done. The mere "is it there?" checks of a site go by path
+/// and rely on this one: a link planted later gains nothing from them, since
+/// whoever plants it can create and remove those files anyway.
+///
+/// # Arguments
+///
+/// * `site_path` - Root directory of the site, which need not exist
+///
+/// # Errors
+///
+/// Names the link or what is missing.
+pub fn check_way_to_site(site_path: &str) -> io::Result<()> {
+    SafeDir::holder_of(Path::new(site_path)).map(|_| ())
 }
 
 /// Checks if a site already exists on the filesystem.
@@ -3362,6 +3517,39 @@ require_once ABSPATH . 'wp-settings.php';
             let error = open_new_file(Path::new(path)).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{path:?}");
         }
+    }
+
+    #[test]
+    fn test_create_site_file_never_replaces_a_file() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("index.html");
+        let path = path.to_str().unwrap();
+        create_site_file(path, "page").unwrap();
+        create_site_file(path, "other").unwrap_err();
+        assert_eq!(fs::read_to_string(path).unwrap(), "page");
+    }
+
+    #[test]
+    fn test_check_way_to_site_needs_only_the_directory_above() {
+        let temp_dir = TempDir::new().unwrap();
+        let site = temp_dir.path().join("a.test");
+        check_way_to_site(site.to_str().unwrap()).unwrap();
+        // The temp directory is below `/tmp`, where others can make links.
+        let link = temp_dir.path().join("link");
+        std::os::unix::fs::symlink(temp_dir.path(), &link).unwrap();
+        let behind = link.join("a.test");
+        let error = check_way_to_site(behind.to_str().unwrap()).unwrap_err();
+        assert!(error.to_string().contains("is a symbolic link"), "{error}");
+    }
+
+    #[test]
+    fn test_not_handed_over_message_names_a_few_paths_cleaned() {
+        let kept: Vec<PathBuf> = (1..=7).map(|n| format!("/s/{n}\nx").into()).collect();
+        let text = not_handed_over_message(&kept[..1]);
+        assert!(text.contains("\n    /s/1 x\n  If the site"), "{text}");
+        let text = not_handed_over_message(&kept);
+        assert!(text.contains("/s/5 x\n    and 2 more\n"), "{text}");
+        assert!(!text.contains("/s/6") && !text.contains("chown"), "{text}");
     }
 
     // ===== Web Server Ownership Tests =====

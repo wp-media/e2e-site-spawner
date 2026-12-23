@@ -22,6 +22,7 @@ use crate::nginx::https_block::words;
 use crate::nginx::managed::{DeleteDecision, SiteConfigs, delete_decision};
 use crate::nginx::path_entry::{entry_of, passes};
 use crate::utils::db::create_db_name;
+use crate::utils::safe_dir::SafeDir;
 
 /// Config file suffixes, longest first so `.conf.deactivated` wins.
 const CONFIG_SUFFIXES: [&str; 2] = [".conf.deactivated", ".conf"];
@@ -165,10 +166,7 @@ pub fn is_static_managed_site(conf_dir: &str, sites_path: &str, name: &str) -> b
         return false;
     }
     let root = Path::new(sites_path).join(name);
-    let root_is_dir = fs::metadata(&root).is_ok_and(|meta| meta.is_dir());
-    let no_wp_config = fs::symlink_metadata(root.join("wp-config.php"))
-        .is_err_and(|e| e.kind() == ErrorKind::NotFound);
-    root_is_dir && no_wp_config
+    SafeDir::open(&root).is_ok_and(|site| site.lacks("wp-config.php"))
 }
 
 /// Whether `config` references `path` itself or anything inside it (pure).

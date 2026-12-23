@@ -24,6 +24,10 @@ pub enum Left {
     AcmeRegistration,
     /// The site directory.
     SiteDirectory,
+    /// The site directory, where others than root can replace it or a directory
+    /// above it: no command, as `rm -r` goes by path and would remove what they
+    /// put there. A person must look.
+    ExposedSiteDirectory,
     /// The SSL directory.
     SslDirectory,
     /// The private directory of the WordPress download, by path.
@@ -84,12 +88,26 @@ impl Left {
         }
     }
 
+    /// The same, but [`Self::ExposedSiteDirectory`] for a site directory that
+    /// others can replace.
+    ///
+    /// # Arguments
+    ///
+    /// * `out_of_reach` - Whether they cannot
+    ///   ([`crate::utils::safe_dir::is_out_of_reach`]).
+    pub fn or_exposed(self, out_of_reach: bool) -> Self {
+        match self {
+            Self::SiteDirectory if !out_of_reach => Self::ExposedSiteDirectory,
+            left => left,
+        }
+    }
+
     /// The rollback step that removes it. `None`: no step does.
     pub fn removed_by(&self) -> Option<StepCode> {
         match self {
             Self::Database(_) | Self::Grant(_) => Some(StepCode::Database),
             Self::AcmeRegistration => Some(StepCode::AcmeRegistration),
-            Self::SiteDirectory => Some(StepCode::SiteDirectory),
+            Self::SiteDirectory | Self::ExposedSiteDirectory => Some(StepCode::SiteDirectory),
             Self::SslDirectory => Some(StepCode::SslDirectory),
             Self::NginxConfig => Some(StepCode::NginxConfig),
             Self::NginxReload => Some(StepCode::NginxReload),
@@ -125,7 +143,7 @@ impl Left {
                     shell_quote(&config.nginx_config_file_path)
                 )]
             }
-            Self::UnknownDatabase | Self::NginxReload => Vec::new(),
+            Self::UnknownDatabase | Self::ExposedSiteDirectory | Self::NginxReload => Vec::new(),
         }
     }
 }
@@ -316,6 +334,21 @@ mod tests {
         assert_eq!(after.state, SiteState::RolledBack);
         assert_eq!(after.recovery, [""; 0]);
         assert_eq!(after.rollback, Some(steps.map(RollbackStep::done).into()));
+    }
+
+    /// `rm -r` would remove what others have put there meanwhile.
+    #[test]
+    fn an_exposed_site_directory_gets_no_command() {
+        let own = Left::SiteDirectory.or_exposed(true);
+        assert_eq!(own, Left::SiteDirectory);
+        assert_eq!(Left::NginxConfig.or_exposed(false), Left::NginxConfig);
+        let exposed = Left::SiteDirectory.or_exposed(false);
+        let after = judge(
+            Some(rollback(&[], &[(StepCode::SiteDirectory, exposed)])),
+            None,
+        );
+        assert_eq!(after.state, SiteState::Partial);
+        assert_eq!(after.recovery, [""; 0]);
     }
 
     /// However clean the rollback was, and also without one.

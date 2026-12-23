@@ -44,7 +44,7 @@ use crate::nginx::{
 };
 use crate::utils::db;
 use crate::utils::php::{self, PhpVersion};
-use crate::utils::sites::FileCreationError;
+use crate::utils::sites::{self, FileCreationError};
 use crate::utils::term::out;
 use crate::utils::validators::validate_site_name;
 use crate::utils::wp_config_scan::wp_configs_naming_db;
@@ -541,6 +541,29 @@ pub(super) fn check_name_and_paths(
             ErrorCode::InvalidSiteName
         };
         CommandError::refusal(code, &[format!("✗ Validation failed: {e}")])
+    })
+}
+
+/// Refuses if a symlink that others may have made leads to the site directory
+/// ([`sites::check_way_to_site`]). Not for commands that leave the files alone: a
+/// site can always be deactivated.
+///
+/// # Arguments
+///
+/// * `nginx_config` - The site.
+///
+/// # Errors
+///
+/// `filesystem_failed`, printed.
+pub(super) fn check_way_to_site(
+    nginx_config: &nginx::config::NginxConfig,
+) -> Result<(), CommandError> {
+    sites::check_way_to_site(&nginx_config.root).map_err(|e| {
+        let lines = [
+            format!("✗ Cannot use the site directory: {e}"),
+            "  Nothing was changed.".to_string(),
+        ];
+        CommandError::refusal(ErrorCode::FilesystemFailed, &lines)
     })
 }
 

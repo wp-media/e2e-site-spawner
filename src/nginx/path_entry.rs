@@ -6,12 +6,10 @@
 //! link then), so whoever uses its target directly loses nothing, and whoever
 //! comes through it does, though both have the same real path.
 
-use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
-/// Symlinks followed for one path; Linux gives up after as many (`ELOOP`).
-const MAX_LINKS: usize = 40;
+use crate::utils::safe_dir::{MAX_LINKS, names_reversed};
 
 /// `dir` with the symlinks above it resolved, but not `dir` itself: the place
 /// where its name is. As written if that cannot be resolved.
@@ -63,18 +61,6 @@ pub fn passes(path: &Path, entry: &Path) -> bool {
         }
     }
     false
-}
-
-/// The names in `path`, last first; `..` counts as one, `/` and `.` do not.
-fn names_reversed(path: &Path) -> Vec<OsString> {
-    let name = |component| match component {
-        Component::Normal(name) => Some(name.to_os_string()),
-        Component::ParentDir => Some(OsStr::new("..").to_os_string()),
-        Component::RootDir | Component::CurDir | Component::Prefix(_) => None,
-    };
-    let mut names: Vec<OsString> = path.components().filter_map(name).collect();
-    names.reverse();
-    names
 }
 
 #[cfg(test)]
