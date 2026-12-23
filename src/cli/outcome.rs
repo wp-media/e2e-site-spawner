@@ -185,6 +185,12 @@ codes! {
         /// acme.sh cannot be asked whether it knows the domain; no trace of it
         /// was found on the disk.
         AcmeUnusable = "acme_unusable",
+        /// `update --ssl` left a WordPress URL as it is, on purpose.
+        WordpressUrlKept = "wordpress_url_kept",
+        /// `update --ssl` never changes the URLs of a multisite.
+        WordpressMultisite = "wordpress_multisite",
+        /// The URLs of WordPress cannot be read, so they may still be `http`.
+        WordpressUrlsUnknown = "wordpress_urls_unknown",
     }
 }
 
