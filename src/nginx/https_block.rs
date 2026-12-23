@@ -65,6 +65,20 @@ fn tokenize(config: &str) -> Vec<Token> {
     tokens
 }
 
+/// The words of a config, without quotes, escapes and comments (pure).
+///
+/// # Arguments
+///
+/// * `config` - Content of an nginx config file.
+pub fn words(config: &str) -> impl Iterator<Item = String> {
+    tokenize(config)
+        .into_iter()
+        .filter_map(|token| match token {
+            Token::Word(word) => Some(word),
+            _ => None,
+        })
+}
+
 /// Reads the rest of an unquoted word that starts with `first`.
 fn unquoted_word(first: char, chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
     let mut word = String::new();
@@ -307,6 +321,16 @@ pub fn loopback_for(address: IpAddr) -> Option<IpAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn words_are_what_nginx_reads() {
+        let config = "root \"/a b/c\"; # no /x\nserver{listen 80;} include d\\ e/*;";
+        let words: Vec<String> = words(config).collect();
+        let expected = [
+            "root", "/a b/c", "server", "listen", "80", "include", "d e/*",
+        ];
+        assert_eq!(words, expected);
+    }
     use crate::nginx::config::{NginxConfig, NginxProtocol};
 
     const SITE: &str = "example.com";

@@ -462,7 +462,7 @@ This is the worst case: a language download that hangs after the database exists
 | `wordpress` | `wp-config.php`, uploads directory or ownership | `filesystem_failed` | partial |
 | `ssl` | e2sp's HTTPS block is commented out (or only its `listen`), or not live (expired certificate included), or that cannot be checked | `https_not_working` | unchanged |
 | `ssl` | the config has TLS that e2sp does not recognise (edited, not e2sp's), or only e2sp's marker or a mention of the SSL directory (`ExistingSsl`) | `already_enabled` | unchanged |
-| `ssl` | SSL directory exists, the config does not refer to it, and no other config uses it (`nginx::dir_use`: `nginx -T`, `conf.d`) | `leftovers_found` | unchanged |
+| `ssl` | SSL directory exists, the config does not refer to it, and no other config uses it, by name or through symlinks (`nginx::dir_use`: `nginx -T`, `conf.d`) | `leftovers_found` | unchanged |
 | `ssl` | the same, but another config uses it, or that cannot be checked: no `rm` is suggested, it would break nginx for the whole host | `files_in_use` | unchanged |
 | `ssl` | registration cannot be checked | `ssl_failed` | unchanged |
 | `ssl` | SSL directory not created | `filesystem_failed` | unchanged; partial with `Leftover` |

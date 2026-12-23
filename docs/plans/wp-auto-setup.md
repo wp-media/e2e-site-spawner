@@ -303,7 +303,7 @@ Tests the **whole tool** in a throwaway all-in-one container laid out like a QA 
 - CLI overrides of profile fields (`--admin-user`, …): YAGNI. `--admin-password` deliberately excluded (argv leak).
 - Replacing the curl download with `wp core download`.
 - An old leftover RSA acme.sh dir (`<d>/`) next to a healthy `<d>_ecc/` is not handled specially (acme.sh's own dir preference applies).
-- P6.9: `delete`'s in-use check cannot see a site/SSL dir named through nginx variables (`ssl_certificate $dir/…;`) or reached through symlinks; `..` is resolved lexically only.
+- P6.9: `delete`'s in-use check (`nginx::dir_use`, shared with `--ssl`) cannot see a site/SSL dir named through nginx variables (`ssl_certificate $dir/…;`), or in a file that only a deactivated config `include`s (nothing breaks before that is activated). Symlinks are followed (`nginx::path_entry`).
 - docker compose for the e2e stack.
 - Tightening the site root's `0777` mode (`spawn_site`; any local user can plant or swap entries in it): kept by user decision. Mitigations:
   - WordPress is extracted as `www-data` (a mid-extraction symlink swap cannot make root write outside the root); WP-CLI hardening (D14).

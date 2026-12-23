@@ -849,6 +849,10 @@ fn update_ssl_never_advises_to_remove_used_certificates_as_root() {
         let _other = TestFile::create(&other, &format!("server {{ {tls} }}\n"));
         assert_in_use(&e2sp(&args), &format!("- {other}"));
     }
+    let linked = format!("{CONF_D}/json-up-linked.e2sp.test.conf");
+    with_linked_certificates(&ssl_dir, &linked, || {
+        assert_in_use(&e2sp(&args), &format!("- {linked}"));
+    });
     // Nobody can tell.
     let blind = Stubs::nginx("-T", 1, NGINX_FAILS);
     assert_in_use(&blind.e2sp(&args), "nginx: injected");

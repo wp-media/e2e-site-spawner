@@ -768,6 +768,12 @@ fn spawn_refusals_as_root() {
             assert_refused(&out, "files_in_use");
             assert!(!String::from_utf8_lossy(&out.stderr).contains("rm -r"));
         }
+        drop(_user);
+        // The same through a symlink.
+        let _link = TestLink::create("/etc/nginx/ssl", "/etc/nginx/e2sp-test-link");
+        let uses = format!("# e2sp-test-link/{}/fullchain.pem\n", site.0);
+        let _user = TestFile::create(&user, &uses);
+        assert_refused(&spawn(&["--ssl"]), "files_in_use");
     }
     {
         let _database = Database::create("wp_json_no_e2sp_test");
