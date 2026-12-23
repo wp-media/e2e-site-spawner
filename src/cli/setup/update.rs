@@ -29,8 +29,8 @@ use crate::utils::term::err;
 use crate::utils::wp_cli::{RunStep, WpCli};
 use crate::utils::wp_setup::{
     ADMIN_ROLE, Expectation, NonAdminState, Scheme, SetupStep, SiteUrl, SslOutcome, StepKind,
-    WpSetupError, complete_admin_steps, is_installed_before, plan_setup, run_plan_tracking,
-    set_non_admin_role_step, setup_scheme,
+    WpSetupError, complete_admin_steps, is_installed_before, plan_setup, restore_roles_step,
+    run_plan_tracking, set_non_admin_role_step, setup_scheme,
 };
 
 use super::end::{EndedSetup, SetupEnd};
@@ -404,18 +404,14 @@ fn not_installed_line(command: &str) -> String {
 /// # Returns
 ///
 /// How to run it again; then, for a site that counts as installed, the commands
-/// of [`complete_admin_steps`]. Never a password.
+/// of [`restore_roles_step`] and [`complete_admin_steps`]. Never a password.
 fn maybe_installed_lines(setup: &PreparedSetup, rerun: &str, login: LoginOutput) -> Vec<String> {
     let mut lines = vec![
         format!("  Fix the cause and re-run: {rerun} (refused if WordPress is installed)"),
-        "  If it is refused, and the login fails or has no admin rights, run both commands (the first one fails if the user exists):".to_string(),
+        "  If it is refused, and the login fails or has no admin rights, run these commands in this order (the second one fails if the user exists):".to_string(),
     ];
-    let steps = complete_admin_steps(&setup.resolved);
-    lines.extend(
-        steps
-            .iter()
-            .flat_map(|step| step_lines(&setup.cli, step, login)),
-    );
+    let steps = std::iter::once(restore_roles_step()).chain(complete_admin_steps(&setup.resolved));
+    lines.extend(steps.flat_map(|step| step_lines(&setup.cli, &step, login)));
     lines
 }
 
@@ -1545,16 +1541,21 @@ mod tests {
             "  User:     test",
             &format!("  Password: {password}  (generated; shown only once, save it now)"),
             "  Fix the cause and re-run: sudo e2sp update example.com --setup (refused if WordPress is installed)",
-            "  If it is refused, and the login fails or has no admin rights, run both commands (the first one fails if the user exists):",
-            "    # create user test (reads the password on stdin: set VALUE to the password above)",
+            "  If it is refused, and the login fails or has no admin rights, run these commands in this order (the second one fails if the user exists):",
+            "    # restore the roles of WordPress",
         ];
         assert_eq!(lines[2..9], expected);
+        assert!(lines[9].starts_with("    cd / && sudo "), "{}", lines[9]);
+        assert!(lines[9].ends_with(" role reset --all"), "{}", lines[9]);
+        let comment =
+            "    # create user test (reads the password on stdin: set VALUE to the password above)";
+        assert_eq!(lines[10], comment);
         let create = "user create test admin@example.com --role=administrator --prompt=user_pass";
-        assert!(lines[9].starts_with(r#"    cd / && printf '%s\n' "$VALUE" | sudo "#));
-        assert!(lines[9].ends_with(create), "{}", lines[9]);
-        assert_eq!(lines[10], "    # set role of user test");
-        assert!(lines[11].ends_with(" user set-role test administrator"));
-        assert_eq!(lines.len(), 12);
+        assert!(lines[11].starts_with(r#"    cd / && printf '%s\n' "$VALUE" | sudo "#));
+        assert!(lines[11].ends_with(create), "{}", lines[11]);
+        assert_eq!(lines[12], "    # set role of user test");
+        assert!(lines[13].ends_with(" user set-role test administrator"));
+        assert_eq!(lines.len(), 14);
         // The second user was not reached.
         let text = lines.join("\n");
         assert_eq!(text.matches(password).count(), 1);
@@ -1948,14 +1949,15 @@ mod tests {
         );
         // It may have run: "was not installed" would contradict `installed`.
         let (_, unknown) = document_lines(install, WpCliError::Spawn("x".into()));
-        assert_eq!(unknown.len(), 8, "{unknown:?}");
+        assert_eq!(unknown.len(), 10, "{unknown:?}");
         assert!(unknown[1].contains("may be installed"), "{unknown:?}");
         assert!(unknown[2].contains("sudo e2sp update example.com --setup ("));
         assert!(unknown[3].contains("If it is refused"), "{unknown:?}");
+        assert!(unknown[5].ends_with(" role reset --all"), "{unknown:?}");
         let create = "    # create user test (reads the password on stdin: set VALUE to the password of this user in the JSON result)";
-        assert_eq!(unknown[4], create);
-        assert!(unknown[5].ends_with(" --role=administrator --prompt=user_pass"));
-        assert!(unknown[7].ends_with(" user set-role test administrator"));
+        assert_eq!(unknown[6], create);
+        assert!(unknown[7].ends_with(" --role=administrator --prompt=user_pass"));
+        assert!(unknown[9].ends_with(" user set-role test administrator"));
         let (_, option) = document_lines("set option x", failed(1, ""));
         assert_eq!(option.len(), 1 + 1 + 4, "{option:?}");
         assert!(option.iter().all(|line| !line.contains("non-admin")));

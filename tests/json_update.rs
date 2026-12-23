@@ -1591,7 +1591,7 @@ fn assert_repeat_is_refused(site: &Site) {
 }
 
 /// Runs the commands in `text` that complete the administrator, as they are, with
-/// `password`. Returns whether each worked.
+/// `password`. The one for the roles must work. Returns whether each other one did.
 fn complete_admin(text: &str, password: &str) -> [bool; 2] {
     let run = |comment: &str| {
         let mut lines = text.lines().map(str::trim_start);
@@ -1602,13 +1602,14 @@ fn complete_admin(text: &str, password: &str) -> [bool; 2] {
         shell.args(["-c", command]).env("VALUE", password);
         shell.output().unwrap().status.success()
     };
+    assert!(run("# restore the roles of WordPress"));
     [
         run("# create user test (reads the password"),
         run("# set role of user test"),
     ]
 }
 
-/// `core install` dies before WordPress has its administrator, before the
+/// `core install` dies before WordPress has roles, its administrator, before the
 /// administrator has its role, or when all is done: a repeat is refused, and the
 /// login of the first run works, at the latest after the commands it named. With
 /// the real WordPress; downloads wordpress.org.
@@ -1628,6 +1629,8 @@ fn update_half_installed_administrator_is_completed_by_hand_as_root() {
         String::from_utf8_lossy(&role.stdout).trim_end().to_string()
     };
     let cases = [
+        // There are no roles yet either.
+        ("pre_update_option_wp_user_roles", "", [true, true]),
         ("update_option_blogname", "", [true, true]),
         ("user_register", "subscriber", [false, true]),
         ("wp_install", "administrator", [false, true]),
