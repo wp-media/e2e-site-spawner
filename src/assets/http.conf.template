@@ -9,6 +9,12 @@ server {
    # Serve ACME challenges
    location ^~ /.well-known/acme-challenge/ {
        default_type "text/plain";
+       root !{{acme_root}}!;
+       try_files $uri @e2sp_site_challenge;
+   }
+   # For a certificate registered with the site directory, and tools of the site itself
+   location @e2sp_site_challenge {
+       default_type "text/plain";
        root !{{site_path}}!;
    }
 

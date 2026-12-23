@@ -6688,6 +6688,307 @@ admin_user = "Non-Admin"
 
     // ===== END Pebble =====
 
+    // ===== BEGIN ACME challenge directory (docs/plans/acme-challenge-dir.md) =====
+    // Root-only `#[ignore]` tests on dedicated `challenge-*.e2sp.test` names.
+
+    /// Holds nothing but the directory outside the sites for HTTP-01 tokens.
+    const CHALLENGE_PARENT: &str = "/var/lib/e2sp";
+
+    /// e2sp's `ACME_CHALLENGE_ROOT`: where nginx looks for tokens first.
+    const CHALLENGE_ROOT: &str = "/var/lib/e2sp/acme";
+
+    /// The templates of e2sp 0.1.x and early builds of 0.2.0, whose configs exist
+    /// on the servers.
+    const LEGACY_HTTP: &str = include_str!("support/legacy/http.conf.template");
+    const LEGACY_HTTPS: &str = include_str!("support/legacy/https.conf.template");
+
+    /// Printed by [`PRINTS_IF_RUN`] only if PHP runs it.
+    const PHP_RAN: &str = "PHP-RAN-THIS";
+
+    /// A PHP file that shows whether it was run or sent as text.
+    const PRINTS_IF_RUN: &str = "<?php echo 'PHP-RAN', '-THIS';";
+
+    /// Takes [`CHALLENGE_PARENT`] away for a test, which may then create its own.
+    /// On drop that one is removed and the one from before is put back.
+    struct WithoutChallengeDir {
+        /// Where the one from before is meanwhile, if there was one.
+        aside: Option<String>,
+    }
+
+    impl WithoutChallengeDir {
+        /// Moves the directory aside.
+        fn new() -> Self {
+            let aside = format!("{CHALLENGE_PARENT}.e2sp-test-aside");
+            assert!(!std::path::Path::new(&aside).exists(), "{aside} exists");
+            let aside = match std::fs::rename(CHALLENGE_PARENT, &aside) {
+                Ok(()) => Some(aside),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => panic!("{CHALLENGE_PARENT}: {e}"),
+            };
+            Self { aside }
+        }
+    }
+
+    impl Drop for WithoutChallengeDir {
+        /// Removes the test's directory and puts the other one back.
+        fn drop(&mut self) {
+            remove_test_path(CHALLENGE_PARENT);
+            if let Some(aside) = &self.aside
+                && let Err(e) = std::fs::rename(aside, CHALLENGE_PARENT)
+            {
+                eprintln!("cleanup failed: move {aside} to {CHALLENGE_PARENT} manually: {e}");
+            }
+        }
+    }
+
+    /// Writes `files` (name, content) into the challenge directory of `webroot`.
+    fn write_challenges(webroot: &str, files: &[(&str, &str)]) {
+        let dir = format!("{webroot}/.well-known/acme-challenge");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, content) in files {
+            std::fs::write(format!("{dir}/{name}"), content).unwrap();
+        }
+    }
+
+    /// What a client gets for a URL, redirects followed.
+    #[derive(Debug, PartialEq)]
+    struct Answer {
+        status: String,
+        content_type: String,
+        /// `http` or `https`: what the last request used.
+        scheme: String,
+        body: String,
+    }
+
+    /// Fetches `<scheme>://<site>/<path>` from the local nginx, any certificate
+    /// accepted.
+    fn fetch(site: &SslTestSite, scheme: &str, path: &str) -> Answer {
+        let out = std::process::Command::new("curl")
+            .args(["-q", "-sS", "-k", "-L", "--max-redirs", "3"])
+            .args(["--max-time", "5"])
+            .args(["--resolve", &format!("{}:80:127.0.0.1", site.0)])
+            .args(["--resolve", &format!("{}:443:127.0.0.1", site.0)])
+            .args(["-w", "\n%{http_code}\n%{scheme}\n%{content_type}"])
+            .arg(format!("{scheme}://{}/{path}", site.0))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{scheme} {path}: {out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        let mut fields = text.rsplitn(4, '\n').map(str::to_string);
+        let mut next = || fields.next().expect("field");
+        let (content_type, scheme, status, body) = (next(), next(), next(), next());
+        Answer {
+            status,
+            content_type,
+            scheme: scheme.to_lowercase(),
+            body,
+        }
+    }
+
+    /// Asserts what `site` answers on `scheme` for every kind of file below the
+    /// challenge path. `served_by` is the scheme that must answer in the end.
+    /// `outside` says whether [`CHALLENGE_ROOT`] is there.
+    fn assert_challenges(site: &SslTestSite, scheme: &str, served_by: &str, outside: bool) {
+        let get = |file: &str| {
+            let answer = fetch(site, scheme, &format!(".well-known/acme-challenge/{file}"));
+            assert_eq!(answer.scheme, served_by, "{file}: {answer:?}");
+            assert!(!answer.body.contains(PHP_RAN), "{file}: {answer:?}");
+            answer
+        };
+        let mut served = vec![("in-site", "site"), ("in-site.php", PRINTS_IF_RUN)];
+        let mut missing = vec!["missing", "missing.php", "missing/", "sub/missing"];
+        if outside {
+            served.push(("outside", "outside"));
+            served.push(("outside.php", PRINTS_IF_RUN));
+            served.push(("in-both", "outside"));
+        } else {
+            missing.push("outside");
+            served.push(("in-both", "site"));
+        }
+        for (file, content) in served {
+            let answer = get(file);
+            let got = (answer.status.as_str(), answer.content_type.as_str());
+            assert_eq!(got, ("200", "text/plain"), "{scheme} {file}: {answer:?}");
+            assert_eq!(answer.body, content, "{scheme} {file}");
+        }
+        for file in missing {
+            assert_eq!(get(file).status, "404", "{scheme} {file}");
+        }
+        // The directory itself has an index.php: sent as text, not run.
+        assert_eq!(get("").body, PRINTS_IF_RUN);
+    }
+
+    /// Inserts a redirect of everything to HTTPS into the port 80 block, as
+    /// admins do by hand, and waits until nginx answers with it.
+    fn redirect_http_to_https(site: &SslTestSite) {
+        let config = std::fs::read_to_string(site.conf()).unwrap();
+        let redirect = "listen 80;\n   return 301 https://$host$request_uri;\n";
+        let edited = config.replacen("listen 80;\n", redirect, 1);
+        assert_ne!(edited, config);
+        std::fs::write(site.conf(), edited).unwrap();
+        reload_nginx_checked();
+        http_until(site.0, "redirected", |status, _| status == 301);
+    }
+
+    /// Both server blocks of a new site look for tokens in the directory outside
+    /// the sites, then in the site: as text, never run by PHP, and 404 instead of
+    /// the site's front controller. Also if that directory does not exist, and if
+    /// port 80 only redirects.
+    #[test]
+    #[ignore]
+    fn test_challenge_locations_serve_tokens_as_root() {
+        let _root = root_test_lock();
+        let name = "test_challenge_locations_serve_tokens_as_root";
+        if !fake_acme_or_skip(name)
+            || !e2e_image_or_skip(name, &format!("replaces {CHALLENGE_PARENT}"))
+        {
+            return;
+        }
+        let _dir = WithoutChallengeDir::new();
+        let mut cleanup = x67_guard("challenge-serve.e2sp.test");
+        let site = SslTestSite(cleanup.site.0);
+        x67_ok(&mut cleanup, &["spawn", site.0, "--ssl", "--no-wp"]);
+        https_get(&site, 200);
+        std::fs::write(format!("{}/index.php", site.root()), PRINTS_IF_RUN).unwrap();
+        for scheme in ["http", "https"] {
+            // The front controller runs, so the checks below would see it.
+            assert_eq!(fetch(&site, scheme, "missing").body, PHP_RAN);
+        }
+        let in_site = [
+            ("in-site", "site"),
+            ("in-site.php", PRINTS_IF_RUN),
+            ("in-both", "site"),
+            ("index.php", PRINTS_IF_RUN),
+        ];
+        write_challenges(&site.root(), &in_site);
+
+        for outside in [false, true] {
+            if outside {
+                let files = [
+                    ("outside", "outside"),
+                    ("outside.php", PRINTS_IF_RUN),
+                    ("in-both", "outside"),
+                ];
+                write_challenges(CHALLENGE_ROOT, &files);
+            }
+            assert_challenges(&site, "http", "http", outside);
+            assert_challenges(&site, "https", "https", outside);
+        }
+
+        redirect_http_to_https(&site);
+        assert_challenges(&site, "http", "https", true);
+        remove_test_path(CHALLENGE_PARENT);
+        assert_challenges(&site, "http", "https", false);
+    }
+
+    /// A legacy template filled in for `site`, with the PHP-FPM socket of `php`.
+    fn legacy_config(template: &str, site: &SslTestSite, php: &str) -> String {
+        template
+            .replace("!{{site_name}}!", site.0)
+            .replace("!{{site_path}}!", &site.root())
+            .replace("!{{ssl_path}}!", &site.ssl_root())
+            .replace(
+                "!{{php_fpm_socket}}!",
+                &format!("/var/run/php/php{php}-fpm.sock"),
+            )
+    }
+
+    /// The commands keep working on a config of an earlier e2sp, and leave its
+    /// old challenge location as it is.
+    #[test]
+    #[ignore]
+    fn test_challenge_legacy_site_keeps_working_as_root() {
+        let _root = root_test_lock();
+        if !fake_or_pebble_acme_or_skip("test_challenge_legacy_site_keeps_working_as_root") {
+            return;
+        }
+        let mut cleanup = x67_guard("challenge-legacy.e2sp.test");
+        let site = SslTestSite(cleanup.site.0);
+        spawn_static_http_site(&site, &mut cleanup);
+        let config = || std::fs::read_to_string(site.conf()).unwrap();
+        let http = |php| legacy_config(LEGACY_HTTP, &site, php);
+        std::fs::write(site.conf(), http("8.1")).unwrap();
+        reload_nginx_checked();
+
+        // Only the new HTTPS block has the new locations.
+        e2sp_ok(&["update", site.0, "--ssl"]);
+        assert_renewable_registration(&site);
+        https_get(&site, 200);
+        let (before, https) = {
+            let config = config();
+            let start = config.find(HTTPS_CONFIG_MARKER).unwrap();
+            (config[..start].to_string(), config[start..].to_string())
+        };
+        assert_eq!(before, format!("{}\n", http("8.1")));
+        assert!(https.contains(CHALLENGE_ROOT), "{https}");
+
+        let both = |php| {
+            let https = legacy_config(LEGACY_HTTPS, &site, php);
+            format!("{}\n{https}", http(php))
+        };
+        std::fs::write(site.conf(), both("8.1")).unwrap();
+        reload_nginx_checked();
+        assert_ssl_no_op(&site);
+        assert_eq!(config(), both("8.1"));
+        e2sp_ok(&["update", site.0, "--php", "8.3"]);
+        assert_eq!(config(), both("8.3"));
+        e2sp_ok(&["deactivate", site.0]);
+        e2sp_ok(&["activate", site.0]);
+        assert_eq!(config(), both("8.3"));
+        https_get(&site, 200);
+        e2sp_ok(&["delete", site.0]);
+        cleanup.delete_site = false;
+        assert_eq!(site.site_leftovers(), Vec::<String>::new());
+    }
+
+    /// Asserts that `site`, registered with `webroot`, gets and serves a new
+    /// certificate, and that no token is left in the site.
+    fn assert_renews_with(site: &SslTestSite, webroot: &str) {
+        let conf = std::fs::read_to_string(site.acme_conf()).unwrap();
+        let line = |webroot: &str| format!("Le_Webroot='{webroot}'");
+        let old = conf.lines().find(|l| l.starts_with("Le_Webroot=")).unwrap();
+        std::fs::write(site.acme_conf(), conf.replace(old, &line(webroot))).unwrap();
+        let serial = installed_serial(site);
+
+        let (code, out) = real_acme(&["--renew", "-d", site.0, "--force"]);
+
+        assert_eq!(code, Some(0), "{webroot}: {out}");
+        assert_ne!(installed_serial(site), serial, "{webroot}: {out}");
+        assert_serves_serial(site, &installed_serial(site));
+        let conf = std::fs::read_to_string(site.acme_conf()).unwrap();
+        assert!(conf.contains(&line(webroot)), "{conf}");
+        assert_eq!(challenge_tokens(&site.root()), Vec::<String>::new());
+    }
+
+    /// The real acme.sh renews with the site directory as webroot (served by the
+    /// fallback), whether the directory outside the sites exists or not, and with
+    /// that directory as webroot; each also if port 80 only redirects, so that
+    /// the HTTPS block answers the CA.
+    #[test]
+    #[ignore]
+    fn test_pebble_challenge_locations_renew_as_root() {
+        let _root = root_test_lock();
+        if !pebble_acme_or_skip("test_pebble_challenge_locations_renew_as_root") {
+            return;
+        }
+        let _dir = WithoutChallengeDir::new();
+        let mut cleanup = x67_guard("challenge-renew.e2sp.test");
+        let site = SslTestSite(cleanup.site.0);
+        pebble_ok(&mut cleanup, &["spawn", site.0, "--ssl", "--no-wp"]);
+        assert_renews_with(&site, &site.root());
+
+        write_challenges(CHALLENGE_ROOT, &[]);
+        assert_renews_with(&site, &site.root());
+        assert_renews_with(&site, CHALLENGE_ROOT);
+
+        redirect_http_to_https(&site);
+        assert_renews_with(&site, &site.root());
+        assert_renews_with(&site, CHALLENGE_ROOT);
+        assert_eq!(challenge_tokens(CHALLENGE_ROOT), Vec::<String>::new());
+    }
+
+    // ===== END ACME challenge directory =====
+
     // ===== BEGIN nginx-limits (J0.2): hanging nginx, large `nginx -T` =====
     // Root-only `#[ignore]` tests on dedicated `nginx-*.e2sp.test` names.
 

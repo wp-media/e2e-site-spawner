@@ -32,5 +32,5 @@ SSL will be enabled for this site.
 ⚠️  Warning: the default page was not created: Failed to write file: File already exists: /var/www/html/json-warned.e2sp.test/index.html.
   The site works; add your own index file to '/var/www/html/json-warned.e2sp.test'.
 ✓ Site files ownership set to www-data
-<DATE> [warn] <PID>: the "listen ... http2" directive is deprecated, use the "http2" directive instead in /etc/nginx/conf.d/json-warned.e2sp.test.conf:34
+<DATE> [warn] <PID>: the "listen ... http2" directive is deprecated, use the "http2" directive instead in /etc/nginx/conf.d/json-warned.e2sp.test.conf:40
 <DATE> [notice] <PID>: signal process started
