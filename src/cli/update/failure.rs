@@ -1,10 +1,11 @@
 //! The error of a failed `update`, made from its records (pure). Contract:
 //! `docs/plans/json-output.md`, J5.2 "Combining".
 
+use std::collections::BTreeSet;
+
 use super::nginx::may_run_undone_php;
 use crate::cli::outcome::{CommandError, ErrorCode, SiteState};
-use crate::cli::recovery::RELOAD_NGINX;
-use crate::cli::setup::update::shell_quote;
+use crate::cli::recovery::Left;
 use crate::cli::update_steps::{
     Records, StepError, StepFailure, StepOutcome, StepRecord, UpdatePart,
 };
@@ -20,7 +21,8 @@ use crate::cli::update_steps::{
 /// `code`: that of the only failure, else `update_failed`. `message`: the first
 /// line of the first one; `details`: all other lines of the failures. `state`:
 /// what the whole run has left. `rollback`: whatever was taken back.
-/// `recovery`: see [`recovery`], which must look at the disk first.
+/// `recovery`: see [`left_behind`], for which somebody must look at the disk
+/// first.
 pub(super) fn update_error(records: &Records) -> Option<CommandError> {
     let failures: Vec<(&StepRecord, StepError)> = records.failures().collect();
     let code = match failures.as_slice() {
@@ -39,35 +41,45 @@ pub(super) fn update_error(records: &Records) -> Option<CommandError> {
     )
 }
 
-/// The commands that finish or undo what a failed `update` left (pure).
+/// What a failed `update` left and `recovery` removes or finishes (pure).
 ///
 /// # Arguments
 ///
 /// * `records` - Of the whole run.
-/// * `unused_ssl_dir` - The site's SSL directory, if its config on the disk
-///   certainly does not refer to it.
+/// * `removable` - What only this run can have made, and nothing uses now. It
+///   counts if it is there still.
 ///
 /// # Returns
 ///
-/// First the removal of the certificates of an HTTPS block that was taken back:
-/// `update --ssl` refuses to run while they exist. Then the reload, if Nginx did
-/// not load the config, or may run a PHP version that was taken back. Nothing if
-/// the config could not be restored: a person must repair it first.
-pub(super) fn recovery(records: &Records, unused_ssl_dir: Option<&str>) -> Vec<String> {
+/// The certificate of an HTTPS block that was taken back: `update --ssl` refuses
+/// to run while its files exist, and acme.sh would renew it. What a step
+/// tried to remove in vain. The reload, if Nginx did not load the config, or may
+/// run a PHP version that was taken back. Nothing if the config could not be
+/// restored: a person must repair it first.
+pub(super) fn left_behind(records: &Records, removable: Vec<Left>) -> BTreeSet<Left> {
     if records.config_is_broken() {
-        return Vec::new();
+        return BTreeSet::new();
     }
-    let certificates = unused_ssl_dir
-        .filter(|_| certificates_stay(records))
-        .map(|dir| format!("rm -r {}", shell_quote(dir)));
+    let certificates_stay = certificates_stay(records);
+    let is_there = |left: &Left| match left {
+        Left::AcmeRegistration | Left::SslDirectory if certificates_stay => true,
+        _ => removal_failed(records, left),
+    };
     let not_reloaded = records
         .failures()
         .any(|(_, error)| error.code == ErrorCode::NginxReloadFailed);
     let reload = not_reloaded || early_reload_failed(records) || may_run_undone_php(records);
-    certificates
+    removable
         .into_iter()
-        .chain(reload.then(|| RELOAD_NGINX.to_string()))
+        .filter(is_there)
+        .chain(reload.then_some(Left::NginxReload))
         .collect()
+}
+
+/// Whether a step tried to remove `left` and could not (pure).
+fn removal_failed(records: &Records, left: &Left) -> bool {
+    let mut undone = records.rollback().iter();
+    undone.any(|entry| Some(entry.step()) == left.removed_by() && !entry.is_ok())
 }
 
 /// Whether the reload before the steps failed and `--php` was then taken back
@@ -96,7 +108,9 @@ mod tests {
     use super::*;
     use crate::cli::outcome::SiteState::{Partial, RolledBack, Unchanged};
     use crate::cli::outcome::{RollbackStep, StepCode};
+    use crate::cli::recovery::{RELOAD_NGINX, recovery_commands};
     use crate::cli::update_steps::{FAILED, LEFT_MODIFIED, PRESENT, UpdateStep, ver, wp_step};
+    use crate::nginx::config::NginxConfig;
 
     /// `--ssl` that failed, was undone and said why in two lines.
     fn ssl() -> StepRecord {
@@ -189,6 +203,65 @@ mod tests {
         };
         records.add_undone(restores.iter().map(step).collect());
         records
+    }
+
+    /// The commands for `records` of the site `x.com`, if its SSL directory, but
+    /// not its registration, is `unused_ssl_dir`.
+    fn recovery(records: &Records, unused_ssl_dir: Option<&str>) -> Vec<String> {
+        let removable = unused_ssl_dir.map(|_| Left::SslDirectory);
+        commands(records, removable.into_iter().collect())
+    }
+
+    /// The commands for `records` of the site `x.com`.
+    fn commands(records: &Records, removable: Vec<Left>) -> Vec<String> {
+        let paths = ["/var/www/html", "/etc/nginx/conf.d"].map(String::from);
+        let [sites, conf_d] = paths;
+        let config = NginxConfig::new("x.com".into(), sites, conf_d, true);
+        recovery_commands(&left_behind(records, removable), &config, "/a/acme.sh")
+    }
+
+    /// Everything a step can have made.
+    fn everything() -> Vec<Left> {
+        let database = Left::Database("wp_x_com".into());
+        vec![Left::SslDirectory, database, Left::AcmeRegistration]
+    }
+
+    /// acme.sh must forget the certificate before its directory is gone, or it
+    /// may renew it in between.
+    #[test]
+    fn recovery_unregisters_the_certificate_before_it_removes_it() {
+        use StepOutcome::{Unchanged, Undone};
+        let invalid = Some(ErrorCode::NginxConfigFailed);
+        for records in [
+            run([Unchanged, Undone], invalid, &[true]),
+            run([Unchanged, LEFT_MODIFIED], None, &[false, true]),
+        ] {
+            let expected = ["/a/acme.sh --remove -d x.com", "rm -r /etc/nginx/ssl/x.com"];
+            assert_eq!(commands(&records, everything()), expected);
+        }
+        let broken = run([Unchanged, LEFT_MODIFIED], None, &[false, false]);
+        assert_eq!(commands(&broken, everything()), [""; 0]);
+    }
+
+    /// A step that failed names exactly what it could not remove.
+    #[test]
+    fn recovery_removes_what_a_failed_step_could_not() {
+        use StepCode::{AcmeRegistration, Database, SslDirectory};
+        let steps = [SslDirectory, AcmeRegistration, Database];
+        let starts = ["rm -r /etc/nginx/ssl/", "/a/acme.sh --remove", "mysql -e"];
+        for (stuck, start) in steps.into_iter().zip(starts) {
+            let mut records = run([StepOutcome::Unchanged, FAILED], None, &[]);
+            let undone = steps.map(|step| match step == stuck {
+                true => RollbackStep::failed(step, "x"),
+                false => RollbackStep::done(step),
+            });
+            records.add_undone(undone.to_vec());
+            let found = commands(&records, everything());
+            assert!(!found.is_empty(), "{stuck:?}");
+            assert!(found.iter().all(|c| c.starts_with(start)), "{found:?}");
+            // In use, or older than the run.
+            assert_eq!(commands(&records, vec![]), [""; 0]);
+        }
     }
 
     /// The second failure of nginx hides the code of the first, not its command.

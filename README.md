@@ -680,14 +680,14 @@ Warnings: `acme_unusable` (acme.sh cannot be asked, but nothing on the disk says
     "message": "Nginx configuration validation failed after updating; not reloading.",
     "details": ["…"],
     "state": "partial",
-    "recovery": ["rm -r /etc/nginx/ssl/shop.example.com", "nginx -t && nginx -s reload"],
+    "recovery": ["/root/.acme.sh/acme.sh --remove -d shop.example.com", "rm -r /etc/nginx/ssl/shop.example.com", "nginx -t && nginx -s reload"],
     "rollback": [{"step": "nginx_config", "ok": true, "message": null}]
   },
   "warnings": []
 }
 ```
 
-- **`url`, `php_version` and `ssl` are what the config on the disk says after the run**, also when `ok` is `false`, never what was asked for. All three are `null` if it cannot be read; `php_version` also if its `fastcgi_pass` lines do not agree. `ssl`: the config has e2sp's HTTPS block, as in `list`. `url` has `https` only if that block is active, not e.g. commented out. nginx follows a moment after e2sp has ended.
+- **`url`, `php_version` and `ssl` are what the config on the disk says after the run**, also when `ok` is `false`, never what was asked for. All three are `null` if it cannot be read; `php_version` also if its `fastcgi_pass` lines do not agree. `ssl`: the config has e2sp's HTTPS block, as in `list`. `url` has `https` only if that block is active on port 443 with the certificate in `/etc/nginx/ssl/<site>`: if somebody disabled it, or gave it another port or certificate, `ssl` is `true` and `url` has `http`, although HTTPS may work in some way. nginx follows a moment after e2sp has ended.
 - `wordpress` is `null` unless `--wp` was given and there is a `wp-config.php` now. `installed`: `false` if this run added WordPress (finish it at `login_url`), `null` if it was there before: nobody asked it. `database` has the names e2sp uses. `users` is `[]`.
 - Without any of `--php`, `--wp` and `--ssl` nothing is looked at, not even the name: `ok: true`, `steps: []`, everything but `site` is `null`.
 - `result` is `null` when the run was refused before its first step (`state` is `unchanged`) or hit a bug (`internal_error`).
@@ -718,7 +718,9 @@ Warnings: `acme_unusable` (acme.sh cannot be asked, but nothing on the disk says
 | `php_unavailable`, `acme_unavailable`, `config_invalid`, `nginx_invalid`, `invalid_site_name`, `busy`, `lock_failed`, `usage`, `not_root`, `internal_error` | As for `spawn` |
 
 - **`rollback`** lists what was taken back, in order, `null` if nothing was: `nginx_config` (twice if a second try was needed), `ssl_directory` and `acme_registration` of a failed `ssl`, `database` of a failed `wordpress`.
-- **`recovery`** has at most two commands: the removal of certificates that this run made and nothing uses (else `--ssl` is refused with `leftovers_found`), and the reload of nginx. Everything else that is `partial` needs a person, e.g. WordPress files after a failed `wordpress`, which are among the files of the site. Only a config that was restored at the second try (two `nginx_config` entries, the last `ok`) is `partial` without anything to do for nginx.
+- **`recovery`** removes what this run made and nothing uses, and reloads nginx. A certificate that was taken back: first `acme.sh --remove`, or it would go on renewing it, then the SSL directory, or the next `--ssl` is refused with `leftovers_found`. After a failed step, only what `rollback` lists with `ok: false`, except `nginx_config` (a person must repair it: `recovery` is `[]` then).
+- **acme.sh knew the domain before the run:** that registration is neither removed nor in `recovery`. But it now has this run's paths and reload command, until the next `--ssl` replaces them or `delete` removes it: while the SSL directory is missing, its renewals fail.
+- Everything else that is `partial` needs a person, e.g. WordPress files after a failed `wordpress`, which are among the files of the site. Only a config that was restored at the second try (two `nginx_config` entries, the last `ok`) is `partial` without anything to do for nginx.
 - **No complete document, or trying again:** run the same command again. What is done is `unchanged`, nginx is reloaded, and a switch of the WordPress URLs is finished. If the run was killed in the middle of a step, the repeat refuses what it finds, and a person must look: `already_enabled` or `database_exists` for `--wp` (with `wp-config.php` there, leave out the flag if the site works), `leftovers_found` or `filesystem_failed` for `--ssl` (`/etc/nginx/ssl/<site>` is left).
 
 | Warning of `update` | Meaning |

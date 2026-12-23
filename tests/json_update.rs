@@ -30,7 +30,9 @@ use nix::sys::signal::Signal;
 use golden::{directory_problems, golden_test};
 use json::{Document, ErrorObject, Step, UpdateResult};
 use spawn_env::*;
-use support::{e2e_image_or_skip, fake_acme_or_skip, root_test_lock};
+use support::{
+    INSTALLED_ACME, e2e_image_or_skip, fake_acme_or_skip, pebble_acme_or_skip, root_test_lock,
+};
 
 /// Reloads nginx, as `recovery` says it.
 const RELOAD: &str = "nginx -t && nginx -s reload";
@@ -38,6 +40,15 @@ const RELOAD: &str = "nginx -t && nginx -s reload";
 /// nginx that checks the configuration, but never reloads it.
 const RELOADS_FAIL: &str = "[ \"$1\" != -s ] || { echo 'nginx: injected' >&2; exit 1; }\n\
      exec /usr/sbin/nginx \"$@\"";
+
+/// acme.sh that cannot install the certificate, after which neither the SSL
+/// directory can be removed nor, before the file `$dir/repaired` exists, the
+/// registration.
+const ACME_STUCK: &str = "case \"$1\" in\n\
+     --install-cert) chmod 0555 /etc/nginx/ssl; echo 'acme.sh: injected' >&2; exit 1 ;;\n\
+     --remove) [ -e \"$dir/repaired\" ] || { echo 'acme.sh: injected' >&2; exit 1; } ;;\n\
+     esac\n\
+     exec /usr/local/bin/acme.sh \"$@\"";
 
 /// nginx whose second check and every reload fail.
 const CHECK_2_AND_RELOADS_FAIL: &str = "echo \"$*\" >> \"$dir/runs\"\n\
@@ -529,6 +540,7 @@ fn update_ssl_as_root() {
     spawn_static(&site);
     let (http, https) = (format!("http://{}", site.0), format!("https://{}", site.0));
     let ssl_dir = format!("{}/{}", NoSslParent::PATH, site.0);
+    let registration = format!("{}/{}.conf", Site::acme_dir(site.0), site.0);
     let ssl = update_args(&site, &["--ssl"]);
     let both = update_args(&site, &["--php", "8.3", "--ssl"]);
     golden_test(&golden_dir(), E2SP, |golden| {
@@ -553,6 +565,34 @@ fn update_ssl_as_root() {
         assert_eq!(rollback(&error), all);
         assert!(error.recovery.is_empty() && !Path::new(&ssl_dir).exists());
 
+        let remove = format!("rm -r {ssl_dir}");
+        // Neither can be removed by the step itself, until the cause is gone.
+        respawn_static(&site);
+        let stuck = Stubs::new().with("acme.sh", ACME_STUCK);
+        let out = e2sp_with_modes(&stuck, &ssl);
+        let (error, _) = failed(&out, "ssl_failed", "partial");
+        let undone = [("ssl_directory", false), ("acme_registration", false)];
+        assert_eq!(rollback(&error), undone);
+        let acme = stuck.0.path().join("acme.sh");
+        let unregister = format!("{} --remove -d {}", acme.display(), site.0);
+        assert_eq!(error.recovery, [unregister, remove.clone()]);
+        std::fs::write(stuck.0.path().join("repaired"), "").unwrap();
+        recover(&error);
+        assert!(!Path::new(&ssl_dir).exists() && !Path::new(&registration).exists());
+
+        // A registration from before the run is not this run's to remove.
+        respawn_static(&site);
+        let root = format!("/var/www/html/{}", site.0);
+        let issue = ["--issue", "-d", site.0, "--webroot", &root];
+        let mut acme = Command::new("acme.sh");
+        let issued = acme.args(issue).args(["--server", "letsencrypt"]).output();
+        assert!(issued.unwrap().status.success());
+        let out = Stubs::nginx("-t", 3, NGINX_FAILS).e2sp(&ssl);
+        let (error, _) = failed(&out, "nginx_config_failed", "partial");
+        assert_eq!(error.recovery, [remove.as_str()]);
+        recover(&error);
+        assert!(Path::new(&registration).exists());
+
         // nginx rejects both changes together. acme.sh has reloaded it with the
         // new PHP version.
         respawn_static(&site);
@@ -569,12 +609,13 @@ fn update_ssl_as_root() {
             ]
         );
         assert_eq!(rollback(&error), [("nginx_config", true)]);
-        assert_eq!(
-            error.recovery,
-            [format!("rm -r {ssl_dir}"), RELOAD.to_string()]
-        );
+        let unregister = format!("/usr/local/bin/acme.sh --remove -d {}", site.0);
+        let certificate = [unregister, remove];
+        assert_eq!(error.recovery[..2], certificate);
+        assert_eq!(error.recovery[2..], [RELOAD]);
+        assert!(Path::new(&registration).exists());
         recover(&error);
-        assert!(!Path::new(&ssl_dir).exists());
+        assert!(!Path::new(&ssl_dir).exists() && !Path::new(&registration).exists());
 
         // `recovery` cleared the way; acme.sh reuses its key.
         let result = updated(&e2sp(&both));
@@ -631,6 +672,37 @@ fn update_ssl_as_root() {
         assert_eq!(rollback(&error), [("nginx_config", false)]);
         assert!(error.recovery.is_empty() && Path::new(&ssl_dir).exists());
     });
+}
+
+/// `recovery` after a certificate that was taken back, with the real acme.sh: the
+/// domain is not renewed any more, and a later `--ssl` works.
+#[test]
+#[ignore]
+fn test_pebble_recovery_unregisters_an_undone_certificate_as_root() {
+    let _root = root_test_lock();
+    let test = "test_pebble_recovery_unregisters_an_undone_certificate_as_root";
+    if !pebble_acme_or_skip(test) {
+        return;
+    }
+    let site = Site::fresh("json-up-pebble.e2sp.test");
+    spawn_static(&site);
+    let is_listed = || {
+        let list = Command::new(INSTALLED_ACME).arg("--list").output().unwrap();
+        assert!(list.status.success(), "{list:?}");
+        String::from_utf8_lossy(&list.stdout).contains(site.0)
+    };
+    let args = update_args(&site, &["--ssl"]);
+    let out = Stubs::nginx("-t", 3, NGINX_FAILS).e2sp(&args);
+    let (error, result) = failed(&out, "nginx_config_failed", "partial");
+    let expected = [("ssl", "undone"), ("nginx_reload", "failed")];
+    assert_eq!(endings(&result), expected);
+    assert!(is_listed(), "it would be renewed");
+    assert_eq!(error.recovery.len(), 2, "{error:?}");
+    recover(&error);
+    assert!(!is_listed());
+    let result = updated(&e2sp(&args));
+    assert_site(&result, &format!("https://{}", site.0), "8.5", true);
+    assert!(is_listed());
 }
 
 /// An HTTPS block that somebody moved to another port still uses the

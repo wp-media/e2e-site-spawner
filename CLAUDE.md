@@ -58,7 +58,7 @@ src/
 │   ├── update.rs            # update: check_update (changes nothing) → run_parts: steps, final nginx result, URL switch, setup; a record per part
 │   ├── update/              # php.rs, ssl.rs, wordpress.rs: the steps and their undo; nginx.rs: final nginx result; failure.rs: error and `recovery` (pure); report.rs: `result` of --json, read from the disk
 │   ├── catch_up.rs          # nothing to change on the disk: check and reload nginx before saying so (delete, toggles, update)
-│   ├── recovery.rs          # what a failed spawn leaves: `state`, `recovery` commands, rollback report (pure)
+│   ├── recovery.rs          # what a failed spawn leaves: `state`, `recovery` commands (`update` shares them), rollback report (pure)
 │   ├── https_urls.rs        # update --ssl beyond the certificate: already-on-https no-op, WordPress URLs to https, resume, messages
 │   ├── spawn_checks.rs      # spawn preflight: existing SSL dir / database, DB name length (nothing changed)
 │   ├── setup.rs             # --setup preflight, spawn setup run, summary, failure hints
@@ -68,7 +68,7 @@ src/
 │   ├── command.rs           # run_nginx: every nginx command, bounded in time and output
 │   ├── config.rs            # NginxConfig, NginxProtocol, config generation & `nginx -t`
 │   ├── conf_scan.rs         # cross-site checks: shared DB names, letter-case variants, `nginx -T` dump / path references
-│   ├── https_block.rs       # is e2sp's HTTPS block active in a site config? any `server` block at all? (tokenizer, pure)
+│   ├── https_block.rs       # is e2sp's HTTPS block active in a site config? any `server` block or TLS at all? (tokenizer, pure)
 │   ├── managed.rs           # managed-marker state + rename/delete/update decisions (fail closed)
 │   ├── php_fpm.rs           # detect/rewrite a config's PHP-FPM version
 │   └── utils.rs             # create/append config files, reload, managed-marker checks
@@ -346,9 +346,9 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 1244 unit + 68 integration + 33 golden + 176 JSON + 29 e2e-shard
-pass; 269 are `#[ignore]`d (50 unit + 119 integration + 32 golden + 68 JSON: root / Nginx / MySQL / WP-CLI /
-network / acme.sh), all green in the Docker e2e stack on both databases (the 10
+**zero warnings**. `cargo test --locked`: 1254 unit + 68 integration + 33 golden + 176 JSON + 29 e2e-shard
+pass; 271 are `#[ignore]`d (50 unit + 119 integration + 32 golden + 70 JSON: root / Nginx / MySQL / WP-CLI /
+network / acme.sh), all green in the Docker e2e stack on both databases (the 11
 `test_pebble_*` ones in its Pebble leg, skipped elsewhere).
 **Keep it green — do not introduce new fmt/clippy violations, test failures, or
 rustdoc warnings.**

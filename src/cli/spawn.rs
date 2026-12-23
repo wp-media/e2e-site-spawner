@@ -452,7 +452,7 @@ impl ProvisionError {
 /// # Arguments
 ///
 /// * `binary` - The acme.sh this run uses.
-fn acme_path(binary: &AcmeBinary) -> String {
+pub(super) fn acme_path(binary: &AcmeBinary) -> String {
     match binary {
         AcmeBinary::Found(path) => path.to_string_lossy().into_owned(),
         // Then nothing was registered and no command names it.
