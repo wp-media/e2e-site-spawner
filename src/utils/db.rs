@@ -2202,6 +2202,24 @@ mod tests {
         poll_within(limit, || !session_exists(conn, id))
     }
 
+    /// Waits until every session root opened after `holder`'s has ended, which
+    /// a killed one must do although `holder` still has its lock. Call it
+    /// before releasing the lock: the client gets its error before the server
+    /// has ended the session, and a statement that gets its lock in between
+    /// is still applied (seen on MariaDB under load).
+    fn assert_later_sessions_end(holder: &mut Conn) {
+        let later = format!(
+            "SELECT COUNT(*) FROM INFORMATION_SCHEMA.PROCESSLIST \
+             WHERE USER = '{DB_ROOT_USER}' AND ID > CONNECTION_ID()"
+        );
+        assert!(
+            poll_within(Duration::from_secs(10), || {
+                holder.query_first(&later).unwrap() == Some(0u64)
+            }),
+            "a session is still there 10 s after its statement was abandoned"
+        );
+    }
+
     #[test]
     #[ignore] // Requires root + MySQL server; briefly write-locks mysql.db
     fn test_io_limit_ends_a_wait_lock_wait_timeout_does_not_bound() {
@@ -2262,6 +2280,7 @@ mod tests {
             ),
             "{result:?}"
         );
+        assert_later_sessions_end(&mut holder);
         // Unlocked, a DROP still queued on the server would run within
         // milliseconds; the killed one never does. "Never" has no event to
         // poll for, hence a fixed observation window.
@@ -2582,6 +2601,7 @@ mod tests {
         let mut holder = create_connection(&DbConfig::default()).unwrap();
         holder.query_drop("LOCK TABLES mysql.db WRITE").unwrap();
         let dropped = drop_database_with(&db_name, &SHORT);
+        assert_later_sessions_end(&mut holder);
         holder.query_drop("UNLOCK TABLES").unwrap();
         assert_eq!(dropped, Ok(DropOutcome::GrantLeft));
         assert!(!database_exists(&db_name, None).unwrap());
@@ -2614,6 +2634,7 @@ mod tests {
             ..SHORT
         };
         assert_eq!(left(&impatient), Err(Some(LeftByCreate::Unknown)));
+        assert_later_sessions_end(&mut holder);
         drop(holder);
         assert!(!database_exists(&db_name, None).unwrap());
     }
