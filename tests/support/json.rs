@@ -88,6 +88,17 @@ pub struct Site {
     pub php_version: Option<String>,
 }
 
+/// `result` of `activate` and `deactivate`.
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToggleResult {
+    pub site: String,
+    pub exists: bool,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub active: Option<bool>,
+    pub changed: bool,
+}
+
 /// `result` of `spawn`.
 #[derive(Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -134,8 +134,8 @@ Database names fold `.` and `-` to `_` (`wp_<site>`), so `a-b.example.com` and `
 | --- | --- |
 | `spawn <site> [--ssl] [--no-wp] [--php X.Y] [--setup [--profile NAME]] [--json]` | Creates a new site, sets up nginx, filesystem, default WordPress install, optional SSL. `--php` picks the PHP-FPM version (default `8.5`). `--setup` finishes the WordPress install (no wizard), with values from a [setup profile](#setup-profiles). `--json` prints the result, passwords included, as [one JSON document](#use-from-scripts-and-agents). |
 | `delete <site> [--force] [--json]` | Removes nginx configs (`.conf` and/or `.conf.deactivated`), site files, SSL certificates, and the MySQL database. Refuses sites not managed by e2sp; `--force` only cleans leftovers of a site with no e2sp config. `--json`: [for programs](#delete-from-a-program). |
-| `deactivate <site>` | Renames the nginx config to `.conf.deactivated` to take the site offline without deleting assets. Refuses sites not managed by e2sp. |
-| `activate <site>` | Reverts the `.deactivated` config back to `.conf` and reloads nginx. Refuses sites not managed by e2sp. |
+| `deactivate <site> [--json]` | Renames the nginx config to `.conf.deactivated` to take the site offline without deleting assets. Refuses sites not managed by e2sp. `--json`: [one JSON document](#toggle-json-output). |
+| `activate <site> [--json]` | Reverts the `.deactivated` config back to `.conf` and reloads nginx. Refuses sites not managed by e2sp. `--json`: [one JSON document](#toggle-json-output). |
 | `update <site> [--wp] [--ssl] [--php X.Y] [--setup [--profile NAME]]` | Switches an existing site's PHP-FPM version, adds WordPress to a static site and/or enables SSL on an HTTP-only deployment (an installed WordPress is switched to `https` URLs). `--php` has no default (omitted = keep the current version). `--setup` then finishes a not-yet-installed WordPress (no wizard), with values from a [setup profile](#setup-profiles). |
 | `list [--json]` | Displays all configured sites with their status, features, and management information. `--json` prints them as [one JSON document](#json-output). |
 
@@ -275,7 +275,40 @@ It also refuses up front, `--force` included, when the site's acme.sh registrati
 
 #### `deactivate` / `activate`
 
-Toggle site availability by renaming the nginx configuration (`example.conf` ↔ `example.conf.deactivated`). Site files, SSL assets, and databases remain untouched. Nothing to rename (already in that state, or no such site) prints `Nothing to deactivate/activate …` and exits 0. Both exit 1 without renaming when the config is not managed by e2sp (a symlink included), or when the other name already exists (the rename is atomic and never overwrites it).
+Toggle site availability by renaming the nginx configuration (`example.conf` ↔ `example.conf.deactivated`). Site files, SSL assets, and databases remain untouched. A site already in that state prints `Nothing to deactivate/activate …` and exits 0. So does `deactivate` of a site that does not exist; `activate` of one exits 1. Both exit 1 without renaming when the config is not managed by e2sp (a symlink included), or when the other name already exists (the rename is atomic and never overwrites it).
+
+nginx must accept the configuration after the rename (`nginx -t`): if not, e.g. because another config uses a zone that this one defines, the rename is undone and the exit code is 1. If only the reload fails, the rename stays (exit 1): start nginx if it is stopped, else reload it.
+
+##### Toggle JSON output
+
+`deactivate shop.example.com --json` ([one document](#use-from-scripts-and-agents) on one line, wrapped here):
+
+```json
+{
+  "schema_version": 1,
+  "e2sp_version": "0.2.0",
+  "command": "deactivate",
+  "ok": true,
+  "result": {"site": "shop.example.com", "exists": true, "active": false, "changed": true},
+  "error": null,
+  "warnings": []
+}
+```
+
+- `exists`: `<site>.conf` or `<site>.conf.deactivated` exists, whatever it is; `list` leaves out what is no site config, e.g. a directory of that name. `deactivate` of an unknown site is no error: `ok: true`, `exists: false`, `active: null`.
+- `active`: the `.conf` name exists now. nginx follows a moment after e2sp has ended. `ok: true` means that `nginx -t` and the reload command worked, not that the running nginx took it over: what neither can see, e.g. a `listen` port held by another program, is only in nginx's error log.
+- `changed`: this run renamed the config, and that was not undone. `false` with `ok: true`: it was in that state already.
+
+| `error.code` | `state` | `result` | Meaning |
+| --- | --- | --- | --- |
+| `usage`, `not_root`, `invalid_site_name`, `nginx_invalid` | `unchanged` | `null` | As for `spawn` |
+| `site_not_found` | `unchanged` | `null` | `activate` only: there is no such site |
+| `site_not_managed`, `target_exists`, `name_conflict` | `unchanged` | `null` | The config is not e2sp's; both config names exist; only a site whose name differs in letter case exists |
+| `filesystem_failed` | `unchanged`, `partial` | set, or `null` if a directory e2sp needs is missing | The rename failed; `result` says what exists now. `partial`, `recovery: []`: both names exist, a person must compare them |
+| `nginx_reload_failed` | `partial` | `changed: true` | Renamed and valid, but maybe not loaded. `recovery` reloads nginx, which finishes the job. It fails while nginx is stopped: starting nginx is enough then |
+| `nginx_config_failed` | `rolled_back` | `changed: false` | `nginx -t` does not accept the result, or could not run. The rename is undone; fix the cause (`details`), then run the command again |
+| `nginx_config_failed` | `partial` | set | The same, but the undo failed too. `recovery` finishes it; if it is `[]`, something else changed the files, and a person must look |
+| `internal_error` | `partial` | `null` | A bug in e2sp |
 
 #### `update`
 
@@ -398,7 +431,7 @@ Directories and special files named `*.conf` are left out without a warning.
 
 ## Use from scripts and agents
 
-`spawn`, `delete` and `list` accept `--json`; the other commands answer it with a usage error (exit 2) and do nothing.
+`spawn`, `delete`, `activate`, `deactivate` and `list` accept `--json`; `update` answers it with a usage error (exit 2) and does nothing.
 
 ### Calling it
 
@@ -513,7 +546,7 @@ jq -er '.error.recovery[]' result.json | while IFS= read -r command; do
 done || { echo "not cleaned up, a person must look" >&2; exit 1; }
 ```
 
-If all of them work, nothing of the run is left and you can `spawn` again. If one fails (e.g. MySQL is down), fix the cause and go on with that command, but only while nobody has used the name again: `recovery` removes only what this run created, e.g. `rm -r /var/www/html/shop.example.com`, but later the same path or database can belong to a new site.
+If all of them work after a `spawn`, nothing of the run is left and you can `spawn` again. If one fails (e.g. MySQL is down), fix the cause and go on with that command, but only while nobody has used the name again: `recovery` removes only what this run created, e.g. `rm -r /var/www/html/shop.example.com`, but later the same path or database can belong to a new site.
 
 Retry automatically only after `wordpress_download_failed` and `database_failed`, a few times with a pause, and never while the state is `partial`. Do not loop on `ssl_failed`: Let's Encrypt limits failed attempts.
 
@@ -616,7 +649,7 @@ Warnings: `acme_unusable` (acme.sh cannot be asked, but nothing on the disk says
 - Every field shown here is always present; "none" or "not known" is `null` or `[]`.
 - New fields, codes and values can appear at any time. Ignore unknown fields; treat an unknown error code as a failure, an unknown `state` as `partial`, and an unknown warning as information.
 - A situation keeps its `error.code`: finer detail comes in new fields, new codes are for new situations.
-- Read `result` even when `ok` is `false`: with later commands it can hold the only copy of a password.
+- Read `result` even when `ok` is `false`: `activate` and `deactivate` then say what exists now, and with later commands it can hold the only copy of a password.
 - A removal, a new meaning, or another code or exit code for the same situation raises `schema_version`. It is one number for all commands: stop on a higher one.
 - `path` and `password` are exact and can hold any character, except that a `password` has no line feed, carriage return or NUL. Bytes of a `path` that are not UTF-8 appear as `U+FFFD`, so do not open such a path.
 

@@ -85,7 +85,7 @@ codes! {
         SiteExists = "site_exists",
         /// The site is deactivated.
         SiteDeactivated = "site_deactivated",
-        /// `update` of a site that does not exist.
+        /// `update` or `activate` of a site that does not exist.
         SiteNotFound = "site_not_found",
         /// The site's config is not e2sp's, or a symlink.
         SiteNotManaged = "site_not_managed",
@@ -496,6 +496,20 @@ impl StepReport {
     }
 }
 
+/// `result` of `activate` and `deactivate`.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct ToggleReport {
+    /// Site name.
+    pub site: String,
+    /// Whether the site has an nginx config, active or deactivated.
+    pub exists: bool,
+    /// Whether its config is the active one, as in [`SiteReport::active`];
+    /// `None` if there is no such site.
+    pub active: Option<bool>,
+    /// Whether this run renamed the config.
+    pub changed: bool,
+}
+
 /// `result`, by command.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
@@ -509,6 +523,8 @@ pub enum Report {
     },
     /// `delete`.
     Delete(DeleteReport),
+    /// `activate` and `deactivate`.
+    Toggle(ToggleReport),
 }
 
 /// What a command reports besides an error: also a part of [`CommandError`].
@@ -632,7 +648,7 @@ impl CommandError {
         Self::report(code, SiteState::Unchanged, &lines.join("\n"))
     }
 
-    /// The error of a failed `spawn`.
+    /// The error of a run that was rolled back, or tried to.
     ///
     /// # Arguments
     ///

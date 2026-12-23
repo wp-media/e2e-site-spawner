@@ -1,6 +1,6 @@
 //! Golden files: the exact human output of e2sp, one file per stream
 //! (`tests/golden/human/<case>.{stdout,stderr}`), compared in full. The same for
-//! documents and logs of `spawn --json` (`tests/golden/json/spawn/`).
+//! documents and logs of `--json` (`tests/golden/json/<command>/`).
 //!
 //! - Values that differ between runs are masked ([`mask`]), each by a tight
 //!   pattern, so a changed length or character is still a difference.

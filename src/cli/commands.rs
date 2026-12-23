@@ -10,8 +10,8 @@
 //!   ([`crate::cli::spawn`]; its steps and shared checks are here)
 //! - **delete**: Completely removes sites and all resources
 //!   ([`crate::cli::delete`])
-//! - **deactivate**: Temporarily disables site access
-//! - **activate**: Re-enables deactivated sites
+//! - **deactivate**, **activate**: Take a site offline and back
+//!   ([`crate::cli::toggle`])
 //! - **update**: Switches the PHP-FPM version, adds WordPress and/or SSL
 //! - **list**: Lists every configured site and its features
 //!
@@ -49,8 +49,7 @@ use crate::nginx::conf_scan::{
 use crate::nginx::config::validate_nginx_configuration;
 use crate::nginx::https_block::has_server_block;
 use crate::nginx::managed::{
-    ConfigFileState, ConfigRole, RenameDecision, SiteConfigs, UpdateRefusal, content_state,
-    rename_decision, update_refusal,
+    ConfigFileState, ConfigRole, SiteConfigs, UpdateRefusal, content_state, update_refusal,
 };
 use crate::nginx::php_fpm::{PhpFpmConfigError, detect_php_version, set_php_version};
 use crate::nginx::{
@@ -60,7 +59,6 @@ use crate::nginx::{
 use crate::nginx::{append_to_nginx_file, ensure_regular_nginx_file, overwrite_nginx_file};
 use crate::utils::db;
 use crate::utils::download_url::DownloadUrl;
-use crate::utils::fs_atomic::rename_noreplace;
 use crate::utils::php::{self, PhpVersion};
 use crate::utils::setup_profile::NamedProfile;
 use crate::utils::sites::{
@@ -468,321 +466,6 @@ pub(super) fn unmanaged_refusal(site_name: &str, verb: &str, path: &str) -> Vec<
     ]
 }
 
-/// Message for a rename refused because its target already exists.
-///
-/// # Arguments
-///
-/// * `site_name` - The site.
-/// * `verb` - The refused command (`activate`, `deactivate`).
-/// * `source` - The config that would be renamed.
-/// * `target` - The existing config the rename would overwrite.
-fn target_exists_refusal(site_name: &str, verb: &str, source: &str, target: &str) -> Vec<String> {
-    vec![
-        format!(
-            "✗ Site '{site_name}' has both '{source}' and '{target}'. Cannot {verb} without overwriting '{target}'."
-        ),
-        "  Remove or merge one of them by hand; nothing was changed.".to_string(),
-    ]
-}
-
-/// The two config renames: `deactivate` (`.conf` → `.conf.deactivated`) and
-/// `activate` (the reverse).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SiteToggle {
-    /// `e2sp deactivate`.
-    Deactivate,
-    /// `e2sp activate`.
-    Activate,
-}
-
-impl SiteToggle {
-    /// The command name, as used in messages.
-    fn verb(self) -> &'static str {
-        match self {
-            Self::Deactivate => "deactivate",
-            Self::Activate => "activate",
-        }
-    }
-
-    /// The config renamed away from.
-    fn source(self) -> ConfigRole {
-        match self {
-            Self::Deactivate => ConfigRole::Active,
-            Self::Activate => ConfigRole::Deactivated,
-        }
-    }
-
-    /// The config renamed to.
-    fn target(self) -> ConfigRole {
-        match self {
-            Self::Deactivate => ConfigRole::Deactivated,
-            Self::Activate => ConfigRole::Active,
-        }
-    }
-}
-
-/// Whether neither of the site's own configs exists (pure): only then may a
-/// letter-case variant be the site the operator meant
-/// (`check_case_variant`); an already (de)activated site is not.
-///
-/// # Arguments
-///
-/// * `configs` - The site's inspected configs.
-fn has_no_config(configs: &SiteConfigs) -> bool {
-    configs.active == ConfigFileState::Absent && configs.deactivated == ConfigFileState::Absent
-}
-
-/// Renames a site's config for `toggle` if [`rename_decision`] allows it.
-///
-/// Exits `0` when there is nothing to rename (unchanged behaviour) and `1`,
-/// before renaming, when the source is not managed by e2sp or the target
-/// already exists (the rename would overwrite it) or the rename fails. With
-/// neither own config present but a config differing only in letter case (a
-/// legacy site), it exits `1` with a hint (see `check_case_variant`).
-///
-/// # Arguments
-///
-/// * `site_name` - The site.
-/// * `configs` - The site's inspected configs.
-/// * `toggle` - Which rename.
-#[expect(clippy::exit, reason = "until J4.1 of docs/plans/json-output.md")]
-fn toggle_site_config(site_name: &str, configs: &SiteConfigs, toggle: SiteToggle) {
-    let (verb, source, target) = (
-        toggle.verb(),
-        configs.path(toggle.source()),
-        configs.path(toggle.target()),
-    );
-    match rename_decision(
-        configs.state(toggle.source()),
-        configs.state(toggle.target()),
-    ) {
-        RenameDecision::Rename => {}
-        RenameDecision::NothingToDo => {
-            if has_no_config(configs) {
-                or_exit(check_case_variant(
-                    site_name,
-                    &config_site_names(NGINX_CONF_D_PATH),
-                ));
-            }
-            out!("Nothing to {verb} for site '{site_name}'.");
-            process::exit(0);
-        }
-        RenameDecision::RefuseUnmanaged => or_exit(Err(CommandError::refusal(
-            ErrorCode::SiteNotManaged,
-            &unmanaged_refusal(site_name, verb, source),
-        ))),
-        RenameDecision::RefuseTargetExists => or_exit(Err(CommandError::refusal(
-            ErrorCode::TargetExists,
-            &target_exists_refusal(site_name, verb, source, target),
-        ))),
-    }
-    // No-overwrite rename: a target created since the check is never clobbered.
-    if let Err(e) = rename_noreplace(Path::new(source), Path::new(target)) {
-        err!("✗ Failed to {verb} site '{site_name}': {e}");
-        process::exit(1);
-    }
-    out!("✓ Site '{site_name}' {verb}d successfully.");
-}
-
-/// Temporarily deactivates a site without deleting its resources.
-///
-/// This function disables a site by renaming its Nginx configuration file
-/// to have a `.deactivated` extension, which prevents Nginx from loading it.
-/// The site's files, database, and SSL certificates remain intact and can
-/// be reactivated later using the `activate_site` function.
-///
-/// # Arguments
-///
-/// * `site_name` - The name of the site to deactivate.
-///
-/// # Behavior
-///
-/// - Validates Nginx configuration before making changes
-/// - Refuses (exit 1, nothing changed) a `.conf` without e2sp's marker, or
-///   when `.conf.deactivated` already exists (the rename would overwrite it)
-/// - Renames the configuration file from `.conf` to `.conf.deactivated`
-/// - Reloads Nginx to apply the changes
-/// - Exits gracefully (status 0) if there is no `.conf` (already deactivated
-///   or no such site), unless a config differing only in letter case exists
-///   (a legacy site): then exits 1 with a hint
-///
-/// # File Operations
-///
-/// ```text
-/// Before: /etc/nginx/conf.d/example.com.conf
-/// After:  /etc/nginx/conf.d/example.com.conf.deactivated
-/// ```
-///
-/// # Preserved Resources
-///
-/// The following remain untouched:
-/// - Site files in `/var/www/html/{site_name}`
-/// - MySQL database
-/// - SSL certificates in `/etc/nginx/ssl/{site_name}`
-/// - The renamed configuration file
-///
-/// # Use Cases
-///
-/// - Temporary maintenance windows
-/// - Debugging site issues
-/// - Staging sites that aren't currently needed
-/// - Quick site suspension without data loss
-///
-/// # Panics
-///
-/// This function will exit the process with status code 1 if:
-/// - Nginx configuration validation fails
-/// - The config to rename is not managed by e2sp, or its target exists
-/// - The rename operation fails
-/// - Nginx reload fails
-///
-/// # Example
-///
-/// ```no_run
-/// // Temporarily disable a site
-/// deactivate_site("example.local");
-/// // The site can later be reactivated with activate_site()
-/// ```
-///
-/// # See Also
-///
-/// * [`activate_site`] - To re-enable the deactivated site
-/// * [`crate::cli::delete::delete_site`] - To permanently remove the site
-#[expect(clippy::exit, reason = "until J4.1 of docs/plans/json-output.md")]
-pub fn deactivate_site(site_name: &str) {
-    out!("Attempting to deactivate site: {}", site_name);
-
-    // Validate Nginx before changes
-    validate_nginx_configuration().unwrap_or_else(|e| {
-        err!("✗ Nginx configuration validation failed before deactivation.");
-        err!("Make sure Nginx configuration is okay, since nginx reloads is required.");
-        err!("Nginx error: \n{}", e);
-        process::exit(1);
-    });
-
-    // Create config object to get paths
-    let nginx_config = nginx::config::NginxConfig::new(
-        site_name.to_string(),
-        SITES_PATH.to_string(),
-        NGINX_CONF_D_PATH.to_string(),
-        false,
-    );
-
-    nginx_config.validate().unwrap_or_else(|e| {
-        err!("✗ Validation failed: {}", e);
-        process::exit(1);
-    });
-
-    let configs = SiteConfigs::inspect(&nginx_config.nginx_config_file_path);
-    toggle_site_config(site_name, &configs, SiteToggle::Deactivate);
-
-    // Reload Nginx to apply changes
-    reload_nginx().unwrap_or_else(|e| {
-        err!("✗ Failed to reload Nginx: {}", e);
-        process::exit(1);
-    });
-}
-
-/// Reactivates a previously deactivated site.
-///
-/// This function re-enables a site that was previously deactivated by
-/// renaming its configuration file back from `.conf.deactivated` to `.conf`,
-/// allowing Nginx to load it again. All site resources (files, database,
-/// SSL certificates) that were preserved during deactivation become
-/// accessible again.
-///
-/// # Arguments
-///
-/// * `site_name` - The name of the site to activate.
-///
-/// # Behavior
-///
-/// - Validates Nginx configuration before making changes
-/// - Refuses (exit 1, nothing changed) a `.conf.deactivated` without e2sp's
-///   marker, or when `.conf` already exists (the rename would overwrite it)
-/// - Renames the configuration file from `.conf.deactivated` back to `.conf`
-/// - Reloads Nginx to apply the changes
-/// - Exits gracefully (status 0) if there is no `.conf.deactivated` (already
-///   active or no such site), unless a config differing only in letter case
-///   exists (a legacy site): then exits 1 with a hint
-///
-/// # File Operations
-///
-/// ```text
-/// Before: /etc/nginx/conf.d/example.com.conf.deactivated
-/// After:  /etc/nginx/conf.d/example.com.conf
-/// ```
-///
-/// # Prerequisites
-///
-/// The site must have been previously deactivated using [`deactivate_site`].
-/// All original resources should still be present:
-/// - Site files in `/var/www/html/{site_name}`
-/// - MySQL database (if WordPress site)
-/// - SSL certificates (if HTTPS enabled)
-///
-/// # Recovery Time
-///
-/// Activation is nearly instantaneous, requiring only:
-/// 1. File rename operation
-/// 2. Nginx configuration reload
-///
-/// The site becomes accessible immediately after Nginx reload completes.
-///
-/// # Panics
-///
-/// This function will exit the process with status code 1 if:
-/// - Nginx configuration validation fails
-/// - The config to rename is not managed by e2sp, or its target exists
-/// - The rename operation fails
-/// - Nginx reload fails
-///
-/// # Example
-///
-/// ```no_run
-/// // Reactivate a previously deactivated site
-/// activate_site("example.local");
-/// ```
-///
-/// # See Also
-///
-/// * [`deactivate_site`] - To temporarily disable a site
-/// * [`crate::cli::spawn::spawn_site`] - To create a new site
-#[expect(clippy::exit, reason = "until J4.1 of docs/plans/json-output.md")]
-pub fn activate_site(site_name: &str) {
-    out!("Attempting to activate site: {}", site_name);
-
-    // Validate Nginx before changes
-    validate_nginx_configuration().unwrap_or_else(|e| {
-        err!("✗ Nginx configuration validation failed before activation.");
-        err!("Make sure Nginx configuration is okay, since nginx reloads is required.");
-        err!("Nginx error: \n{}", e);
-        process::exit(1);
-    });
-
-    // Create config object to get paths
-    let nginx_config = nginx::config::NginxConfig::new(
-        site_name.to_string(),
-        SITES_PATH.to_string(),
-        NGINX_CONF_D_PATH.to_string(),
-        false,
-    );
-
-    nginx_config.validate().unwrap_or_else(|e| {
-        err!("✗ Validation failed: {}", e);
-        process::exit(1);
-    });
-
-    let configs = SiteConfigs::inspect(&nginx_config.nginx_config_file_path);
-    toggle_site_config(site_name, &configs, SiteToggle::Activate);
-
-    // Reload Nginx to apply changes
-    reload_nginx().unwrap_or_else(|e| {
-        err!("✗ Failed to reload Nginx: {}", e);
-        process::exit(1);
-    });
-}
-
 /// Updates an existing site with new configurations.
 ///
 /// Switches the site's PHP-FPM version, adds WordPress to a static site,
@@ -996,7 +679,7 @@ fn check_existing_managed_site(
     let configs = SiteConfigs::inspect(&nginx_config.nginx_config_file_path);
     let root_exists = Path::new(&nginx_config.root).exists();
     if let Some(refusal) = update_refusal(&configs, root_exists) {
-        // `Missing` implies neither own config exists (`has_no_config`).
+        // `Missing` implies neither own config exists.
         if refusal == UpdateRefusal::Missing {
             check_case_variant(site_name, &config_site_names(NGINX_CONF_D_PATH))?;
         }
@@ -4144,57 +3827,6 @@ mod tests {
     }
 
     #[test]
-    fn test_target_exists_refusal_names_both_files() {
-        let lines = target_exists_refusal("x.com", "activate", "/c/a.deactivated", "/c/a");
-        assert_eq!(
-            lines[0],
-            "✗ Site 'x.com' has both '/c/a.deactivated' and '/c/a'. Cannot activate without overwriting '/c/a'."
-        );
-        assert!(lines[1].contains("nothing was changed"), "{lines:?}");
-    }
-
-    #[test]
-    fn test_site_toggle_roles_are_mirrored() {
-        use ConfigRole::{Active, Deactivated};
-        let d = SiteToggle::Deactivate;
-        let a = SiteToggle::Activate;
-        assert_eq!(
-            (d.verb(), d.source(), d.target()),
-            ("deactivate", Active, Deactivated)
-        );
-        assert_eq!(
-            (a.verb(), a.source(), a.target()),
-            ("activate", Deactivated, Active)
-        );
-    }
-
-    #[test]
-    fn test_toggle_site_config_renames_a_managed_config_both_ways() {
-        let tmp = TempDir::new().unwrap();
-        let active = tmp.path().join("x.com.conf");
-        let deactivated = tmp.path().join("x.com.conf.deactivated");
-        write_managed(&active);
-        let content = fs::read(&active).unwrap();
-        let active_str = active.to_str().unwrap();
-
-        toggle_site_config(
-            "x.com",
-            &SiteConfigs::inspect(active_str),
-            SiteToggle::Deactivate,
-        );
-        assert!(!active.exists());
-        assert_eq!(fs::read(&deactivated).unwrap(), content);
-
-        toggle_site_config(
-            "x.com",
-            &SiteConfigs::inspect(active_str),
-            SiteToggle::Activate,
-        );
-        assert!(!deactivated.exists());
-        assert_eq!(fs::read(&active).unwrap(), content);
-    }
-
-    #[test]
     fn test_case_variant_refusal_names_the_variant_and_promises_no_change() {
         let lines = case_variant_refusal("leg.x", &["Leg.x".to_string()]);
         assert_eq!(
@@ -4277,20 +3909,6 @@ mod tests {
         fs::write(&deactivated, "server {}").unwrap();
         let lines = deactivated_spawn_refusal("x.com", &SiteConfigs::inspect(active_str)).unwrap();
         assert!(lines[1].contains("not managed by e2sp"), "{lines:?}");
-    }
-
-    #[test]
-    fn test_has_no_config_only_when_both_configs_are_absent() {
-        let tmp = TempDir::new().unwrap();
-        let active = tmp.path().join("x.com.conf");
-        let deactivated = tmp.path().join("x.com.conf.deactivated");
-        let inspect = || SiteConfigs::inspect(active.to_str().unwrap());
-        assert!(has_no_config(&inspect()));
-        write_managed(&deactivated);
-        assert!(!has_no_config(&inspect()));
-        fs::remove_file(&deactivated).unwrap();
-        fs::write(&active, "server {}").unwrap();
-        assert!(!has_no_config(&inspect()));
     }
 
     /// Suffixes map to the active state; anything else is not a site config.

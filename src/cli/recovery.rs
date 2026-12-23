@@ -168,7 +168,7 @@ impl Rollback {
     }
 }
 
-/// What a failed `spawn` tells about the host.
+/// What a failed run tells about the host after its rollback.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Aftermath {
     /// `error.state`.
