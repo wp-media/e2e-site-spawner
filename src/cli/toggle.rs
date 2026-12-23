@@ -87,7 +87,7 @@ impl SiteToggle {
 /// Printed. Before any change: the nginx configuration is invalid already, the
 /// name is not valid or differs from a configured site only in letter case, the
 /// config is not e2sp's, or both configs exist. Later: the rename failed, or
-/// nginx did not take it over ([`not_loaded`]; the rename stays).
+/// nginx did not take it over ([`load_config`]; the rename stays).
 pub fn deactivate_site(site_name: &str) -> Outcome {
     toggle_site(site_name, SiteToggle::Deactivate)
 }
@@ -135,10 +135,10 @@ fn toggle_site(site_name: &str, toggle: SiteToggle) -> Outcome {
     let configs = SiteConfigs::inspect(&nginx_config.nginx_config_file_path);
     let report = toggle_site_config(site_name, &configs, toggle)?;
     if report.changed
-        && let Err(e) = reload_nginx()
+        && let Err(e) = load_config(reload_nginx(), validate_nginx_configuration)
     {
-        let error = not_loaded(&e, validate_nginx_configuration, &configs, toggle);
-        return Err(error.with_output(output(report)));
+        err!("{}", e.printed);
+        return Err(e.into_error(&configs, toggle).with_output(output(report)));
     }
     Ok(output(report))
 }
@@ -298,39 +298,77 @@ fn rename_failed(
     CommandError::new(ErrorCode::FilesystemFailed, state, &text).with_output(output(report))
 }
 
-/// The error after a rename that the running nginx did not take over; printed.
-/// The rename stays, so the state is `partial`.
+/// Why the running nginx did not take over a rename.
+#[derive(Debug, PartialEq, Eq)]
+struct NotLoaded {
+    /// nginx refuses the configuration, i.e. the rename broke it.
+    broken: bool,
+    /// What stderr gets.
+    printed: String,
+    /// The same for the document, with nginx's words if they are printed
+    /// already.
+    text: String,
+}
+
+impl NotLoaded {
+    /// The error. The rename stays, so the state is `partial`.
+    ///
+    /// If the configuration is broken, no command can finish the job, and every
+    /// e2sp command but `list` would refuse to work: `recovery` then undoes the
+    /// rename, as the configuration was valid before it. Else it reloads nginx.
+    ///
+    /// # Arguments
+    ///
+    /// * `configs` - The site's config paths.
+    /// * `toggle` - The rename.
+    fn into_error(self, configs: &SiteConfigs, toggle: SiteToggle) -> CommandError {
+        let reload = RELOAD_NGINX.to_string();
+        let (code, recovery) = if self.broken {
+            let undo = undo_command(configs, toggle);
+            (ErrorCode::NginxConfigFailed, vec![undo, reload])
+        } else {
+            (ErrorCode::NginxReloadFailed, vec![reload])
+        };
+        CommandError::new(code, SiteState::Partial, &self.text).with_recovery(recovery)
+    }
+}
+
+/// Judges the reload after a rename (pure, apart from `check`).
 ///
-/// If the configuration is broken now, no command can finish the job, and every
-/// other e2sp command would refuse to work: `recovery` then undoes the rename,
-/// as the configuration was valid before it. Else it reloads nginx.
+/// A successful `nginx -s reload` is no proof: it parses the configuration and
+/// signals the running nginx, which refuses e.g. an undefined shared memory
+/// zone or a log file it cannot open only then, and goes on with the old one.
+/// `nginx -t` finds those too.
 ///
 /// # Arguments
 ///
-/// * `error` - Why nginx was not reloaded.
-/// * `check` - Runs `nginx -t`. Called only if nginx answered: after a timeout
-///   it would hang as well.
-/// * `configs` - The site's config paths.
-/// * `toggle` - Which rename.
-fn not_loaded(
-    error: &ReloadError,
+/// * `reload` - How the reload ended.
+/// * `check` - Runs `nginx -t`. Not called if nginx did not answer the reload:
+///   it would hang or fail as well.
+///
+/// # Errors
+///
+/// See [`NotLoaded`].
+fn load_config(
+    reload: Result<(), ReloadError>,
     check: impl FnOnce() -> Result<(), ConfigCheckError>,
-    configs: &SiteConfigs,
-    toggle: SiteToggle,
-) -> CommandError {
-    err!("✗ Failed to reload Nginx: {error}");
-    let broken = matches!(error, ReloadError::Refused { .. })
-        && matches!(check(), Err(ConfigCheckError::Invalid(_)));
-    let reload = RELOAD_NGINX.to_string();
-    let (code, recovery) = if broken {
-        let undo = undo_command(configs, toggle);
-        (ErrorCode::NginxConfigFailed, vec![undo, reload])
-    } else {
-        (ErrorCode::NginxReloadFailed, vec![reload])
-    };
-    // nginx's own words are printed already; the document needs them too.
-    let text = format!("✗ Failed to reload Nginx: {}", error.with_output());
-    CommandError::new(code, SiteState::Partial, &text).with_recovery(recovery)
+) -> Result<(), NotLoaded> {
+    match reload {
+        Ok(()) => check().map_err(|e| {
+            let text = format!("✗ Nginx may not have loaded the change: {e}");
+            NotLoaded {
+                broken: matches!(e, ConfigCheckError::Invalid(_)),
+                printed: text.clone(),
+                text,
+            }
+        }),
+        Err(e) => Err(NotLoaded {
+            broken: matches!(e, ReloadError::Refused { .. })
+                && matches!(check(), Err(ConfigCheckError::Invalid(_))),
+            printed: format!("✗ Failed to reload Nginx: {e}"),
+            text: format!("✗ Failed to reload Nginx: {}", e.with_output()),
+        }),
+    }
 }
 
 /// The shell command that undoes the rename (pure). `-n`: like the rename, it
@@ -511,58 +549,85 @@ mod tests {
         assert_eq!(failed(Other, on), (partial, result(true, true)));
     }
 
-    /// nginx is asked again only if it answered, and only a configuration it
-    /// refuses is undone.
+    /// nginx is asked again only if it answered, and only its refusal makes the
+    /// configuration broken.
+    #[test]
+    fn a_reload_counts_only_with_a_valid_configuration() {
+        let valid = || Ok(());
+        let invalid = || Err(ConfigCheckError::Invalid("bad".into()));
+        let unknown = || Err(ConfigCheckError::NotChecked("late".into()));
+        let not_asked = || -> Result<(), ConfigCheckError> { panic!("nginx -t would hang") };
+        let refused = || {
+            Err(ReloadError::Refused {
+                message: "status 1".into(),
+                output: "\n    | nginx: why".into(),
+            })
+        };
+        let not_loaded = |broken, printed: &str, text: &str| {
+            Err(NotLoaded {
+                broken,
+                printed: printed.into(),
+                text: text.into(),
+            })
+        };
+        assert_eq!(load_config(Ok(()), valid), Ok(()));
+        for (check, broken, cause) in [
+            (load_config(Ok(()), invalid), true, "bad"),
+            (load_config(Ok(()), unknown), false, "late"),
+        ] {
+            let text = format!("✗ Nginx may not have loaded the change: {cause}");
+            assert_eq!(check, not_loaded(broken, &text, &text));
+        }
+        let printed = "✗ Failed to reload Nginx: status 1";
+        let text = format!("{printed}\n    | nginx: why");
+        for (reload, broken) in [
+            (load_config(refused(), invalid), true),
+            (load_config(refused(), unknown), false),
+            (load_config(refused(), valid), false),
+        ] {
+            assert_eq!(reload, not_loaded(broken, printed, &text));
+        }
+        for error in [ReloadError::TimedOut, ReloadError::Failed] {
+            let reload = load_config(Err(error("x".into())), not_asked);
+            let text = "✗ Failed to reload Nginx: x";
+            assert_eq!(reload, not_loaded(false, text, text));
+        }
+    }
+
     #[test]
     fn recovery_undoes_the_rename_only_if_the_configuration_is_broken() {
         let configs = SiteConfigs::inspect("/nonexistent/x.com.conf");
-        let refused = || ReloadError::Refused {
-            message: "status 1".into(),
-            output: "\n    | nginx: why".into(),
+        let error = |broken, toggle| {
+            let not_loaded = NotLoaded {
+                broken,
+                printed: "not in the document".into(),
+                text: "✗ a\n    | nginx: why".into(),
+            };
+            let error = not_loaded.into_error(&configs, toggle);
+            assert_eq!(error.state(), SiteState::Partial);
+            error
         };
-        let invalid = || Err(ConfigCheckError::Invalid("x".into()));
-        for (toggle, undo) in [
-            (
-                SiteToggle::Deactivate,
-                "mv -n /nonexistent/x.com.conf.deactivated /nonexistent/x.com.conf",
-            ),
-            (
-                SiteToggle::Activate,
-                "mv -n /nonexistent/x.com.conf /nonexistent/x.com.conf.deactivated",
-            ),
-        ] {
-            let error = not_loaded(&refused(), invalid, &configs, toggle);
-            assert_eq!(error.code(), ErrorCode::NginxConfigFailed);
-            assert_eq!(error.state(), SiteState::Partial);
-            let shown = shown(error, "/error");
-            assert_eq!(shown["message"], "Failed to reload Nginx: status 1");
-            assert_eq!(shown["details"], serde_json::json!(["| nginx: why"]));
-            assert_eq!(shown["recovery"], serde_json::json!([undo, RELOAD_NGINX]));
-        }
+        let undo = |toggle| match toggle {
+            SiteToggle::Deactivate => {
+                "mv -n /nonexistent/x.com.conf.deactivated /nonexistent/x.com.conf"
+            }
+            SiteToggle::Activate => {
+                "mv -n /nonexistent/x.com.conf /nonexistent/x.com.conf.deactivated"
+            }
+        };
+        for toggle in BOTH {
+            let broken = error(true, toggle);
+            assert_eq!(broken.code(), ErrorCode::NginxConfigFailed);
+            let broken = shown(broken, "/error");
+            assert_eq!(broken["message"], "a");
+            assert_eq!(broken["details"], serde_json::json!(["| nginx: why"]));
+            let commands = serde_json::json!([undo(toggle), RELOAD_NGINX]);
+            assert_eq!(broken["recovery"], commands);
 
-        let unknown = || Err(ConfigCheckError::NotChecked("x".into()));
-        let not_asked = || -> Result<(), ConfigCheckError> { panic!("nginx -t would hang") };
-        let activate = SiteToggle::Activate;
-        for error in [
-            not_loaded(&refused(), || Ok(()), &configs, activate),
-            not_loaded(&refused(), unknown, &configs, activate),
-            not_loaded(
-                &ReloadError::TimedOut("x".into()),
-                not_asked,
-                &configs,
-                activate,
-            ),
-            not_loaded(
-                &ReloadError::Failed("x".into()),
-                not_asked,
-                &configs,
-                activate,
-            ),
-        ] {
-            assert_eq!(error.code(), ErrorCode::NginxReloadFailed);
-            assert_eq!(error.state(), SiteState::Partial);
-            let recovery = shown(error, "/error/recovery");
-            assert_eq!(recovery, serde_json::json!([RELOAD_NGINX]));
+            let not_reloaded = error(false, toggle);
+            assert_eq!(not_reloaded.code(), ErrorCode::NginxReloadFailed);
+            let commands = shown(not_reloaded, "/error/recovery");
+            assert_eq!(commands, serde_json::json!([RELOAD_NGINX]));
         }
     }
 }

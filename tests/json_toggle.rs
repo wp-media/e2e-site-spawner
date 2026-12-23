@@ -423,6 +423,7 @@ fn toggle_that_breaks_nginx_can_be_undone_as_root() {
         let details = error.details.join("\n");
         assert!(details.contains(cause), "{details}");
         assert!(!nginx_is_valid());
+        assert_served(site.0, was_active); // Still the old configuration.
         // No way back with e2sp itself.
         for command in COMMANDS {
             assert_refused(command, &toggle(command, site.0), "nginx_invalid");
@@ -434,17 +435,27 @@ fn toggle_that_breaks_nginx_can_be_undone_as_root() {
         assert_served(site.0, was_active);
     };
 
-    // Another config needs what the site's config defines.
-    let format = "log_format toggle_e2sp $status;\n";
-    let content = append(active_config(site.0), format);
-    {
-        let _needs_it = TestFile::create(
-            active_config("toggle-needs.e2sp.test"),
-            "server { listen 80; server_name toggle-needs.e2sp.test; access_log /dev/null toggle_e2sp; }\n",
-        );
+    // Another config needs what the site's config defines. `nginx -s reload`
+    // notices a missing log format, but not a missing zone.
+    for (definition, use_it) in [
+        (
+            "log_format toggle_e2sp $status;\n",
+            "access_log /dev/null toggle_e2sp;",
+        ),
+        (
+            "limit_req_zone $binary_remote_addr zone=toggle_e2sp:1m rate=1r/s;\n",
+            "limit_req zone=toggle_e2sp;",
+        ),
+    ] {
+        let content = append(active_config(site.0), definition);
+        let needs_it =
+            format!("server {{ listen 80; server_name toggle-needs.e2sp.test; {use_it} }}\n");
+        let _needs_it = TestFile::create(active_config("toggle-needs.e2sp.test"), &needs_it);
         undone("deactivate", true, &content, "toggle_e2sp");
     }
     assert!(toggle("deactivate", site.0).status.success());
+    // Else nginx may read the config only after the next change to it.
+    assert_served(site.0, false);
     // Something the site's config needs is gone since.
     let content = append(
         deactivated_config(site.0),

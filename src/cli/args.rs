@@ -273,7 +273,8 @@ pub fn build_cli() -> Command {
                 .long_about("Deactivates the site (making it inaccessible) while preserving all data including files, database, SSL certificates, and Nginx configuration. Refuses (exit 1, nothing changed) a site whose Nginx config is not managed by e2sp")
                 .after_help("EXAMPLES:\n    \
                     e2sp deactivate example.e2e.rocketlabsqa.ovh         # Temporarily disable site access\n    \
-                    e2sp deactivate example.e2e.rocketlabsqa.ovh --json  # The same for scripts: one JSON document on stdout")
+                    e2sp deactivate example.e2e.rocketlabsqa.ovh --json  # The same for scripts: one JSON document on stdout\n    \
+                    JSON reference: README, \"Toggle JSON output\"")
                 .arg(
                     site_name_arg("The name of the site to deactivate"),
                 )
@@ -285,7 +286,8 @@ pub fn build_cli() -> Command {
                 .long_about("Reactivates a previously deactivated site, restoring access while keeping all existing data, configuration, and SSL certificates intact. Refuses (exit 1, nothing changed) a site whose Nginx config is not managed by e2sp")
                 .after_help("EXAMPLES:\n    \
                     e2sp activate example.e2e.rocketlabsqa.ovh         # Re-enable site access\n    \
-                    e2sp activate example.e2e.rocketlabsqa.ovh --json  # The same for scripts: one JSON document on stdout")
+                    e2sp activate example.e2e.rocketlabsqa.ovh --json  # The same for scripts: one JSON document on stdout\n    \
+                    JSON reference: README, \"Toggle JSON output\"")
                 .arg(
                     site_name_arg("The name of the site to activate"),
                 )

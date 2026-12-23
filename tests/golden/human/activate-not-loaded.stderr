@@ -1,0 +1,3 @@
+<DATE> [notice] <PID>: signal process started
+✗ Nginx may not have loaded the change: Nginx configuration validation failed:
+    | nginx: injected

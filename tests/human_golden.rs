@@ -669,5 +669,10 @@ fn golden_toggle_steps_fail_as_root() {
         golden.check("deactivate-config-invalid", 1, &broken);
         let broken = reload("activate", NGINX_BREAKS);
         golden.check("activate-config-invalid", 1, &broken);
+        // `nginx -s reload` worked, but nginx refuses the configuration.
+        let not_valid = |command| Stubs::nginx("-t", 2, NGINX_FAILS).e2sp(&[command, site.0]);
+        let deactivate = not_valid("deactivate");
+        golden.check("deactivate-not-loaded", 1, &deactivate);
+        golden.check("activate-not-loaded", 1, &not_valid("activate"));
     });
 }
