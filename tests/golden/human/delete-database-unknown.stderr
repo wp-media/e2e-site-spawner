@@ -1,0 +1,2 @@
+✗ Database 'wp_golden_part_e2sp_test' not dropped: cannot check which sites use it: cannot read '/etc/nginx/conf.d': Permission denied (os error 13)
+✗ Site 'golden-part.e2sp.test' was only partially deleted: fix the errors above and re-run `e2sp delete golden-part.e2sp.test` (add --force once its config is gone).

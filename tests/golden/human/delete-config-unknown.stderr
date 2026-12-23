@@ -1,0 +1,4 @@
+✗ Nginx configuration could not be checked after deleting site 'golden-end.e2sp.test'; Nginx was not reloaded.
+Nginx error: 
+cannot start nginx: not found
+  Fix the cause, then run: sudo nginx -t && sudo systemctl reload nginx

@@ -1,5 +1,5 @@
-//! What the root tests of `spawn` share (`human_golden.rs`, `json_spawn.rs`):
-//! runs of e2sp in a known environment, guards that remove what a test leaves,
+//! What the root tests of `spawn` and `delete` share (`human_golden.rs`,
+//! `json_*.rs`): runs of e2sp in a known environment, guards that remove what a test leaves,
 //! and ways to make each step fail offline.
 
 #![allow(dead_code, reason = "each including test crate uses a subset")]
@@ -67,15 +67,23 @@ impl Site {
 
     /// Panics if any path of the site `name` exists.
     pub fn assert_absent(name: &str) {
+        Self::assert_deleted(name);
+        let path = Self::acme_dir(name);
+        assert!(!Path::new(&path).exists(), "{path} already exists");
+    }
+
+    /// Panics if anything of the site `name` exists that `delete` removes from
+    /// the disk: acme.sh keeps the key and certificate of an unregistered domain.
+    pub fn assert_deleted(name: &str) {
         let paths = [
             format!("{CONF_D}/{name}.conf"),
             format!("{CONF_D}/{name}.conf.deactivated"),
             format!("/var/www/html/{name}"),
             format!("/etc/nginx/ssl/{name}"),
-            Self::acme_dir(name),
+            format!("{}/{name}.conf", Self::acme_dir(name)),
         ];
         for path in paths {
-            assert!(!Path::new(&path).exists(), "{path} already exists");
+            assert!(!Path::new(&path).exists(), "{path} exists");
         }
     }
 
@@ -126,7 +134,8 @@ impl Drop for TestFile {
     }
 }
 
-/// Drops its database when it goes out of scope.
+/// Drops its database when it goes out of scope. The tuple is public for a
+/// database e2sp created.
 pub struct Database(pub &'static str);
 
 impl Database {
@@ -396,4 +405,84 @@ pub fn assert_unregistered(site: &Site) {
     assert!(!Path::new(&conf).exists(), "{conf} is still registered");
     std::fs::remove_dir_all(acme).unwrap();
     Site::assert_absent(site.0);
+}
+
+/// Creates `site` with everything a site can have, offline: a certificate, a
+/// tiny WordPress and its database. Needs the fake acme.sh.
+pub fn spawn_complete(site: &Site) {
+    let stubs = Stubs::new().wordpress(&WORDPRESS_FILES, "");
+    let out = stubs.e2sp(&["spawn", site.0, "--ssl"]);
+    assert!(out.status.success(), "{out:?}");
+}
+
+/// Creates the static `site`.
+pub fn spawn_static(site: &Site) {
+    let out = e2sp(&["spawn", site.0, "--no-wp"]);
+    assert!(out.status.success(), "{out:?}");
+}
+
+/// Runs the real `nginx -s reload`, for a test that leaves nginx with an old
+/// configuration.
+pub fn reload_nginx() {
+    let run = Command::new("nginx").args(["-s", "reload"]).output();
+    let run = run.unwrap();
+    assert!(run.status.success(), "{run:?}");
+}
+
+/// Directories in which each step of `delete` (by its code) removes something.
+const PARENTS: [(&str, &str); 3] = [
+    ("site_directory", "/var/www/html"),
+    ("nginx_config", CONF_D),
+    ("ssl_directory", NoSslParent::PATH),
+];
+
+/// Runs `e2sp <args>`, a `delete`, with `stubs` in a way that exactly the
+/// removal steps `failing` (their codes) fail. Everything is as before after it.
+pub fn e2sp_failing(failing: &[&str], stubs: Stubs, args: &[&str]) -> Output {
+    let _socket = DbSocket;
+    let _logs = NGINX_LOGS.map(|path| TestMode::set(path, 0o666));
+    let read_only = PARENTS.iter().filter(|(step, _)| failing.contains(step));
+    let _modes: Vec<TestMode> = read_only
+        .map(|(_, path)| TestMode::set(path, 0o555))
+        .collect();
+    if failing.contains(&"database") {
+        let broken = Command::new("sh").args(["-c", BREAK_DB]).status();
+        assert!(broken.unwrap().success());
+    }
+    let stubs = if failing.contains(&"acme_registration") {
+        stubs.with("acme.sh", ACME_KEEPS)
+    } else {
+        stubs
+    };
+    e2sp_limited(&WITHOUT_DAC, args, &[("PATH", &stubs.path())])
+}
+
+/// acme.sh that cannot unregister a domain.
+const ACME_KEEPS: &str = "[ \"$1\" != --remove ] || { echo 'acme.sh: injected' >&2; exit 1; }\n\
+     exec /usr/local/bin/acme.sh \"$@\"";
+
+/// `PATH` without the fake acme.sh.
+pub const PATH_WITHOUT_ACME: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// Where e2sp looks for an acme.sh that is not on `PATH`.
+pub const ACME_FALLBACK: &str = "/root/.acme.sh/acme.sh";
+
+/// An acme.sh that e2sp refuses to run, as anybody could change it. Use it with
+/// [`PATH_WITHOUT_ACME`].
+pub fn untrusted_acme() -> TestFile {
+    use std::os::unix::fs::PermissionsExt;
+    let file = TestFile::create(ACME_FALLBACK, "#!/bin/sh\n");
+    std::fs::set_permissions(&file.0, PermissionsExt::from_mode(0o777)).unwrap();
+    file
+}
+
+/// Runs `e2sp <args>` with an nginx that disappears after its `-T`, so that the
+/// `nginx -t` at the end of a `delete` cannot be started. acme.sh is not found.
+pub fn e2sp_losing_nginx(args: &[&str]) -> Output {
+    let script = "PATH=/usr/sbin:/usr/bin:/bin\n\
+                  [ \"$1\" != -T ] || rm \"$0\"\n\
+                  exec /usr/sbin/nginx \"$@\"";
+    let stubs = Stubs::new().with("nginx", script);
+    let only = stubs.0.path().to_str().unwrap().to_string();
+    e2sp_with(args, &[("PATH", &only)])
 }

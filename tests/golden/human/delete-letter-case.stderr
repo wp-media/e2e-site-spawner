@@ -1,0 +1,3 @@
+✗ Site 'golden-other.e2sp.test' has no e2sp config, but site 'Golden-Other.e2sp.test' in /etc/nginx/conf.d differs only in letter case.
+  It was created before site names were lowercased; e2sp never acts on it, nothing was changed.
+  Rename or remove its config, site and SSL directories and database by hand.

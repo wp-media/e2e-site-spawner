@@ -587,3 +587,220 @@ fn golden_spawn_rollback_fails_as_root() {
         std::fs::remove_file(format!("{CONF_D}/{}.conf", site.0)).unwrap();
     });
 }
+
+// ===== `delete` =====
+// `delete` and `delete-coloured` are above. Offline, as the failures of `spawn`.
+
+/// Every kind of site, and none. The database step cannot tell whether there
+/// was one.
+#[test]
+#[ignore]
+fn golden_delete_sites_as_root() {
+    let _root = root_test_lock();
+    let test = "golden_delete_sites_as_root";
+    if !image_or_skip(test) || !fake_acme_or_skip(test) {
+        return;
+    }
+    let site = Site::fresh("golden-del.e2sp.test");
+    let args = ["delete", site.0];
+    let config = format!("{CONF_D}/{}.conf", site.0);
+    let wordpress = || {
+        let stubs = Stubs::new().wordpress(&WORDPRESS_FILES, "");
+        assert!(stubs.e2sp(&["spawn", site.0]).status.success());
+    };
+    golden_test(&golden_dir(), E2SP, |golden| {
+        spawn_static(&site);
+        golden.check("delete-static", 0, &e2sp(&args));
+        golden.check("delete-nothing", 0, &e2sp(&args));
+        golden.check(
+            "delete-nothing-forced",
+            0,
+            &e2sp(&["delete", site.0, "--force"]),
+        );
+        wordpress();
+        assert!(e2sp(&["deactivate", site.0]).status.success());
+        golden.check("delete-deactivated", 0, &e2sp(&args));
+        wordpress();
+        std::fs::copy(&config, format!("{config}.deactivated")).unwrap();
+        golden.check("delete-both-configs", 0, &e2sp(&args));
+        Site::assert_absent(site.0);
+
+        wordpress();
+        let _database = Database("wp_golden_del_e2sp_test");
+        let other = format!("{CONF_D}/golden.del.e2sp.test.conf");
+        let _same_database = TestFile::create(other, "server {}\n");
+        golden.check("delete-shared-database", 0, &e2sp(&args));
+        golden.check("delete-nothing-shared-database", 0, &e2sp(&args));
+    });
+    Site::assert_absent(site.0);
+}
+
+/// What is left of a site without a config: listed, then removed by `--force`.
+#[test]
+#[ignore]
+fn golden_delete_leftovers_as_root() {
+    let _root = root_test_lock();
+    let test = "golden_delete_leftovers_as_root";
+    if !image_or_skip(test) || !fake_acme_or_skip(test) {
+        return;
+    }
+    let site = Site::fresh("golden-left.e2sp.test");
+    let _socket = DbSocket;
+    spawn_complete(&site);
+    std::fs::remove_file(format!("{CONF_D}/{}.conf", site.0)).unwrap();
+    reload_nginx();
+    golden_test(&golden_dir(), E2SP, |golden| {
+        golden.check("delete-leftovers", 1, &e2sp(&["delete", site.0]));
+        let unknown = e2sp_failing(&["database"], Stubs::new(), &["delete", site.0]);
+        golden.check("delete-leftovers-unknown", 1, &unknown);
+        let force = ["delete", site.0, "--force"];
+        golden.check("delete-forced", 0, &e2sp(&force));
+        Site::assert_deleted(site.0);
+
+        // Too long for a database name, so only its directory can exist.
+        let long = format!("golden-{}name.e2sp.test", "long-".repeat(9));
+        std::fs::create_dir(format!("/var/www/html/{long}")).unwrap();
+        let forced = e2sp(&["delete", &long, "--force"]);
+        golden.check("delete-forced-long-name", 0, &forced);
+        Site::assert_absent(&long);
+    });
+}
+
+/// Every refusal of `delete` in the order of the checks; the leftovers are
+/// above. The site stays as it was.
+#[test]
+#[ignore]
+fn golden_delete_refusals_as_root() {
+    let _root = root_test_lock();
+    let test = "golden_delete_refusals_as_root";
+    if !image_or_skip(test) || !fake_acme_or_skip(test) {
+        return;
+    }
+    let site = Site::fresh("golden-keep.e2sp.test");
+    let absent = Site::fresh("golden-other.e2sp.test");
+    let args = ["delete", site.0];
+    let conf = |name: &str| TestFile::create(format!("{CONF_D}/{name}"), "server {}\n");
+    golden_test(&golden_dir(), E2SP, |golden| {
+        let nginx = Stubs::nginx("-t", 1, NGINX_FAILS);
+        golden.check("delete-nginx-invalid", 1, &nginx.e2sp(&args));
+        let bad_name = e2sp(&["delete", "golden_no.e2sp.test"]);
+        golden.check("delete-invalid-name", 1, &bad_name);
+        {
+            let _no_ssl = NoSslParent::remove();
+            golden.check("delete-ssl-parent-missing", 1, &e2sp(&args));
+        }
+        {
+            let _hand_written = conf("golden-other.e2sp.test.conf.deactivated");
+            let unmanaged = e2sp(&["delete", absent.0, "--force"]);
+            golden.check("delete-unmanaged", 1, &unmanaged);
+        }
+        {
+            let _other_case = conf("Golden-Other.e2sp.test.conf");
+            let letter_case = e2sp(&["delete", absent.0, "--force"]);
+            golden.check("delete-letter-case", 1, &letter_case);
+        }
+        spawn_complete(&site);
+        let config = format!("{CONF_D}/{}.conf", site.0);
+        let before = std::fs::read(&config).unwrap();
+        {
+            let uses = format!("server {{ root /var/www/html/{}; }}\n", site.0);
+            let _user = TestFile::create(format!("{CONF_D}/golden-user.e2sp.test.conf"), &uses);
+            golden.check("delete-files-in-use", 1, &e2sp(&args));
+        }
+        let nginx = Stubs::nginx("-T", 1, NGINX_FAILS);
+        golden.check("delete-files-unknown", 1, &nginx.e2sp(&args));
+        let no_acme = [("PATH", PATH_WITHOUT_ACME)];
+        let registered = e2sp_with(&args, &no_acme);
+        golden.check("delete-acme-missing", 1, &registered);
+        assert_eq!(std::fs::read(&config).unwrap(), before);
+        {
+            // Not registered: only a warning, before the answer.
+            let _untrusted = untrusted_acme();
+            let warned = e2sp_with(&["delete", absent.0], &no_acme);
+            golden.check("delete-acme-untrusted", 0, &warned);
+        }
+    });
+}
+
+/// Each removal step fails once, the others are done all the same.
+#[test]
+#[ignore]
+fn golden_delete_steps_fail_as_root() {
+    let _root = root_test_lock();
+    let test = "golden_delete_steps_fail_as_root";
+    if !image_or_skip(test) || !fake_acme_or_skip(test) {
+        return;
+    }
+    let site = Site::fresh("golden-part.e2sp.test");
+    let fail = |step: &str| e2sp_failing(&[step], Stubs::new(), &["delete", site.0]);
+    let finish = || {
+        let out = e2sp(&["delete", site.0, "--force"]);
+        assert!(out.status.success(), "{out:?}");
+        Site::assert_deleted(site.0);
+    };
+    golden_test(&golden_dir(), E2SP, |golden| {
+        spawn_complete(&site);
+        golden.check("delete-directory-fails", 1, &fail("site_directory"));
+        finish();
+        spawn_static(&site);
+        golden.check("delete-nginx-config-fails", 1, &fail("nginx_config"));
+        finish();
+        spawn_complete(&site);
+        golden.check("delete-acme-fails", 1, &fail("acme_registration"));
+        finish();
+        spawn_complete(&site);
+        golden.check("delete-ssl-directory-fails", 1, &fail("ssl_directory"));
+        finish();
+        spawn_complete(&site);
+        golden.check("delete-database-fails", 1, &fail("database"));
+        finish();
+
+        // Nothing of the site but its config, so that no check needs the
+        // directory of the configs, which cannot be listed.
+        spawn_static(&site);
+        std::fs::remove_dir_all(format!("/var/www/html/{}", site.0)).unwrap();
+        let nginx = Stubs::new().with("nginx", "exit 0");
+        let unlisted = {
+            let _unreadable = TestMode::set(CONF_D, 0o311);
+            let path = [("PATH", &*nginx.path())];
+            e2sp_limited(&WITHOUT_DAC, &["delete", site.0], &path)
+        };
+        golden.check("delete-database-unknown", 1, &unlisted);
+        finish();
+    });
+}
+
+/// nginx fails after the removals, alone and after a failed step.
+#[test]
+#[ignore]
+fn golden_delete_nginx_fails_as_root() {
+    let _root = root_test_lock();
+    let test = "golden_delete_nginx_fails_as_root";
+    if !image_or_skip(test) || !fake_acme_or_skip(test) {
+        return;
+    }
+    let site = Site::fresh("golden-end.e2sp.test");
+    let args = ["delete", site.0];
+    let run = |failing: &[&str], command: &str, run: u32| {
+        spawn_static(&site);
+        let nginx = Stubs::nginx(command, run, NGINX_FAILS);
+        let out = e2sp_failing(failing, nginx, &args);
+        assert!(e2sp(&["delete", site.0, "--force"]).status.success());
+        reload_nginx();
+        Site::assert_absent(site.0);
+        out
+    };
+    golden_test(&golden_dir(), E2SP, |golden| {
+        golden.check("delete-config-invalid", 1, &run(&[], "-t", 2));
+        golden.check("delete-reload-fails", 1, &run(&[], "-s reload", 1));
+        let invalid = run(&["database"], "-t", 2);
+        golden.check("delete-partial-config-invalid", 1, &invalid);
+        let reload = run(&["database"], "-s reload", 1);
+        golden.check("delete-partial-reload-fails", 1, &reload);
+
+        spawn_static(&site);
+        golden.check("delete-config-unknown", 1, &e2sp_losing_nginx(&args));
+        Site::assert_absent(site.0);
+        reload_nginx();
+    });
+}

@@ -1,0 +1,5 @@
+✗ Nginx configuration validation failed before deletion.
+Make sure Nginx configuration is okay before deleting a site, since nginx reloads is required.
+Nginx error: 
+Nginx configuration validation failed:
+    | nginx: injected

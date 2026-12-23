@@ -1,0 +1,5 @@
+✗ Cannot delete site 'golden-keep.e2sp.test': cannot check whether another Nginx config uses its files:
+  - /var/www/html/golden-keep.e2sp.test: cannot check which configs use it: nginx -T failed:     | nginx: injected
+  - /etc/nginx/ssl/golden-keep.e2sp.test: cannot check which configs use it: nginx -T failed:     | nginx: injected
+  Removing them could break such a config; nothing was changed.
+  Fix the cause above, then re-run `e2sp delete golden-keep.e2sp.test`.

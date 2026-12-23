@@ -1,0 +1,3 @@
+✗ Failed to drop database 'wp_golden_end_e2sp_test': Connection failed: DriverError { Could not connect to address `/var/run/mysqld/mysqld.sock': Connection refused (os error 111) }
+nginx: injected
+✗ Failed to reload Nginx: Nginx reload failed with status: exit status: 1

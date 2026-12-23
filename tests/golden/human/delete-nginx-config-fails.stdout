@@ -1,0 +1,9 @@
+Preparing to delete site: golden-part.e2sp.test
+Validating Nginx configuration... ok
+Attempting to delete site resources... ok
+Attempting to remove Nginx configuration '/etc/nginx/conf.d/golden-part.e2sp.test.conf'... failed
+Attempting to remove site from acme (Deactivate SSL renewal)... ok
+✓ Site is not registered with acme, skipping removal.
+Attempting to remove SSL files... ok
+✓ No SSL directory found, skipping removal.
+Attempting to drop database 'wp_golden_part_e2sp_test'... ok
