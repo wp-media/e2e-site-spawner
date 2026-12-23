@@ -23,9 +23,9 @@
 //!
 //! # Error Handling
 //!
-//! Commands validate Nginx configuration before and after operations,
-//! and will exit the process if critical errors occur to prevent
-//! system instability.
+//! Commands validate Nginx configuration before and after operations.
+//! Errors are printed where they occur and returned; only `main` ends the
+//! process.
 
 use crate::cli::outcome::{
     CommandError, CommandOutput, ErrorCode, Outcome, Report, SiteReport, SiteState, Warning,

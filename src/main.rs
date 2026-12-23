@@ -19,9 +19,7 @@
 
 // These macros panic when nobody reads: print with `utils::term`.
 #![deny(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)]
-// Only `main` ends the process: commands return a `CommandError`. Functions
-// not converted yet carry an `expect`, which turns into a warning (an error in
-// CI) once nothing in them exits.
+// Only `main` ends the process: commands return a `CommandError`.
 #![deny(clippy::exit)]
 
 mod cli;
@@ -202,8 +200,7 @@ fn with_document(command: Option<&str>, run: impl FnOnce() -> Outcome) -> ExitCo
 ///
 /// # Errors
 ///
-/// Why the command was refused or failed. After its first checks, `update`
-/// still ends the process itself.
+/// Why the command was refused or failed.
 fn run_command(command: &str, args: &clap::ArgMatches) -> Outcome {
     require_elevated_privileges()?;
     match command {
@@ -268,7 +265,7 @@ fn run_spawn(args: &clap::ArgMatches) -> Outcome {
 ///
 /// # Errors
 ///
-/// The first check that failed; nothing was changed.
+/// The first check that failed, or see [`with_host_lock`] and [`update_site`].
 fn run_update(args: &clap::ArgMatches) -> Outcome {
     let ssl = args.get_flag("ssl");
     if ssl {
@@ -277,8 +274,7 @@ fn run_update(args: &clap::ArgMatches) -> Outcome {
     let php = args.get_one::<PhpVersion>("php").copied();
     let (wordpress, setup) = require_config_inputs(args.get_flag("wp"), requested_setup(args)?)?;
     with_host_lock("update", args, || {
-        update_site(site_name(args), wordpress, ssl, php, setup);
-        Ok(CommandOutput::default())
+        update_site(site_name(args), wordpress, ssl, php, setup)
     })
 }
 

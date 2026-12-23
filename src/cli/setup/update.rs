@@ -17,7 +17,6 @@ use std::path::Path;
 
 use colored::Colorize;
 
-use crate::cli::or_exit;
 use crate::cli::outcome::{CommandError, ErrorCode};
 use crate::cli::update_steps::{
     NginxApply, NginxChange, StepFailure, UpdateStep, UpdateStepOutcome,
@@ -68,8 +67,7 @@ pub struct UpdateSetupContext {
 /// runs the WP-CLI preflight and checks the site is a WordPress site that is
 /// not installed yet (see [`target_check_needed`]; with `--wp` only when a
 /// `wp-config.php` already exists, so an installed site is refused here
-/// instead of after a skipped `--wp`). On failure exits 1 ([`or_exit`]) with
-/// the reason printed and nothing changed.
+/// instead of after a skipped `--wp`).
 ///
 /// # Arguments
 ///
@@ -84,6 +82,10 @@ pub struct UpdateSetupContext {
 /// # Returns
 ///
 /// The [`PreparedSetup`] for [`UpdateSetupContext`].
+///
+/// # Errors
+///
+/// The first check that failed, printed; nothing was changed.
 pub fn prepare_update_setup(
     profile: &SetupProfile,
     profile_name: &str,
@@ -91,16 +93,15 @@ pub fn prepare_update_setup(
     site_root: &Path,
     php: PhpVersion,
     wp_requested: bool,
-) -> PreparedSetup {
+) -> Result<PreparedSetup, CommandError> {
     let command = SetupCommand::Update;
-    let prepared = prepare_setup(profile, profile_name, site_name, site_root, php, command);
-    let prepared = or_exit(prepared);
+    let prepared = prepare_setup(profile, profile_name, site_name, site_root, php, command)?;
     let has_config = has_wp_config(site_root);
     if target_check_needed(wp_requested, has_config) {
-        let target = inspect_setup_target(&prepared.cli, has_config);
-        or_exit(target.map_err(|refusal| refusal.into_error(command)));
+        inspect_setup_target(&prepared.cli, has_config)
+            .map_err(|refusal| refusal.into_error(command))?;
     }
-    prepared
+    Ok(prepared)
 }
 
 /// Why setup must not run on a site.

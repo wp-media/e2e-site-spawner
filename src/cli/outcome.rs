@@ -107,6 +107,8 @@ codes! {
         TargetExists = "target_exists",
         /// PHP-FPM of the requested version does not run.
         PhpUnavailable = "php_unavailable",
+        /// Nobody can tell which PHP version the site uses.
+        PhpUndetectable = "php_undetectable",
         /// nginx rejects the configuration after e2sp changed it.
         NginxConfigFailed = "nginx_config_failed",
         /// nginx cannot be reloaded.
@@ -121,6 +123,8 @@ codes! {
         DatabaseFailed = "database_failed",
         /// `delete` could not remove everything.
         DeleteIncomplete = "delete_incomplete",
+        /// Several things `update` was asked for failed.
+        UpdateFailed = "update_failed",
     }
 }
 
