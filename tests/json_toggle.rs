@@ -27,7 +27,7 @@ use nix::sys::signal::Signal;
 use golden::{directory_problems, golden_test};
 use json::{Document, ErrorObject, ListResult, RollbackStep, ToggleResult};
 use spawn_env::*;
-use support::{e2e_image_or_skip, root_test_lock};
+use support::{e2e_image_or_skip, root_test_lock, wait_for_pending_reloads};
 
 /// Both commands, in an order that starts with an active site.
 const COMMANDS: [&str; 2] = ["deactivate", "activate"];
@@ -379,7 +379,10 @@ fn toggle_reload_fails_as_root() {
     }
     let site = spawn_static("toggle-reload.e2sp.test");
     let args = |command| [command, site.0, "--json"];
-    let refuse = |command| Stubs::nginx("-s reload", 1, NGINX_FAILS).e2sp(&args(command));
+    let refuse = |command| {
+        wait_for_pending_reloads();
+        Stubs::nginx("-s reload", 1, NGINX_FAILS).e2sp(&args(command))
+    };
     let finish = |command, out: &Output, active| {
         let (error, found) = failed(command, out, "nginx_reload_failed", "partial");
         assert_eq!(found, Some(result(site.0, Some(active), true)));
@@ -592,6 +595,7 @@ fn renamed_only(command: &str, site: &Site, kill: bool) {
         let (status, stdout) = interrupt_when(e2sp, &stubs.0.path().join("hangs"));
         assert!(!status.success() && stdout.is_empty(), "{status:?}");
     } else {
+        wait_for_pending_reloads();
         let nginx = Stubs::nginx("-s reload", 1, NGINX_FAILS);
         let out = nginx.e2sp(&[command, site.0, "--json"]);
         failed(command, &out, "nginx_reload_failed", "partial");

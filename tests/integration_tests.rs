@@ -8,7 +8,8 @@ mod tests {
     use super::support::{
         AcmeFault, INSTALLED_ACME, LETS_ENCRYPT_HOST, StalledCa, addresses_of, challenge_tokens,
         db_client, e2e_image_or_skip, fake_acme_or_skip, fake_or_pebble_acme_or_skip, in_e2e_image,
-        only_loopback, pebble_acme_or_skip, print_skip, root_test_lock, write_executable,
+        only_loopback, pebble_acme_or_skip, print_skip, root_test_lock, wait_for_pending_reloads,
+        write_executable,
     };
     use predicates::prelude::*;
 
@@ -7279,8 +7280,10 @@ exit $code"#
 
     /// nginx that kills its caller, e2sp, instead of the reload once the config
     /// `conf` contains `change`; like a run that ended right before its reload.
+    /// No reload of an earlier command loads the change either.
     fn killed_before_reload(conf: &str, change: &str, args: &[&str]) {
         use std::os::unix::process::ExitStatusExt;
+        wait_for_pending_reloads();
         let script = format!(
             "if [ \"$1\" = -s ] && grep -q '{change}' '{conf}'; then\n\
              kill -9 \"$PPID\"; exit 1\nfi\n\

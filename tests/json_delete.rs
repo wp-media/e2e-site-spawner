@@ -189,7 +189,10 @@ fn assert_served(site: &Site, expected: (bool, bool)) {
         if found == expected {
             return;
         }
-        assert!(started.elapsed() < Duration::from_secs(10), "{found:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{found:?}, not {expected:?}"
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
 }
