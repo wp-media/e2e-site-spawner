@@ -40,9 +40,11 @@ use crate::utils::setup_config::{ConfigError, LoadedConfig, load_config};
 use crate::utils::setup_profile::NamedProfile;
 use crate::utils::term::{err, out};
 use crate::utils::wp_cli::{ParentFault, WpCliError, check_phar};
+use cli::args::site_name;
 use cli::commands::{list_sites, update_site};
 use cli::delete::delete_site;
 use cli::json_output::{StdoutGuard, asks_for_json};
+use cli::locking::with_host_lock;
 use cli::outcome::{
     CommandError, CommandOutput, ErrorCode, Outcome, SiteState, exit_code, with_warnings,
 };
@@ -67,9 +69,10 @@ use std::process::ExitCode;
 /// 5. Validate prerequisites (acme.sh for `--ssl`, WP-CLI for `--setup`)
 ///    and, when WordPress is installed or set up, load [`E2SP_CONFIG_PATH`]
 ///    once (download URL and `--setup` profile)
-/// 6. Execute the requested command
-/// 7. With `--json`: write the document
-/// 8. Return the exit code
+/// 6. Take the host lock, or wait for it (every command but `list`)
+/// 7. Execute the requested command, then free the lock
+/// 8. With `--json`: write the document
+/// 9. Return the exit code
 ///
 /// # Commands
 ///
@@ -188,7 +191,8 @@ fn with_document(command: Option<&str>, run: impl FnOnce() -> Outcome) -> ExitCo
     }
 }
 
-/// Checks for root, then runs `command`.
+/// Checks for root, then runs `command`, all but `list` under the host lock. It
+/// is free again when this returns: a slow reader of the document blocks nobody.
 ///
 /// # Arguments
 ///
@@ -202,21 +206,30 @@ fn with_document(command: Option<&str>, run: impl FnOnce() -> Outcome) -> ExitCo
 fn run_command(command: &str, args: &clap::ArgMatches) -> Outcome {
     require_elevated_privileges()?;
     match command {
-        "spawn" => return run_spawn(args),
-        "delete" => return delete_site(site_name(args), args.get_flag("force")),
-        "deactivate" => return deactivate_site(site_name(args)),
-        "activate" => return activate_site(site_name(args)),
-        "update" => run_update(args)?,
-        "list" => return list_sites(),
-        _ => {} // clap accepts no other name.
+        "list" => list_sites(), // Changes nothing, so it needs no lock.
+        // They lock after checks of their own.
+        "spawn" => run_spawn(args),
+        "update" => run_update(args),
+        _ => with_host_lock(command, args, || run_locked(command, args)),
     }
-    Ok(CommandOutput::default())
 }
 
-/// The `SITE_NAME` of a command that has one.
-fn site_name(args: &clap::ArgMatches) -> &str {
-    // Invariant: clap requires it.
-    args.get_one::<String>("site_name").unwrap()
+/// Runs a command that checks nothing before it has the host lock.
+///
+/// # Arguments
+///
+/// See [`run_command`].
+///
+/// # Errors
+///
+/// See [`run_command`].
+fn run_locked(command: &str, args: &clap::ArgMatches) -> Outcome {
+    match command {
+        "delete" => delete_site(site_name(args), args.get_flag("force")),
+        "deactivate" => deactivate_site(site_name(args)),
+        "activate" => activate_site(site_name(args)),
+        _ => Ok(CommandOutput::default()), // clap accepts no other name.
+    }
 }
 
 /// Checks what `spawn` needs besides root, then runs it.
@@ -227,7 +240,7 @@ fn site_name(args: &clap::ArgMatches) -> &str {
 ///
 /// # Errors
 ///
-/// The first check that failed, or see [`spawn_site`] and
+/// The first check that failed, or see [`with_host_lock`], [`spawn_site`] and
 /// [`cli::spawn::Spawned::report`].
 fn run_spawn(args: &clap::ArgMatches) -> Outcome {
     let ssl = args.get_flag("ssl");
@@ -238,7 +251,11 @@ fn run_spawn(args: &clap::ArgMatches) -> Outcome {
     // Invariant: clap validated `--php` and supplies DEFAULT_PHP_VERSION when absent.
     let php = *args.get_one::<PhpVersion>("php").unwrap();
     let (wordpress, setup) = require_config_inputs(install_wp, requested_setup(args)?)?;
-    let spawned = spawn_site(site_name(args), ssl, wordpress, php, setup)?;
+    let spawned = with_host_lock("spawn", args, || {
+        spawn_site(site_name(args), ssl, wordpress, php, setup)
+    })?;
+    // Without the lock: it touches nothing of the site, and may block on a
+    // slow reader.
     spawned.report(cli::args::json_requested(args))
 }
 
@@ -251,15 +268,17 @@ fn run_spawn(args: &clap::ArgMatches) -> Outcome {
 /// # Errors
 ///
 /// The first check that failed; nothing was changed.
-fn run_update(args: &clap::ArgMatches) -> Result<(), CommandError> {
+fn run_update(args: &clap::ArgMatches) -> Outcome {
     let ssl = args.get_flag("ssl");
     if ssl {
         require_acme_sh()?;
     }
     let php = args.get_one::<PhpVersion>("php").copied();
     let (wordpress, setup) = require_config_inputs(args.get_flag("wp"), requested_setup(args)?)?;
-    update_site(site_name(args), wordpress, ssl, php, setup);
-    Ok(())
+    with_host_lock("update", args, || {
+        update_site(site_name(args), wordpress, ssl, php, setup);
+        Ok(CommandOutput::default())
+    })
 }
 
 /// Checks if the program is running with elevated privileges (root or sudo).

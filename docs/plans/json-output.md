@@ -1,6 +1,6 @@
 # Plan: machine-readable output (`--json`)
 
-**Status (2026-12-22):** audited, approved for implementation. Shipped: J0.1-J0.6, J1.1-J1.3, J2.1, J2.2, J4.1, J4.2. Line numbers refer to commit `453328e`; other work shifts them, so search by function name.
+**Status (2026-12-22):** audited, approved for implementation. Shipped: J0.1-J0.6, J1.1-J1.3, J2.1, J2.2, J3, J4.1, J4.2. Line numbers refer to commit `453328e`; other work shifts them, so search by function name.
 
 ## TLDR
 
@@ -254,7 +254,7 @@ Error codes and where they come from. "Rollback" = `rolled_back` or `partial`, b
 | `usage` | clap error | unchanged |
 | `not_root` | `main.rs:163` | unchanged |
 | `internal_error` | caught panic | `list`: unchanged; others, `spawn` after its rollback included: partial |
-| `busy`, `lock_failed` | J3 | unchanged |
+| `busy`, `lock_failed` | `cli::locking` | unchanged |
 | `acme_unavailable` | `main.rs:193`; `delete` refused because the registration cannot be checked (:900) | unchanged |
 | `wp_cli_unavailable` | `main.rs:254` | unchanged |
 | `config_invalid` | `main.rs:382`; `main.rs:430` when the file is at fault (see J1.3) | unchanged |
@@ -319,7 +319,7 @@ Written in J1.1, applied to **every** `--json` test, extended by each phase:
 main() -> ExitCode
   parse ── error + "--json" ──► usage document
   --json? ──► StdoutGuard: save fd 1, point fd 1 at stderr, colours off
-  catch_unwind { root check ► early checks ► host lock ► command } ► unlock
+  catch_unwind { root check ► host checks ► host lock ► command ► unlock }
   human: exit code only (text already printed)   json: envelope to the saved fd
 ```
 
@@ -334,7 +334,7 @@ main() -> ExitCode
 | `src/cli/recovery.rs` (pure) | `state`, `recovery` and rollback report of a failed `spawn` |
 | `src/utils/term.rs` (J0.6) | `out!`, `out_part!`, `err!` macros |
 | `src/utils/diag.rs` | Thread-local warning recorder |
-| `src/utils/host_lock.rs` (J3) | Host lock |
+| `src/utils/host_lock.rs`, `src/cli/locking.rs` | Host lock; its CLI side |
 
 Rules:
 
@@ -366,8 +366,8 @@ Rust 2024, MSRV 1.100. `serde` 1.0.230, `colored` 3 (present); `nix` 0.32 (prese
 | J1.3 ✅ | Preflight checks return errors | J1.1 | J1.2 | S | Easy |
 | J2.1 ✅ | `spawn` returns errors, one rollback call | J1.3 | J1.2 | M | Hard |
 | J2.2 ✅ | **`spawn --json`** | J1.2, J2.1, **E** | none | M | Medium |
-| J3 | Host lock and `--wait` | J2.2 | J4.1, J4.2 | M | Medium |
-| J4.1 | `activate`/`deactivate --json` | J2.2 | J3, J4.2 | S | Easy |
+| J3 ✅ | Host lock and `--wait` | J2.2 | J4.1, J4.2 | M | Medium |
+| J4.1 ✅ | `activate`/`deactivate --json` | J2.2 | J3, J4.2 | S | Easy |
 | J4.2 ✅ | `delete --json` | J2.2 | J3, J4.1 | S | Medium |
 | J5.1 | `update` returns errors | J4.x, **A** | none | M | Hard |
 | J5.2 | `update --json`: steps and final nginx result | J5.1 | none | M | Medium |
@@ -498,20 +498,16 @@ Every phase: validation suite and Docker e2e green; from J0.5 on the golden file
 - **Tests** (`tests/json_spawn.rs`): byte-for-byte documents and logs in `tests/golden/json/spawn/` (static, WordPress, `--setup`, `--ssl --setup`, odd profile passwords, warnings, name taken, one rollback, one `partial`); code, state and rollback steps of every refusal and failing step; both logins through WP-CLI and the login form; `recovery` run as given; SIGINT; hostile acme.sh output; lost documents; umask 077. Passwords are searched for in the log, the arguments and environment of all processes, and the files of the host, also after failed setup steps that print them. Shared helpers: `tests/support/spawn_env.rs`.
 - **For J5:** a failed command returns its `result` with `CommandError::with_output`, see J4.1.
 
-### J3: Host lock
+### J3: Host lock ✅
 
-**Goal:** overlapping runs take turns. The kernel frees the lock when its owner ends, even after `kill -9`. The wait limit is only for a run that is alive but slow or stuck.
+- **Shipped:** `utils::host_lock::with_lock`, `cli::locking::with_host_lock`, `--wait`, codes `busy` and `lock_failed`. README "Several runs at once" has the rules for users, `tests/json_lock.rs` the proofs.
+- **Why:** runs for the **same** site removed or rewrote each other's files, and a removed config broke runs for **other** sites: nginx expands `conf.d/*.conf` first and then opens each file, so its `nginx -t` failed on the missing one and a healthy spawn was reverted (seen in 4 of 60 runs of four parallel failing spawns, J0.3).
+- **Lock:** `flock` on `/run/e2sp.lock` (0600), `File::try_lock` every 500 ms, monotonic clock. Only `WouldBlock` means "held". The file is opened anew for each attempt, with `O_NOFOLLOW`, and must be a regular file of root. A mode with group or other bits (e.g. after `sudo touch`) is tightened to 0600 through the descriptor: whoever can open the file, even only to read, can lock it. **Remaining gap:** a descriptor opened before that still can, until its process ends. The file holds pid, start and command for messages only: untrusted text, never a basis for a decision. Creating it does not count as a change (`unchanged`).
+- **Hard to misuse:** the lock itself is private to `utils::host_lock`; a command runs as a closure inside `with_lock`, so no caller can drop it too early (`let _ = …`).
+- **Order:** before it only root, acme.sh, WP-CLI phar and config file; after it everything about the site. Do not move a check out. A new command locks unless `run_command` exempts it. Freed before `spawn`'s login summary and before the document.
+- **Frees itself:** return, panic, `process::exit` (`update`), signals, `kill -9`. Checked: during `acme.sh --issue` only e2sp has the file open (close-on-exec), and after `kill -9` the lock is free at once. acme.sh itself then gets SIGTERM, but its current child (e.g. `curl`) lives on **until it ends by itself**, not just a moment; WP-CLI's PHP was gone within a second.
 
-Why a lock: `delete`, `update` and `spawn` of the **same** site can overlap and remove or rewrite files the other one uses, and nothing is known about parallel runs of the real acme.sh. Parallel spawns of **different** sites that all succeed already work (36 static and 6 `--ssl --setup` in Docker), so "N spawns succeed" would test nothing. But removing a config can break another site's run: nginx expands `conf.d/*.conf` and then opens each file, so a rollback or `delete` in between makes the other run's `nginx -t` fail with `open() "…/<other site>.conf" failed (2: No such file or directory)`, and a healthy spawn is reverted (seen in 4 of 60 runs of four parallel failing spawns, J0.3).
-
-- `/run/e2sp.lock`, mode 0600. Open without truncating, then `File::try_lock()` every 500 ms until the limit. Only `WouldBlock` means "held"; any other error, or a file that cannot be opened, gives `lock_failed`.
-- `main` takes it for every command except `list`. **Before the lock:** only root, acme.sh, WP-CLI phar and config file (the checks in `main.rs`). **After it:** everything about the site, i.e. `check_spawn`, `prepare_setup`, `validate`, every existence, database and SSL check, and `update`'s config backup. That is today's structure; do not move a check out, or its answer can be stale once the lock is granted.
-- **Keep the `File` in a named variable** until the command ends. `let _ = …` or a temporary closes the file and frees the lock at once.
-- Release it **before** writing the document, so a slow reader does not block other runs.
-- After locking, truncate the file (`set_len(0)`, else the end of a longer old entry stays), then write pid, command with site name, and start time (Unix seconds) into the file. Waiting run, once, on stderr: `Waiting for another e2sp run (pid 1234, spawn shop.example.com, running for 95 s)...`. The same facts go into the `busy` message. If writing them fails, or a waiting run cannot read them, carry on without. They are information only: never decide anything from them, never steal the lock, never delete the file.
-- `--wait <SECONDS>` (0 to 86400) on every command that locks; `0` fails at once. Default `HOST_LOCK_WAIT` = **2400 s**.
-
-**Why 2400 s:** a run that hangs in its longest step and then hits every limit of the rollback still ends in time:
+**Why 2400 s:** a run that hangs in its longest step and then hits every limit of the rollback still ends in time (rows checked against the code; `constants.rs` breaks the build if a limit outgrows the wait):
 
 | Part | Constant | Seconds |
 |---|---|---|
@@ -522,12 +518,10 @@ Why a lock: `delete`, `update` and `spawn` of the **same** site can overlap and 
 | **Sum** | | **2220** |
 | Room for the steps that ran normally | | 180 |
 
-This is the worst case: a language download that hangs after the database exists. A hung certificate request has no database yet: 900 + 600 + 120 = 1620 s. The non-admin user is one local step (300 s), so the longest step does not change. A run in which every step hits its limit needs about two hours; waiting for that helps nobody. In `constants.rs`, `const _: () = assert!(HOST_LOCK_WAIT.as_secs() >= max(issue, network) + 2 * acme_local + 5 * db_io + 2 * nginx)` breaks the build if a limit outgrows the wait (checked; `max` needs a small `const fn`).
+This is the worst case: a language download that hangs after the database exists. A hung certificate request has no database yet: 900 + 600 + 120 = 1620 s. The non-admin user is one local step (300 s). The reload that J2.1 added to the rollback is the one in the table: it also runs after a *first* reload killed at its limit, but then those 60 s replace the longest step. A run in which every step hits its limit needs about two hours; waiting for that helps nobody. `delete` alone stays below it even if everything hangs: nginx 4 × 60 s, acme.sh 2 × 300 s, MySQL 10 × 120 s (look for leftovers: connect, `SELECT`, connect, `KILL`; drop: the five of the table and a `SELECT`), 2040 s in all.
 
-Limits to document: the wait is not first come, first served; after a `kill -9` a child such as acme.sh can live a moment longer; acme.sh's own renewal cron does not take the lock.
-A reader of stdout or stderr that stays open but stops reading blocks e2sp while it holds the lock (only the JSON document is written after the release): other runs then get `busy` after their wait.
-
-**Tests:** unit with a temp file: free, held, released, expired, holder killed while its child lives, short entry after a long one. Root e2e, the test holds the lock: `spawn` waits and changes nothing, then continues after the release; two spawns of **one name**: the second waits, then gets `site_exists`, `unchanged`; `--wait 0` gives `busy`, `unchanged`; `list` still works.
+- **Tests of the 60 s nginx limit** overlap on purpose, or their hangs would add up (six runs: 60 s → 6 min). They delete the lock file as soon as a run has it (`let_the_next_run_overlap`), so the next run locks a new file: no switch in e2sp, and it shows why nobody else may delete the file.
+- **Not covered:** see the README. New for callers: two runs of one name no longer collide, but the lock does not reserve a name, so "it was free before my run" proves nothing if another caller may use it too.
 
 ### J4.1: `activate` / `deactivate --json` ✅
 
@@ -554,7 +548,7 @@ A reader of stdout or stderr that stays open but stops reading blocks e2sp while
 
 ### J4.2: `delete --json` ✅
 
-- **Shipped:** `cli::delete` (moved out of `commands.rs`), `StepReport`, `StepStatus`, `KeepReason` and `DeleteReport` in `cli::outcome`, warning `acme_unusable`. What `delete` removes and prints is unchanged. README "`delete` from a program", `delete --help`.
+- **Shipped:** `cli::delete` (moved out of `commands.rs`), `StepReport`, `StepStatus`, `KeepReason` and `DeleteReport` in `cli::outcome`, warning `acme_unusable`. What `delete` removes and prints is unchanged, but for the reload without a site (below). README "`delete` from a program", `delete --help`.
 - **Open, waits for the user:** which resources `delete` may remove, see "What `delete` may remove" in [`wp-auto-setup.md`](wp-auto-setup.md#follow-ups). The contract is ready for the safer rule: a resource that is not proven to be the site's becomes a `kept` step with a new reason code, exit 0, `ok: true`. The README already says that later versions may keep more. What the rule must bring along:
   - **A repeat changes its answer:** after a successful `delete` that kept something, the same command finds leftovers without a config and is refused with `leftovers_found`, exit 1, where it is `existed: false`, exit 0, today. The README announces it.
   - **`recovery` must differ:** `delete <site> --force` would remove what this run kept because it was not proven. After such a run `recovery` must not contain `--force`: name the exact rest, or `[]`.
@@ -686,7 +680,7 @@ Entry `setup`. `installed` and `users`:
 ### J6: Wrap-up
 
 - One test runs every subcommand of `build_cli()` with `--json` as non-root and checks the document, so a new command without `--json` fails.
-- README "Use from scripts and agents" (exists since J2.2 for `spawn` and `list`): add the other commands, and `--wait` to its timeout advice (a caller's own limit must cover `--wait` plus the run). With the host lock, relax "one command per site at a time".
+- README "Use from scripts and agents" (exists since J2.2 for `spawn` and `list`): add the other commands.
 
 **Done when:** the README examples run as written in Docker, each branch of them.
 

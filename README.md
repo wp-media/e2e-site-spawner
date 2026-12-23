@@ -139,7 +139,21 @@ Database names fold `.` and `-` to `_` (`wp_<site>`), so `a-b.example.com` and `
 | `update <site> [--wp] [--ssl] [--php X.Y] [--setup [--profile NAME]]` | Switches an existing site's PHP-FPM version, adds WordPress to a static site and/or enables SSL on an HTTP-only deployment (an installed WordPress is switched to `https` URLs). `--php` has no default (omitted = keep the current version). `--setup` then finishes a not-yet-installed WordPress (no wizard), with values from a [setup profile](#setup-profiles). |
 | `list [--json]` | Displays all configured sites with their status, features, and management information. `--json` prints them as [one JSON document](#json-output). |
 
+Every command but `list` also takes `--wait <SECONDS>`, see [Several runs at once](#several-runs-at-once).
+
 Use `e2sp <command> --help` for command-specific usage text and examples.
+
+### Several runs at once
+
+Runs that change something take turns, whatever site they are for. A run that finds another one active says so once on stderr, `Waiting for another e2sp run (pid 1234, spawn shop.example.com, running for 95 s)...`, and starts when that one has ended, its rollback included. `list` never waits.
+
+- `--wait <SECONDS>` (0 to 86400, default 2400) limits the wait; `0` does not wait. Then: `✗ Another e2sp run is …` (`busy`), exit 1, nothing changed, safe to repeat. The default covers a run whose longest step hangs and whose whole rollback hangs too.
+- Everything about the site is checked after the wait: of two `spawn`s of one name, the second gets `site_exists`. Only root, acme.sh, WP-CLI and the config file are checked before it.
+- Waiting runs are not served in order. Ctrl-C while waiting changes nothing.
+- The lock is on `/run/e2sp.lock` and ends with its run, even after `kill -9`. Never delete that file while an e2sp runs: two runs could then overlap. Its text is only information; `sudo lslocks` shows who really has the lock.
+- Only root may use the file: e2sp sets a wider mode back to 0600 and refuses a file of another user (`lock_failed`). Whoever opened it before that can still block e2sp until that process ends.
+- **Not covered:** acme.sh's own renewal cron, anything else that changes nginx, MySQL or the site (other tools, people, the commands of `error.recovery`), and `list`, which can show a site that is just being created or removed. After a `kill -9` of e2sp, a program that acme.sh started (its `curl`) can live on without the lock until it ends by itself.
+- **No time limit ends these runs, and they keep the lock:** one that is stopped (Ctrl-Z, SIGSTOP), and one whose stdout or stderr nobody reads (only `spawn`'s login summary and the JSON document are written without the lock). [What to do](#troubleshooting).
 
 ### Command details
 
@@ -301,7 +315,7 @@ nginx must accept the configuration after the rename (`nginx -t`): if not, e.g. 
 
 | `error.code` | `state` | `result` | Meaning |
 | --- | --- | --- | --- |
-| `usage`, `not_root`, `invalid_site_name`, `nginx_invalid` | `unchanged` | `null` | As for `spawn` |
+| `usage`, `not_root`, `busy`, `lock_failed`, `invalid_site_name`, `nginx_invalid` | `unchanged` | `null` | As for `spawn` |
 | `site_not_found` | `unchanged` | `null` | `activate` only: there is no such site |
 | `site_not_managed`, `target_exists`, `name_conflict` | `unchanged` | `null` | The config is not e2sp's; both config names exist; only a site whose name differs in letter case exists |
 | `filesystem_failed` | `unchanged`, `partial` | set, or `null` if a directory e2sp needs is missing | The rename failed; `result` says what exists now. `partial`, `recovery: []`: both names exist, a person must compare them |
@@ -450,8 +464,8 @@ fi
 
 - **stdout** gets exactly one line, a JSON document (UTF-8), when everything else is done. **stderr** gets the usual text as a live log, without colours and passwords. Keep them apart (no `2>&1`, no `ssh -t`), and read both or send stderr to a file: a full pipe that nobody reads blocks e2sp. Never close stdout (`>&-`): the document is then lost without any notice.
 - **Nothing asks for input**; `sudo -n` fails instead of asking for a password.
-- **One command per site at a time**, a run you gave up on included.
-- **Killing a `spawn` rolls nothing back.** It normally takes seconds to minutes. If you need a timeout, allow at least 40 minutes: the longest step (900 s) and then a rollback in which everything hangs (1320 s) take 37. Send SIGTERM to `sudo`, which passes it on (`timeout` or Python's `Popen.terminate()` do). SIGKILL (`timeout -s KILL`, `Popen.kill()`, Python's `subprocess.run(timeout=…)`) ends only `sudo`: **e2sp runs on**. Before you touch the site, wait until `pgrep -x e2sp` finds nothing.
+- **Parallel calls are safe**: [runs take turns](#several-runs-at-once), also with one you gave up on. Only callers that use the same name must agree on who has it: the lock orders their runs, it does not reserve the name between two runs.
+- **Killing a `spawn` rolls nothing back.** It normally takes seconds to minutes. If you need a timeout, allow at least 40 minutes (the longest step, 900 s, and then a rollback in which everything hangs, 1320 s, take 37) **plus `--wait`**: 80 minutes by default, 45 with `--wait 300`. Send SIGTERM to `sudo`, which passes it on (`timeout` or Python's `Popen.terminate()` do). SIGKILL (`timeout -s KILL`, `Popen.kill()`, Python's `subprocess.run(timeout=…)`) ends only `sudo`: **e2sp runs on**. The next e2sp command waits for it; before you touch the site in another way, wait until `pgrep -x e2sp` finds nothing.
 
 | Exit code | Meaning | stdout |
 | --- | --- | --- |
@@ -462,7 +476,7 @@ fi
 | 3 | The document could not be written (reader gone, disk full), whatever the run did. stderr says so, and what is left to do | empty or cut |
 | other, or a signal | e2sp or `sudo` was killed | empty or cut |
 
-**No complete document, and neither exit 1 nor 2: the outcome is unknown.** The site may exist, half or complete; look at the log and `list --json`. Clean up automatically only if the name was free before the run: `list --json` had neither the site nor a warning about its config, and `/var/www/html/<site>` and `/etc/nginx/ssl/<site>` did not exist. Then, once e2sp has ended, `sudo -n e2sp delete <site>` removes what the run created (and an older acme.sh registration of the name). It never asks. Do not add `--force`: if `delete` refuses, a person must look.
+**No complete document, and neither exit 1 nor 2: the outcome is unknown.** The site may exist, half or complete; look at the log and `list --json`. Clean up automatically only if the name was free before the run: `list --json` had neither the site nor a warning about its config, and `/var/www/html/<site>` and `/etc/nginx/ssl/<site>` did not exist, and if nobody else can have used it since (your run may have been killed while it waited for theirs). Then `sudo -n e2sp delete <site>` removes what the run created (and an older acme.sh registration of the name). It never asks. Do not add `--force`: if `delete` refuses, a person must look.
 
 `--help` and `--version` print text and exit 0.
 
@@ -548,7 +562,7 @@ done || { echo "not cleaned up, a person must look" >&2; exit 1; }
 
 If all of them work after a `spawn`, nothing of the run is left and you can `spawn` again. If one fails (e.g. MySQL is down), fix the cause and go on with that command, but only while nobody has used the name again: `recovery` of a `spawn` removes only what that run created, e.g. `rm -r /var/www/html/shop.example.com`, but later the same path or database can belong to a new site. The one of a `delete` goes by the name alone: see [below](#delete-from-a-program).
 
-Retry automatically only after `wordpress_download_failed` and `database_failed`, a few times with a pause, and never while the state is `partial`. Do not loop on `ssl_failed`: Let's Encrypt limits failed attempts.
+Retry automatically only after `busy`, `wordpress_download_failed` and `database_failed`, a few times with a pause, and never while the state is `partial`. Do not loop on `ssl_failed`: Let's Encrypt limits failed attempts.
 
 `rollback` is `null` when none ran; a `step` is `nginx_config`, `site_directory`, `ssl_directory`, `acme_registration`, `database` or `nginx_reload`. A `message` that ends with a colon goes on in `details`. The shared WP-CLI state directory, which `--setup` creates on first use, never counts as a change.
 
@@ -561,6 +575,8 @@ Retry automatically only after `wordpress_download_failed` and `database_failed`
 | `config_invalid`, `profile_invalid` | `/etc/e2sp/config.toml` is unusable; the requested profile is missing or one of its values is |
 | `acme_unavailable`, `wp_cli_unavailable`, `php_unavailable`, `setup_preflight_failed`, `nginx_invalid` | The host is not ready: acme.sh, WP-CLI, that PHP-FPM version, PHP for WP-CLI, or the nginx configuration before any change |
 | `ssl_failed`, `wordpress_download_failed`, `wordpress_setup_failed`, `database_failed`, `nginx_config_failed`, `nginx_reload_failed`, `filesystem_failed` | That step failed. A time limit has no code of its own: `message` says so |
+| `busy` | Another e2sp run was active for all of `--wait`; `message` names it |
+| `lock_failed` | `/run/e2sp.lock` cannot be used, e.g. it is a symlink or belongs to another user, or `/run` is missing |
 | `internal_error` | A bug in e2sp |
 
 `warnings` lists what the run went on without, also when it failed: `code`, `path` (the file or directory concerned, else `null`) and `message`.
@@ -627,7 +643,7 @@ Retry automatically only after `wordpress_download_failed` and `database_failed`
 | `leftovers_found`, `site_not_managed`, `name_conflict` | Refused: no e2sp config, see above; a config that is not e2sp's; another site whose name differs only in letter case |
 | `files_in_use` | Refused: another nginx config uses the site's files, or that cannot be checked |
 | `acme_unavailable` | Refused: acme.sh has the domain, but cannot be run to remove it |
-| `nginx_invalid`, `invalid_site_name`, `filesystem_failed`, `usage`, `not_root`, `internal_error` | As for `spawn`; `filesystem_failed`: a directory e2sp needs is missing |
+| `busy`, `lock_failed`, `nginx_invalid`, `invalid_site_name`, `filesystem_failed`, `usage`, `not_root`, `internal_error` | As for `spawn`; `filesystem_failed`: a directory e2sp needs is missing |
 
 Warnings: `acme_unusable` (acme.sh cannot be asked, but nothing on the disk says that it knows the domain), `grant_not_revoked` and `mysql_session_not_ended` as above.
 
@@ -780,6 +796,12 @@ Because the release is assembled as a draft, any failure before the final step l
 - **`spawn`: `✗ Cannot create site '<site>': its SSL directory '…' already exists` / `its database '…' already exists`** – left over from an earlier site, or owned by something e2sp does not manage; nothing was changed. Look inside; if nobody needs it, remove it as the message says and retry. The check for other users of a database only reads `/var/www/html/<site>/wp-config.php`, so no hit is no proof that it is unused. `e2sp delete <site> --force` can remove more than the message names: anything left under the name (site and SSL directory, database, acme.sh registration).
 - **`acme.sh --issue timed out after 900 s and was killed`** – the issuance hung (typically a stalled connection to Let's Encrypt: acme.sh's own requests have no overall time limit), so e2sp killed acme.sh and everything it started, then failed the SSL step like any other acme.sh error (`spawn` is reverted, `update --ssl` restores the config; the domain's acme.sh registration is removed if this run created it). Check the server reaches `acme-v02.api.letsencrypt.org` and re-run. The other acme.sh commands (`--info`, `--install-cert`, `--remove`, `--version`) are limited to 300 s the same way (a timed-out `--info` shows no output: it would be the domain conf, which may hold hook credentials).
 - **Ctrl-C during a long step** (acme.sh, the WordPress download/extraction, a WP-CLI setup step) – each of these runs in its own process group, so e2sp first kills that whole group (including e.g. acme.sh's `curl`), then exits as interrupted. Nothing is rolled back: `e2sp delete <site>` removes what the interrupted `spawn` created. After an interrupted `update --ssl` the site keeps working over HTTP, but the next `--ssl` is refused while `/etc/nginx/ssl/<site>` exists: remove that directory (empty if the certificate was not installed yet), then re-run. The same applies to `SIGTERM` and a hangup, unless e2sp was started with that signal ignored (e.g. `SIGHUP` under `nohup`).
+- **`Waiting for another e2sp run …`** / **`✗ Another e2sp run is …`** – runs [take turns](#several-runs-at-once). The text names the active one (if that pid is gone, `sudo lslocks | grep e2sp.lock` names the process). If one of its steps hangs, its time limits end it. Two cases never end by themselves:
+  - Stopped (`ps -o stat= -p <pid>` starts with `T`): continue it with `fg` in its terminal, or `sudo kill -CONT <pid>`.
+  - Nobody reads its output (e.g. a paused terminal or pager, or a program that does not empty the pipe): read it.
+
+  The last resort is `sudo kill <pid>`, for a stopped run followed by `sudo kill -CONT <pid>`. That rolls nothing back: check its site afterwards.
+- **`✗ Cannot use the lock file /run/e2sp.lock: …`** – nothing was changed. If something is there that is no regular file, or belongs to another user than root, remove it while no e2sp runs (`sudo rm -r /run/e2sp.lock`); e2sp makes a new file. If it comes back, find out who may write to `/run`.
 - **`acme.sh did not issue a certificate` / domain verification failed** – the domain is not resolving to this server yet, or port 80 is blocked. Nothing is installed in that case, and the `spawn` is fully reverted (including the domain's acme.sh registration, if the spawn created it). Point the DNS record and re-run the same command: leftover acme.sh state from the failed attempt is detected and overwritten automatically.
 - **`WP-CLI is required for --setup`** – install the phar with the commands printed by the tool (or listed under [WordPress setup requirements](#wordpress-setup-requirements---setup)), making sure it is owned by `root` with mode `0755`. `… directory /usr/local[/bin] must not be group/world-writable (mode 2775)` (e.g. a legacy Debian `root:staff` layout): the phar is fine, fix the directory with the printed `sudo chown root:root <dir> && sudo chmod go-w <dir>`.
 - **`Cannot use /etc/e2sp/config.toml`** – nothing was created or changed. Every WordPress install and `--setup` reads the [config file](#setup-profiles), so a broken one blocks them (`--no-wp` spawns and other commands are unaffected). Fix what the message names: the TOML at the given line/column, a refused `wordpress.download_url` (the rule it breaks, see [WordPress download mirror](#wordpress-download-mirror)), or the file permissions (`sudo chown root:root /etc/e2sp/config.toml && sudo chmod 600 /etc/e2sp/config.toml`).

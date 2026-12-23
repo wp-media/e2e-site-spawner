@@ -24,6 +24,9 @@ pub mod delete;
 /// `--json` I/O: reserves stdout for the document and writes it.
 pub mod json_output;
 
+/// Takes the host lock for a command, or refuses it.
+pub mod locking;
+
 /// What a command reports back, and the `--json` document (pure).
 pub mod outcome;
 
