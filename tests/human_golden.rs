@@ -770,7 +770,8 @@ fn golden_delete_steps_fail_as_root() {
     });
 }
 
-/// nginx fails after the removals, alone and after a failed step.
+/// nginx fails after the removals, alone and after a failed step, and when there
+/// was nothing to remove.
 #[test]
 #[ignore]
 fn golden_delete_nginx_fails_as_root() {
@@ -802,6 +803,10 @@ fn golden_delete_nginx_fails_as_root() {
         golden.check("delete-config-unknown", 1, &e2sp_losing_nginx(&args));
         Site::assert_absent(site.0);
         reload_nginx();
+
+        let nothing = |command, run| Stubs::nginx(command, run, NGINX_FAILS).e2sp(&args);
+        golden.check("delete-nothing-config-invalid", 1, &nothing("-t", 2));
+        golden.check("delete-nothing-reload-fails", 1, &nothing("-s reload", 1));
     });
 }
 

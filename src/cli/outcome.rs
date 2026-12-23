@@ -396,8 +396,8 @@ pub struct DeleteReport {
     pub site: String,
     /// Whether there was anything to delete.
     pub existed: bool,
-    /// What happened to each part, in the order of the run; empty if there was
-    /// nothing to delete.
+    /// What happened to each part, in the order of the run. If there was nothing
+    /// to delete, only a database kept for another site and a failed reload.
     pub steps: Vec<StepReport>,
 }
 
@@ -420,8 +420,9 @@ pub struct StepReport {
 pub enum StepStatus {
     /// It was there and is gone.
     Removed,
-    /// There was nothing to remove.
-    Skipped,
+    /// It was not there: nothing to do, the goal is reached. Not `skipped`, which
+    /// is reserved for something wanted that was not done.
+    Absent,
     /// Left alone on purpose, which is no failure: it is, or may be, there.
     Kept,
     /// It did not work.
@@ -445,8 +446,8 @@ impl StepReport {
     }
 
     /// A step without anything to remove. `note` tells more, if not empty.
-    pub fn skipped(step: StepCode, note: &str) -> Self {
-        Self::new(step, StepStatus::Skipped, None, note)
+    pub fn absent(step: StepCode, note: &str) -> Self {
+        Self::new(step, StepStatus::Absent, None, note)
     }
 
     /// A step that kept its thing for `reason`, which `note` explains.
@@ -886,7 +887,7 @@ mod tests {
         let shared = KeepReason::UsedByOtherSite;
         let steps = vec![
             StepReport::removed(StepCode::SiteDirectory),
-            StepReport::skipped(StepCode::SslDirectory, ""),
+            StepReport::absent(StepCode::SslDirectory, ""),
             StepReport::kept(StepCode::Database, shared, "used by\n b.test"),
             StepReport::failed(
                 StepCode::AcmeRegistration,
@@ -911,7 +912,7 @@ mod tests {
                 r#"{"schema_version":1,"e2sp_version":"V","command":"delete","ok":true,"#,
                 r#""result":{"site":"a.test","existed":true,"steps":["#,
                 r#"{"step":"site_directory","status":"removed","code":null,"messages":[]},"#,
-                r#"{"step":"ssl_directory","status":"skipped","code":null,"messages":[]},"#,
+                r#"{"step":"ssl_directory","status":"absent","code":null,"messages":[]},"#,
                 r#"{"step":"database","status":"kept","code":"used_by_other_site","#,
                 r#""messages":["used by","b.test"]},"#,
                 r#"{"step":"acme_registration","status":"failed","code":"ssl_failed","#,

@@ -240,10 +240,10 @@ In the examples `e2sp_version` is illustrative and `details` is shortened.
 | Command | Fields |
 |---|---|
 | `activate`, `deactivate` | `site`, `exists`, `active` (null if no such site), `changed`. `deactivate` of an unknown site exits 0, as before, with `exists: false`; `activate` of one is `site_not_found`. |
-| `delete` | `site`, `existed` (`false` only if nothing of the site exists), `steps`; `status`: `removed`, `skipped` (nothing was there), `kept` (left on purpose), `failed` |
+| `delete` | `site`, `existed` (`false` only if nothing of the site exists), `steps`; `status`: `removed`, `absent`, `kept` (left on purpose), `failed` |
 | `update` | `site`, `url`, `php_version`, `ssl`, `steps`, `wordpress`; `status`: `changed`, `unchanged`, `undone`, `failed`, `skipped`. Details in J5.2 and J5.3 |
 
-`steps` is `[{step, status, code, messages}]` in execution order for both; `code` is an error code when `status` is `failed`, the reason when it is `kept` ([kept codes](#codes)), else `null`; both have `messages`. **`kept` is no failure**: the thing is, or may be, there, `ok` stays `true`, and a consumer that needs everything gone must look for it. A step code can repeat (`delete` removes an active and a deactivated config). `nginx_reload` is listed only when the final `nginx -t` or reload **failed**.
+`steps` is `[{step, status, code, messages}]` in execution order for both; `code` is an error code when `status` is `failed`, the reason when it is `kept` ([kept codes](#codes)), else `null`; both have `messages`. **`absent`**: it was not there, the goal is reached. **`skipped`**: wanted, but not done (e.g. because an earlier step failed), the goal is not reached. Never use one for the other: one consumer reads the `steps` of all commands. **`kept` is no failure**: the thing is, or may be, there, `ok` stays `true`, and a consumer that needs everything gone must look for it. A step code can repeat (`delete` removes an active and a deactivated config). `nginx_reload` is listed only when the final `nginx -t` or reload **failed**.
 
 ### Codes
 
@@ -555,11 +555,14 @@ A reader of stdout or stderr that stays open but stops reading blocks e2sp while
 ### J4.2: `delete --json` ✅
 
 - **Shipped:** `cli::delete` (moved out of `commands.rs`), `StepReport`, `StepStatus`, `KeepReason` and `DeleteReport` in `cli::outcome`, warning `acme_unusable`. What `delete` removes and prints is unchanged. README "`delete` from a program", `delete --help`.
-- **Open, waits for the user:** which resources `delete` may remove, see "What `delete` may remove" in [`wp-auto-setup.md`](wp-auto-setup.md#follow-ups). The contract is ready for the safer rule: a resource that is not proven to be the site's becomes a `kept` step with a new reason code, exit 0, `ok: true`. The README already says that later versions may keep more. Tools that ignore `kept` go on working; no field, code or exit code changes.
-- **`removed` is never said of something that was not there,** or the rule above would later turn it into another status. So the document tells a missing site directory and a missing database (note 1008 of `DROP DATABASE IF EXISTS`, `db::drop_database_if_present`) as `skipped`, although the text only says `ok`.
+- **Open, waits for the user:** which resources `delete` may remove, see "What `delete` may remove" in [`wp-auto-setup.md`](wp-auto-setup.md#follow-ups). The contract is ready for the safer rule: a resource that is not proven to be the site's becomes a `kept` step with a new reason code, exit 0, `ok: true`. The README already says that later versions may keep more. What the rule must bring along:
+  - **A repeat changes its answer:** after a successful `delete` that kept something, the same command finds leftovers without a config and is refused with `leftovers_found`, exit 1, where it is `existed: false`, exit 0, today. The README announces it.
+  - **`recovery` must differ:** `delete <site> --force` would remove what this run kept because it was not proven. After such a run `recovery` must not contain `--force`: name the exact rest, or `[]`.
+- **`removed` is never said of something that was not there,** or the rule above would later turn it into another status. So the document tells a missing site directory and a missing database as `absent`, although the text only says `ok`. `db::drop_database_if_present` asks before the drop: the note of `DROP DATABASE IF EXISTS` is missing with `sql_notes = 0` or `max_error_count = 0`, and MariaDB is going to remove `sql_notes`.
 - Codes of failed steps: `site_directory`, `nginx_config`, `ssl_directory` → `filesystem_failed`; `acme_registration` → `ssl_failed`; `database` → `database_failed`, also when it is not dropped because nobody can tell which sites use it. A grant that stays is only the warning `grant_not_revoked`, exit 0.
-- Nothing to delete → `ok: true`, `existed: false`, `steps: []`, also when another site uses the database of that name (only the log has the note).
-- Outcome after the removals (`steps` always filled, state always `partial`):
+- Nothing to delete → `ok: true`, `existed: false`. `steps` has only a `kept` database that another site uses, so that "is anything left?" has the same answer in every run, and a failed `nginx_reload`.
+- **Nothing to delete reloads nginx too** (`nginx -t`, reload; silent if both work): after a `delete` killed before its reload nothing is left on the disk, but nginx still serves the site, HTTPS included, and a repeat must end that. If it fails: rows 1 and 2 below with `existed: false`, also `partial`: this run changed nothing, but e2sp cannot prove that nothing of the site remains. In human mode this is exit 1 as well (was 0), also with a stopped nginx.
+- Outcome after the removals (state always `partial`):
 
 | Removals | Final nginx | `error.code` | `recovery` |
 |---|---|---|---|

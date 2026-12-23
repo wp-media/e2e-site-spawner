@@ -21,12 +21,12 @@ mod support;
 
 use std::fs::File;
 use std::io::Write;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use nix::sys::signal::{SigHandler, Signal, kill, signal};
+use nix::sys::signal::Signal;
 
 use golden::{directory_problems, golden_test};
 use json::{DeleteResult, Document, ErrorObject, Step};
@@ -50,9 +50,14 @@ fn document(out: &Output) -> Document<DeleteResult> {
     let mut failed = false;
     for step in steps {
         step.assert_valid(&[("failed", "error"), ("kept", "kept")]);
-        let known = ["removed", "skipped", "kept", "failed"];
+        let known = ["removed", "absent", "kept", "failed"];
         assert!(known.contains(&&*step.status), "{step:?}");
         failed |= step.status == "failed";
+    }
+    if let Some(result) = document.result.as_ref().filter(|result| !result.existed) {
+        // Nothing was removed: only what is still there, or served, is named.
+        let named = |step: &Step| step.status == "kept" || step.step == "nginx_reload";
+        assert!(result.steps.iter().all(named), "{result:?}");
     }
     // A refusal has no result; every other error has a failed step.
     let refused = document.error.is_some() && document.result.is_none();
@@ -130,6 +135,58 @@ fn image_or_skip(test: &str) -> bool {
 /// Name of the database of `site`.
 fn database_of(site: &Site) -> String {
     format!("wp_{}", site.0.replace(['.', '-'], "_"))
+}
+
+/// Interrupts `e2sp delete <site> --json` as by Ctrl-C, once a program of
+/// `stubs` hangs and says so with the file `$dir/hangs`. There is no document.
+fn interrupted(site: &Site, stubs: &Stubs) {
+    let mut command = Command::new(E2SP);
+    command
+        .args(["delete", site.0, "--json"])
+        .env("PATH", stubs.path());
+    let (status, stdout) = interrupt_when(command, &stubs.0.path().join("hangs"));
+    assert_eq!(status.signal(), Some(Signal::SIGINT as i32));
+    assert!(stdout.is_empty(), "{stdout:?}");
+}
+
+/// nginx's answer on port 80 to `GET /` for `host`, without the `Date` header.
+fn http_answer(host: &str) -> String {
+    let mut curl = Command::new("curl");
+    curl.args(["-si", "-H", &format!("Host: {host}"), "http://127.0.0.1/"]);
+    let out = curl.output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let answer = String::from_utf8_lossy(&out.stdout).into_owned();
+    let lines = answer.lines().filter(|line| !line.starts_with("Date:"));
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// Whether nginx presents a certificate of `site` on port 443.
+fn tls_is_served(site: &Site) -> bool {
+    let args = ["s_client", "-connect", "127.0.0.1:443", "-servername"];
+    let mut openssl = Command::new("openssl");
+    let out = openssl.args(args).arg(site.0).stdin(Stdio::null()).output();
+    let shown = String::from_utf8_lossy(&out.unwrap().stdout).replace(' ', "");
+    shown.contains(&format!("CN={}", site.0))
+}
+
+/// Whether nginx still has a server block of `site`, for HTTP and for HTTPS.
+fn served(site: &Site) -> (bool, bool) {
+    let unknown = http_answer("json-unknown.e2sp.test");
+    (http_answer(site.0) != unknown, tls_is_served(site))
+}
+
+/// Waits until nginx serves `site` as `expected` ([`served`]): a reload takes
+/// effect a moment after the command.
+fn assert_served(site: &Site, expected: (bool, bool)) {
+    let started = Instant::now();
+    loop {
+        let found = served(site);
+        if found == expected {
+            return;
+        }
+        assert!(started.elapsed() < Duration::from_secs(10), "{found:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Asserts that nothing of `site` is left, its database included.
@@ -215,9 +272,9 @@ fn delete_sites_as_root() {
         let expected = [
             ("site_directory", "removed"),
             ("nginx_config", "removed"),
-            ("acme_registration", "skipped"),
-            ("ssl_directory", "skipped"),
-            ("database", "skipped"),
+            ("acme_registration", "absent"),
+            ("ssl_directory", "absent"),
+            ("database", "absent"),
         ];
         assert_eq!(endings(&deleted(&out).steps), expected);
         golden.check("nothing", 0, &delete(&site, &[]));
@@ -230,7 +287,7 @@ fn delete_sites_as_root() {
     std::fs::remove_dir_all(format!("/var/www/html/{}", site.0)).unwrap();
     let steps = deleted(&delete(&site, &[])).steps;
     let expected = [
-        ("site_directory", "skipped"),
+        ("site_directory", "absent"),
         ("nginx_config", "removed"),
         ("nginx_config", "removed"),
     ];
@@ -260,10 +317,21 @@ fn delete_keeps_a_shared_database_as_root() {
         let last = steps.last().unwrap();
         assert_eq!((&*last.step, &*last.status), ("database", "kept"));
         assert_eq!(last.code.as_deref(), Some("used_by_other_site"));
+        assert!(Database::sql("USE wp_json_kept_e2sp_test"));
+        // The second run says so too: the database is still there.
+        let still_kept = |out: &Output| {
+            let again = deleted(out);
+            assert!(!again.existed);
+            assert_eq!(endings(&again.steps), [("database", "kept")]);
+            assert_eq!(again.steps[0].code.as_deref(), Some("used_by_other_site"));
+        };
+        let out = delete(&site, &[]);
+        golden.check("nothing-kept", 0, &out);
+        still_kept(&out);
+        let out = delete(&site, &["--force"]);
+        golden.check("nothing-kept-forced", 0, &out);
+        still_kept(&out);
     });
-    assert!(Database::sql("USE wp_json_kept_e2sp_test"));
-    let again = deleted(&delete(&site, &["--force"]));
-    assert!(!again.existed && again.steps.is_empty());
     assert!(Database::sql("USE wp_json_kept_e2sp_test"));
 }
 
@@ -381,7 +449,7 @@ fn delete_leftovers_as_root() {
         golden.check("leftovers-forced", 0, &out);
         let result = deleted(&out);
         assert!(result.existed);
-        assert_eq!(endings(&result.steps)[1], ("nginx_config", "skipped"));
+        assert_eq!(endings(&result.steps)[1], ("nginx_config", "absent"));
     });
     assert_nothing_left(&site);
 }
@@ -508,6 +576,74 @@ fn delete_ends_partial_when_nginx_fails_as_root() {
     assert!(error.message.contains("could not be checked"), "{error:?}");
     assert!(error.recovery.is_empty());
     reload_nginx();
+}
+
+/// nginx fails after nothing was found: the same codes as after a removal, as it
+/// may still serve the site. A kept database is named all the same.
+#[test]
+#[ignore]
+fn delete_of_nothing_is_partial_when_nginx_fails_as_root() {
+    let _root = root_test_lock();
+    if !image_or_skip("delete_of_nothing_is_partial_when_nginx_fails_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-gone.e2sp.test");
+    let args = ["delete", site.0, "--json"];
+    let fails = |command: &str, run: u32, code: &str| {
+        let out = Stubs::nginx(command, run, NGINX_FAILS).e2sp(&args);
+        let document = document(&out);
+        let (error, result) = (document.error.unwrap(), document.result.unwrap());
+        assert_eq!((&*error.code, result.existed), (code, false));
+        assert!(error.message.contains("may still serve it"), "{error:?}");
+        assert!(error.details.iter().any(|line| line == "| nginx: injected"));
+        recover(&error.recovery);
+        (out, error.recovery, result.steps)
+    };
+    golden_test(&golden_dir(), E2SP, |golden| {
+        let (out, recovery, steps) = fails("-t", 2, "nginx_config_failed");
+        golden.check("nothing-config-invalid", 1, &out);
+        assert!(recovery.is_empty());
+        assert_eq!(endings(&steps), [("nginx_reload", "failed")]);
+
+        let _database = Database::create("wp_json_gone_e2sp_test");
+        let other = format!("{CONF_D}/json.gone.e2sp.test.conf");
+        let _other = TestFile::create(other, "server {}\n");
+        let (out, recovery, steps) = fails("-s reload", 1, "nginx_reload_failed");
+        golden.check("nothing-reload-fails", 1, &out);
+        assert_eq!(recovery, [RELOAD]);
+        let expected = [("database", "kept"), ("nginx_reload", "failed")];
+        assert_eq!(endings(&steps), expected);
+    });
+}
+
+/// acme.sh no longer knows the domain when it is asked to remove it: that is
+/// what `delete` wants.
+#[test]
+#[ignore]
+fn registration_that_vanishes_is_absent_as_root() {
+    let _root = root_test_lock();
+    if !image_or_skip("registration_that_vanishes_is_absent_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-unreg.e2sp.test");
+    for answer in [
+        "is not an issued domain, skipping.",
+        "has already been removed.",
+    ] {
+        spawn_complete(&site);
+        // Removes it first, as another run would.
+        let script = format!(
+            "/usr/local/bin/acme.sh \"$@\" || exit\n\
+             [ \"$1\" != --remove ] || {{ echo '{} {answer}' >&2; exit 1; }}",
+            site.0
+        );
+        let out = Stubs::new()
+            .with("acme.sh", &script)
+            .e2sp(&["delete", site.0, "--json"]);
+        let steps = deleted(&out).steps;
+        assert_eq!(endings(&steps)[2], ("acme_registration", "absent"));
+        assert_nothing_left(&site);
+    }
 }
 
 /// acme.sh's output is untrusted: cleaned, and cut before it fills the document.
@@ -662,33 +798,32 @@ fn sigint_leaves_stdout_empty_as_root() {
         "[ \"$1\" = --remove ] || exec /usr/local/bin/acme.sh \"$@\"\n\
          : > \"$dir/hangs\"\nexec sleep 600",
     );
-    let mut command = Command::new(E2SP);
-    command
-        .args(["delete", site.0, "--json"])
-        .env("PATH", stubs.path());
-    command.stdout(Stdio::piped()).stderr(Stdio::null());
-    // The tests may have been started with SIGINT ignored.
-    // SAFETY: only calls sigaction, which is async-signal-safe.
-    unsafe {
-        command.pre_exec(|| {
-            signal(Signal::SIGINT, SigHandler::SigDfl)?;
-            Ok(())
-        });
-    }
-    let child = command.spawn().unwrap();
-    let hangs = stubs.0.path().join("hangs");
-    let started = Instant::now();
-    while !hangs.exists() && started.elapsed() < Duration::from_secs(60) {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id()).unwrap());
-    kill(pid, Signal::SIGINT).unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(hangs.exists(), "acme.sh never hung");
-    assert_eq!(out.status.signal(), Some(Signal::SIGINT as i32));
-    assert!(out.stdout.is_empty(), "{out:?}");
+    interrupted(&site, &stubs);
 
     refused(&delete(&site, &[]), "leftovers_found");
     assert!(deleted(&delete(&site, &["--force"])).existed);
     assert_nothing_left(&site);
+}
+
+/// Killed in its last step, the reload: everything is removed, but nginx still
+/// serves the site from memory. The repeat finds nothing and ends that too.
+#[test]
+#[ignore]
+fn repeat_of_a_killed_delete_unloads_the_site_as_root() {
+    let _root = root_test_lock();
+    if !image_or_skip("repeat_of_a_killed_delete_unloads_the_site_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-del-kill.e2sp.test");
+    spawn_complete(&site);
+    assert_served(&site, (true, true));
+    let hangs = "[ \"$1\" != -s ] || { : > \"$dir/hangs\"; exec sleep 600; }\n\
+                 exec /usr/sbin/nginx \"$@\"";
+    interrupted(&site, &Stubs::new().with("nginx", hangs));
+    assert_nothing_left(&site);
+    assert_served(&site, (true, true));
+
+    let again = deleted(&delete(&site, &[]));
+    assert!(!again.existed && again.steps.is_empty(), "{again:?}");
+    assert_served(&site, (false, false));
 }

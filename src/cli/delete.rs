@@ -27,7 +27,7 @@ use crate::nginx::config::{
     ConfigCheckError, NginxConfig, dump_nginx_configuration, validate_nginx_configuration,
 };
 use crate::nginx::managed::{ConfigRole, DeleteDecision, SiteConfigs, delete_decision};
-use crate::nginx::{ReloadError, reload_nginx};
+use crate::nginx::{ReloadError, reload_nginx, reload_nginx_quietly};
 use crate::utils::leftovers::{
     Leftover, NoConfigDelete, find_leftovers, no_config_delete_decision,
 };
@@ -47,7 +47,8 @@ use crate::utils::{db, sites};
 ///
 /// # Returns
 ///
-/// A [`DeleteReport`]. That nothing of the site exists is no error.
+/// A [`DeleteReport`]. That nothing of the site exists is no error; nginx is
+/// reloaded all the same, as an interrupted earlier run may not have done it.
 ///
 /// # Errors
 ///
@@ -65,19 +66,22 @@ pub fn delete_site(site_name: &str, force: bool) -> Outcome {
     check_nginx_before_delete()?;
     check_name_and_paths(&nginx_config)?;
     let site = Site::inspect(nginx_config);
-    let Some(approved) = check_delete(&site, force)? else {
-        let lost = format!("  Site '{site_name}' did not exist; nothing was changed.");
-        return Ok(output(site_name, false, Vec::new(), lost));
-    };
-    let mut steps = remove_everything(&site, &approved);
-    let nginx = load_without_site(site_name, any_failed(&steps));
-    steps.extend(nginx);
-    match failure(&site, &steps) {
-        None => {
+    let (existed, steps, lost) = match check_delete(&site, force)? {
+        Checked::Remove(approved) => {
+            let mut steps = remove_everything(&site, &approved);
+            let nginx = load_without_site(site_name, any_failed(&steps));
+            steps.extend(nginx);
             let lost = format!("  Site '{site_name}' was deleted.");
-            Ok(output(site_name, true, steps, lost))
+            (true, steps, lost)
         }
-        Some(error) => Err(error.with_output(output(site_name, true, steps, String::new()))),
+        Checked::Nothing(shared) => {
+            let lost = format!("  Site '{site_name}' did not exist; nothing was changed.");
+            (false, finish_absent_site(site_name, &shared), lost)
+        }
+    };
+    match failure(&site, &steps) {
+        None => Ok(output(site_name, existed, steps, lost)),
+        Some(error) => Err(error.with_output(output(site_name, existed, steps, String::new()))),
     }
 }
 
@@ -132,6 +136,15 @@ impl Site {
     }
 }
 
+/// The answer of [`check_delete`].
+enum Checked {
+    /// Nothing of the site exists. The leftovers can only be a database that
+    /// belongs to another site ([`Leftover::SharedDatabase`]).
+    Nothing(Vec<Leftover>),
+    /// The site, or its leftovers, may be removed.
+    Remove(Approved),
+}
+
 /// What [`check_delete`] found out for the removal.
 struct Approved {
     /// The managed configs to remove; none for leftovers.
@@ -173,20 +186,20 @@ fn check_nginx_before_delete() -> Result<(), CommandError> {
 ///
 /// # Returns
 ///
-/// `None` if nothing of the site exists (already said).
+/// What to do; nothing is printed about it yet.
 ///
 /// # Errors
 ///
 /// `site_not_managed` (a config of the site is not e2sp's), or the error of
 /// [`check_dirs_unused_elsewhere`], [`check_acme_registration`] or
 /// [`check_leftovers_forced`]; printed.
-fn check_delete(site: &Site, force: bool) -> Result<Option<Approved>, CommandError> {
+fn check_delete(site: &Site, force: bool) -> Result<Checked, CommandError> {
     match delete_decision(&site.configs) {
         DeleteDecision::Proceed(configs) => {
             check_dirs_unused_elsewhere(site.name(), &site.nginx)?;
             let registration = ssl::is_registered_with_acme_if_installed(site.name());
             let acme_registered = check_acme_registration(site.name(), registration)?;
-            Ok(Some(Approved {
+            Ok(Checked::Remove(Approved {
                 configs,
                 acme_registered,
             }))
@@ -196,12 +209,7 @@ fn check_delete(site: &Site, force: bool) -> Result<Option<Approved>, CommandErr
             Err(CommandError::refusal(ErrorCode::SiteNotManaged, &lines))
         }
         DeleteDecision::NoConfig => {
-            let registered =
-                check_leftovers_forced(site.name(), &site.nginx, &site.configured, force)?;
-            Ok(registered.map(|acme_registered| Approved {
-                configs: Vec::new(),
-                acme_registered,
-            }))
+            check_leftovers_forced(site.name(), &site.nginx, &site.configured, force)
         }
     }
 }
@@ -272,6 +280,82 @@ fn load_without_site(site_name: &str, step_failed: bool) -> Option<StepReport> {
         err!("{}", partial_delete_message(site_name));
     }
     None
+}
+
+/// Ends the `delete` of a site of which nothing exists. nginx may still serve it
+/// from memory, if an earlier `delete` was killed or could not reload it: so
+/// nginx is reloaded here too, which is only shown if it fails.
+///
+/// # Arguments
+///
+/// * `site_name` - The site.
+/// * `shared` - From [`Checked::Nothing`].
+///
+/// # Returns
+///
+/// An entry per kept database, and one if nginx was not reloaded.
+fn finish_absent_site(site_name: &str, shared: &[Leftover]) -> Vec<StepReport> {
+    let mut steps: Vec<StepReport> = shared.iter().filter_map(kept_leftover).collect();
+    if let Some(failed) = unload_absent_site(site_name) {
+        steps.push(failed);
+        return steps;
+    }
+    out!("✓ Site '{site_name}' does not exist; nothing to delete.");
+    for leftover in shared {
+        out!("  Note: {leftover}.");
+    }
+    steps
+}
+
+/// The entry of a leftover that `delete` keeps for another site; `None` for any
+/// other.
+fn kept_leftover(leftover: &Leftover) -> Option<StepReport> {
+    match leftover {
+        Leftover::SharedDatabase { name, sites } => {
+            Some(kept_for_other_sites(name, sites).report(StepCode::Database))
+        }
+        _ => None,
+    }
+}
+
+/// Checks the configuration and reloads nginx, without output if both work. The
+/// check at the start of the run can be minutes old (acme.sh is asked since).
+///
+/// # Arguments
+///
+/// * `site_name` - The site, of which nothing exists.
+///
+/// # Returns
+///
+/// The entry of what failed, printed.
+fn unload_absent_site(site_name: &str) -> Option<StepReport> {
+    if let Err(e) = validate_nginx_configuration() {
+        let text = absent_not_unloaded_text(site_name, &e.to_string());
+        err!("{text}");
+        let code = ErrorCode::NginxConfigFailed;
+        return Some(StepReport::failed(StepCode::NginxReload, code, &text));
+    }
+    let e = reload_nginx_quietly().err()?;
+    // nginx's own output is already printed.
+    err!("{}", absent_not_unloaded_text(site_name, &e.to_string()));
+    let text = absent_not_unloaded_text(site_name, &e.with_output());
+    let code = ErrorCode::NginxReloadFailed;
+    Some(StepReport::failed(StepCode::NginxReload, code, &text))
+}
+
+/// Message for a site of which nothing exists, but that nginx may still serve
+/// (pure).
+///
+/// # Arguments
+///
+/// * `site_name` - The site.
+/// * `cause` - Why nginx was not reloaded.
+fn absent_not_unloaded_text(site_name: &str, cause: &str) -> String {
+    format!(
+        "✗ Site '{site_name}' does not exist, but Nginx could not be reloaded and may still serve it.\n\
+         Nginx error: \n{cause}\n  \
+         Fix the cause, then run: sudo nginx -t && sudo systemctl reload nginx"
+    )
 }
 
 /// The entry of a final `nginx -t` that did not succeed.
@@ -478,7 +562,7 @@ fn is_acme_not_registered_error(error: &str) -> bool {
 }
 
 /// Handles `delete` of a site name with no e2sp config
-/// ([`no_config_delete_decision`]): reports that nothing of it exists,
+/// ([`no_config_delete_decision`]): finds that nothing of it exists,
 /// refuses its leftovers unless `force`, and lets `delete` remove them when
 /// `force` is set and [`check_acme_registration`] allows it.
 ///
@@ -491,9 +575,8 @@ fn is_acme_not_registered_error(error: &str) -> bool {
 ///
 /// # Returns
 ///
-/// Whether acme.sh registers the domain (asked once, after the letter-case
-/// refusal, and shared with the leftovers list); `None` if there is nothing to
-/// delete (already said).
+/// What to do. Whether acme.sh registers the domain is asked once, after the
+/// letter-case refusal, and shared with the leftovers list.
 ///
 /// # Errors
 ///
@@ -508,7 +591,7 @@ fn check_leftovers_forced(
     nginx_config: &NginxConfig,
     configured: &Result<Vec<String>, String>,
     force: bool,
-) -> Result<Option<bool>, CommandError> {
+) -> Result<Checked, CommandError> {
     check_case_variant(site_name, configured)?;
     let acme_registration = ssl::is_registered_with_acme_if_installed(site_name);
     let leftovers = find_leftovers(
@@ -520,25 +603,21 @@ fn check_leftovers_forced(
         acme_registration.clone(),
     );
     match no_config_delete_decision(&leftovers, force) {
-        NoConfigDelete::NothingToDelete => {
-            out!("✓ Site '{site_name}' does not exist; nothing to delete.");
-            // Only a database another site maps to can be left: inform, keep it.
-            for leftover in &leftovers {
-                out!("  Note: {leftover}.");
-            }
-            Ok(None)
-        }
+        NoConfigDelete::NothingToDelete => Ok(Checked::Nothing(leftovers)),
         NoConfigDelete::Refuse => Err(CommandError::refusal(
             ErrorCode::LeftoversFound,
             &leftovers_refusal(site_name, &leftovers),
         )),
         NoConfigDelete::CleanLeftovers => {
             check_dirs_unused_elsewhere(site_name, nginx_config)?;
-            let registered = check_acme_registration(site_name, acme_registration)?;
+            let acme_registered = check_acme_registration(site_name, acme_registration)?;
             out!(
                 "⚠ Site '{site_name}' has no e2sp Nginx config; removing its leftovers (--force)."
             );
-            Ok(Some(registered))
+            Ok(Checked::Remove(Approved {
+                configs: Vec::new(),
+                acme_registered,
+            }))
         }
     }
 }
@@ -590,10 +669,8 @@ fn leftovers_refusal(site_name: &str, leftovers: &[Leftover]) -> Vec<String> {
 enum StepDone {
     /// The resource was removed.
     Removed,
-    /// There was nothing to remove; not worth a line.
-    Absent,
-    /// There was nothing to remove, as the (`✓`) line says.
-    Skipped(String),
+    /// There was nothing to remove, as the (`✓`) line says, if any.
+    Absent(Option<String>),
     /// The resource is, or may be, there, and is kept on purpose for the reason
     /// the (`✓`) line explains.
     Kept(KeepReason, String),
@@ -602,14 +679,24 @@ enum StepDone {
 impl StepDone {
     /// [`Self::Removed`] or [`Self::Absent`], by whether something was there.
     fn by_presence(existed: bool) -> Self {
-        if existed { Self::Removed } else { Self::Absent }
+        if existed {
+            Self::Removed
+        } else {
+            Self::Absent(None)
+        }
+    }
+
+    /// [`Self::Absent`] with a line that says so.
+    fn absent(note: impl Into<String>) -> Self {
+        Self::Absent(Some(note.into()))
     }
 
     /// The line for people, if any.
     fn note(&self) -> Option<&str> {
         match self {
-            Self::Removed | Self::Absent => None,
-            Self::Skipped(note) | Self::Kept(_, note) => Some(note),
+            Self::Removed => None,
+            Self::Absent(note) => note.as_deref(),
+            Self::Kept(_, note) => Some(note),
         }
     }
 
@@ -617,8 +704,7 @@ impl StepDone {
     fn report(&self, step: StepCode) -> StepReport {
         match self {
             Self::Removed => StepReport::removed(step),
-            Self::Absent => StepReport::skipped(step, ""),
-            Self::Skipped(note) => StepReport::skipped(step, note),
+            Self::Absent(note) => StepReport::absent(step, note.as_deref().unwrap_or("")),
             Self::Kept(reason, note) => StepReport::kept(step, *reason, note),
         }
     }
@@ -695,7 +781,7 @@ fn remove_site_configs(configs: &SiteConfigs, roles: &[ConfigRole]) -> Vec<StepR
         return vec![report_delete_step(
             StepCode::NginxConfig,
             "Attempting to remove Nginx configuration",
-            Ok(StepDone::Skipped(note.into())),
+            Ok(StepDone::absent(note)),
         )];
     }
     let remove = |role: &ConfigRole| {
@@ -719,8 +805,8 @@ fn remove_site_configs(configs: &SiteConfigs, roles: &[ConfigRole]) -> Vec<StepR
 fn unregister_acme_step(site_name: &str, registered: bool) -> Result<StepDone, String> {
     match unregister_deleted_site_from_acme(site_name, registered) {
         Ok(true) => Ok(StepDone::Removed),
-        Ok(false) => Ok(StepDone::Skipped(
-            "Site is not registered with acme, skipping removal.".into(),
+        Ok(false) => Ok(StepDone::absent(
+            "Site is not registered with acme, skipping removal.",
         )),
         Err(e) => Err(format!("Failed to remove site from acme: {e}")),
     }
@@ -732,7 +818,7 @@ fn unregister_acme_step(site_name: &str, registered: bool) -> Result<StepDone, S
 ///
 /// * `ssl_root` - The site's SSL directory, if known.
 fn remove_ssl_dir_step(ssl_root: Option<&str>) -> Result<StepDone, String> {
-    let absent = || StepDone::Skipped("No SSL directory found, skipping removal.".into());
+    let absent = || StepDone::absent("No SSL directory found, skipping removal.");
     let Some(dir) = ssl_root else {
         return Ok(absent());
     };
@@ -760,7 +846,7 @@ fn drop_database_step(
     configured: &Result<Vec<String>, String>,
 ) -> Result<StepDone, String> {
     if let Err(e) = db::validate_db_name(db_name) {
-        return Ok(StepDone::Skipped(format!(
+        return Ok(StepDone::absent(format!(
             "No database to drop: '{db_name}' cannot exist ({e})."
         )));
     }
@@ -768,17 +854,18 @@ fn drop_database_step(
         DbDrop::Drop => db::drop_database_if_present(db_name)
             .map(StepDone::by_presence)
             .map_err(|e| format!("Failed to drop database '{db_name}': {e}")),
-        DbDrop::KeepShared(sites) => Ok(StepDone::Kept(
-            KeepReason::UsedByOtherSite,
-            format!(
-                "Database '{db_name}' is used by site '{}'; not dropped.",
-                sites.join("', '")
-            ),
-        )),
+        DbDrop::KeepShared(sites) => Ok(kept_for_other_sites(db_name, &sites)),
         DbDrop::KeepUnknown(e) => Err(format!(
             "Database '{db_name}' not dropped: cannot check which sites use it: {e}"
         )),
     }
+}
+
+/// The database `db_name`, kept because the other `sites` use it.
+fn kept_for_other_sites(db_name: &str, sites: &[String]) -> StepDone {
+    let sites = sites.join("', '");
+    let note = format!("Database '{db_name}' is used by site '{sites}'; not dropped.");
+    StepDone::Kept(KeepReason::UsedByOtherSite, note)
 }
 
 /// A directory `delete` would remove, and the other configs that use it
@@ -1070,8 +1157,8 @@ mod tests {
         );
         assert_eq!(
             unregister_acme_step("a.test", false),
-            Ok(StepDone::Skipped(
-                "Site is not registered with acme, skipping removal.".into()
+            Ok(StepDone::absent(
+                "Site is not registered with acme, skipping removal."
             ))
         );
     }
@@ -1098,7 +1185,7 @@ mod tests {
 
         // No configs: nothing to remove, must not fail or create anything.
         let steps = remove_site_configs(&configs, &[]);
-        assert_eq!(statuses(&steps), [StepStatus::Skipped]);
+        assert_eq!(statuses(&steps), [StepStatus::Absent]);
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
     }
 
@@ -1139,11 +1226,8 @@ mod tests {
         let reason = KeepReason::UsedByOtherSite;
         for (result, entry) in [
             (Ok(StepDone::Removed), StepReport::removed(step)),
-            (Ok(StepDone::Absent), StepReport::skipped(step, "")),
-            (
-                Ok(StepDone::Skipped("why".into())),
-                StepReport::skipped(step, "why"),
-            ),
+            (Ok(StepDone::Absent(None)), StepReport::absent(step, "")),
+            (Ok(StepDone::absent("why")), StepReport::absent(step, "why")),
             (
                 Ok(StepDone::Kept(reason, "why".into())),
                 StepReport::kept(step, reason, "why"),
@@ -1179,7 +1263,7 @@ mod tests {
         fs::write(root.join("index.php"), "").unwrap();
         let root = root.to_str().unwrap();
         assert_eq!(remove_site_dir_step(root), Ok(StepDone::Removed));
-        assert_eq!(remove_site_dir_step(root), Ok(StepDone::Absent));
+        assert_eq!(remove_site_dir_step(root), Ok(StepDone::Absent(None)));
         let below_a_file = tmp.path().join("file");
         fs::write(&below_a_file, "").unwrap();
         let refused = remove_site_dir_step(below_a_file.join("x").to_str().unwrap());
@@ -1187,6 +1271,31 @@ mod tests {
             refused
                 .unwrap_err()
                 .starts_with("Failed to remove site directory: ")
+        );
+    }
+
+    /// Only a database of another site is kept; nothing else has an entry.
+    #[test]
+    fn kept_leftover_reads_like_the_step_that_keeps_it() {
+        let sites = vec!["a-b.x".to_string(), "a_b.x".to_string()];
+        let shared = Leftover::SharedDatabase {
+            name: "wp_a_b_x".into(),
+            sites,
+        };
+        let note = "Database 'wp_a_b_x' is used by site 'a-b.x', 'a_b.x'; not dropped.";
+        let reason = KeepReason::UsedByOtherSite;
+        let entry = StepReport::kept(StepCode::Database, reason, note);
+        assert_eq!(kept_leftover(&shared), Some(entry));
+        assert_eq!(kept_leftover(&Leftover::Database("wp_a".into())), None);
+    }
+
+    #[test]
+    fn absent_not_unloaded_text_has_the_cause_and_the_way_out() {
+        assert_eq!(
+            absent_not_unloaded_text("a.test", "status 1\n    | boom"),
+            "✗ Site 'a.test' does not exist, but Nginx could not be reloaded and may still serve it.\n\
+             Nginx error: \nstatus 1\n    | boom\n  \
+             Fix the cause, then run: sudo nginx -t && sudo systemctl reload nginx"
         );
     }
 
@@ -1343,11 +1452,11 @@ mod tests {
         let dir_str = dir.to_str().unwrap();
         assert!(matches!(
             remove_ssl_dir_step(None),
-            Ok(StepDone::Skipped(_))
+            Ok(StepDone::Absent(Some(_)))
         ));
         assert!(matches!(
             remove_ssl_dir_step(Some(dir_str)),
-            Ok(StepDone::Skipped(_))
+            Ok(StepDone::Absent(Some(_)))
         ));
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("k.pem"), "k").unwrap();
@@ -1381,7 +1490,7 @@ mod tests {
         for configured in [Ok(vec![site.clone()]), Err("denied".to_string())] {
             let done = drop_database_step(&site, &db_name, &configured);
             assert!(
-                matches!(&done, Ok(StepDone::Skipped(why)) if why.contains("cannot exist")),
+                matches!(&done, Ok(StepDone::Absent(Some(why))) if why.contains("cannot exist")),
                 "{done:?}"
             );
         }
@@ -1397,7 +1506,7 @@ mod tests {
         assert!(fs::symlink_metadata(&link).is_err());
         assert!(matches!(
             remove_ssl_dir_step(Some(link_str)),
-            Ok(StepDone::Skipped(_))
+            Ok(StepDone::Absent(Some(_)))
         ));
     }
 
