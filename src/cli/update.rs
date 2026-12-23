@@ -26,8 +26,9 @@ use crate::cli::commands::{
 use crate::cli::https_urls::{UpdateRun, UrlSwitch};
 use crate::cli::outcome::{CommandError, CommandOutput, ErrorCode, Outcome, SiteState};
 use crate::cli::recovery::{Left, recovery_commands};
-use crate::cli::setup::PreparedSetup;
+use crate::cli::setup::end::EndedSetup;
 use crate::cli::setup::update::{AfterSteps, prepare_update_setup, setup_after_update};
+use crate::cli::setup::{LoginOutput, PreparedSetup};
 use crate::cli::spawn::acme_path;
 use crate::cli::update_steps::{
     NginxApply, Records, StepError, StepOutcome, UpdatePart, UpdateStep,
@@ -47,7 +48,7 @@ use crate::utils::term::{err, out};
 use failure::{left_behind, update_error};
 use nginx::{finish_update, load_config, read_nginx_config_backup};
 use php::{resolve_update_php, update_with_php};
-use report::{nothing_requested, update_report};
+use report::{nothing_requested, update_report, with_setup};
 use ssl::{check_ssl_fits, update_with_ssl};
 use wordpress::{WpNextSteps, refuse_existing_wordpress, update_with_wordpress};
 
@@ -64,9 +65,8 @@ use wordpress::{WpNextSteps, refuse_existing_wordpress, update_with_wordpress};
 ///   before any step), on an existing static site.
 /// * `ssl` - If `true`, generates SSL certificates and enables HTTPS.
 /// * `php` - If `Some`, rewrites every `fastcgi_pass` to that PHP-FPM version.
-/// * `setup` - `Some(profile)` (`--setup`, loaded by `main` from `--profile`
-///   / the config file or the built-ins) installs and configures WordPress
-///   with WP-CLI after the other steps (see below).
+/// * `setup` - `Some` (`--setup`) installs and configures WordPress with WP-CLI
+///   after the other steps (see below).
 ///
 /// # Behavior
 ///
@@ -116,7 +116,7 @@ use wordpress::{WpNextSteps, refuse_existing_wordpress, update_with_wordpress};
 /// fails, printing a re-run command that can succeed as printed (see
 /// `cli::setup::update::rerun_plan`). Its URL is `https` iff the pre-update
 /// config served HTTPS or the `ssl` step succeeded. A failed setup is never
-/// reverted (see [`crate::cli::setup::update::run_update_setup`]).
+/// reverted (see [`crate::cli::setup::end::SetupEnd`]).
 ///
 /// # Returns
 ///
@@ -145,7 +145,8 @@ use wordpress::{WpNextSteps, refuse_existing_wordpress, update_with_wordpress};
 /// update_site("legacy.example.com", None, false, PhpVersion::parse("8.5").ok(), None)?;
 ///
 /// // Add WordPress to a static site and install it (no wizard)
-/// let setup = NamedProfile { name: "default".into(), profile: SetupProfile::default() };
+/// let profile = NamedProfile { name: "default".into(), profile: SetupProfile::default() };
+/// let setup = SetupRequest { profile, login: LoginOutput::Terminal };
 /// update_site("static.example.com", Some(DownloadUrl::default()), false, None, Some(setup))?;
 /// ```
 pub fn update_site(
@@ -153,15 +154,27 @@ pub fn update_site(
     wordpress: Option<DownloadUrl>,
     ssl: bool,
     php: Option<PhpVersion>,
-    setup: Option<NamedProfile>,
+    setup: Option<SetupRequest>,
 ) -> Outcome {
     if !update_requested(wordpress.is_some(), ssl, php, setup.is_some()) {
         out!("No updates specified for site '{}'. Exiting.", site_name);
         return Ok(nothing_requested(site_name));
     }
-    let checked = check_update(site_name, wordpress.is_some(), ssl, php, setup.as_ref())?;
+    let login = setup
+        .as_ref()
+        .map_or(LoginOutput::Terminal, |setup| setup.login);
+    let profile = setup.as_ref().map(|setup| &setup.profile);
+    let checked = check_update(site_name, wordpress.is_some(), ssl, php, profile)?;
     out!("Preparing to update site: {}", site_name);
-    apply_update(checked, wordpress, ssl, php)
+    apply_update(checked, wordpress, ssl, php, login)
+}
+
+/// What `--setup` asks for.
+pub struct SetupRequest {
+    /// The profile, loaded by `main` from the config file or the built-ins.
+    pub profile: NamedProfile,
+    /// Where the logins go.
+    pub login: LoginOutput,
 }
 
 /// This host: what the steps really run. The tests replace it.
@@ -186,7 +199,8 @@ struct CheckedUpdate {
 ///
 /// * `site_name` - The site.
 /// * `wp`, `ssl` - The flags.
-/// * `php`, `setup` - See [`update_site`].
+/// * `php` - See [`update_site`].
+/// * `setup` - The profile of `--setup`.
 ///
 /// # Errors
 ///
@@ -227,16 +241,18 @@ fn check_update(
 ///
 /// * `checked` - The site.
 /// * `wordpress`, `ssl`, `php` - See [`update_site`].
+/// * `login` - Where the logins of the setup go.
 ///
 /// # Errors
 ///
 /// Whatever failed, printed ([`update_outcome`]), with its `recovery` and the
-/// report.
+/// report, which may hold logins.
 fn apply_update(
     checked: CheckedUpdate,
     wordpress: Option<DownloadUrl>,
     ssl: bool,
     php: Option<PhpVersion>,
+    login: LoginOutput,
 ) -> Outcome {
     let CheckedUpdate {
         config,
@@ -256,18 +272,29 @@ fn apply_update(
         next: WpNextSteps::for_setup(setup.is_some()),
         url_switch,
         setup,
+        login,
+        ended_setup: None,
         new_registration: false,
     };
     run_parts(&mut parts, &steps, &mut records);
-    let report = update_report(&config, &records);
+    let setup = parts.ended_setup;
+    let report = with_setup(update_report(&config, &records), &config, setup.as_ref());
     let Err(error) = update_outcome(&config.site_name, &records) else {
-        return Ok(report::updated(report));
+        return Ok(with_lost_logins(report::updated(report), setup.as_ref()));
     };
     let left = left_behind(&records, removable(&config, parts.new_registration));
     let acme = acme_path(acme_binary());
     Err(error
         .with_recovery(recovery_commands(&left, &config, &acme))
-        .with_output(report::failed(report)))
+        .with_output(with_lost_logins(report::failed(report), setup.as_ref())))
+}
+
+/// `output` that also says, if the document is lost, how to replace the
+/// passwords only the document has.
+fn with_lost_logins(mut output: CommandOutput, setup: Option<&EndedSetup>) -> CommandOutput {
+    let lines = setup.map(EndedSetup::lost_document_lines);
+    output.if_lost.extend(lines.unwrap_or_default());
+    output
 }
 
 /// The parts of an `update` that change something. A trait, so that the tests
@@ -358,6 +385,10 @@ struct SiteUpdate<'a> {
     url_switch: UrlSwitch,
     /// The WordPress setup, until it ran; `None` without `--setup`.
     setup: Option<PreparedSetup>,
+    /// Where its logins go.
+    login: LoginOutput,
+    /// The setup once it ended, for the report.
+    ended_setup: Option<EndedSetup>,
     /// acme.sh did not track the site before the `Ssl` step ran it.
     new_registration: bool,
 }
@@ -393,7 +424,8 @@ impl UpdateParts for SiteUpdate<'_> {
         let referenced = ssl_dir_referenced(self.config);
         let https_before = self.config.https_block_in(self.pre_update_config);
         let after = AfterSteps::collect(records, apply, https_before, referenced);
-        Some(setup_after_update(self.config, setup, after))
+        let ended = setup_after_update(self.config, setup, after, self.login);
+        Some(self.ended_setup.insert(ended).outcome())
     }
 }
 
@@ -913,6 +945,26 @@ mod tests {
         let expected = CommandError::new(ErrorCode::SslFailed, SiteState::Partial, "");
         let expected = expected.with_rollback(undone.to_vec());
         assert_eq!(update_outcome("x.com", &records), Err(expected));
+    }
+
+    /// A lost document of a run that may have set passwords says so, after what it
+    /// says in any case.
+    #[test]
+    fn lost_logins_are_added_to_what_is_lost() {
+        use crate::cli::setup::end::SetupEnd;
+        let output = || CommandOutput {
+            if_lost: vec!["  done".to_string()],
+            ..CommandOutput::default()
+        };
+        let with = |end| {
+            let ended = EndedSetup::for_tests(end);
+            with_lost_logins(output(), Some(&ended)).if_lost
+        };
+        assert_eq!(with_lost_logins(output(), None), output());
+        assert_eq!(with(SetupEnd::Skipped), ["  done"]);
+        let finished = with(SetupEnd::Finished);
+        assert_eq!(finished[0], "  done");
+        assert!(finished[1].contains("generated passwords are lost"));
     }
 
     // ===== Checks =====

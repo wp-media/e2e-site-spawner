@@ -47,9 +47,10 @@ use cli::outcome::{
     CommandError, CommandOutput, ErrorCode, Outcome, SiteState, exit_code, with_warnings,
 };
 use cli::panic_guard::{guarded, install_hook};
+use cli::setup::LoginOutput;
 use cli::spawn::spawn_site;
 use cli::toggle::{activate_site, deactivate_site};
-use cli::update::update_site;
+use cli::update::{SetupRequest, update_site};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -273,6 +274,8 @@ fn run_update(args: &clap::ArgMatches) -> Outcome {
     }
     let php = args.get_one::<PhpVersion>("php").copied();
     let (wordpress, setup) = require_config_inputs(args.get_flag("wp"), requested_setup(args)?)?;
+    let login = LoginOutput::for_run(cli::args::json_requested(args));
+    let setup = setup.map(|profile| SetupRequest { profile, login });
     with_host_lock("update", args, || {
         update_site(site_name(args), wordpress, ssl, php, setup)
     })

@@ -17,28 +17,27 @@ use std::path::Path;
 
 use colored::Colorize;
 
-use crate::cli::outcome::{CommandError, ErrorCode, SiteState};
-use crate::cli::update_steps::{
-    NginxApply, Records, StepError, StepFailure, StepOutcome, UpdateStep,
-};
+use crate::cli::outcome::{CommandError, ErrorCode, WarningCode};
+use crate::cli::update_steps::{NginxApply, Records, StepFailure, StepOutcome, UpdateStep};
 use crate::constants::{NGINX_CONF_D_PATH, SITES_SSL_PATH};
 use crate::nginx::config::NginxConfig;
 use crate::nginx::https_block::HttpsBlock;
-use crate::utils::diag::error_line;
+use crate::utils::diag::{self, error_line};
 use crate::utils::php::PhpVersion;
 use crate::utils::setup_profile::{NonAdminUser, SetupProfile};
 use crate::utils::term::err;
-use crate::utils::wp_cli::{RunStep, WpCli, WpCliError};
+use crate::utils::wp_cli::{RunStep, WpCli};
 use crate::utils::wp_setup::{
-    Expectation, NonAdminState, Scheme, SetupFailure, SetupStep, SiteUrl, SslOutcome, StepKind,
-    WpSetupError, is_installed_before, non_admin_state, plan_setup, run_plan_tracking,
+    ADMIN_ROLE, Expectation, NonAdminState, Scheme, SetupStep, SiteUrl, SslOutcome, StepKind,
+    WpSetupError, complete_admin_steps, is_installed_before, plan_setup, run_plan_tracking,
     set_non_admin_role_step, setup_scheme,
 };
 
+use super::end::{EndedSetup, SetupEnd};
 use super::{
-    ADMIN_ROLE, PreparedSetup, SetupCommand, announce_setup, non_admin_lines, password_text,
-    prepare_setup, print_setup_summary, role_line, setup_failure_lines, setup_summary_lines,
-    update_setup_command,
+    LoginOutput, PreparedSetup, SetupCommand, announce_setup, non_admin_lines, password_text,
+    prepare_setup, print_setup_done, print_setup_summary, role_line, setup_failure_lines,
+    setup_summary_lines, update_setup_command,
 };
 
 /// File whose presence marks a WordPress site (created by `--wp`/`spawn`).
@@ -62,6 +61,8 @@ pub struct UpdateSetupContext {
     /// Scheme of the site URL (see
     /// [`crate::utils::wp_setup::setup_scheme`]).
     pub scheme: Scheme,
+    /// Where the logins go.
+    pub login: LoginOutput,
 }
 
 /// `update --setup` preflight, before any update step: resolves the profile,
@@ -232,35 +233,46 @@ pub fn setup_allowed(any_step_failed: bool, finish_ok: bool) -> Result<(), &'sta
 }
 
 /// Runs the setup of an updated site: re-checks the target (D11), runs the
-/// plan and prints the login summary. Reports every failure itself (after
-/// `core install` succeeded, including the login and any generated
-/// password); never reverts anything.
+/// plan and shows the login. Reports every failure itself; never reverts
+/// anything.
 ///
 /// # Arguments
 ///
 /// * `nginx_config` - The updated site (name and root).
-/// * `ctx` - Setup prepared before the update steps, plus the URL scheme.
+/// * `ctx` - Setup prepared before the update steps, plus the URL scheme and
+///   where the logins go.
 ///
-/// # Errors
+/// # Returns
 ///
-/// Code and state (the text is already reported) if the target is refused, a
-/// step failed ([`setup_failure`]), or the login with a generated password could
-/// not be shown.
-pub fn run_update_setup(
-    nginx_config: &NginxConfig,
-    ctx: &UpdateSetupContext,
-) -> Result<(), (ErrorCode, SiteState)> {
+/// How it ended; the text is already reported.
+fn run_update_setup(nginx_config: &NginxConfig, ctx: &UpdateSetupContext) -> SetupEnd {
     let setup = &ctx.setup;
     let url = SiteUrl::new(ctx.scheme, &nginx_config.site_name);
     let has_config = has_wp_config(Path::new(&nginx_config.root));
     let plan = plan_setup(&setup.resolved, &url);
-    inspect_setup_target(&setup.cli, has_config, &plan).map_err(|refusal| {
+    if let Err(refusal) = inspect_setup_target(&setup.cli, has_config, &plan) {
         error_line(&format!("✗ {}", refusal.reason));
-        (refusal.code, SiteState::Unchanged)
-    })?;
-    apply_setup(&setup.cli, setup, &url, &nginx_config.site_name, || {
-        print_setup_summary(setup, &url)
+        return SetupEnd::Refused(refusal.code);
+    }
+    let site_name = &nginx_config.site_name;
+    apply_setup(&setup.cli, setup, &url, site_name, ctx.login, || {
+        show_login(setup, &url, ctx.login)
     })
+}
+
+/// Shows the login of a finished setup where it belongs.
+///
+/// # Errors
+///
+/// Only for [`LoginOutput::Terminal`]: see [`print_setup_summary`].
+fn show_login(setup: &PreparedSetup, url: &SiteUrl, login: LoginOutput) -> Result<(), ()> {
+    match login {
+        LoginOutput::Terminal => print_setup_summary(setup, url),
+        LoginOutput::Document => {
+            print_setup_done();
+            Ok(())
+        }
+    }
 }
 
 /// Runs the plan of a setup, then shows the login.
@@ -271,9 +283,10 @@ pub fn run_update_setup(
 /// * `setup` - The setup.
 /// * `url` - Site URL to install with.
 /// * `site_name` - For the re-run hint.
-/// * `show_login` - Prints the summary; fails if a generated password is lost.
+/// * `login` - Where the logins go, also after a failed step.
+/// * `show_login` - Shows them; fails if a generated password is lost.
 ///
-/// # Errors
+/// # Returns
 ///
 /// See [`run_update_setup`].
 fn apply_setup(
@@ -281,21 +294,31 @@ fn apply_setup(
     setup: &PreparedSetup,
     url: &SiteUrl,
     site_name: &str,
+    login: LoginOutput,
     show_login: impl FnOnce() -> Result<(), ()>,
-) -> Result<(), (ErrorCode, SiteState)> {
+) -> SetupEnd {
     let plan = plan_setup(&setup.resolved, url);
     announce_setup(&setup.profile_name);
     if let Err((failed, error)) = run_plan_tracking(runner, &plan) {
-        let lines = update_setup_failure_lines(&error, failed, &plan, setup, url, site_name);
-        report_setup_failure(&lines, setup_failure_lines(&error, setup.php).len());
-        return Err(setup_failure(&error.source, failed));
+        match login {
+            LoginOutput::Terminal => {
+                let lines =
+                    update_setup_failure_lines(&error, failed, &plan, setup, url, site_name);
+                report_setup_failure(&lines, setup_failure_lines(&error, setup.php).len());
+            }
+            LoginOutput::Document => {
+                let lines = document_failure_lines(&error, failed, &plan, setup, site_name);
+                lines.iter().for_each(|line| error_line(line));
+            }
+        }
+        return SetupEnd::of_failure(&plan, failed, &error.source);
     }
-    // Only without `--json`: WordPress is installed, but nobody has the login.
-    show_login().map_err(|()| (ErrorCode::WordpressSetupFailed, SiteState::Partial))
+    show_login().map_or(SetupEnd::LoginLost, |()| SetupEnd::Finished)
 }
 
-/// Prints the report of a failed setup step. Only the cause is recorded for the
-/// error: the rest may hold a generated password, which must never get there.
+/// Prints the report of a failed setup step without `--json`. Only the cause is
+/// recorded for the error: the rest may hold a generated password, which must
+/// never get there.
 ///
 /// # Arguments
 ///
@@ -307,42 +330,93 @@ fn report_setup_failure(lines: &[String], cause: usize) {
     rest.iter().for_each(|line| err!("{line}"));
 }
 
-/// Code and state of a failed setup step (pure).
+/// [`update_setup_failure_lines`] for a `--json` run (pure): for the log and the
+/// error in the document, so never a password. The document has them in `users`,
+/// and the lines say when to use one.
 ///
 /// # Arguments
 ///
-/// * `source` - Why it failed.
-/// * `failed` - Its index in the plan; `0` is `core install`.
+/// See [`update_setup_failure_lines`].
+fn document_failure_lines(
+    error: &WpSetupError,
+    failed: usize,
+    plan: &[SetupStep],
+    setup: &PreparedSetup,
+    site_name: &str,
+) -> Vec<String> {
+    let mut lines = setup_failure_lines(error, setup.php);
+    let rerun = || update_setup_command(site_name, &[], &setup.profile_name);
+    match SetupEnd::of_failure(plan, failed, &error.source) {
+        SetupEnd::NeverStarted => lines.push(not_installed_line(&rerun())),
+        SetupEnd::InstallUnknown => {
+            lines.push(
+                "  WordPress may be installed all the same. Administrator login: see the JSON result."
+                    .to_string(),
+            );
+            lines.extend(maybe_installed_lines(
+                setup,
+                &rerun(),
+                LoginOutput::Document,
+            ));
+        }
+        SetupEnd::Unfinished(state) => {
+            lines.push("  WordPress is installed. Login: see the JSON result".to_string());
+            lines.extend(finish_lines(
+                &setup.cli,
+                plan,
+                failed,
+                LoginOutput::Document,
+            ));
+            let user = setup.resolved.non_admin();
+            if let (Some(user), Some(NonAdminState::Unknown)) = (user, state) {
+                let password = "  It then has its password from the JSON result, and only its role is left to set:";
+                lines.extend(existing_user_lines(setup, user, &[password.to_string()]));
+            }
+        }
+        // It did nothing, and the cause says so. The rest is no failed step.
+        SetupEnd::FoundInstalled
+        | SetupEnd::Finished
+        | SetupEnd::LoginLost
+        | SetupEnd::Skipped
+        | SetupEnd::Refused(_) => {}
+    }
+    lines
+}
+
+/// What to do after a `core install` that did not install WordPress (pure).
+///
+/// # Arguments
+///
+/// * `command` - Runs the setup again.
+fn not_installed_line(command: &str) -> String {
+    format!("  WordPress was not installed; fix the cause and re-run: {command}")
+}
+
+/// What to do after a `core install` that failed, but may have installed
+/// WordPress, with or without a complete administrator (pure).
+///
+/// # Arguments
+///
+/// * `setup` - The setup that ran.
+/// * `rerun` - Runs the setup again.
+/// * `login` - Where the logins go.
 ///
 /// # Returns
 ///
-/// `Unchanged` only if `core install` proves that it did nothing: WordPress was
-/// installed already, or it never started.
-fn setup_failure(source: &SetupFailure, failed: usize) -> (ErrorCode, SiteState) {
-    match source {
-        SetupFailure::AlreadyInstalled => {
-            (ErrorCode::WordpressAlreadyInstalled, SiteState::Unchanged)
-        }
-        SetupFailure::Command(error) if failed == 0 && never_started(error) => {
-            (ErrorCode::WordpressSetupFailed, SiteState::Unchanged)
-        }
-        _ => (ErrorCode::WordpressSetupFailed, SiteState::Partial),
-    }
-}
-
-/// Whether `error` proves that the command never ran (pure). `Spawn` does not:
-/// it is also returned when a command that ran could not be fed or waited for.
-fn never_started(error: &WpCliError) -> bool {
-    match error {
-        WpCliError::NotFound(_)
-        | WpCliError::Insecure(_)
-        | WpCliError::InsecureParent { .. }
-        | WpCliError::Io(_) => true,
-        WpCliError::Spawn(_)
-        | WpCliError::Failed { .. }
-        | WpCliError::TimedOut { .. }
-        | WpCliError::Unexpected { .. } => false,
-    }
+/// How to run it again; then, for a site that counts as installed, the commands
+/// of [`complete_admin_steps`]. Never a password.
+fn maybe_installed_lines(setup: &PreparedSetup, rerun: &str, login: LoginOutput) -> Vec<String> {
+    let mut lines = vec![
+        format!("  Fix the cause and re-run: {rerun} (refused if WordPress is installed)"),
+        "  If it is refused, and the login fails or has no admin rights, run both commands (the first one fails if the user exists):".to_string(),
+    ];
+    let steps = complete_admin_steps(&setup.resolved);
+    lines.extend(
+        steps
+            .iter()
+            .flat_map(|step| step_lines(&setup.cli, step, login)),
+    );
+    lines
 }
 
 /// Lines reporting a failed `update --setup` step (pure).
@@ -358,12 +432,17 @@ fn never_started(error: &WpCliError) -> bool {
 ///
 /// # Returns
 ///
-/// The step failure; then, if `core install` (step 0) failed, how to re-run
-/// (nothing more when it found WordPress already installed, D11); otherwise
-/// the logins that exist (a generated password is shown here, its only
-/// chance: WordPress stays installed), the commands that finish the remaining
-/// steps by hand, and what to do about a non-admin user that may exist
-/// ([`unconfirmed_user_lines`]).
+/// The step failure, then what its [`SetupEnd`] calls for:
+///
+/// * `core install` never ran: how to re-run.
+/// * It found WordPress installed (D11): nothing more.
+/// * It may have installed WordPress: the administrator's login and
+///   [`maybe_installed_lines`].
+/// * A later step failed: the logins that exist, the commands that finish the
+///   remaining steps by hand, and what to do about a non-admin user that may
+///   exist ([`unconfirmed_user_lines`]).
+///
+/// A generated password is shown here, its only chance: WordPress stays.
 fn update_setup_failure_lines(
     error: &WpSetupError,
     failed: usize,
@@ -373,30 +452,40 @@ fn update_setup_failure_lines(
     site_name: &str,
 ) -> Vec<String> {
     let mut lines = setup_failure_lines(error, setup.php);
-    if error.source == SetupFailure::AlreadyInstalled {
-        return lines;
-    }
-    if failed == 0 {
-        // Every update step and the reload succeeded, so `--setup` alone
-        // (plus a non-default profile) re-runs it with the same scheme
-        // (HTTPS is now pre-existing).
-        lines.push(format!(
-            "  WordPress was not installed; fix the cause and re-run: {}",
-            update_setup_command(site_name, &[], &setup.profile_name)
-        ));
-    } else {
-        let user = setup.resolved.non_admin();
-        let state = non_admin_state(plan, failed);
-        lines.extend(installed_login_lines(url, setup));
-        if let (Some(user), Some(NonAdminState::Created)) = (user, state) {
-            // Two users: say which is which, as the summary does.
-            lines.push(role_line(ADMIN_ROLE));
-            lines.extend(non_admin_lines(user, &setup.profile_name));
+    // Every update step and the reload succeeded, so `--setup` alone (plus a
+    // non-default profile) re-runs it with the same scheme (HTTPS is now
+    // pre-existing).
+    let rerun = || update_setup_command(site_name, &[], &setup.profile_name);
+    match SetupEnd::of_failure(plan, failed, &error.source) {
+        SetupEnd::NeverStarted => lines.push(not_installed_line(&rerun())),
+        SetupEnd::InstallUnknown => {
+            let header = "  WordPress may be installed all the same. If it is, log in with:";
+            lines.extend(login_lines(header, url, setup));
+            lines.extend(maybe_installed_lines(
+                setup,
+                &rerun(),
+                LoginOutput::Terminal,
+            ));
         }
-        lines.extend(manual_finish_lines(&setup.cli, plan, failed));
-        if let (Some(user), Some(NonAdminState::Unknown)) = (user, state) {
-            lines.extend(unconfirmed_user_lines(setup, user));
+        SetupEnd::Unfinished(state) => {
+            let user = setup.resolved.non_admin();
+            lines.extend(installed_login_lines(url, setup));
+            if let (Some(user), Some(NonAdminState::Created)) = (user, state) {
+                // Two users: say which is which, as the summary does.
+                lines.push(role_line(ADMIN_ROLE));
+                lines.extend(non_admin_lines(user, &setup.profile_name));
+            }
+            lines.extend(manual_finish_lines(&setup.cli, plan, failed));
+            if let (Some(user), Some(NonAdminState::Unknown)) = (user, state) {
+                lines.extend(unconfirmed_user_lines(setup, user));
+            }
         }
+        // It did nothing, and the cause says so. The rest is no failed step.
+        SetupEnd::FoundInstalled
+        | SetupEnd::Finished
+        | SetupEnd::LoginLost
+        | SetupEnd::Skipped
+        | SetupEnd::Refused(_) => {}
     }
     lines
 }
@@ -416,44 +505,64 @@ fn update_setup_failure_lines(
 /// When the case applies, the user's password (its value only when it was
 /// generated), and the `user set-role` comment and command.
 fn unconfirmed_user_lines(setup: &PreparedSetup, user: &NonAdminUser) -> Vec<String> {
-    let login = user.login();
     let password = password_text(
         user.password(),
         user.password_generated(),
         &setup.profile_name,
     );
-    let mut lines = vec![
-        format!(
-            "  If 'create user {login}' says the username is already registered, the failed step had already created it."
-        ),
+    let password = [
         "  It then has this password, and only its role is left to set:".to_string(),
         format!("  Password: {password}"),
     ];
-    lines.extend(manual_step_lines(
-        &setup.cli,
-        &set_non_admin_role_step(&setup.resolved, user),
-    ));
-    lines
+    existing_user_lines(setup, user, &password)
 }
 
-/// Login lines for a site whose `core install` succeeded but whose setup
-/// did not finish (pure). Reuses the summary lines without their
-/// "installed and configured" header.
+/// How to tell that a failed step had created the second user, and the command
+/// that sets its role (pure).
 ///
 /// # Arguments
 ///
+/// * `setup`, `user` - See [`unconfirmed_user_lines`].
+/// * `password` - The lines about its password, in between.
+fn existing_user_lines(
+    setup: &PreparedSetup,
+    user: &NonAdminUser,
+    password: &[String],
+) -> Vec<String> {
+    let when = format!(
+        "  If 'create user {}' says the username is already registered, the failed step had already created it.",
+        user.login()
+    );
+    let set_role = set_non_admin_role_step(&setup.resolved, user);
+    std::iter::once(when)
+        .chain(password.iter().cloned())
+        .chain(manual_step_lines(&setup.cli, &set_role))
+        .collect()
+}
+
+/// The administrator's login for a setup that did not finish (pure). Reuses the
+/// summary lines without their "installed and configured" header.
+///
+/// # Arguments
+///
+/// * `header` - Says whether WordPress is installed.
 /// * `url` - Site URL.
 /// * `setup` - The setup that ran.
 ///
 /// # Returns
 ///
-/// A header, then login URL, user and password lines (the password value
+/// `header`, then login URL, user and password lines (the password value
 /// only when it was generated).
-fn installed_login_lines(url: &SiteUrl, setup: &PreparedSetup) -> Vec<String> {
+fn login_lines(header: &str, url: &SiteUrl, setup: &PreparedSetup) -> Vec<String> {
     let summary = setup_summary_lines(url, &setup.resolved, &setup.profile_name);
-    std::iter::once("  WordPress is installed; log in with:".to_string())
+    std::iter::once(header.to_string())
         .chain(summary.into_iter().skip(1))
         .collect()
+}
+
+/// [`login_lines`] for a site whose `core install` succeeded (pure).
+fn installed_login_lines(url: &SiteUrl, setup: &PreparedSetup) -> Vec<String> {
+    login_lines("  WordPress is installed; log in with:", url, setup)
 }
 
 /// Commands that finish `plan[failed..]` by hand after `core install`
@@ -478,6 +587,11 @@ fn installed_login_lines(url: &SiteUrl, setup: &PreparedSetup) -> Vec<String> {
 /// A header plus a `# <label>` comment and a command per remaining step;
 /// empty when `failed` is `0` (not installed: re-run instead) or out of range.
 pub fn manual_finish_lines(cli: &WpCli, plan: &[SetupStep], failed: usize) -> Vec<String> {
+    finish_lines(cli, plan, failed, LoginOutput::Terminal)
+}
+
+/// [`manual_finish_lines`] for a run whose logins go to `login` (pure).
+fn finish_lines(cli: &WpCli, plan: &[SetupStep], failed: usize, login: LoginOutput) -> Vec<String> {
     if failed == 0 || failed >= plan.len() {
         return Vec::new();
     }
@@ -486,7 +600,8 @@ pub fn manual_finish_lines(cli: &WpCli, plan: &[SetupStep], failed: usize) -> Ve
         "  WordPress is installed, so `update --setup` will refuse to run again.".to_string(),
         "  These setup steps did not complete; finish them by hand:".to_string(),
     ];
-    lines.extend(plan[start..].iter().flat_map(|s| manual_step_lines(cli, s)));
+    let steps = plan[start..].iter();
+    lines.extend(steps.flat_map(|step| step_lines(cli, step, login)));
     lines
 }
 
@@ -523,6 +638,11 @@ fn manual_start(plan: &[SetupStep], failed: usize) -> usize {
 /// `# <label>` and the shell command; a secret stdin value is replaced by
 /// `"$VALUE"`, a public one is shell-quoted literally.
 pub(in crate::cli) fn manual_step_lines(cli: &WpCli, step: &SetupStep) -> [String; 2] {
+    step_lines(cli, step, LoginOutput::Terminal)
+}
+
+/// [`manual_step_lines`] for a run whose logins go to `login` (pure).
+fn step_lines(cli: &WpCli, step: &SetupStep, login: LoginOutput) -> [String; 2] {
     let command = cli
         .command_argv(&step.cli)
         .iter()
@@ -538,7 +658,7 @@ pub(in crate::cli) fn manual_step_lines(cli: &WpCli, step: &SetupStep) -> [Strin
             ),
         ],
         Some(_) => {
-            let (hint, format) = secret_stdin_hint(step.kind);
+            let (hint, format) = secret_stdin_hint(step.kind, login);
             [
                 format!("    # {} ({hint})", step.cli.label),
                 format!("    cd / && printf '{format}' \"$VALUE\" | sudo {command}"),
@@ -553,22 +673,45 @@ pub(in crate::cli) fn manual_step_lines(cli: &WpCli, step: &SetupStep) -> [Strin
 
 /// How to feed a step's secret stdin by hand (pure).
 ///
-/// A generated password of a user that was never created is worth nothing, so
-/// the operator picks a new one instead of being shown it.
+/// Without `--json`, a generated password of a second user that was never created
+/// is worth nothing, so the operator picks a new one instead of being shown it.
+/// That of the administrator was just shown. The document has both: with them,
+/// the logins it reports become true.
 ///
 /// # Arguments
 ///
 /// * `kind` - The step's kind.
+/// * `login` - Where the logins of the run go.
 ///
 /// # Returns
 ///
 /// What to set `VALUE` to, and the `printf` format that sends it (`--prompt`
 /// reads a line, `option update` everything).
-fn secret_stdin_hint(kind: StepKind) -> (&'static str, &'static str) {
+fn secret_stdin_hint(kind: StepKind, login: LoginOutput) -> (&'static str, &'static str) {
     match kind {
         StepKind::Configure => (
             "reads the value on stdin: set VALUE to the profile's value",
             "%s",
+        ),
+        StepKind::CreateAdmin { .. } | StepKind::CreateNonAdmin { .. }
+            if login == LoginOutput::Document =>
+        {
+            (
+                "reads the password on stdin: set VALUE to the password of this user in the JSON result",
+                r"%s\n",
+            )
+        }
+        StepKind::CreateAdmin {
+            password_generated: false,
+        } => (
+            "reads the password on stdin: set VALUE to the profile's admin_password",
+            r"%s\n",
+        ),
+        StepKind::CreateAdmin {
+            password_generated: true,
+        } => (
+            "reads the password on stdin: set VALUE to the password above",
+            r"%s\n",
         ),
         StepKind::CreateNonAdmin {
             password_generated: false,
@@ -834,16 +977,18 @@ fn skipped_setup_lines(site_name: &str, rerun: &Rerun, profile_name: &str) -> Ve
 /// * `nginx_config` - The updated site.
 /// * `prepared` - From `cli::update::prepare_update_setup_for`.
 /// * `after` - State left by the update steps.
+/// * `login` - Where the logins go.
 ///
 /// # Returns
 ///
-/// How it ended (already reported): `Skipped` if a step or the Nginx changes
-/// failed.
+/// The setup and how it ended (already reported): [`SetupEnd::Skipped`] if a
+/// step or the Nginx changes failed.
 pub(in crate::cli) fn setup_after_update(
     nginx_config: &NginxConfig,
     prepared: PreparedSetup,
     after: AfterSteps,
-) -> StepOutcome {
+    login: LoginOutput,
+) -> EndedSetup {
     if let Err(reason) = setup_allowed(after.any_step_failed, after.nginx_applied) {
         error_line(&format!("✗ setup skipped: {reason}"));
         skipped_setup_lines(
@@ -853,18 +998,24 @@ pub(in crate::cli) fn setup_after_update(
         )
         .iter()
         .for_each(|line| error_line(line));
-        return StepOutcome::Skipped;
+        return EndedSetup {
+            setup: prepared,
+            end: SetupEnd::Skipped,
+        };
     }
     let ctx = UpdateSetupContext {
         setup: prepared,
         scheme: after.scheme(),
+        login,
     };
     if after.https_before == HttpsBlock::Unrecognised && ctx.scheme == Scheme::Http {
-        err!("{} {}", "⚠".yellow(), http_fallback_warning(nginx_config));
+        let text = format!("{} {}", "⚠".yellow(), http_fallback_warning(nginx_config));
+        diag::warn(WarningCode::HttpsBlockInactive, None, &text);
     }
-    match run_update_setup(nginx_config, &ctx) {
-        Ok(()) => StepOutcome::Changed,
-        Err((code, state)) => StepOutcome::Failed(StepError::undone(code, state)),
+    let end = run_update_setup(nginx_config, &ctx);
+    EndedSetup {
+        setup: ctx.setup,
+        end,
     }
 }
 
@@ -889,10 +1040,12 @@ pub(in crate::cli) fn update_ssl_outcome(records: &Records) -> SslOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::outcome::SiteState;
     use crate::cli::update_steps::{FAILED, LEFT_MODIFIED, PRESENT, UpdatePart, ver, wp_step};
     use crate::constants::SITES_PATH;
     use crate::utils::setup_profile::{OptionValue, ResolvedSetup, Secret, resolve};
     use crate::utils::wp_cli::{PhpCliChoice, WpCliError, WpCliStep};
+    use crate::utils::wp_setup::SetupFailure;
     use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::path::PathBuf;
@@ -1331,19 +1484,24 @@ mod tests {
         }
     }
 
+    /// The error of a `core install` that certainly never ran.
+    fn never_started(plan: &[SetupStep]) -> WpSetupError {
+        let missing = WpCliError::NotFound("runuser".to_string());
+        step_error(plan, 0, SetupFailure::Command(missing))
+    }
+
     #[test]
-    fn failure_of_core_install_suggests_a_rerun() {
+    fn core_install_that_never_ran_suggests_a_rerun() {
         let (_, plan) = plan();
-        let error = step_error(&plan, 0, SetupFailure::Command(failed(1, "Error: db")));
+        let error = never_started(&plan);
         let setup = prepared();
         let lines = update_setup_failure_lines(&error, 0, &plan, &setup, &url(), SITE);
         assert!(lines[0].starts_with("✗ WordPress setup step 'install WordPress' failed"));
-        assert!(lines[1].contains("php8.3-cli php8.3-mysql"));
         assert_eq!(
-            lines[2],
+            lines[1],
             "  WordPress was not installed; fix the cause and re-run: sudo e2sp update example.com --setup"
         );
-        assert_eq!(lines.len(), 3);
+        assert_eq!(lines.len(), 2);
         let pw = setup.resolved.admin_password().expose();
         assert!(
             lines.iter().all(|l| !l.contains(pw)),
@@ -1354,16 +1512,71 @@ mod tests {
     #[test]
     fn core_install_rerun_hint_repeats_a_non_default_profile() {
         let (_, plan) = plan();
-        let error = step_error(&plan, 0, SetupFailure::Command(failed(1, "Error: db")));
         let setup = PreparedSetup {
             profile_name: "qa".to_string(),
             ..prepared()
         };
-        let lines = update_setup_failure_lines(&error, 0, &plan, &setup, &url(), SITE);
+        let lines = |error: &WpSetupError| {
+            update_setup_failure_lines(error, 0, &plan, &setup, &url(), SITE)
+        };
         assert_eq!(
-            lines[2],
+            lines(&never_started(&plan))[1],
             "  WordPress was not installed; fix the cause and re-run: sudo e2sp update example.com --setup --profile qa"
         );
+        let unknown = step_error(&plan, 0, SetupFailure::OutputTruncated);
+        let rerun = "  Fix the cause and re-run: sudo e2sp update example.com --setup --profile qa (refused if WordPress is installed)";
+        assert_eq!(lines(&unknown)[5], rerun);
+    }
+
+    /// The administrator may exist, so its password is shown: it is nowhere
+    /// else. The commands complete one that is missing or has no role.
+    #[test]
+    fn core_install_that_may_have_worked_shows_the_login() {
+        let (_, plan) = plan();
+        let error = step_error(&plan, 0, SetupFailure::Command(failed(1, "Error: db")));
+        let setup = prepared();
+        let lines = update_setup_failure_lines(&error, 0, &plan, &setup, &url(), SITE);
+        assert!(lines[0].starts_with("✗ WordPress setup step 'install WordPress' failed"));
+        assert!(lines[1].contains("php8.3-cli php8.3-mysql"));
+        let password = setup.resolved.admin_password().expose();
+        let expected = [
+            "  WordPress may be installed all the same. If it is, log in with:",
+            "  Login:    http://example.com/wp-admin",
+            "  User:     test",
+            &format!("  Password: {password}  (generated; shown only once, save it now)"),
+            "  Fix the cause and re-run: sudo e2sp update example.com --setup (refused if WordPress is installed)",
+            "  If it is refused, and the login fails or has no admin rights, run both commands (the first one fails if the user exists):",
+            "    # create user test (reads the password on stdin: set VALUE to the password above)",
+        ];
+        assert_eq!(lines[2..9], expected);
+        let create = "user create test admin@example.com --role=administrator --prompt=user_pass";
+        assert!(lines[9].starts_with(r#"    cd / && printf '%s\n' "$VALUE" | sudo "#));
+        assert!(lines[9].ends_with(create), "{}", lines[9]);
+        assert_eq!(lines[10], "    # set role of user test");
+        assert!(lines[11].ends_with(" user set-role test administrator"));
+        assert_eq!(lines.len(), 12);
+        // The second user was not reached.
+        let text = lines.join("\n");
+        assert_eq!(text.matches(password).count(), 1);
+        assert!(!text.contains("non-admin"), "{text}");
+        assert!(!text.contains(non_admin_password(&setup)));
+    }
+
+    #[test]
+    fn a_profile_password_is_named_and_not_shown_after_a_failed_core_install() {
+        let password = "Prof-pass-word-1";
+        let profile = SetupProfile {
+            admin_password: Some(Secret::new(password.to_string())),
+            ..SetupProfile::default()
+        };
+        let setup = prepared_with(resolve(&profile, SITE).expect("resolves"));
+        let plan = plan_setup(&setup.resolved, &url());
+        let error = step_error(&plan, 0, SetupFailure::OutputTruncated);
+        let lines = update_setup_failure_lines(&error, 0, &plan, &setup, &url(), SITE);
+        let text = lines.join("\n");
+        assert!(text.contains("Password: from profile 'default'"), "{text}");
+        assert!(text.contains("set VALUE to the profile's admin_password)"));
+        assert!(!text.contains(password), "{text}");
     }
 
     #[test]
@@ -1531,6 +1744,12 @@ mod tests {
         assert!(lines.iter().all(|l| !l.contains("non-admin")), "{lines:?}");
     }
 
+    /// Code and state when step `failed` of the plan fails because of `source`.
+    fn setup_failure(source: &SetupFailure, failed: usize) -> (ErrorCode, SiteState) {
+        let end = SetupEnd::of_failure(&plan().1, failed, source);
+        end.failure().expect("a failure")
+    }
+
     #[test]
     fn a_failed_setup_is_unchanged_only_if_core_install_did_nothing() {
         let text = || "x".to_string();
@@ -1596,11 +1815,12 @@ mod tests {
         let ctx = UpdateSetupContext {
             setup: prepared(),
             scheme: Scheme::Http,
+            login: LoginOutput::Terminal,
         };
         let refused = run_update_setup(&config, &ctx);
         assert_eq!(
-            refused,
-            Err((ErrorCode::NotWordpress, SiteState::Unchanged))
+            refused.failure(),
+            Some((ErrorCode::NotWordpress, SiteState::Unchanged))
         );
         let lines = crate::utils::diag::take_error_lines();
         assert_eq!(lines, [format!("✗ {NOT_WORDPRESS}")]);
@@ -1636,7 +1856,9 @@ mod tests {
             error,
             calls: RefCell::new(0),
         };
-        let result = apply_setup(&runner, &setup, &url(), SITE, || login);
+        let terminal = LoginOutput::Terminal;
+        let end = apply_setup(&runner, &setup, &url(), SITE, terminal, || login);
+        let result = end.failure().map_or(Ok(()), Err);
         let recorded = crate::utils::diag::take_error_lines().join("\n");
         (setup, result, recorded)
     }
@@ -1658,6 +1880,125 @@ mod tests {
                 assert!(!recorded.contains(password), "{}", step.cli.label);
             }
         }
+    }
+
+    /// The login shown after a failed `core install` is not in the error either.
+    #[test]
+    fn a_failed_core_install_records_only_its_cause() {
+        for error in [failed(1, "Error: boom"), WpCliError::Io("boom".into())] {
+            let (setup, _, recorded) = apply_failing_at(0, error, Ok(()));
+            assert!(recorded.contains("boom"), "{recorded}");
+            assert!(!recorded.contains("re-run"), "{recorded}");
+            assert!(!recorded.contains("Password"), "{recorded}");
+            let admin = setup.resolved.admin_password().expose();
+            assert!(!recorded.contains(admin), "{recorded}");
+        }
+    }
+
+    /// Runs a `--json` setup of a profile with the custom option `x` whose step
+    /// `label` fails; returns it and the lines in the document.
+    fn document_lines(label: &str, error: WpCliError) -> (EndedSetup, Vec<String>) {
+        let setup = prepared_with(resolve(&profile_with_option(), SITE).expect("resolves"));
+        let plan = plan_setup(&setup.resolved, &url());
+        let runner = FailAt {
+            fail_at: index_of(&plan, label),
+            error,
+            calls: RefCell::new(0),
+        };
+        let shown = || panic!("a failed setup shows no login");
+        let document = LoginOutput::Document;
+        let end = apply_setup(&runner, &setup, &url(), SITE, document, shown);
+        let lines = crate::utils::diag::take_error_lines();
+        (EndedSetup { setup, end }, lines)
+    }
+
+    /// Whichever step fails, and whatever the child printed: the lines never
+    /// hold a password, and those in use are in `users`.
+    #[test]
+    fn a_json_setup_that_fails_shows_no_password() {
+        let setup = resolve(&profile_with_option(), SITE).expect("resolves");
+        for step in plan_setup(&setup, &url()) {
+            let label = &step.cli.label;
+            let (ended, lines) = document_lines(label, failed(1, "Error: boom"));
+            let text = lines.join("\n");
+            assert!(text.contains("Error: boom"), "{text}");
+            assert!(text.contains("see the JSON result"), "{text}");
+            assert!(!text.contains("Password:"), "{text}");
+            let resolved = &ended.setup.resolved;
+            let passwords = [
+                resolved.admin_password().expose(),
+                non_admin_password(&ended.setup),
+            ];
+            assert!(passwords.iter().all(|pw| !text.contains(pw)), "{label}");
+            let users = ended.users();
+            let reported: Vec<&str> = users.iter().map(|u| u.password.expose()).collect();
+            assert_eq!(reported, passwords, "{label}");
+        }
+    }
+
+    #[test]
+    fn json_lines_say_what_became_of_wordpress() {
+        let install = "install WordPress";
+        let (_, never) = document_lines(install, WpCliError::Io("x".into()));
+        assert_eq!(
+            never[1..],
+            [
+                "  WordPress was not installed; fix the cause and re-run: sudo e2sp update example.com --setup"
+            ]
+        );
+        // It may have run: "was not installed" would contradict `installed`.
+        let (_, unknown) = document_lines(install, WpCliError::Spawn("x".into()));
+        assert_eq!(unknown.len(), 8, "{unknown:?}");
+        assert!(unknown[1].contains("may be installed"), "{unknown:?}");
+        assert!(unknown[2].contains("sudo e2sp update example.com --setup ("));
+        assert!(unknown[3].contains("If it is refused"), "{unknown:?}");
+        let create = "    # create user test (reads the password on stdin: set VALUE to the password of this user in the JSON result)";
+        assert_eq!(unknown[4], create);
+        assert!(unknown[5].ends_with(" --role=administrator --prompt=user_pass"));
+        assert!(unknown[7].ends_with(" user set-role test administrator"));
+        let (_, option) = document_lines("set option x", failed(1, ""));
+        assert_eq!(option.len(), 1 + 1 + 4, "{option:?}");
+        assert!(option.iter().all(|line| !line.contains("non-admin")));
+    }
+
+    /// The commands for the second user use the password of the document, also
+    /// one from the profile, which the caller may not know.
+    #[test]
+    fn json_lines_finish_the_second_user_with_its_reported_password() {
+        let (_, lines) = document_lines("create user non-admin", failed(1, ""));
+        let comment = "    # create user non-admin (reads the password on stdin: set VALUE to the password of this user in the JSON result)";
+        assert!(lines.contains(&comment.to_string()), "{lines:#?}");
+        let [.., when, password, role, command] = &lines[..] else {
+            panic!("{lines:?}");
+        };
+        assert!(when.contains("already registered"), "{when}");
+        assert!(password.contains("password from the JSON result"));
+        assert_eq!(role, "    # set role of user non-admin");
+        assert!(command.ends_with("user set-role non-admin contributor --user=test"));
+        for password_generated in [true, false] {
+            let kind = StepKind::CreateNonAdmin { password_generated };
+            let (hint, _) = secret_stdin_hint(kind, LoginOutput::Document);
+            assert!(hint.ends_with("in the JSON result"), "{hint}");
+        }
+        let option = |login| secret_stdin_hint(StepKind::Configure, login);
+        let document = option(LoginOutput::Document);
+        assert_eq!(document, option(LoginOutput::Terminal));
+    }
+
+    #[test]
+    fn a_finished_json_setup_reports_its_users() {
+        let none = failed(1, "never");
+        let setup = prepared();
+        let runner = FailAt {
+            fail_at: usize::MAX,
+            error: none,
+            calls: RefCell::new(0),
+        };
+        let document = LoginOutput::Document;
+        let show = || show_login(&setup, &url(), document);
+        let end = apply_setup(&runner, &setup, &url(), SITE, document, show);
+        assert_eq!(end, SetupEnd::Finished);
+        assert_eq!(crate::utils::diag::take_error_lines(), [""; 0]);
     }
 
     #[test]
@@ -2096,7 +2437,13 @@ mod tests {
         .with_php_version(ver("8.5"));
         // The skip path returns before any WP-CLI call (none could run here).
         assert_eq!(
-            setup_after_update(&config, PreparedSetup::for_tests(), after),
+            setup_after_update(
+                &config,
+                PreparedSetup::for_tests(),
+                after,
+                LoginOutput::Terminal
+            )
+            .outcome(),
             StepOutcome::Skipped
         );
         let lines = crate::utils::diag::take_error_lines();

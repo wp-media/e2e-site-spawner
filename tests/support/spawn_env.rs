@@ -268,7 +268,14 @@ impl Drop for FailingWpCli {
 /// - `<option>.constant`: exists if a constant sets it;
 /// - `<option>.ignored`: exists if a write is dropped although it "succeeds";
 /// - `fails`: beginnings of the commands that fail, one per line;
-/// - `fails-after-update`: becomes `fails` after the first `option update`.
+/// - `fails-after-update`: becomes `fails` after the first `option update`;
+/// - `leaks`: beginnings of the commands that fail and print, on both streams,
+///   every password so far, one per line;
+/// - `halves`: text such a command also prints between the halves of each;
+/// - `waits`: beginning of a command that waits for the end of this file. It
+///   creates `waiting` first ([`SimulatedWpCli::wait_until_waiting`]).
+///
+/// It adds each password it is given to `passwords`, one per line.
 ///
 /// Restored on drop.
 pub struct SimulatedWpCli(FailingWpCli);
@@ -302,6 +309,32 @@ impl SimulatedWpCli {
         }
     }
 
+    /// The passwords WP-CLI was given, in the order of the commands.
+    pub fn passwords(&self) -> Vec<String> {
+        let path = Path::new(Self::STATE).join("passwords");
+        let passwords = std::fs::read_to_string(path).unwrap_or_default();
+        passwords.lines().map(String::from).collect()
+    }
+
+    /// The file that exists as soon as a command of `waits` waits.
+    pub fn waiting() -> PathBuf {
+        Path::new(Self::STATE).join("waiting")
+    }
+
+    /// Returns when a command of `waits` waits. Panics after 60 s.
+    pub fn wait_until_waiting() {
+        let started = Instant::now();
+        while !Self::waiting().exists() {
+            assert!(started.elapsed() < Duration::from_secs(60), "nothing waits");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Lets the waiting command go on.
+    pub fn go_on() {
+        std::fs::remove_file(Path::new(Self::STATE).join("waits")).unwrap();
+    }
+
     /// Writes the state file `name`.
     pub fn set(&self, name: &str, value: &str) {
         let path = Path::new(Self::STATE).join(name);
@@ -329,11 +362,34 @@ chdir('/tmp/golden-wordpress');
 $read = fn($name) => is_file($name) ? file_get_contents($name) : '';
 $words = array_values(array_filter(array_slice($argv, 1), fn($word) => $word[0] !== '-'));
 $command = implode(' ', $words);
-foreach (array_filter(explode("\n", $read('fails'))) as $fails) {
-    if (str_starts_with($command, $fails)) {
-        fwrite(STDERR, "Error: injected\n");
-        exit(1);
+$in = function ($name) use ($read, $command) {
+    $begins = fn($beginning) => $beginning !== '' && str_starts_with($command, $beginning);
+    return array_filter(explode("\n", $read($name)), $begins) !== [];
+};
+if (preg_grep('/^--prompt=/', $argv)) {
+    file_put_contents('passwords', stream_get_contents(STDIN), FILE_APPEND);
+}
+if ($in('waits')) {
+    touch('waiting');
+    while (is_file('waits')) {
+        usleep(20000);
+        clearstatcache();
     }
+}
+if ($in('leaks')) {
+    $leaked = $read('passwords');
+    if (is_file('halves')) {
+        $between = $read('halves');
+        $halves = fn($password) => substr($password, 0, 4) . $between . substr($password, 4);
+        $leaked = implode("\n", array_map($halves, explode("\n", rtrim($leaked, "\n")))) . "\n";
+    }
+    echo $leaked;
+    fwrite(STDERR, "Error: injected\n" . $leaked);
+    exit(1);
+}
+if ($in('fails')) {
+    fwrite(STDERR, "Error: injected\n");
+    exit(1);
 }
 $option = $words[2] ?? '';
 switch ("$words[0] $words[1]") {
@@ -342,11 +398,13 @@ switch ("$words[0] $words[1]") {
     case 'core is-installed':
         exit(is_file('installed') ? 0 : 1);
     case 'core install':
+        // Because of `--prompt`; the real one also repeats the password.
+        echo 'wp ' . implode(' ', array_slice($argv, 1)) . "\n";
         if (is_file('installed') || is_file('installed-late')) {
             exit("WordPress is already installed.\n");
         }
         touch('installed');
-        break;
+        exit("Success: WordPress installed successfully.\n");
     case 'option get':
         exit($read($option) . "\n");
     case 'option update':
@@ -369,6 +427,35 @@ if ($words[0] === 'eval') {
 }
 echo "Success\n";
 "#;
+
+/// Runs WP-CLI on `site` as the web server user.
+pub fn wp(site: &Site, args: &[&str]) -> Output {
+    let mut command = Command::new("/usr/sbin/runuser");
+    command.args(["-u", "www-data", "--", "env", "-i", "PATH=/usr/bin:/bin"]);
+    command.args(["/usr/bin/php8.5", WP_CLI, "--skip-packages"]);
+    command.arg(format!("--path=/var/www/html/{}", site.0));
+    command.args(args).current_dir("/").output().unwrap()
+}
+
+/// Whether the login form at `url` accepts `user` with `password`.
+pub fn can_log_in(site: &Site, url: &str, user: &str, password: &str) -> bool {
+    let mut curl = Command::new("curl");
+    for port in [80, 443] {
+        curl.args(["--resolve", &format!("{}:{port}:127.0.0.1", site.0)]);
+    }
+    let out = curl
+        .args(["-ksS", "-o", "/dev/null", "-w", "%{http_code}"])
+        .args(["--data-urlencode", &format!("log={user}")])
+        .args(["--data-urlencode", &format!("pwd={password}")])
+        .arg(format!("{url}/wp-login.php"))
+        .output()
+        .unwrap();
+    match String::from_utf8_lossy(&out.stdout).as_ref() {
+        "302" => true,
+        "200" => false,
+        other => panic!("wp-login.php answered {other}: {out:?}"),
+    }
+}
 
 /// A file moved out of the way; moved back on drop.
 pub struct MovedAway(pub &'static str);

@@ -68,7 +68,7 @@ Rust 2024 (built and tested with rustc 1.100.1), `clap` 4.x builder API, `rand`,
 | `src/utils/download_url.rs` | helper, pure | `DownloadUrl` (wordpress.org default or `[wordpress] download_url`), strict https validation; errors never quote the URL. |
 | `src/utils/toml_safe.rs` | helper, pure | Type-only serde visitors (`TomlKind`, `refuse_non_tables!`): config values are never quoted in errors. |
 | `src/utils/wp_setup.rs` | helper | `setup_scheme`/`config_has_https`/`SiteUrl` (pure), `plan_setup` (pure), `run_setup`, `is_installed`. |
-| `src/cli/setup.rs`, `src/cli/setup/update.rs` | CLI boundary | Preflight (`prepare_setup`), spawn run/summary/failure output; `update --setup` context, guards, re-run plan (`AfterSteps`/`rerun_plan`), manual-finish commands. |
+| `src/cli/setup.rs`, `src/cli/setup/{update,end}.rs` | CLI boundary | Preflight (`prepare_setup`), spawn run/summary/failure output; `update --setup` context, guards, re-run plan (`AfterSteps`/`rerun_plan`), manual-finish commands, how it ended (`SetupEnd`). |
 | `src/cli/update_steps.rs` | CLI, pure | `UpdateStep`/`StepOutcome`/`StepFailure`/`Records`/`NginxApply`, shared by `cli::update`, `https_urls` and `setup::update` (one-way dependency; the steps run in `cli::update`). |
 | `src/constants.rs` | — | `WP_CLI_PATH`, `PHP_CLI_DIR`, `RUNUSER_BIN`, `ENV_BIN`, `WP_CLI_STATE_DIR`, `E2SP_CONFIG_PATH`, `DEFAULT_SETUP_PROFILE`, `DEFAULT_SETUP_*` (D9). |
 | `src/cli/{args,commands}.rs`, `src/main.rs` | CLI boundary | Flags; `require_wp_cli`/`require_setup_profile` after the privilege gate; integration into `spawn`/`update`. |
@@ -170,7 +170,7 @@ update --setup [--wp] [--ssl] [--php] [--profile P]:
   is_installed: exit 0 → installed; exit 1 without an `Error:` line → not installed; else Err (fail closed)
 ```
 - `--setup` conflicts with `spawn --no-wp` (exit 2); `--profile` requires `--setup` (exit 2).
-- `update --setup` never reverts: a failed `core install` → re-run hint; a later failed step → the site is installed, so the tool prints the logins that exist and the exact sandboxed `wp` commands (no secrets) for the remaining steps.
+- `update --setup` never reverts: a failed `core install` → re-run hint, and unless it never ran the administrator's login (it may exist) and the commands that complete it; a later failed step → the site is installed, so the tool prints the logins that exist and the exact sandboxed `wp` commands (no secrets) for the remaining steps.
 
 ---
 

@@ -1,7 +1,8 @@
 //! `result` of `update --json`: what the site has now, read from the disk, and
 //! what became of each part, from the records. Contract:
-//! `docs/plans/json-output.md`, J5.2.
+//! `docs/plans/json-output.md`, J5.2 and J5.3.
 
+use std::fmt::Display;
 use std::fs;
 use std::path::Path;
 
@@ -9,6 +10,7 @@ use crate::cli::commands::{database_report, detect_site_php_version};
 use crate::cli::outcome::{
     CommandOutput, Report, StepCode, StepReport, UpdateReport, WordpressReport,
 };
+use crate::cli::setup::end::EndedSetup;
 use crate::cli::setup::login_url;
 use crate::cli::setup::update::has_wp_config;
 use crate::cli::update_steps::{Records, StepOutcome, StepRecord, UpdatePart, UpdateStep};
@@ -53,14 +55,54 @@ fn site_url(config: &NginxConfig, text: &str) -> SiteUrl {
     SiteUrl::new(scheme, &config.site_name)
 }
 
-/// `result.wordpress`: `None` unless `--wp` was asked for and there is a
+/// `report` with what `--setup` knows about WordPress, if it was asked for: that
+/// is more than [`wordpress_report`] can say.
+///
+/// # Arguments
+///
+/// * `report` - From [`update_report`].
+/// * `config` - The site.
+/// * `setup` - The ended setup; `None` without `--setup`.
+///
+/// # Returns
+///
+/// `wordpress` is `None` without a `wp-config.php`, but never if that would lose
+/// the logins of this run.
+pub(super) fn with_setup(
+    mut report: UpdateReport,
+    config: &NginxConfig,
+    setup: Option<&EndedSetup>,
+) -> UpdateReport {
+    let Some(setup) = setup else {
+        return report;
+    };
+    let users = setup.users();
+    let there = has_wp_config(Path::new(&config.root)) || !users.is_empty();
+    report.wordpress = there.then(|| WordpressReport {
+        installed: setup.installed(),
+        profile: Some(setup.profile_name().to_string()),
+        login_url: login_page(config, report.url.as_ref()),
+        database: database_report(&config.site_name),
+        users,
+    });
+    report
+}
+
+/// The login page of the site at `url`; with `http` if that is unknown (pure).
+fn login_page(config: &NginxConfig, url: Option<&impl Display>) -> String {
+    match url {
+        Some(url) => login_url(url),
+        None => login_url(&SiteUrl::new(Scheme::Http, &config.site_name)),
+    }
+}
+
+/// `result.wordpress` without `--setup`: `None` unless `--wp` was asked for and there is a
 /// `wp-config.php` now.
 ///
 /// # Arguments
 ///
 /// * `config`, `records` - See [`update_report`].
-/// * `url` - Address of the site; `None` if unknown: then the login page is
-///   given with `http`.
+/// * `url` - Address of the site; `None` if unknown.
 fn wordpress_report(
     config: &NginxConfig,
     records: &Records,
@@ -70,11 +112,10 @@ fn wordpress_report(
     if !has_wp_config(Path::new(&config.root)) {
         return None;
     }
-    let url = url.unwrap_or_else(|| SiteUrl::new(Scheme::Http, &config.site_name));
     Some(WordpressReport {
         installed: is_wordpress_installed(step),
         profile: None,
-        login_url: login_url(&url),
+        login_url: login_page(config, url.as_ref()),
         database: database_report(&config.site_name),
         users: Vec::new(),
     })
@@ -166,6 +207,7 @@ fn output(report: UpdateReport, if_lost: Option<String>) -> CommandOutput {
 mod tests {
     use super::*;
     use crate::cli::outcome::ErrorCode;
+    use crate::cli::setup::end::SetupEnd;
     use crate::cli::update_steps::{PRESENT, StepError, ver, wp_step};
     use crate::nginx::config::NginxProtocol;
     use serde_json::{Value, json};
@@ -244,6 +286,50 @@ mod tests {
         assert_eq!(found, expected);
         let unreadable = report(&added, None, true).unwrap();
         assert_eq!(unreadable.login_url, "http://x.com/wp-admin");
+    }
+
+    /// `result.wordpress` after a `--setup` that ended with `end`, for a site
+    /// with a `wp-config.php` if `there`.
+    fn after_setup(end: SetupEnd, content: Option<&str>, there: bool) -> Value {
+        let (_tmp, config) = site(content, there);
+        let setup = EndedSetup::for_tests(end);
+        // Whatever `--wp` says about WordPress counts no more.
+        let report = update_report(&config, &wordpress(StepOutcome::Changed));
+        let report = with_setup(report, &config, Some(&setup));
+        serde_json::to_value(report.wordpress).unwrap()
+    }
+
+    #[test]
+    fn a_setup_reports_its_profile_and_logins() {
+        let text = config_text("8.3", true);
+        let found = after_setup(SetupEnd::Finished, Some(&text), true);
+        assert_eq!(found["installed"], true);
+        assert_eq!(found["profile"], "default");
+        assert_eq!(found["login_url"], "https://x.com/wp-admin");
+        assert_eq!(found["users"][0]["role"], "administrator");
+        let created = |user: &Value| user["created"] == true;
+        assert!(found["users"].as_array().unwrap().iter().all(created));
+        let skipped = after_setup(SetupEnd::Skipped, None, true);
+        assert_eq!(skipped["installed"], false);
+        assert_eq!(skipped["profile"], "default");
+        assert_eq!(skipped["login_url"], "http://x.com/wp-admin");
+        assert_eq!(skipped["users"], json!([]));
+    }
+
+    /// Without `wp-config.php` there is no WordPress to report, unless that
+    /// would lose a password that may be in use.
+    #[test]
+    fn a_setup_without_wp_config_is_null_but_never_loses_a_login() {
+        let gone = SetupEnd::Refused(ErrorCode::NotWordpress);
+        assert_eq!(after_setup(gone, None, false), Value::Null);
+        assert_eq!(after_setup(SetupEnd::Skipped, None, false), Value::Null);
+        let unknown = after_setup(SetupEnd::InstallUnknown, None, false);
+        assert_eq!(unknown["installed"], Value::Null);
+        assert_eq!(unknown["users"][0]["created"], Value::Null);
+        assert_eq!(unknown["users"][1]["created"], false);
+        let (_tmp, config) = site(None, true);
+        let report = || update_report(&config, &wordpress(StepOutcome::Changed));
+        assert_eq!(with_setup(report(), &config, None), report());
     }
 
     #[test]

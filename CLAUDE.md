@@ -62,6 +62,7 @@ src/
 │   ├── https_urls.rs        # update --ssl beyond the certificate: already-on-https no-op, WordPress URLs to https, resume, messages
 │   ├── spawn_checks.rs      # spawn preflight: existing SSL dir / database, DB name length (nothing changed)
 │   ├── setup.rs             # --setup preflight, spawn setup run, summary, failure hints
+│   ├── setup/end.rs         # how update --setup ended → code, state, `installed`, reported logins (pure); the credentials rule
 │   ├── setup/update.rs      # update --setup: context, guards, re-run plan, manual-finish commands
 │   └── update_steps.rs      # update sub-steps and Records: outcome, code, state, lines of every part (pure data shared by update, https_urls and setup/update)
 ├── nginx/
@@ -84,6 +85,7 @@ src/
     ├── host_lock.rs         # one flock per host (/run/e2sp.lock) with a bounded wait; never deletes the file or trusts its text
     ├── leftovers.rs         # leftovers of a name without e2sp config (delete --force)
     ├── php.rs               # PhpVersion, PHP-FPM socket helpers
+    ├── redact.rs            # hide_secrets: cleans what a child printed, then hides the run's passwords and option values in it (pure)
     ├── safe_dir.rs          # root's work inside a site's 0777 tree through directory handles: never follows a planted symlink (create, read, chmod, chown tree)
     ├── setup_config.rs      # /etc/e2sp/config.toml (loaded once): trust checks, parsing, profiles, download_url
     ├── setup_profile.rs     # setup profile model, defaults, validation (pure)
@@ -108,7 +110,7 @@ tests/
 ├── json_delete.rs           # delete --json: every ending, recovery run as given (+ #[ignore] root cases)
 ├── json_lock.rs             # host lock and --wait (+ #[ignore] root cases)
 ├── json_toggle.rs           # activate / deactivate --json: every ending (+ #[ignore] root cases)
-├── json_update.rs           # update --json: every kind of ending, recovery run as given (+ #[ignore] root cases)
+├── json_update.rs           # update --json: every kind of ending, logins of --setup, recovery run as given (+ #[ignore] root cases)
 ├── golden/json/codes.txt    # every published --json code, append only
 ├── golden/json/{spawn,delete,toggle,update}/ # whole documents and their logs; regenerate like golden/human
 ├── golden/human/            # golden files; regenerate, never edit by hand (docker/README.md)
@@ -237,7 +239,7 @@ The codebase uses a deliberate two-layer strategy — follow it:
   profiles/plan → `utils::{setup_profile,setup_config,wp_setup}` (CLI glue in
   `cli::setup`), siteurl/home → https → `utils::wp_urls` (CLI glue in
   `cli::https_urls`; HTTPS live → `nginx::https_block` + `utils::tls_probe`), any printed site/child
-  output → `utils::untrusted`, host lock → `utils::host_lock` (CLI glue in `cli::locking`), `update` step types → `cli::update_steps` (no imports from
+  output → `utils::untrusted` (secrets in it → `utils::redact`), host lock → `utils::host_lock` (CLI glue in `cli::locking`), `update` step types → `cli::update_steps` (no imports from
   `cli::update`), shared config → `constants`.
 
 ### Documentation Standards
@@ -346,8 +348,8 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 1254 unit + 68 integration + 33 golden + 176 JSON + 29 e2e-shard
-pass; 271 are `#[ignore]`d (50 unit + 119 integration + 32 golden + 70 JSON: root / Nginx / MySQL / WP-CLI /
+**zero warnings**. `cargo test --locked`: 1282 unit + 68 integration + 33 golden + 176 JSON + 29 e2e-shard
+pass; 282 are `#[ignore]`d (50 unit + 119 integration + 32 golden + 81 JSON: root / Nginx / MySQL / WP-CLI /
 network / acme.sh), all green in the Docker e2e stack on both databases (the 11
 `test_pebble_*` ones in its Pebble leg, skipped elsewhere).
 **Keep it green — do not introduce new fmt/clippy violations, test failures, or

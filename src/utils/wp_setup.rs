@@ -7,8 +7,8 @@
 //! stdout, so checks that WP-CLI does not enforce through its exit code are
 //! explicit data, not string matching on labels:
 //!
-//! - `core install` exits 0 with `WordPress is already installed.` on an
-//!   installed site, which must never be treated as success (D11).
+//! - `core install` exits 0 with the line `WordPress is already installed.` on
+//!   an installed site, which must never be treated as success (D11).
 //! - `option update timezone_string` is a silent no-op for names WordPress'
 //!   `sanitize_option` rejects, so the value is read back and compared.
 //!
@@ -18,7 +18,7 @@
 //! [`ResolvedSetup`]: crate::utils::setup_profile::ResolvedSetup
 //! [`WpCliStep`]: crate::utils::wp_cli::WpCliStep
 
-use std::cmp::{Ordering, Reverse};
+use std::cmp::Ordering;
 use std::fmt;
 use std::time::Duration;
 
@@ -28,18 +28,25 @@ use crate::constants::{
     DEFAULT_SETUP_LOCALE, NGINX_HTTPS_CONFIG_MARKER, WP_CLI_LOCAL_TIMEOUT, WP_CLI_NETWORK_TIMEOUT,
 };
 use crate::utils::bounded_process::is_truncated;
-use crate::utils::setup_profile::{NonAdminUser, ResolvedSetup};
+use crate::utils::redact::{SECRET_MIN_LEN, hide_secrets};
+use crate::utils::setup_profile::{NonAdminUser, ResolvedSetup, Secret};
 use crate::utils::term::out;
 use crate::utils::untrusted::inline;
 use crate::utils::wp_cli::{RunStep, WpCliError, WpCliStep};
 
-/// stdout `wp core install` prints (with exit 0) when WordPress is already
-/// installed (WP-CLI `Core_Command::install`).
+/// Line `wp core install` prints on stdout (with exit 0) when WordPress is
+/// already installed (WP-CLI `Core_Command::install`).
 pub const ALREADY_INSTALLED_MESSAGE: &str = "WordPress is already installed.";
+
+/// Line it prints on stdout after it installed WordPress.
+const INSTALLED_MESSAGE: &str = "Success: WordPress installed successfully.";
 
 /// Why a result cannot be trusted when its output was cut.
 const OUTPUT_TRUNCATED: &str =
     "it printed too much output to tell the result (does a plugin print on every request?)";
+
+/// Role of the administrator that `core install` creates.
+pub const ADMIN_ROLE: &str = "administrator";
 
 /// Label of the `core install` step (the first step of every plan).
 pub const CORE_INSTALL_LABEL: &str = "install WordPress";
@@ -151,7 +158,8 @@ pub fn setup_scheme(had_https_before: bool, ssl: SslOutcome) -> Scheme {
 pub enum Expectation {
     /// Exit 0 is enough.
     Success,
-    /// stdout must not contain [`ALREADY_INSTALLED_MESSAGE`] (`core install`).
+    /// stdout must not say that WordPress was installed before (`core install`,
+    /// see [`check_fresh_install`]).
     FreshInstall,
     /// Trimmed stdout must equal this value (read-back of a non-secret option).
     Equals(String),
@@ -162,6 +170,12 @@ pub enum Expectation {
 pub enum StepKind {
     /// Installs or configures WordPress; safe to repeat by hand.
     Configure,
+    /// Creates the administrator if `core install` did not get that far; its
+    /// stdin is the password line. Never part of a plan.
+    CreateAdmin {
+        /// The password was generated, so no profile holds it.
+        password_generated: bool,
+    },
     /// Creates the non-admin user; its stdin is the password line.
     CreateNonAdmin {
         /// The password was generated, so no profile holds it.
@@ -240,15 +254,13 @@ pub enum SetupFailure {
 
 impl SetupFailure {
     /// The same failure without any of `secrets` in what the command printed
-    /// ([`WpCliError::redacted`]).
+    /// ([`hide_secrets`]).
     fn redacted(self, secrets: &[&str]) -> Self {
         match self {
-            Self::Command(error) => Self::Command(hide_secrets(error, secrets)),
+            Self::Command(error) => Self::Command(error.redacted(secrets)),
             Self::Mismatch { expected, actual } => Self::Mismatch {
                 expected,
-                actual: secrets
-                    .iter()
-                    .fold(actual, |text, secret| text.replace(secret, "***")),
+                actual: hide_secrets(&actual, secrets),
             },
             Self::AlreadyInstalled | Self::OutputTruncated => self,
         }
@@ -422,33 +434,75 @@ fn permalink_step(structure: Option<&str>) -> Option<SetupStep> {
     })
 }
 
-/// `user create` for the non-admin user, password on stdin for `--prompt`
-/// (D7). WP-CLI sends no email unless asked to (`--send-email`) and exits
-/// non-zero when the login or email is taken or the role does not exist, so
-/// exit 0 is enough. Validation guarantees neither positional argument starts
-/// with `-`.
-fn create_non_admin_step(user: &NonAdminUser) -> SetupStep {
-    let role = format!("--role={}", user.role().as_str());
-    let args = [
-        "user",
-        "create",
-        user.login(),
-        user.email(),
-        &role,
-        "--prompt=user_pass",
-    ];
+/// `user create`, password on stdin for `--prompt` (D7). WP-CLI sends no email
+/// unless asked to (`--send-email`) and exits non-zero when the login or email
+/// is taken or the role does not exist, so exit 0 is enough. Validation
+/// guarantees neither positional argument starts with `-`.
+///
+/// # Arguments
+///
+/// * `login`, `email`, `role`, `password` - Of the user.
+/// * `kind` - What the step is.
+fn create_user_step(
+    login: &str,
+    email: &str,
+    role: &str,
+    password: &Secret,
+    kind: StepKind,
+) -> SetupStep {
+    let role = format!("--role={role}");
+    let args = ["user", "create", login, email, &role, "--prompt=user_pass"];
     SetupStep {
-        kind: StepKind::CreateNonAdmin {
-            password_generated: user.password_generated(),
-        },
+        kind,
         ..step(
-            format!("create user {}", user.login()),
+            format!("create user {login}"),
             &args,
-            Some(format!("{}\n", user.password().expose())),
+            Some(format!("{}\n", password.expose())),
             Expectation::Success,
             WP_CLI_LOCAL_TIMEOUT,
         )
     }
+}
+
+/// [`create_user_step`] for the non-admin user.
+fn create_non_admin_step(user: &NonAdminUser) -> SetupStep {
+    let kind = StepKind::CreateNonAdmin {
+        password_generated: user.password_generated(),
+    };
+    let role = user.role().as_str();
+    create_user_step(user.login(), user.email(), role, user.password(), kind)
+}
+
+/// `user set-role`. Changes nothing if the user has the role already.
+fn set_role_step(login: &str, role: &str) -> SetupStep {
+    step(
+        format!("set role of user {login}"),
+        &["user", "set-role", login, role],
+        None,
+        Expectation::Success,
+        WP_CLI_LOCAL_TIMEOUT,
+    )
+}
+
+/// The steps that complete the administrator of a `core install` that stopped
+/// halfway: WordPress counts as installed before the user exists, and the user
+/// exists before it has its role. Not part of the plan; printed after a failed
+/// `core install`. Run in order they are right in every case: the first one
+/// fails, and changes nothing, if the user exists. Neither runs as the
+/// administrator (D15), who may be missing.
+///
+/// # Arguments
+///
+/// * `setup` - The setup that ran.
+pub fn complete_admin_steps(setup: &ResolvedSetup) -> [SetupStep; 2] {
+    let (login, email) = (setup.admin_user(), setup.admin_email());
+    let kind = StepKind::CreateAdmin {
+        password_generated: setup.password_generated(),
+    };
+    [
+        create_user_step(login, email, ADMIN_ROLE, setup.admin_password(), kind),
+        set_role_step(login, ADMIN_ROLE),
+    ]
 }
 
 /// `user set-role` for the non-admin user: finishes a creation that stopped
@@ -460,20 +514,9 @@ fn create_non_admin_step(user: &NonAdminUser) -> SetupStep {
 /// * `setup` - The setup that ran (names the admin to run as, D15).
 /// * `user` - Its non-admin user.
 pub fn set_non_admin_role_step(setup: &ResolvedSetup, user: &NonAdminUser) -> SetupStep {
-    let login = user.login();
-    step(
-        format!("set role of user {login}"),
-        &[
-            "user",
-            "set-role",
-            login,
-            user.role().as_str(),
-            &admin_user_flag(setup),
-        ],
-        None,
-        Expectation::Success,
-        WP_CLI_LOCAL_TIMEOUT,
-    )
+    let mut step = set_role_step(user.login(), user.role().as_str());
+    step.cli.args.push(admin_user_flag(setup));
+    step
 }
 
 /// `user update` with a new password read from the terminal or stdin (WP-CLI
@@ -548,21 +591,44 @@ pub fn plan_setup(setup: &ResolvedSetup, url: &SiteUrl) -> Vec<SetupStep> {
     steps
 }
 
+/// Whether the stdout of `core install` says that it installed WordPress (pure).
+///
+/// Only a whole line counts: `--prompt` makes WP-CLI repeat the command first,
+/// and the title in it can be any text.
+///
+/// # Errors
+///
+/// * [`SetupFailure::AlreadyInstalled`] if a line is [`ALREADY_INSTALLED_MESSAGE`]
+///   and none [`INSTALLED_MESSAGE`]: it did nothing.
+/// * [`WpCliError::Unexpected`] if the message is only a part of a line, e.g.
+///   because code of the site printed something before it: both are possible.
+fn check_fresh_install(stdout: &str) -> Result<(), SetupFailure> {
+    let has_line = |message| stdout.lines().any(|line| line == message);
+    if has_line(INSTALLED_MESSAGE) || !stdout.contains(ALREADY_INSTALLED_MESSAGE) {
+        return Ok(());
+    }
+    if has_line(ALREADY_INSTALLED_MESSAGE) {
+        return Err(SetupFailure::AlreadyInstalled);
+    }
+    // Not the output itself: it has the password, maybe quoted for a shell.
+    Err(SetupFailure::Command(WpCliError::Unexpected {
+        label: CORE_INSTALL_LABEL.to_string(),
+        output: ALREADY_INSTALLED_MESSAGE.to_string(),
+    }))
+}
+
 /// Checks a step's stdout against its expectation (pure).
 ///
 /// # Errors
 ///
-/// [`SetupFailure::AlreadyInstalled`], [`SetupFailure::Mismatch`], or
+/// See [`check_fresh_install`]; [`SetupFailure::Mismatch`], or
 /// [`SetupFailure::OutputTruncated`] when stdout is needed but incomplete.
 fn check_output(expect: &Expectation, stdout: &str) -> Result<(), SetupFailure> {
     match expect {
         Expectation::Success => Ok(()),
         // What the check looks for may be in the part that was dropped.
         _ if is_truncated(stdout) => Err(SetupFailure::OutputTruncated),
-        Expectation::FreshInstall if stdout.contains(ALREADY_INSTALLED_MESSAGE) => {
-            Err(SetupFailure::AlreadyInstalled)
-        }
-        Expectation::FreshInstall => Ok(()),
+        Expectation::FreshInstall => check_fresh_install(stdout),
         Expectation::Equals(expected) if stdout.trim() == expected => Ok(()),
         Expectation::Equals(expected) => Err(SetupFailure::Mismatch {
             expected: expected.clone(),
@@ -570,10 +636,6 @@ fn check_output(expect: &Expectation, stdout: &str) -> Result<(), SetupFailure> 
         }),
     }
 }
-
-/// Shortest secret that is looked for in a child's output, the minimum of a
-/// password. A shorter option value could be a part of any word.
-const SECRET_MIN_LEN: usize = 8;
 
 /// The secret a step gets on stdin, without the line end of a password; `None`
 /// if it has none or it is shorter than [`SECRET_MIN_LEN`].
@@ -583,21 +645,12 @@ fn secret_of(step: &SetupStep) -> Option<&str> {
     (secret.len() >= SECRET_MIN_LEN).then_some(secret)
 }
 
-/// Every secret of a plan, longest first: one may be a part of another.
+/// Every secret of a plan.
 ///
 /// All of them are hidden in the output of every step: code of the site sees the
 /// admin password during `core install` and can print it in any later step.
 fn secrets_of(plan: &[SetupStep]) -> Vec<&str> {
-    let mut secrets: Vec<&str> = plan.iter().filter_map(secret_of).collect();
-    secrets.sort_by_key(|secret| Reverse(secret.len()));
-    secrets
-}
-
-/// `error` without any of `secrets` in what the command printed.
-fn hide_secrets(error: WpCliError, secrets: &[&str]) -> WpCliError {
-    secrets
-        .iter()
-        .fold(error, |error, secret| error.redacted(secret))
+    plan.iter().filter_map(secret_of).collect()
 }
 
 /// Runs one step and checks its output.
@@ -731,14 +784,14 @@ pub fn is_installed(runner: &impl RunStep) -> Result<bool, WpCliError> {
 ///
 /// See [`is_installed`].
 pub fn is_installed_before(runner: &impl RunStep, plan: &[SetupStep]) -> Result<bool, WpCliError> {
-    is_installed(runner).map_err(|error| hide_secrets(error, &secrets_of(plan)))
+    is_installed(runner).map_err(|error| error.redacted(&secrets_of(plan)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::constants::NGINX_HTTP_CONFIG_MARKER;
-    use crate::utils::setup_profile::{OptionValue, Secret, SetupProfile, resolve};
+    use crate::utils::setup_profile::{OptionValue, SetupProfile, resolve};
     use std::cell::RefCell;
 
     const SITE: &str = "example.com";
@@ -859,6 +912,49 @@ mod tests {
         assert!(interpret_is_installed(Err(failed(&truncated("notice")))).is_err());
     }
 
+    // --- `core install` on an installed site --------------------------------------
+
+    /// What WP-CLI 3.0.1 prints first because of `--prompt`, for `title`.
+    fn repeated_command(title: &str) -> String {
+        format!("wp core install --title='{title}' --skip-email --admin_password='secret'\n")
+    }
+
+    #[test]
+    fn only_a_line_of_its_own_says_already_installed() {
+        let check = |stdout: &str| check_output(&Expectation::FreshInstall, stdout);
+        let message = ALREADY_INSTALLED_MESSAGE;
+        for title in ["My site", message] {
+            let command = repeated_command(title);
+            let installed = format!("{command}{INSTALLED_MESSAGE}\n");
+            assert_eq!(check(&installed), Ok(()), "{title}");
+            let before = format!("notice\n{command}{message}\n");
+            assert_eq!(check(&before), Err(SetupFailure::AlreadyInstalled));
+            // Code of the site prints the line, but WordPress was installed.
+            let printed = format!("{message}\n{installed}");
+            assert_eq!(check(&printed), Ok(()), "{title}");
+        }
+        assert_eq!(check(""), Ok(()));
+    }
+
+    /// Success would report logins that do not exist, "already installed" would
+    /// withhold ones that do.
+    #[test]
+    fn an_unclear_answer_of_core_install_is_neither() {
+        for glued in [
+            format!("printed{ALREADY_INSTALLED_MESSAGE}\n"),
+            // The title, and a success that is no line of its own.
+            repeated_command(ALREADY_INSTALLED_MESSAGE) + "printed" + INSTALLED_MESSAGE,
+        ] {
+            let failure = check_output(&Expectation::FreshInstall, &glued).unwrap_err();
+            let is_unexpected = matches!(
+                failure,
+                SetupFailure::Command(WpCliError::Unexpected { .. })
+            );
+            assert!(is_unexpected, "{failure:?}");
+            assert!(!failure.to_string().contains("secret"), "{failure}");
+        }
+    }
+
     // --- secrets in a child's stderr ----------------------------------------------
 
     #[test]
@@ -900,7 +996,7 @@ mod tests {
             after: WP_CLI_LOCAL_TIMEOUT,
             stderr: "a PASS PASS b".into(),
         };
-        let text = timed_out.redacted("PASS").to_string();
+        let text = timed_out.redacted(&["PASS"]).to_string();
         assert!(text.contains("a *** *** b"), "{text}");
     }
 
@@ -954,12 +1050,41 @@ mod tests {
                 output: text(),
             },
         ] {
-            let shown = error.redacted("PASS").to_string();
+            let shown = error.redacted(&["PASS"]).to_string();
             assert!(shown.contains("a *** b"), "{shown}");
         }
         // Its own words stay as they are.
         let own = WpCliError::Spawn(text());
-        assert_eq!(own.clone().redacted("PASS"), own);
+        assert_eq!(own.clone().redacted(&["PASS"]), own);
+    }
+
+    /// The same for a secret in two halves that only cleaning puts together, on
+    /// every way into a message.
+    #[test]
+    fn no_step_shows_a_secret_it_put_together_itself() {
+        let steps = plan(&profile());
+        let (start, end) = PASSWORD.split_at(6);
+        for between in ["\u{1b}[0m", "\0"] {
+            let leak = format!("Error: {start}{between}{end}!");
+            for (index, step) in steps.iter().enumerate() {
+                let runner = Mock::new(|s: &WpCliStep| {
+                    if s.label != step.cli.label {
+                        return healthy("UTC")(s);
+                    }
+                    if matches!(step.expect, Expectation::Equals(_)) {
+                        return Ok(leak.clone());
+                    }
+                    Err(failed(&leak))
+                });
+                let (failed_at, error) = run_plan_tracking(&runner, &steps).unwrap_err();
+                assert_eq!(failed_at, index);
+                assert!(error.to_string().contains("Error: ***!"), "{error}");
+                assert!(!format!("{error:?}").contains("s3cr3t"), "{error:?}");
+            }
+            let broken = Mock::new(|_: &WpCliStep| Err(failed(&leak)));
+            let error = is_installed_before(&broken, &steps).unwrap_err();
+            assert!(error.to_string().contains("Error: ***!"), "{error}");
+        }
     }
 
     // --- scheme / URL ---------------------------------------------------------
@@ -1248,7 +1373,7 @@ mod tests {
         let generated = |p: &SetupProfile| {
             plan(p).iter().find_map(|s| match s.kind {
                 StepKind::CreateNonAdmin { password_generated } => Some(password_generated),
-                StepKind::Configure => None,
+                StepKind::Configure | StepKind::CreateAdmin { .. } => None,
             })
         };
         assert_eq!(generated(&two_user_profile()), Some(false));
@@ -1285,6 +1410,28 @@ mod tests {
         );
         assert_eq!(step.cli.stdin, None);
         assert!(!step.stdin_secret);
+    }
+
+    #[test]
+    fn complete_admin_steps_need_no_admin_and_hide_the_password() {
+        for password_generated in [true, false] {
+            let setup = resolved(&SetupProfile {
+                admin_user: Some("qa boss".into()),
+                admin_password: (!password_generated).then(|| Secret::new(PASSWORD.to_string())),
+                ..SetupProfile::default()
+            });
+            let [create, role] = complete_admin_steps(&setup);
+            let email = "admin@example.com";
+            let expected = ["user", "create", "qa boss", email, "--role=administrator"];
+            let expected = [&expected[..], &["--prompt=user_pass"]].concat();
+            assert_eq!(create.cli.args, args(&expected));
+            let stdin = format!("{}\n", setup.admin_password().expose());
+            assert_eq!(create.cli.stdin, Some(stdin));
+            assert!(create.stdin_secret);
+            assert_eq!(create.kind, StepKind::CreateAdmin { password_generated });
+            let expected = args(&["user", "set-role", "qa boss", "administrator"]);
+            assert_eq!((role.cli.args, role.cli.stdin), (expected, None));
+        }
     }
 
     // --- run_setup ----------------------------------------------------------------

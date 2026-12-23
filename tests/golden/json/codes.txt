@@ -62,3 +62,4 @@ step wordpress
 step ssl
 step wordpress_urls
 step setup
+warning https_block_inactive

@@ -136,7 +136,7 @@ Database names fold `.` and `-` to `_` (`wp_<site>`), so `a-b.example.com` and `
 | `delete <site> [--force] [--json]` | Removes nginx configs (`.conf` and/or `.conf.deactivated`), site files, SSL certificates, and the MySQL database. Refuses sites not managed by e2sp; `--force` only cleans leftovers of a site with no e2sp config. `--json`: [for programs](#delete-from-a-program). |
 | `deactivate <site> [--json]` | Renames the nginx config to `.conf.deactivated` to take the site offline without deleting assets. Refuses sites not managed by e2sp. `--json`: [one JSON document](#toggle-json-output). |
 | `activate <site> [--json]` | Reverts the `.deactivated` config back to `.conf` and reloads nginx. Refuses sites not managed by e2sp. `--json`: [one JSON document](#toggle-json-output). |
-| `update <site> [--wp] [--ssl] [--php X.Y] [--setup [--profile NAME]] [--json]` | Switches an existing site's PHP-FPM version, adds WordPress to a static site and/or enables SSL on an HTTP-only deployment (an installed WordPress is switched to `https` URLs). `--php` has no default (omitted = keep the current version). `--setup` then finishes a not-yet-installed WordPress (no wizard), with values from a [setup profile](#setup-profiles). `--json`: [for programs](#update-from-a-program), not yet with `--setup`. |
+| `update <site> [--wp] [--ssl] [--php X.Y] [--setup [--profile NAME]] [--json]` | Switches an existing site's PHP-FPM version, adds WordPress to a static site and/or enables SSL on an HTTP-only deployment (an installed WordPress is switched to `https` URLs). `--php` has no default (omitted = keep the current version). `--setup` then finishes a not-yet-installed WordPress (no wizard), with values from a [setup profile](#setup-profiles). `--json`: [for programs](#update-from-a-program), with `--setup` including the passwords. |
 | `list [--json]` | Displays all configured sites with their status, features, and management information. `--json` prints them as [one JSON document](#json-output). |
 
 Every command but `list` also takes `--wait <SECONDS>`, see [Several runs at once](#several-runs-at-once).
@@ -334,7 +334,7 @@ Extends an existing site in-place. Only active sites managed by e2sp: a hand-wri
 - `--wp` – installs WordPress into an existing static site after ensuring no previous installation or database exists. Downloads from wordpress.org or the [mirror](#wordpress-download-mirror); the config file is checked before any step.
 - `--php X.Y` – rewrites every `fastcgi_pass` socket in the site's config to `/var/run/php/phpX.Y-fpm.sock` (atomic write, symlinks refused), validates nginx, and restores the original file on failure. Changes nothing if the site already uses `X.Y`, but nginx is reloaded (see below). Refuses hand-edited configs whose `fastcgi_pass` is not a managed socket (e.g. `127.0.0.1:9000`). Exits 1 before changing anything if the socket is missing.
 - `--setup` – finishes the WordPress install with WP-CLI, like `spawn --setup` (same requirements, `default` [profile](#setup-profiles) and login summary). Counts as an update on its own (`update <site> --setup` for a site created without it), or combine it with `--wp` for a static site. Before any step runs it checks the profile, WP-CLI, the PHP CLI (the `--php` target, else the site's detected version; an undetectable version exits 1) and, without `--wp`, that the site has a `wp-config.php` (`✗ not a WordPress site (use --wp --setup)`) and is not installed yet (installed sites are refused, never overwritten). With `--wp` on a site that already has a `wp-config.php`, an installed WordPress is refused the same way, before any step. It runs last, only if every other requested step succeeded and nginx was validated and reloaded; otherwise it prints `✗ setup skipped: …` plus the command to re-run and the update exits 1. That command can succeed as printed: it repeats the flags whose change did not stick (e.g. `--ssl --setup`, so the site URL stays right) plus `--profile NAME` when not `default`; it never repeats a flag whose feature already exists (`--ssl` on a site with an HTTPS block, `--wp` with a `wp-config.php`: a note says so). When something must be done first it lists numbered steps: after a failed reload, reload nginx (the changes are on disk, so they are not repeated); after the pre-update config was restored, remove the certificates the restore kept (`sudo rm -r /etc/nginx/ssl/<site>`, `--ssl` refuses while they exist); if that restore failed, repair the config first. Preflight refusals end with `Nothing was changed.`. The site URL is `https://<site>` if e2sp's HTTPS block was active before or `--ssl` succeeded in this run, else `http://<site>`; when the block is there but commented out, edited or using another certificate, a `⚠` says so and how to get `https`. Nothing is reverted on failure:
-  - `core install` failed → WordPress is not installed (the `php<X.Y>-cli php<X.Y>-mysql` hint is printed for this step, or when WP-CLI's error names PHP or `mysqli`); fix the cause and re-run `update <site> --setup` (plus `--profile NAME` when not `default`, as printed).
+  - `core install` failed → fix the cause and re-run `update <site> --setup` (plus `--profile NAME` when not `default`, as printed; the `php<X.Y>-cli php<X.Y>-mysql` hint is printed for this step, or when WP-CLI's error names PHP or `mysqli`). Unless WP-CLI could not even be started, WordPress may be installed all the same, so the administrator's login is printed: save it. If the re-run is refused, that login is the right one, but the administrator may be missing or lack its role; the two printed commands fix both.
   - a later step failed → WordPress **is** installed, so a re-run is refused. The tool prints the login of each user that exists (a generated password is not shown again: save it) and the exact sandboxed `wp` command for each step that did not complete (run them as root from `/`; a failed timezone read-back is listed from its write). Public values (timezone, `blog_public`) are piped in literally; custom option values are shown reading `$VALUE` (set it to the profile's value) and are never printed. The command that creates the second user reads its password from `$VALUE` the same way: the profile's `non_admin_password`, or a new one of your choice. If creating it is what failed, the user may exist without its role: its password and the command that sets the role are printed too.
 - `--ssl` – refuses a site whose config already has an HTTPS block on any port (unless it is e2sp's and live, see below) or refers to `/etc/nginx/ssl/<site>` (comments count), or whose `/etc/nginx/ssl/<site>` holds certificate files the config does not use (the message names the directory to remove). Otherwise it generates certificates, backs up the nginx config, appends the HTTPS block, validates nginx, and reverts on failure (restoring the config and removing the new SSL directory). The HTTPS block uses the site's current PHP version (or the `--php` target), so both blocks always match; if the version cannot be detected, `--ssl` exits 1 before issuing a certificate or changing anything (fail closed): pass `--php X.Y` when the `fastcgi_pass` lines name different versions, or fix them by hand when they are missing or not a managed socket (e.g. `127.0.0.1:9000`). Like `--php` (but not `--wp`, which never writes the nginx config), it also refuses a site config that is a symlink or not a regular file, since a failed change could not be rolled back through it. That revert also unregisters the domain from acme.sh (`acme.sh --remove`, so it stops renewing it) when this run registered it; a registration that existed before is kept (acme.sh still tracks it: re-run `update --ssl` to reuse it, or `e2sp delete` / `acme.sh --remove -d <site>` to stop renewals). acme.sh's certificate files are kept either way.
   - **Site already on HTTPS**: when e2sp's HTTPS block is active in the config and nginx answers a local TLS handshake with the installed, unexpired certificate, `--ssl` is a no-op (exit 0, `✓ SSL is already enabled …; nothing to change`), also combined with other flags, which then run normally. A block that is commented out, edited beyond recognition (e.g. a certificate other than `/etc/nginx/ssl/<site>/fullchain.pem`) or not live is refused with the cause (exit 1). nginx is reloaded before that is decided, so a repeat also finishes an `--ssl` that was killed before its reload. An expired certificate counts as not live: the message shows the `acme.sh --renew` command.
@@ -344,7 +344,7 @@ Extends an existing site in-place. Only active sites managed by e2sp: a hand-wri
   - Re-running `update <site> --ssl` finishes an incomplete switch (exit 0): no new certificate, only an nginx reload and what is still on `http://`. While the URLs cannot be read it exits 1, since something may be left to do.
   - Behind a proxy or CDN that ends TLS and reaches this server over plain http, WordPress needs `X-Forwarded-Proto` handling (e.g. in `wp-config.php`), or `https` URLs can cause a redirect loop in wp-admin.
 - `--profile NAME` – uses profile `NAME` from [`/etc/e2sp/config.toml`](#setup-profiles) instead of `default`, exactly as on `spawn` (loaded before any step; requires `--setup`, exit 2 otherwise; invalid names exit 2), e.g. `sudo e2sp update example.com --wp --setup --profile qa`.
-- `--json` – for programs: one JSON document on stdout, everything else on stderr, see [`update` from a program](#update-from-a-program). Not yet with `--setup` (exit 2).
+- `--json` – for programs: one JSON document on stdout, everything else on stderr, see [`update` from a program](#update-from-a-program). With `--setup` it holds the logins; the summary is not printed.
 
 Steps run in the order `--php` → `--wp` → `--ssl` (→ `--setup`, see above), each even if another failed — except `--ssl`, which is skipped (and counted as failed) when `--php` failed, because its HTTPS block would not match the HTTP block. If a successful step changed the nginx config, the combined result is validated and nginx is reloaded so the change takes effect; if that final validation fails, the config is restored to its pre-update state. If no step changed it, nginx is reloaded all the same, without a word and also if a step failed: an earlier run may have been killed before its own reload. If nginx cannot be checked or reloaded then (e.g. it is stopped), the update exits 1. If a step's own rollback fails, the update restores the pre-update config (which also undoes earlier successful nginx changes, such as a `--php` switch in the same run), does not reload nginx, and keeps any certificates or WordPress files the successful steps created; the exit status is `1`. After `--php` with `--ssl`, nginx may then still run the new PHP version, because acme.sh reloads it when installing the certificate: the output says so and prints the command that makes nginx load the restored config. The command exits with status `1` if any requested step (including `--setup`), the validation, the reload, or a needed switch of the WordPress URLs to https failed.
 
@@ -449,7 +449,7 @@ Directories and special files named `*.conf` are left out without a warning.
 
 ## Use from scripts and agents
 
-Every command accepts `--json`. Only `update --setup` does not yet: with `--json` it is a usage error (exit 2) and does nothing.
+Every command accepts `--json`.
 
 ### Calling it
 
@@ -520,7 +520,7 @@ fi
 - **nginx applies the new configuration a moment after e2sp ends**: a new site can refuse the connection or answer 404 at first. Poll `url` for a few seconds before you use it.
 - `--no-wp`: `wordpress` is `null`. Without `--setup`: `installed` is `false`, `profile` is `null`, `users` is `[]`, and `login_url` leads to the install wizard.
 - `users`: select by `role`, not by position. A [profile](#setup-profiles) can change both users, set their passwords (`password_source` is then `profile`) or leave out the second one.
-- `installed` and `created` can be `null` (unknown) in later versions.
+- `installed` and `created` can be `null` (unknown), so far only in [`update`](#update-from-a-program).
 
 ### Failure
 
@@ -688,11 +688,11 @@ Warnings: `acme_unusable` (acme.sh cannot be asked, but nothing on the disk says
 ```
 
 - **`url`, `php_version` and `ssl` are what the config on the disk says after the run**, also when `ok` is `false`, never what was asked for. All three are `null` if it cannot be read; `php_version` also if its `fastcgi_pass` lines do not agree. `ssl`: the config has e2sp's HTTPS block, as in `list`. `url` has `https` only if that block is active on port 443 with the certificate in `/etc/nginx/ssl/<site>`: if somebody disabled it, or gave it another port or certificate, `ssl` is `true` and `url` has `http`, although HTTPS may work in some way. nginx follows a moment after e2sp has ended.
-- `wordpress` is `null` unless `--wp` was given and there is a `wp-config.php` now. `installed`: `false` if this run added WordPress (finish it at `login_url`), `null` if it was there before: nobody asked it. `database` has the names e2sp uses. `users` is `[]`.
-- Without any of `--php`, `--wp` and `--ssl` nothing is looked at, not even the name: `ok: true`, `steps: []`, everything but `site` is `null`.
+- `wordpress` is `null` unless `--wp` or `--setup` was given and there is a `wp-config.php` now. With `--wp` alone: `installed` is `false` if this run added WordPress (finish it at `login_url`), `null` if it was there before: nobody asked it; `profile` is `null`, `users` is `[]`. `database` has the names e2sp uses. With `--setup`: [below](#logins-of-update---setup).
+- Without any of `--php`, `--wp`, `--ssl` and `--setup` nothing is looked at, not even the name: `ok: true`, `steps: []`, everything but `site` is `null`.
 - `result` is `null` when the run was refused before its first step (`state` is `unchanged`) or hit a bug (`internal_error`).
 
-`steps` has every requested part in the order it ran (`php`, `wordpress`, `ssl`; an `ssl` that has nothing to do comes first), then `nginx_reload`, only if nginx could not be checked or reloaded, beyond what a failed step says already (first, if that failed before the steps: `ssl` is then `skipped`, but another part can be `changed` and live), and `wordpress_urls`, only if `--ssl` met a WordPress that was there before:
+`steps` has every requested part in the order it ran (`php`, `wordpress`, `ssl`; an `ssl` that has nothing to do comes first), then `nginx_reload`, only if nginx could not be checked or reloaded, beyond what a failed step says already (first, if that failed before the steps: `ssl` is then `skipped`, but another part can be `changed` and live), `wordpress_urls`, only if `--ssl` without `--setup` met a WordPress that was there before, and `setup`, always last:
 
 | `status` | Meaning |
 | --- | --- |
@@ -714,27 +714,53 @@ Warnings: `acme_unusable` (acme.sh cannot be asked, but nothing on the disk says
 | `nginx_reload_failed` | The config is valid, but maybe not loaded. `recovery` finishes the job; while nginx is stopped, start it instead |
 | `wordpress_urls_failed` | HTTPS works or was there before, but a WordPress URL was not switched to it: `details` say what to do. One of the two can be switched |
 | `site_not_found`, `site_not_managed`, `site_deactivated`, `name_conflict` | Refused: no such site; its config is not e2sp's or a symlink; `activate` it first; clash with another site |
-| `ssl_failed`, `wordpress_download_failed`, `database_failed`, `filesystem_failed` | That step failed |
-| `php_unavailable`, `acme_unavailable`, `config_invalid`, `nginx_invalid`, `invalid_site_name`, `busy`, `lock_failed`, `usage`, `not_root`, `internal_error` | As for `spawn` |
+| `ssl_failed`, `wordpress_download_failed`, `wordpress_setup_failed`, `database_failed`, `filesystem_failed` | That step failed |
+| `not_wordpress`, `wordpress_already_installed` | `--setup`: there is no `wp-config.php` (add `--wp`); WordPress is installed already |
+| `php_unavailable`, `acme_unavailable`, `wp_cli_unavailable`, `setup_preflight_failed`, `config_invalid`, `profile_invalid`, `nginx_invalid`, `invalid_site_name`, `busy`, `lock_failed`, `usage`, `not_root`, `internal_error` | As for `spawn` |
 
 - **`rollback`** lists what was taken back, in order, `null` if nothing was: `nginx_config` (twice if a second try was needed), `ssl_directory` and `acme_registration` of a failed `ssl`, `database` of a failed `wordpress`.
 - **`recovery`** removes what this run made and nothing uses, and reloads nginx. A certificate that was taken back: first `acme.sh --remove`, or it would go on renewing it, then the SSL directory, or the next `--ssl` is refused with `leftovers_found`. After a failed step, only what `rollback` lists with `ok: false`, except `nginx_config` (a person must repair it: `recovery` is `[]` then).
 - **acme.sh knew the domain before the run:** that registration is neither removed nor in `recovery`. But it now has this run's paths and reload command, until the next `--ssl` replaces them or `delete` removes it: while the SSL directory is missing, its renewals fail.
 - Everything else that is `partial` needs a person, e.g. WordPress files after a failed `wordpress`, which are among the files of the site. Only a config that was restored at the second try (two `nginx_config` entries, the last `ok`) is `partial` without anything to do for nginx.
-- **No complete document, or trying again:** run the same command again. What is done is `unchanged`, nginx is reloaded, and a switch of the WordPress URLs is finished. If the run was killed in the middle of a step, the repeat refuses what it finds, and a person must look: `already_enabled` or `database_exists` for `--wp` (with `wp-config.php` there, leave out the flag if the site works), `leftovers_found` or `filesystem_failed` for `--ssl` (`/etc/nginx/ssl/<site>` is left).
+- **No complete document, or trying again:** run the same command again. What is done is `unchanged`, nginx is reloaded, and a switch of the WordPress URLs is finished. If the run was killed in the middle of a step, the repeat refuses what it finds, and a person must look: `already_enabled` or `database_exists` for `--wp` (with `wp-config.php` there, leave out the flag if the site works), `leftovers_found` or `filesystem_failed` for `--ssl` (`/etc/nginx/ssl/<site>` is left). With `--setup`: see below.
 
 | Warning of `update` | Meaning |
 | --- | --- |
 | `wordpress_url_kept` | One per WordPress URL that `--ssl` left alone: another host, a custom port, or set by a constant; `message` says which |
 | `wordpress_multisite` | The URLs of a multisite are never changed |
 | `wordpress_urls_unknown` | The URLs cannot be read and may still be `http` |
+| `https_block_inactive` | `--setup` installs, or tried to install, WordPress with an `http` address: the config has an HTTPS block, but it is commented out or edited |
 | `php_cli_fallback`, `ssl_ownership_failed`, `grant_not_revoked`, `mysql_session_not_ended` | As for `spawn` |
+
+#### Logins of `update --setup`
+
+`wordpress` is as [after `spawn --setup`](#success), but a failed setup is not rolled back, so **the document can hold passwords although `ok` is `false`: save them first, then look at the error.** `profile` is the requested one, also if the setup did not run.
+
+| What happened | `steps`: `setup` | `installed` | `users` (`created`) |
+| --- | --- | --- | --- |
+| All done | `changed` | `true` | all (`true`) |
+| Another step or nginx failed, so the setup did not run | `skipped` | `false` | `[]` |
+| WordPress was installed meanwhile | `failed`, `wordpress_already_installed` | `true` | `[]` |
+| `wp-config.php` disappeared meanwhile | `failed`, `not_wordpress` | `wordpress` is `null` | |
+| WordPress cannot be asked any more | `failed`, `setup_preflight_failed` | `null` | `[]` |
+| The installation could not be started | `failed`, `wordpress_setup_failed` | `false` | `[]` |
+| The installation failed or timed out | `failed`, `wordpress_setup_failed` | `null` | administrator (`null`), second user (`false`) |
+| A later step failed | `failed`, `wordpress_setup_failed` | `true` | administrator (`true`); second user: `true`, `null` if creating it failed, `false` if it was not reached |
+
+- **`created`:** `true` and `null` users exist, or may, with this password. A `false` one does not: its password is only of use for the command in `details` that creates it, if there is one.
+- After a later step failed, `details` has the commands that finish the setup, one per remaining step, each after a `#` line that says what it does. They are not in `recovery`, because some read a secret from `$VALUE`: for a user the `password` in `users`, for an option the value in the profile. If `details` end with `[truncated]`, which takes dozens of custom options, stderr has all of them. `update --setup` itself is refused from then on (`wordpress_already_installed`).
+- **`installed: null` after `wordpress_setup_failed`:** fix the cause and repeat `update --setup`, which generates new passwords.
+  - If that answers `wordpress_already_installed`, the administrator of the **first** document is the right one, but it may be missing or lack its role: WordPress counts as installed before it has both. If the login fails or has no admin rights, run the two commands of the first `details`: `wp user create … --role=administrator` (fails if the user exists), then `wp user set-role … administrator`.
+  - The other settings and the second user are missing then, too: set them by hand.
+- `core install` that finds WordPress installed is `wordpress_already_installed` here, as the site stays, but `wordpress_setup_failed` in `spawn`, which takes the site back.
+- The same codes with `result: null` mean that the check before the first step refused.
+- **No complete document:** repeat the command without `--wp` if there is a `wp-config.php` (else `already_enabled`, and the setup is `skipped`). If the answer is `wordpress_already_installed`, the killed run had installed WordPress and its generated passwords are lost: set new ones, as `www-data`, with `wp user update <user> --skip-email --prompt=user_pass --path=/var/www/html/<site>`. `Invalid user` means that the user is missing: `wp user create <user> <email> --role=<role> --prompt=user_pass --path=…`. After exit 3, stderr has these commands ready to paste.
 
 ### Passwords
 
 - **stdout holds secrets.** With `--setup` the document has the password of every user, exactly as it is, **also the ones set in `/etc/e2sp/config.toml`**: whoever may run e2sp with `sudo`, and every log that stores the document, gets them. They are only in the `password` fields, never on stderr, in messages or in process arguments.
-- **`***` in a message or on stderr** (without `--json` too) is a password or option value that WordPress or WP-CLI printed in an error. Every one of the run is hidden, whichever step printed it, but only as the exact value and from 8 bytes on: an escaped or cut one stays visible.
-- **A generated password is nowhere else.** After exit 3, stderr has a command per user that sets a new one.
+- **`***` in a message or on stderr** (without `--json` too) is a password or option value that WordPress or WP-CLI printed in an error. Every one of the run is hidden, whichever step printed it, also if colour codes, control characters or other white space were printed inside it, but only from 8 bytes on, and not if it was changed otherwise, e.g. escaped or cut.
+- **A generated password is nowhere else.** After exit 3, stderr has a command per user that exists, or may exist, to set a new one.
 - Store the document with mode 0600, and do not print it in CI. In GitHub Actions, mask the passwords before any step can show them:
 
   ```bash
@@ -747,7 +773,7 @@ Warnings: `acme_unusable` (acme.sh cannot be asked, but nothing on the disk says
 - Every field shown here is always present; "none" or "not known" is `null` or `[]`.
 - New fields, codes and values can appear at any time. Ignore unknown fields; treat an unknown error code as a failure, an unknown `state` as `partial`, and an unknown warning as information.
 - A situation keeps its `error.code`: finer detail comes in new fields, new codes are for new situations.
-- Read `result` even when `ok` is `false`: `activate`, `deactivate` and `update` then say what exists now, `delete` and `update` what happened to each part, and with later versions it can hold the only copy of a password.
+- Read `result` even when `ok` is `false`: `activate`, `deactivate` and `update` then say what exists now, `delete` and `update` what happened to each part, and after `update --setup` it can hold the only copy of a password.
 - A removal, a new meaning, or another code or exit code for the same situation raises `schema_version`. It is one number for all commands: stop on a higher one.
 - `path` and `password` are exact and can hold any character, except that a `password` has no line feed, carriage return or NUL. Bytes of a `path` that are not UTF-8 appear as `U+FFFD`, so do not open such a path.
 

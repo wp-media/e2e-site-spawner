@@ -13,8 +13,10 @@
 //! Checks run through small traits ([`RunStep`](crate::utils::wp_cli::RunStep), `PreflightChecks`) and
 //! messages are built by pure functions, so everything is unit-testable.
 //!
-//! [`update`](crate::cli::setup::update) holds the `update --setup` flow.
+//! [`update`](crate::cli::setup::update) holds the `update --setup` flow,
+//! [`end`](crate::cli::setup::end) how it ended.
 
+pub mod end;
 pub mod update;
 
 use std::fmt;
@@ -33,15 +35,14 @@ use crate::utils::setup_profile::{
 use crate::utils::term::{self, err, out};
 use crate::utils::wp_cli::{PhpCliChoice, RunStep, WpCli, WpCliError, ensure_wp_cli_state_dir};
 use crate::utils::wp_setup::{
-    CORE_INSTALL_LABEL, SetupFailure, SiteUrl, SslOutcome, WpSetupError, plan_setup,
+    ADMIN_ROLE, CORE_INSTALL_LABEL, SetupFailure, SiteUrl, SslOutcome, WpSetupError, plan_setup,
     reset_password_step, run_setup, setup_scheme,
 };
 
+use end::Created;
+
 /// Path appended to the site URL for the admin login.
 const ADMIN_PATH: &str = "/wp-admin";
-
-/// Role of the user `core install` creates.
-const ADMIN_ROLE: &str = "administrator";
 
 /// Last line of every `spawn` pre-mutation failure report.
 const NOTHING_CREATED: &str = "Nothing was created.";
@@ -67,6 +68,22 @@ impl SetupCommand {
             Self::Spawn => NOTHING_CREATED,
             Self::Update => NOTHING_CHANGED,
         }
+    }
+}
+
+/// Where the logins of a setup go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginOutput {
+    /// They are printed.
+    Terminal,
+    /// Only into the `--json` document: a log must not hold a password.
+    Document,
+}
+
+impl LoginOutput {
+    /// The place for a run with (`json`) or without `--json`.
+    pub fn for_run(json: bool) -> Self {
+        if json { Self::Document } else { Self::Terminal }
     }
 }
 
@@ -96,14 +113,24 @@ impl PreparedSetup {
         created_users(&self.resolved)
     }
 
-    /// Lines for stderr if the document with the passwords is lost
-    /// ([`password_reset_lines`]).
+    /// [`PreparedSetup::users`] of a setup that did not finish.
+    fn users_if(&self, created: Created) -> Vec<UserReport> {
+        user_reports(&self.resolved, created)
+    }
+
+    /// Lines for stderr if the document with the passwords is lost.
     pub fn lost_document_lines(&self) -> Vec<String> {
-        let reset = password_reset_lines(&self.cli, &self.resolved);
+        let what = "  WordPress is installed, but its generated passwords are lost.";
+        self.lost_password_lines(&self.users(), what)
+    }
+
+    /// The line `what`, then how to replace the generated passwords of `users`
+    /// ([`password_reset_lines`]); empty if there is none to replace.
+    fn lost_password_lines(&self, users: &[UserReport], what: &str) -> Vec<String> {
+        let reset = password_reset_lines(&self.cli, users);
         if reset.is_empty() {
             return reset;
         }
-        let what = "  WordPress is installed, but its generated passwords are lost.";
         std::iter::once(what.to_string()).chain(reset).collect()
     }
 }
@@ -114,13 +141,27 @@ impl PreparedSetup {
 ///
 /// * `setup` - Applied values.
 fn created_users(setup: &ResolvedSetup) -> Vec<UserReport> {
+    let all = Created {
+        admin: Some(true),
+        non_admin: Some(true),
+    };
+    user_reports(setup, all)
+}
+
+/// The users of a setup, the administrator first (pure).
+///
+/// # Arguments
+///
+/// * `setup` - Values that were, or were to be, applied.
+/// * `created` - Whether they exist.
+fn user_reports(setup: &ResolvedSetup, created: Created) -> Vec<UserReport> {
     let admin = UserReport {
         username: setup.admin_user().to_string(),
         email: setup.admin_email().to_string(),
         role: ADMIN_ROLE,
         password: setup.admin_password().clone(),
         password_source: password_source(setup.password_generated()),
-        created: Some(true),
+        created: created.admin,
     };
     let non_admin = setup.non_admin().map(|user| UserReport {
         username: user.login().to_string(),
@@ -128,7 +169,7 @@ fn created_users(setup: &ResolvedSetup) -> Vec<UserReport> {
         role: user.role().as_str(),
         password: user.password().clone(),
         password_source: password_source(user.password_generated()),
-        created: Some(true),
+        created: created.non_admin,
     });
     std::iter::once(admin).chain(non_admin).collect()
 }
@@ -143,7 +184,7 @@ fn password_source(generated: bool) -> PasswordSource {
 }
 
 /// The login page of the site at `url`.
-pub fn login_url(url: &SiteUrl) -> String {
+pub fn login_url(url: &impl fmt::Display) -> String {
     format!("{url}{ADMIN_PATH}")
 }
 
@@ -693,7 +734,7 @@ pub fn print_setup_done() {
 /// What happened, then [`password_reset_lines`]; empty when no password was
 /// generated: nothing is lost then.
 fn lost_login_lines(cli: &WpCli, setup: &ResolvedSetup, cause: &io::Error) -> Vec<String> {
-    let reset = password_reset_lines(cli, setup);
+    let reset = password_reset_lines(cli, &created_users(setup));
     if reset.is_empty() {
         return reset;
     }
@@ -709,14 +750,14 @@ fn lost_login_lines(cli: &WpCli, setup: &ResolvedSetup, cause: &io::Error) -> Ve
 /// # Arguments
 ///
 /// * `cli` - The site's runner.
-/// * `setup` - Applied values.
+/// * `users` - Of the setup.
 ///
 /// # Returns
 ///
-/// A header, then a comment and a command per user; empty when no password
-/// was generated.
-fn password_reset_lines(cli: &WpCli, setup: &ResolvedSetup) -> Vec<String> {
-    let commands: Vec<String> = generated_password_logins(setup)
+/// A header, then a comment and a command per user of
+/// [`generated_password_logins`]; empty without any.
+fn password_reset_lines(cli: &WpCli, users: &[UserReport]) -> Vec<String> {
+    let commands: Vec<String> = generated_password_logins(users)
         .into_iter()
         .flat_map(|login| update::manual_step_lines(cli, &reset_password_step(login)))
         .collect();
@@ -729,14 +770,15 @@ fn password_reset_lines(cli: &WpCli, setup: &ResolvedSetup) -> Vec<String> {
         .collect()
 }
 
-/// Logins of the users whose password was generated, the administrator first
-/// (pure).
-fn generated_password_logins(setup: &ResolvedSetup) -> Vec<&str> {
-    let admin = setup.password_generated().then(|| setup.admin_user());
-    let non_admin = setup.non_admin().filter(|user| user.password_generated());
-    admin
-        .into_iter()
-        .chain(non_admin.map(NonAdminUser::login))
+/// Logins of the `users` that exist, or may, with a generated password (pure).
+fn generated_password_logins(users: &[UserReport]) -> Vec<&str> {
+    let lost = |user: &&UserReport| {
+        user.password_source == PasswordSource::Generated && user.created != Some(false)
+    };
+    users
+        .iter()
+        .filter(lost)
+        .map(|user| user.username.as_str())
         .collect()
 }
 
