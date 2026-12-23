@@ -1,0 +1,3 @@
+Attempting to deactivate site: toggle-no.e2sp.test
+✗ Site 'toggle-no.e2sp.test' has both '/etc/nginx/conf.d/toggle-no.e2sp.test.conf' and '/etc/nginx/conf.d/toggle-no.e2sp.test.conf.deactivated'. Cannot deactivate without overwriting '/etc/nginx/conf.d/toggle-no.e2sp.test.conf.deactivated'.
+  Remove or merge one of them by hand; nothing was changed.

@@ -40,13 +40,14 @@ use crate::utils::setup_config::{ConfigError, LoadedConfig, load_config};
 use crate::utils::setup_profile::NamedProfile;
 use crate::utils::term::{err, out};
 use crate::utils::wp_cli::{ParentFault, WpCliError, check_phar};
-use cli::commands::{activate_site, deactivate_site, delete_site, list_sites, update_site};
+use cli::commands::{delete_site, list_sites, update_site};
 use cli::json_output::{StdoutGuard, asks_for_json};
 use cli::outcome::{
     CommandError, CommandOutput, ErrorCode, Outcome, SiteState, exit_code, with_warnings,
 };
 use cli::panic_guard::{guarded, install_hook};
 use cli::spawn::spawn_site;
+use cli::toggle::{activate_site, deactivate_site};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -195,15 +196,15 @@ fn with_document(command: Option<&str>, run: impl FnOnce() -> Outcome) -> ExitCo
 ///
 /// # Errors
 ///
-/// Why the command was refused or failed. Only `list`, `spawn` and the checks
-/// before `update` report that way so far; the rest ends the process itself.
+/// Why the command was refused or failed. `delete` and, after its
+/// first checks, `update` still end the process themselves.
 fn run_command(command: &str, args: &clap::ArgMatches) -> Outcome {
     require_elevated_privileges()?;
     match command {
         "spawn" => return run_spawn(args),
         "delete" => delete_site(site_name(args), args.get_flag("force")),
-        "deactivate" => deactivate_site(site_name(args)),
-        "activate" => activate_site(site_name(args)),
+        "deactivate" => return deactivate_site(site_name(args)),
+        "activate" => return activate_site(site_name(args)),
         "update" => run_update(args)?,
         "list" => return list_sites(),
         _ => {} // clap accepts no other name.

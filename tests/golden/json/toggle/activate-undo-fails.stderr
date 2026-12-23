@@ -1,0 +1,7 @@
+Attempting to activate site: toggle-undo.e2sp.test
+✗ Cannot activate site 'toggle-undo.e2sp.test': Nginx configuration validation failed:
+    | nginx: injected
+✗ The change could not be undone: Permission denied (os error 13)
+  Nginx may not start again until the config has its old name. Run as root, in this order:
+    [ ! -e /etc/nginx/conf.d/toggle-undo.e2sp.test.conf.deactivated ] && [ ! -L /etc/nginx/conf.d/toggle-undo.e2sp.test.conf.deactivated ] && mv -nT /etc/nginx/conf.d/toggle-undo.e2sp.test.conf /etc/nginx/conf.d/toggle-undo.e2sp.test.conf.deactivated
+    nginx -t && nginx -s reload

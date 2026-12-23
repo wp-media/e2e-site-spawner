@@ -1,6 +1,6 @@
 # Plan: machine-readable output (`--json`)
 
-**Status (2026-12-22):** audited, approved for implementation. Shipped: J0.1-J0.6, J1.1-J1.3, J2.1, J2.2. Line numbers refer to commit `453328e`; other work shifts them, so search by function name.
+**Status (2026-12-22):** audited, approved for implementation. Shipped: J0.1-J0.6, J1.1-J1.3, J2.1, J2.2, J4.1. Line numbers refer to commit `453328e`; other work shifts them, so search by function name.
 
 ## TLDR
 
@@ -61,7 +61,7 @@ User decisions are marked **(user)** and are final.
 | `e2sp_version` | string | `CARGO_PKG_VERSION` |
 | `command` | string or null | Subcommand; `null` when the command line did not parse |
 | `ok` | bool | `true` exactly when the exit code is 0 |
-| `result` | object or null | Per command. `null` when the run was refused before its first step, and for every failed `spawn` (its site is rolled back, or removed by `recovery`). Otherwise set, even when `ok` is false |
+| `result` | object or null | Per command. `null` when the run was refused before its first step or panicked, and for every failed `spawn` (its site is rolled back, or removed by `recovery`). Otherwise set, even when `ok` is false |
 | `error` | object or null | `null` exactly when `ok` is true |
 | `warnings` | array | `{code, path, message}`; the run went on. `path`: the file or directory concerned (also one that is missing, e.g. the `index.html` of `index_not_created`), else `null`. It is an exact value (not cleaned, any character); bytes that are not UTF-8 become `U+FFFD`, so such a path names no file |
 
@@ -239,7 +239,7 @@ In the examples `e2sp_version` is illustrative and `details` is shortened.
 
 | Command | Fields |
 |---|---|
-| `activate`, `deactivate` | `site`, `exists`, `active` (null if no such site), `changed`. An unknown site exits 0, as today, with `exists: false`. |
+| `activate`, `deactivate` | `site`, `exists`, `active` (null if no such site), `changed`. `deactivate` of an unknown site exits 0, as before, with `exists: false`; `activate` of one is `site_not_found`. |
 | `delete` | `site`, `existed`, `steps`; `status`: `removed`, `skipped`, `failed` |
 | `update` | `site`, `url`, `php_version`, `ssl`, `steps`, `wordpress`; `status`: `changed`, `unchanged`, `undone`, `failed`, `skipped`. Details in J5.2 and J5.3 |
 
@@ -270,10 +270,10 @@ Error codes and where they come from. "Rollback" = `rolled_back` or `partial`, b
 | `leftovers_found` | :876; `spawn --ssl` with an existing SSL directory (J0.4) | unchanged |
 | `database_exists` | `spawn` with an existing database (J0.4); :520 on `DbError::DatabaseExists`; `update --wp` | unchanged / rollback / unchanged |
 | `files_in_use` | :1193 | unchanged |
-| `target_exists` | :1381 | unchanged |
+| `target_exists` | :1381, also if the target appears just before the rename | unchanged |
 | `php_unavailable`, `php_undetectable` | :2207 / :2068 | unchanged |
-| `filesystem_failed` | SSL path cannot be checked (J0.4); :399, :786, :1387, :1881, :2928; rollback: :411, :418, :448, :476, :539, :551, :565 | unchanged / rollback |
-| `nginx_config_failed` | rollback: :428, :490; `delete` :1555 if every removal worked | rollback / partial |
+| `filesystem_failed` | SSL path cannot be checked (J0.4); :399, :786, :1387 (failed rename, see J4.1), :1881, :2928; rollback: :411, :418, :448, :476, :539, :551, :565 | unchanged / rollback |
+| `nginx_config_failed` | rollback: :428, :490; `delete` :1555 if every removal worked; `activate`/`deactivate`: `nginx -t` after the rename | rollback / partial / rollback |
 | `nginx_reload_failed` | rollback: :434, :577; `delete` :1565 if every removal worked; `activate`/`deactivate` :1667, :1766 | rollback / partial |
 | `ssl_failed` | rollback: :457, :482 | rollback |
 | `wordpress_download_failed` | rollback: :506 (download or extraction) | rollback |
@@ -327,6 +327,7 @@ main() -> ExitCode
 | `src/cli/json_output.rs` (I/O) | `StdoutGuard`, argv scan, document writer |
 | `src/cli/panic_guard.rs` | Panic hook, `guarded` |
 | `src/cli/spawn.rs` | `check_spawn`, `provision`, `transact` (the one rollback) |
+| `src/cli/toggle.rs` | `activate`, `deactivate` |
 | `src/cli/recovery.rs` (pure) | `state`, `recovery` and rollback report of a failed `spawn` |
 | `src/utils/term.rs` (J0.6) | `out!`, `out_part!`, `err!` macros |
 | `src/utils/diag.rs` | Thread-local warning recorder |
@@ -492,7 +493,7 @@ Every phase: validation suite and Docker e2e green; from J0.5 on the golden file
   - The log says `Login: see the JSON result` where the login would be.
   - New warning codes: `php_cli_fallback`, `grant_not_revoked`, `mysql_session_not_ended`, `ssl_ownership_failed`, `index_not_created`. `acme_unusable` comes from `delete` only: J4.2.
 - **Tests** (`tests/json_spawn.rs`): byte-for-byte documents and logs in `tests/golden/json/spawn/` (static, WordPress, `--setup`, `--ssl --setup`, odd profile passwords, warnings, name taken, one rollback, one `partial`); code, state and rollback steps of every refusal and failing step; both logins through WP-CLI and the login form; `recovery` run as given; SIGINT; hostile acme.sh output; lost documents; umask 077. Passwords are searched for in the log, the arguments and environment of all processes, and the files of the host, also after failed setup steps that print them. Shared helpers: `tests/support/spawn_env.rs`.
-- **For J4 and J5:** an error carries `warnings` now, but no `result` and no `if_lost`. A failed `delete` or `update` needs them; clippy then wants the error boxed (`result_large_err`, 128 bytes).
+- **For J4.2 and J5:** a failed command returns its `result` with `CommandError::with_output`, see J4.1.
 
 ### J3: Host lock
 
@@ -525,13 +526,28 @@ A reader of stdout or stderr that stays open but stops reading blocks e2sp while
 
 **Tests:** unit with a temp file: free, held, released, expired, holder killed while its child lives, short entry after a long one. Root e2e, the test holds the lock: `spawn` waits and changes nothing, then continues after the release; two spawns of **one name**: the second waits, then gets `site_exists`, `unchanged`; `--wait 0` gives `busy`, `unchanged`; `list` still works.
 
-### J4.1: `activate` / `deactivate --json`
+### J4.1: `activate` / `deactivate --json` ✅
 
-- First add golden human files for both commands.
-- `toggle_site_config` (:1361) returns `Changed` or `NothingToDo` instead of `exit(0)`.
-- Renamed but not reloaded → `nginx_reload_failed`, `partial`, `result.changed: true`, `recovery: ["nginx -t && nginx -s reload"]`.
+- **Shipped:** `cli::toggle` (moved out of `commands.rs`), `ToggleReport`, README "Toggle JSON output". No new code.
+- **An error with a result:** `CommandError` holds a boxed `CommandOutput` (`result`, `warnings`, `if_lost`) that is not serialized as part of `error`. `with_output` sets it, `with_recovery` sets `recovery` without a rollback. A lost document prints `recovery`, then `if_lost`. J4.2 and J5 use the same.
+- **One transaction:** rename → `nginx -t` → reload. `✓ … successfully` is printed only after the last step.
 
-**Done when:** golden JSON covers changed, already in that state, unknown site, unmanaged, both files present and failed reload.
+| Step that fails | `error.code` | State, `changed` | `rollback` | `recovery` |
+|---|---|---|---|---|
+| Rename, target appeared meanwhile | `target_exists` | `unchanged`, `result: null` | `null` | |
+| Rename, otherwise | `filesystem_failed` | `unchanged`, `false`; `partial`, `true` if both files exist | `null` | |
+| `nginx -t`: refused, hung or could not run | `nginx_config_failed` | `rolled_back`, `false` | `nginx_config`, ok | |
+| The undo as well | `nginx_config_failed` | `partial`, `true` if the new name exists | `nginx_config`, failed | rename back, `nginx -t && nginx -s reload`; none if something else changed the files |
+| Reload | `nginx_reload_failed` | `partial`, `true` | `null` | `nginx -t && nginx -s reload` |
+
+- **An unfinished check undoes too:** the running nginx has not loaded the change, so going back is safe, while an unchecked configuration could keep nginx from starting. For the same reason no reload follows an undo.
+- **No check after the reload:** the one before it sees the same files. It is needed because `nginx -s reload` exits 0 for faults that only the running nginx finds (seen: `limit_req` with a zone that the deactivated config defined). A `listen` port held by another program escapes both; the README says so.
+- **A failed reload is not undone:** the configuration is valid and what the user asked for; only the reload, or a start of nginx, is missing.
+- **Unknown site (decided):** `activate` fails with `site_not_found`, as `update` does, also in human mode (was exit 0, "Nothing to activate"): the caller wants an active site and there is none. `deactivate` stays exit 0: the site is not active.
+- **`result` is read from the disk** after a success and after every failure from the rename on, never derived from what should be there.
+- **Recovery** checks that the old name is free: `mv -n` alone skips an existing one and exits 0.
+- **Human output changed on purpose:** the undo; a hint after a failed reload; no `✓` before a failure.
+- **Tests:** `tests/json_toggle.rs`, golden files in `tests/golden/json/toggle/`; human golden cases `activate-*` and `deactivate-*`, recorded before the change.
 
 ### J4.2: `delete --json`
 

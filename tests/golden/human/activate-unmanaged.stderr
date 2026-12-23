@@ -1,0 +1,2 @@
+✗ Site 'golden-none.e2sp.test' is not managed by e2sp. Cannot activate.
+  '/etc/nginx/conf.d/golden-none.e2sp.test.conf.deactivated' has no e2sp marker (or is not a readable regular file); nothing was changed.
