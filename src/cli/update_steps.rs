@@ -13,7 +13,7 @@ use crate::utils::php::PhpVersion;
 /// One sub-step `update` can run, with what it needs to run.
 ///
 /// Adding a step means adding a variant, its [`UpdateStep::changes_config`] arm,
-/// its `UpdateStep::run` arm (in `cli::update`), and its place in
+/// its `SiteUpdate::run_step` arm (in `cli::update`), and its place in
 /// [`UpdateStep::requested`]; the compiler flags every match to update.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum UpdateStep {

@@ -74,15 +74,16 @@ Every field listed in this contract is always present; "no value" is `null` or `
 | `code` | string | Stable, see [codes](#codes) |
 | `message` | string | One line for people |
 | `details` | string array | More lines for people |
-| `state` | string | `unchanged`: this run changed nothing. `rolled_back`: it changed something, and all of it is undone. `partial`: a change remains (wanted or not), or e2sp cannot prove otherwise. **When in doubt: `partial`**. Three harmless leftovers never count: see below |
+| `state` | string | `unchanged`: this run changed nothing. `rolled_back`: it changed something, and all of it is undone. `partial`: a change remains (wanted or not), or e2sp cannot prove otherwise. **When in doubt: `partial`**. Four harmless leftovers never count: see below |
 | `recovery` | string array | Shell commands, to run as root in order, that finish or undo **only what this run touched**. `[]`: nothing to run, or a person must look |
 | `rollback` | array or null | `[{step, ok, message}]` in execution order; `null` when no rollback ran |
 
-**Not counted in `state` (decided):** `unchanged` and `rolled_back` ignore exactly these three harmless leftovers:
+**Not counted in `state` (decided):** `unchanged` and `rolled_back` ignore exactly these four harmless leftovers:
 
 1. the shared WP-CLI state directory (`/var/cache/e2sp/wp-cli`), which `--setup` creates on first use and nothing removes;
 2. the HTTP-01 token in `<webroot>/.well-known/acme-challenge/` after an acme.sh that was killed at its time limit: public by design, and only acme.sh knows its name;
-3. the settings of an acme.sh registration from before the run (install paths, reload command), which a failed `--ssl` has updated.
+3. the settings of an acme.sh registration from before the run (install paths, reload command), which a failed `--ssl` has updated;
+4. what acme.sh keeps under `/root/.acme.sh` once a failed `--ssl` (`spawn` or `update`) has unregistered the domain: `<site>_ecc/` (key, certificates, `<site>.conf.removed`; no renewals), which a later `--ssl` reuses or replaces, and its account at the CA, made on first use. Same with the real acme.sh 3.1.8.
 
 **Invariant: e2sp's rollback and `recovery` never destroy anything this run did not create.** So a failed spawn names its exact leftovers, e.g. `rm -r /var/www/html/<site>`, and never `e2sp delete --force`: that removes everything carrying the name, including an acme.sh registration that existed before. (`delete` itself removes what the user asked for; its recovery may repeat that command.)
 
