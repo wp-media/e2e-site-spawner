@@ -48,6 +48,7 @@ use crate::constants::{
 };
 use crate::utils::bounded_process::{self, Input, ProcError, exit_code, timed_out_message};
 use crate::utils::php::PhpVersion;
+use crate::utils::redact::hide_secrets;
 use crate::utils::safe_dir::open_dir_nofollow;
 use crate::utils::trust::{
     FileFacts, FileKind, ROOT_UID, UntrustedDir, check_dir_trust, check_regular_file,
@@ -230,15 +231,14 @@ impl fmt::Display for WpCliError {
 impl std::error::Error for WpCliError {}
 
 impl WpCliError {
-    /// The same error with `secret` replaced by `***` in the captured output:
-    /// PHP of the site may have written it there. A changed form of it (e.g.
-    /// escaped or cut) is not recognized.
+    /// The same error without `secrets` in the captured output
+    /// ([`hide_secrets`]): PHP of the site may have written them there.
     ///
     /// # Arguments
     ///
-    /// * `secret` - What this command or another one of the run read from stdin;
-    ///   not empty.
-    pub fn redacted(mut self, secret: &str) -> Self {
+    /// * `secrets` - What this command and the others of the run read from
+    ///   stdin.
+    pub fn redacted(mut self, secrets: &[&str]) -> Self {
         let captured = match &mut self {
             Self::Failed { stderr, .. } | Self::TimedOut { stderr, .. } => stderr,
             Self::Unexpected { output, .. } => output,
@@ -249,7 +249,7 @@ impl WpCliError {
             | Self::Io(_)
             | Self::Spawn(_) => return self,
         };
-        *captured = captured.replace(secret, "***");
+        *captured = hide_secrets(captured, secrets);
         self
     }
 }

@@ -271,6 +271,7 @@ impl Drop for FailingWpCli {
 /// - `fails-after-update`: becomes `fails` after the first `option update`;
 /// - `leaks`: beginnings of the commands that fail and print, on both streams,
 ///   every password so far, one per line;
+/// - `halves`: text such a command also prints between the halves of each;
 /// - `waits`: beginning of a command that waits for the end of this file. It
 ///   creates `waiting` first ([`SimulatedWpCli::wait_until_waiting`]).
 ///
@@ -376,8 +377,14 @@ if ($in('waits')) {
     }
 }
 if ($in('leaks')) {
-    echo $read('passwords');
-    fwrite(STDERR, "Error: injected\n" . $read('passwords'));
+    $leaked = $read('passwords');
+    if (is_file('halves')) {
+        $between = $read('halves');
+        $halves = fn($password) => substr($password, 0, 4) . $between . substr($password, 4);
+        $leaked = implode("\n", array_map($halves, explode("\n", rtrim($leaked, "\n")))) . "\n";
+    }
+    echo $leaked;
+    fwrite(STDERR, "Error: injected\n" . $leaked);
     exit(1);
 }
 if ($in('fails')) {

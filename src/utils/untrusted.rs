@@ -29,6 +29,9 @@ const TAIL_LINES: usize = 30;
 /// Added to a line cut at [`MAX_LINE_CHARS`].
 const LINE_CUT: &str = " [cut]";
 
+/// Characters that end a line: `\r` alone also starts a new one on a terminal.
+const LINE_BREAKS: [char; 2] = ['\n', '\r'];
+
 /// Starts an ANSI escape sequence.
 const ESC: char = '\u{1b}';
 
@@ -130,6 +133,13 @@ pub fn clean_line(line: &str) -> String {
     out
 }
 
+/// The lines of `text`, each through [`clean_line`]. Every line break, also a
+/// lone `\r` as on a terminal, becomes `\n`.
+pub fn clean_lines(text: &str) -> String {
+    let lines: Vec<String> = text.split(LINE_BREAKS).map(clean_line).collect();
+    lines.join("\n")
+}
+
 /// [`clean_line`] for the terminal: runs of whitespace collapsed (padding
 /// could push text to what looks like a new line) and cut after
 /// [`MAX_LINE_CHARS`].
@@ -145,9 +155,8 @@ fn terminal_line(line: &str) -> String {
 /// The non-empty terminal lines of `text`; the middle of a long text is
 /// replaced by a count.
 fn terminal_lines(text: &str) -> Vec<String> {
-    // `\r` alone also starts a new line on a terminal.
     let mut lines: Vec<String> = text
-        .split(['\n', '\r'])
+        .split(LINE_BREAKS)
         .map(terminal_line)
         .filter(|line| !line.is_empty())
         .collect();
@@ -232,12 +241,21 @@ pub fn quoted_block(text: &str) -> String {
 
 /// Untrusted text squeezed into one line, for a value inside a sentence.
 pub fn inline(text: &str) -> String {
-    terminal_line(&text.replace(['\n', '\r'], " "))
+    terminal_line(&text.replace(LINE_BREAKS, " "))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clean_lines_keeps_the_lines_apart() {
+        let text = "\u{1b}[31mone\u{1b}[0m\r\ntw\0o\rthree \u{1b}]open\nfour\n";
+        let clean = clean_lines(text);
+        assert_eq!(clean, "one\n\ntwo\nthree \nfour\n");
+        assert_eq!(clean_lines(&clean), clean);
+        assert_eq!(clean_lines(""), "");
+    }
 
     #[test]
     fn strip_ansi_removes_whole_sequences() {

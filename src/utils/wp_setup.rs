@@ -18,7 +18,7 @@
 //! [`ResolvedSetup`]: crate::utils::setup_profile::ResolvedSetup
 //! [`WpCliStep`]: crate::utils::wp_cli::WpCliStep
 
-use std::cmp::{Ordering, Reverse};
+use std::cmp::Ordering;
 use std::fmt;
 use std::time::Duration;
 
@@ -28,6 +28,7 @@ use crate::constants::{
     DEFAULT_SETUP_LOCALE, NGINX_HTTPS_CONFIG_MARKER, WP_CLI_LOCAL_TIMEOUT, WP_CLI_NETWORK_TIMEOUT,
 };
 use crate::utils::bounded_process::is_truncated;
+use crate::utils::redact::{SECRET_MIN_LEN, hide_secrets};
 use crate::utils::setup_profile::{NonAdminUser, ResolvedSetup};
 use crate::utils::term::out;
 use crate::utils::untrusted::inline;
@@ -244,15 +245,13 @@ pub enum SetupFailure {
 
 impl SetupFailure {
     /// The same failure without any of `secrets` in what the command printed
-    /// ([`WpCliError::redacted`]).
+    /// ([`hide_secrets`]).
     fn redacted(self, secrets: &[&str]) -> Self {
         match self {
-            Self::Command(error) => Self::Command(hide_secrets(error, secrets)),
+            Self::Command(error) => Self::Command(error.redacted(secrets)),
             Self::Mismatch { expected, actual } => Self::Mismatch {
                 expected,
-                actual: secrets
-                    .iter()
-                    .fold(actual, |text, secret| text.replace(secret, "***")),
+                actual: hide_secrets(&actual, secrets),
             },
             Self::AlreadyInstalled | Self::OutputTruncated => self,
         }
@@ -598,10 +597,6 @@ fn check_output(expect: &Expectation, stdout: &str) -> Result<(), SetupFailure> 
     }
 }
 
-/// Shortest secret that is looked for in a child's output, the minimum of a
-/// password. A shorter option value could be a part of any word.
-const SECRET_MIN_LEN: usize = 8;
-
 /// The secret a step gets on stdin, without the line end of a password; `None`
 /// if it has none or it is shorter than [`SECRET_MIN_LEN`].
 fn secret_of(step: &SetupStep) -> Option<&str> {
@@ -610,21 +605,12 @@ fn secret_of(step: &SetupStep) -> Option<&str> {
     (secret.len() >= SECRET_MIN_LEN).then_some(secret)
 }
 
-/// Every secret of a plan, longest first: one may be a part of another.
+/// Every secret of a plan.
 ///
 /// All of them are hidden in the output of every step: code of the site sees the
 /// admin password during `core install` and can print it in any later step.
 fn secrets_of(plan: &[SetupStep]) -> Vec<&str> {
-    let mut secrets: Vec<&str> = plan.iter().filter_map(secret_of).collect();
-    secrets.sort_by_key(|secret| Reverse(secret.len()));
-    secrets
-}
-
-/// `error` without any of `secrets` in what the command printed.
-fn hide_secrets(error: WpCliError, secrets: &[&str]) -> WpCliError {
-    secrets
-        .iter()
-        .fold(error, |error, secret| error.redacted(secret))
+    plan.iter().filter_map(secret_of).collect()
 }
 
 /// Runs one step and checks its output.
@@ -758,7 +744,7 @@ pub fn is_installed(runner: &impl RunStep) -> Result<bool, WpCliError> {
 ///
 /// See [`is_installed`].
 pub fn is_installed_before(runner: &impl RunStep, plan: &[SetupStep]) -> Result<bool, WpCliError> {
-    is_installed(runner).map_err(|error| hide_secrets(error, &secrets_of(plan)))
+    is_installed(runner).map_err(|error| error.redacted(&secrets_of(plan)))
 }
 
 #[cfg(test)]
@@ -970,7 +956,7 @@ mod tests {
             after: WP_CLI_LOCAL_TIMEOUT,
             stderr: "a PASS PASS b".into(),
         };
-        let text = timed_out.redacted("PASS").to_string();
+        let text = timed_out.redacted(&["PASS"]).to_string();
         assert!(text.contains("a *** *** b"), "{text}");
     }
 
@@ -1024,12 +1010,41 @@ mod tests {
                 output: text(),
             },
         ] {
-            let shown = error.redacted("PASS").to_string();
+            let shown = error.redacted(&["PASS"]).to_string();
             assert!(shown.contains("a *** b"), "{shown}");
         }
         // Its own words stay as they are.
         let own = WpCliError::Spawn(text());
-        assert_eq!(own.clone().redacted("PASS"), own);
+        assert_eq!(own.clone().redacted(&["PASS"]), own);
+    }
+
+    /// The same for a secret in two halves that only cleaning puts together, on
+    /// every way into a message.
+    #[test]
+    fn no_step_shows_a_secret_it_put_together_itself() {
+        let steps = plan(&profile());
+        let (start, end) = PASSWORD.split_at(6);
+        for between in ["\u{1b}[0m", "\0"] {
+            let leak = format!("Error: {start}{between}{end}!");
+            for (index, step) in steps.iter().enumerate() {
+                let runner = Mock::new(|s: &WpCliStep| {
+                    if s.label != step.cli.label {
+                        return healthy("UTC")(s);
+                    }
+                    if matches!(step.expect, Expectation::Equals(_)) {
+                        return Ok(leak.clone());
+                    }
+                    Err(failed(&leak))
+                });
+                let (failed_at, error) = run_plan_tracking(&runner, &steps).unwrap_err();
+                assert_eq!(failed_at, index);
+                assert!(error.to_string().contains("Error: ***!"), "{error}");
+                assert!(!format!("{error:?}").contains("s3cr3t"), "{error:?}");
+            }
+            let broken = Mock::new(|_: &WpCliStep| Err(failed(&leak)));
+            let error = is_installed_before(&broken, &steps).unwrap_err();
+            assert!(error.to_string().contains("Error: ***!"), "{error}");
+        }
     }
 
     // --- scheme / URL ---------------------------------------------------------

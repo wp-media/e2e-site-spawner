@@ -1220,6 +1220,53 @@ fn hostile_wp_cli_cannot_show_a_password_as_root() {
     }
 }
 
+/// Whether `text` has one of `passwords`, exactly.
+fn shows_any(text: &[u8], passwords: &[String]) -> bool {
+    let text = String::from_utf8_lossy(text);
+    passwords.iter().any(|password| text.contains(password))
+}
+
+/// Something that e2sp drops when it prints the output keeps the halves of a
+/// password apart: e2sp must not put them together.
+#[test]
+#[ignore]
+fn halves_of_a_password_are_never_put_together_as_root() {
+    let _root = root_test_lock();
+    if !may_run("halves_of_a_password_are_never_put_together_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-halves.e2sp.test");
+    respawn_wordpress(&site);
+    let wp_cli = SimulatedWpCli::install();
+    for between in ["\u{1b}[0m", "\0", "\u{1b}]0;x\u{7}"] {
+        for (command, given) in [("core install", 1), ("user create", 2)] {
+            let leaking = || {
+                wp_cli.not_installed();
+                wp_cli.set("leaks", command);
+                wp_cli.set("halves", between);
+            };
+            leaking();
+            let out = update(&site, &["--setup"]);
+            // It also checks that the passwords are nowhere else.
+            let (error, _) = failed(&out, "wordpress_setup_failed", "partial");
+            let hidden = [&[error.message][..], &error.details].concat().join("\n");
+            assert_eq!(hidden.matches("***").count(), given, "{hidden}");
+            assert_eq!(wp_cli.passwords().len(), given);
+            assert!(!shows_any(&out.stderr, &wp_cli.passwords()));
+
+            // Without `--json` the login is shown, but not in the quoted output.
+            leaking();
+            let out = e2sp(&["update", site.0, "--setup"]);
+            let quoted = |line: &&str| line.starts_with("    | ") || line.starts_with('✗');
+            let log = log(&out);
+            let quoted: Vec<&str> = log.lines().filter(quoted).collect();
+            let quoted = quoted.join("\n");
+            assert_eq!(quoted.matches("***").count(), given, "{log}");
+            assert!(!shows_any(quoted.as_bytes(), &wp_cli.passwords()));
+        }
+    }
+}
+
 /// The document with the logins is lost, after a success and after a failure:
 /// the log has a command per password in use, and no password.
 #[test]

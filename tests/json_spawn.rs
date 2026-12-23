@@ -220,8 +220,8 @@ struct WpCliCall {
 impl RecordingWpCli {
     /// Installs the script. A call of `fails` (e.g. `user create`; empty: none)
     /// quotes its stdin on stderr and stdout, then on stderr all that was read
-    /// so far, and fails. On stderr as WP-CLI has the values: without the line
-    /// end.
+    /// so far, whole and with a colour code and a NUL inside, and fails. On
+    /// stderr as WP-CLI has the values: without the line end.
     fn install(fails: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(0o755)).unwrap();
@@ -241,7 +241,10 @@ if ($command === '{fails}') {{
     echo $stdin;
     fwrite(STDERR, "Error: injected for '" . rtrim($stdin, "\n") . "'\n");
     foreach (file('{0}') as $call) {{
-        fwrite(STDERR, "Seen: '" . rtrim(json_decode($call)->stdin, "\n") . "'\n");
+        $seen = rtrim(json_decode($call)->stdin, "\n");
+        fwrite(STDERR, "Seen: '$seen'\n");
+        $halves = str_split($seen, 9);
+        fwrite(STDERR, "Halves: '" . implode("\e[0m", $halves) . "' '" . implode("\0", $halves) . "'\n");
     }}
     exit(1);
 }}
@@ -907,8 +910,9 @@ fn spawn_wordpress_steps_fail_as_root() {
 }
 
 /// A setup step fails and quotes its stdin, a password, on both streams, and the
-/// password of an earlier step: they are neither in the document nor in the log, nor left anywhere. Downloads
-/// wordpress.org.
+/// password of an earlier step, also in halves that only e2sp's cleaning would
+/// put together: they are neither in the document nor in the log, nor left
+/// anywhere, and human output has none either. Downloads wordpress.org.
 #[test]
 #[ignore]
 fn spawn_setup_steps_fail_without_showing_a_password_as_root() {
@@ -928,6 +932,8 @@ fn spawn_setup_steps_fail_without_showing_a_password_as_root() {
         let text = [&[error.message][..], &error.details].concat().join("\n");
         assert!(text.contains("injected for '***'"), "{text}");
         assert_eq!(text.matches("Seen: '***'").count(), passwords, "{text}");
+        let halves = text.matches("Halves: '***' '***'").count();
+        assert_eq!(halves, passwords, "{text}");
         let secrets = wp_cli.passwords();
         assert_eq!(secrets.len(), passwords);
         for secret in &secrets {
@@ -935,6 +941,17 @@ fn spawn_setup_steps_fail_without_showing_a_password_as_root() {
         }
         assert_secrets_are_nowhere(&secrets, &out, &processes, &wp_cli);
         assert_nothing_left(&site);
+
+        // A new record: this run cannot know the passwords of the other one.
+        drop(wp_cli);
+        let wp_cli = RecordingWpCli::install(command);
+        let human = e2sp(&["spawn", site.0, "--setup"]);
+        assert_eq!(human.status.code(), Some(1));
+        let shown = [human.stdout, human.stderr].concat();
+        assert!(contains(&shown, "Halves: '***' '***'"));
+        let secrets = wp_cli.passwords();
+        assert_eq!(secrets.len(), passwords);
+        assert!(secrets.iter().all(|secret| !contains(&shown, secret)));
     }
 }
 

@@ -85,6 +85,7 @@ src/
     ├── host_lock.rs         # one flock per host (/run/e2sp.lock) with a bounded wait; never deletes the file or trusts its text
     ├── leftovers.rs         # leftovers of a name without e2sp config (delete --force)
     ├── php.rs               # PhpVersion, PHP-FPM socket helpers
+    ├── redact.rs            # hide_secrets: cleans what a child printed, then hides the run's passwords and option values in it (pure)
     ├── safe_dir.rs          # root's work inside a site's 0777 tree through directory handles: never follows a planted symlink (create, read, chmod, chown tree)
     ├── setup_config.rs      # /etc/e2sp/config.toml (loaded once): trust checks, parsing, profiles, download_url
     ├── setup_profile.rs     # setup profile model, defaults, validation (pure)
@@ -238,7 +239,7 @@ The codebase uses a deliberate two-layer strategy — follow it:
   profiles/plan → `utils::{setup_profile,setup_config,wp_setup}` (CLI glue in
   `cli::setup`), siteurl/home → https → `utils::wp_urls` (CLI glue in
   `cli::https_urls`; HTTPS live → `nginx::https_block` + `utils::tls_probe`), any printed site/child
-  output → `utils::untrusted`, host lock → `utils::host_lock` (CLI glue in `cli::locking`), `update` step types → `cli::update_steps` (no imports from
+  output → `utils::untrusted` (secrets in it → `utils::redact`), host lock → `utils::host_lock` (CLI glue in `cli::locking`), `update` step types → `cli::update_steps` (no imports from
   `cli::update`), shared config → `constants`.
 
 ### Documentation Standards

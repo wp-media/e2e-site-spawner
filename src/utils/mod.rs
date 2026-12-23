@@ -30,6 +30,9 @@ pub mod host_lock;
 /// Leftovers of a site name without an e2sp config (`delete` guard).
 pub mod leftovers;
 
+/// Hides secrets in what a child printed.
+pub mod redact;
+
 /// Handle-based file operations in a site's world-writable tree (no symlinks).
 pub mod safe_dir;
 
