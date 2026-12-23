@@ -2359,10 +2359,11 @@ mod tests {
             "{result:?}"
         );
         assert_waited(elapsed, Duration::from_secs(2));
-        // Nothing was dropped; once the lock is released the drop works.
+        // Nothing was dropped; once the lock is released the drop works. With
+        // the production limits: how long the drop itself takes is up to the disk.
         assert!(database_exists(&db_name, None).unwrap());
         drop(holder);
-        drop_database_with(&db_name, &SHORT).unwrap();
+        drop_database(&db_name).unwrap();
         assert!(!database_exists(&db_name, None).unwrap());
     }
 
