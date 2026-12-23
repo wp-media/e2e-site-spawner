@@ -12,6 +12,12 @@ pub mod acme_bin;
 /// on expiry (WP-CLI, acme.sh, WordPress download/extraction).
 pub mod bounded_process;
 
+/// The root-owned directory outside the sites for ACME HTTP-01 tokens.
+pub mod challenge_dir;
+
+/// Checks that the running Nginx serves the tokens of a directory (local request).
+pub mod challenge_probe;
+
 /// Database helpers for creating/dropping MySQL databases and validating names.
 pub mod db;
 

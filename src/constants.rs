@@ -618,6 +618,15 @@ pub const TLS_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// asynchronous, but takes well under a second even with many sites.
 pub const HTTPS_LIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Limit of one request that asks Nginx for a challenge file, redirects included
+/// (see [`crate::utils::challenge_probe`]); milliseconds normally, as the file is
+/// static.
+pub const CHALLENGE_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long to wait for a reloaded Nginx to serve a challenge file (see
+/// [`HTTPS_LIVE_TIMEOUT`]).
+pub const CHALLENGE_LIVE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Lock file that keeps e2sp runs apart ([`crate::utils::host_lock`]). `/run`
 /// belongs to root and is emptied at boot; the file itself is never deleted.
 pub const HOST_LOCK_PATH: &str = "/run/e2sp.lock";

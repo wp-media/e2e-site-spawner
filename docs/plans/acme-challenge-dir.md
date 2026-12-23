@@ -1,6 +1,6 @@
 # Plan: ACME challenges outside the sites
 
-**Status (2026-12-23):** P1 done. P2-P6 open. One question [waits for the user](#open-question).
+**Status (2026-12-23):** P1 and P2 done. P3-P6 open. One question [waits for the user](#open-question).
 
 ## TLDR
 
@@ -63,7 +63,7 @@ Every phase ends with the validation suite of `CLAUDE.md` green, root tests on M
 | Phase | Depends on | Parallel with | Effort | Difficulty |
 |---|---|---|---|---|
 | P1 nginx text: **done** | - | P2 | S | low |
-| P2 directory and probe | - | P1 | S | medium |
+| P2 directory and probe: **done** | - | P1 | S | medium |
 | P3 new webroot | P1, P2 | - | M | medium |
 | P4 `update --ssl` on old http-only sites | P3 | P5 | M | high |
 | P5 `migrate-acme` | P3, user | P4 | M | high |
@@ -88,22 +88,19 @@ New sites and new HTTPS blocks have the locations; acme.sh still gets the site d
 - **Mixed configs exist:** `update --ssl` on an old http-only site gives an old port 80 block with a new HTTPS block.
 - **Once released, the text of the new locations is a format**, comments included: to change it, `nginx::challenge` must know the released text too.
 - `tests/support/legacy/*.template`: the old templates, for a `legacy_site` helper (`legacy_config` in `tests/integration_tests.rs` fills them in). Never edit them.
-- `WithoutChallengeDir` (same file) gives a root test its own `/var/lib/e2sp`.
+- `WithoutChallengeDir` (`tests/support/mod.rs`) gives a root test its own `/var/lib/e2sp`.
 
-### P2: directory and probe
+### P2: directory and probe (done)
 
-**Goal:** the directory can be created safely, and e2sp can prove that nginx serves it. No caller yet.
+No caller yet. What later phases use:
 
-1. `ensure_challenge_dir()`, **on `utils::safe_dir`** as `fix/wp-auto-setup-open-sites-dir` (`fd62866`) leaves it, merged before P2; no second mechanism. Its walk opens every level from `/` with `O_NOFOLLOW` and records in `SafeDir::exposed` the first directory that is not root's or is group/world-writable. What is missing there:
-   - `open` **follows** an admin's symlink in a trusted directory and does not refuse an exposed real one. Here both must be refused: add `SafeDir::require_trusted()` (error from `exposed`), and go down from `/var/lib` (must exist) with `subdir_or_create`, which never follows a link.
-   - `subdir_or_create` sets `0755` only on what it creates. An existing level with a mode that `www-data` cannot pass (e.g. `0700`) is refused with the `chmod` to run.
-   - `Walk::from` has a start and an owner for tests; `ensure_challenge_dir` needs the same.
-   - The rules of `wp_cli` (`state_dir_chain`, `decide_dir`, `apply_dir_action`) go by path, which is enough in a root-only `/var/cache`. They stay: moving them is a separate refactoring.
-2. New `utils::challenge_probe`: write a random file (removed by a drop guard) and fetch `http://<name>/.well-known/acme-challenge/<file>` with bounded `curl -q -k -L --max-redirs 5 --connect-to ::127.0.0.1:`, for up to 10 s (a reload is asynchronous). `-q`: no `~/.curlrc`. `--connect-to`: a redirect never leaves the host. The scheme (`http`, or `https` for a proxy in front that talks TLS to the host) and the address are arguments.
-
-**Edge cases:** symlink, foreign owner or writable parent at each level; the file gone or unreadable; proxy variables in the environment; a site that answers every URL with 200 (compare the content); `listen` on another address (the probe fails: say so); one answer is not enough while old workers still answer (ask again until it is stable, or a fresh name each time).
-
-**Done when:** each refusal has a unit test; the probe works in Docker over HTTP, over a redirect to HTTPS, and fails on an old config. A second run changes nothing in the directory.
+- `utils::challenge_dir::ensure_challenge_dir() -> io::Result<SafeDir>`: creates what is missing (`0755` under any umask), changes nothing that exists, returns the open `acme-challenge` directory. The error names the refused level (symlink, foreign owner, writable for others, or closed to nginx: then with the `chmod` to run). Every level from `/` on is checked, so a symlinked `/var` or `/var/lib` is refused, too.
+- `utils::challenge_probe::check_challenge_served(&dir, &Target { name, scheme, address }, patience)`. `dir` can also be the `acme-challenge` of a site (P5, step 4). `patience`: `CHALLENGE_LIVE_TIMEOUT` (10 s) after a reload, else zero.
+  - **Time:** success takes 1 s per name and address (5 right answers in a row, a new file each time), a failure `patience` plus at most 10 s. Old workers answered for up to 0.22 s after a reload (300 HTTPS sites). An nginx that takes more than a second to load its config could still fool it.
+  - `ProbeFailure { cause, url }` prints as one clean sentence (`Display`), `url` is raw. `ProbeCause`: `NoConnection`, `TimedOut`, `TooManyRedirects`, `Tls`, `Status`, `WrongContent`, `Other`; `NoFile` and `NoCurl` say nothing about nginx.
+  - Redirects reach only ports 80 and 443 of `address`, for every host; at most 5 (Let's Encrypt: 10, same ports). Not checked: where the DNS really sends the CA.
+- **Success proves that the directory is served now, not by what.** The site's PHP runs as nginx's user and can read the file; a symlink in the site to the new directory works as well (root test). So for an `Unknown` config a local user can fake it and later take it away: the renewal then fails. They could always break it, as the site directory is theirs to replace. Where the text can prove it (`ChallengeLocations`), the text decides.
+- A killed run leaves a file of 43 random characters, like the token of a killed acme.sh.
 
 ### P3: new webroot
 

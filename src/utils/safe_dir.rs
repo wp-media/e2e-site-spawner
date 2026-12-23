@@ -47,7 +47,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use nix::fcntl::AtFlags;
-use nix::sys::stat::{Mode, fchmod};
+use nix::sys::stat::{Mode, fchmod, mkdirat};
 use nix::unistd::{Gid, Uid, fchown, fchownat};
 use walkdir::OpenOptions;
 use walkdir::cursor::{Cursor, Dir, ReadDirBuffer};
@@ -61,11 +61,15 @@ use crate::utils::untrusted::inline;
 /// hand-over would leave out what is closed to others.
 const NEW_DIR_MODE: u32 = 0o755;
 
+/// What lets everybody but the owner pass a directory. Both bits: a user in its
+/// group is judged by the group's alone.
+const PASS_FOR_ALL: u32 = 0o011;
+
 /// An open directory and the path it was opened by (for messages only).
 ///
 /// Every error names the path it is about.
 #[derive(Debug)]
-pub(crate) struct SafeDir {
+pub struct SafeDir {
     /// The handle all operations go through.
     dir: Dir,
     /// Where it was found, links resolved.
@@ -107,6 +111,54 @@ impl SafeDir {
         let (holder, name) = Self::holder_of(path)?;
         holder.create_dir_if_missing(&name)?;
         Self::open(path)
+    }
+
+    /// Opens `path` itself, by path, as the start of a walk: only for a directory
+    /// that nobody can replace, i.e. `/` (in tests: what takes its place).
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The directory.
+    /// * `trusted_uid` - See the field.
+    ///
+    /// # Errors
+    ///
+    /// It cannot be opened.
+    pub(crate) fn start(path: &Path, trusted_uid: u32) -> io::Result<Self> {
+        let dir = Dir::open(path).map_err(|e| name_path(path, e))?;
+        Self::new(dir, path.to_path_buf(), None, trusted_uid)
+    }
+
+    /// Checks that only root can have made or moved what is in here, on every
+    /// level from `/` on.
+    ///
+    /// # Errors
+    ///
+    /// The first directory on the way that breaks the rule, and how.
+    pub(crate) fn require_trusted(&self) -> io::Result<()> {
+        match &self.exposed {
+            None => Ok(()),
+            Some(why) => Err(io::Error::other(why.clone())),
+        }
+    }
+
+    /// Checks that every user can pass through this directory, e.g. nginx's
+    /// workers to a file in it.
+    ///
+    /// # Errors
+    ///
+    /// The group or others cannot (`x` is missing), with the command that changes
+    /// it; or the `fstat(2)` error.
+    pub(crate) fn require_passable(&self) -> io::Result<()> {
+        let mode = self.facts()?.mode;
+        if mode & PASS_FOR_ALL == PASS_FOR_ALL {
+            return Ok(());
+        }
+        let path = self.path.display();
+        Err(io::Error::other(format!(
+            "'{path}' is closed to the web server (mode {mode:04o}); to open it, run: chmod go+x \
+             '{path}'"
+        )))
     }
 
     /// Opens the directory that holds `path`, which itself is not looked at.
@@ -239,7 +291,8 @@ impl SafeDir {
         }
     }
 
-    /// [`Self::subdir`], creating it first (mode [`NEW_DIR_MODE`]) if missing.
+    /// [`Self::subdir`], creating it first (mode [`NEW_DIR_MODE`], at no moment
+    /// writable for others) if missing.
     ///
     /// # Arguments
     ///
@@ -249,8 +302,10 @@ impl SafeDir {
     ///
     /// As [`Self::subdir`], or it cannot be created.
     pub(crate) fn subdir_or_create(&self, name: &str) -> io::Result<Self> {
-        let created = self.create_dir_if_missing(OsStr::new(name))?;
+        let made = mkdirat(&self.dir, name, Mode::from_bits_truncate(NEW_DIR_MODE));
+        let created = self.unless_exists(OsStr::new(name), made.map_err(io::Error::from))?;
         let dir = self.subdir(name)?;
+        // The umask may have taken bits away.
         if created {
             dir.set_new_mode(NEW_DIR_MODE)?;
         }
@@ -423,7 +478,20 @@ impl SafeDir {
     ///
     /// The `mkdirat(2)` error, except `AlreadyExists`.
     fn create_dir_if_missing(&self, name: &OsStr) -> io::Result<bool> {
-        match self.create_dir(name) {
+        self.unless_exists(name, self.create_dir(name))
+    }
+
+    /// What `made`, the attempt to create the directory `name`, says about it.
+    ///
+    /// # Returns
+    ///
+    /// Whether it was created; `false` if something already has that name.
+    ///
+    /// # Errors
+    ///
+    /// Any other error of `made`, named.
+    fn unless_exists(&self, name: &OsStr, made: io::Result<()>) -> io::Result<bool> {
+        match made {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
             Err(e) => Err(name_path(&self.path.join(name), e)),

@@ -118,7 +118,7 @@ Not covered: public DNS, Let's Encrypt's own limits and wording, IPv6 validation
 
 ## ACME challenge tests
 
-`test_challenge_*_as_root` (domains `challenge-*.e2sp.test`): `locations_serve_tokens` (fake acme.sh, `E2SP_E2E=1` only, as it replaces `/var/lib/e2sp`): both server blocks serve a token from `/var/lib/e2sp/acme` or else from the site (`text/plain`, as tokens have no extension); a missing one is a 404 and PHP files are sent, not run, also without that directory and behind a redirect of port 80. `legacy_site_keeps_working` (also in the Pebble leg): `update --ssl`, `--php`, `deactivate`, `activate` and `delete` on configs of e2sp 0.1.x.
+`test_challenge_*_as_root` (domains `challenge-*.e2sp.test`): `locations_serve_tokens` (fake acme.sh, `E2SP_E2E=1` only, as it replaces `/var/lib/e2sp`): both server blocks serve a token from `/var/lib/e2sp/acme` or else from the site (`text/plain`, as tokens have no extension); a missing one is a 404 and PHP files are sent, not run, also without that directory and behind a redirect of port 80. `dir_is_created_once` and `probe_*` (unit tests, `E2SP_E2E=1` only, `challenge-probe.e2sp.test`): the directory is created, then left as it is, and refused with a foreign owner; the probe tells current from old configs over HTTP, HTTPS and a redirect, names each failure, and is not fooled by old workers right after a reload. `legacy_site_keeps_working` (also in the Pebble leg): `update --ssl`, `--php`, `deactivate`, `activate` and `delete` on configs of e2sp 0.1.x.
 
 ## Lifecycle tests
 
