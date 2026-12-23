@@ -110,7 +110,7 @@ Sites made by 0.1.2 work on without a change, unless their name has uppercase le
 | Situation | 0.1.2 | Now |
 | --- | --- | --- |
 | `activate` of a site that does not exist | exit 0 | exit 1 |
-| `activate`, `deactivate` or `update` with nothing to change while nginx is stopped | exit 0 | exit 1: they reload nginx too |
+| `activate`, `deactivate` or `update` that leaves the nginx config as it is (nothing to change, or only `--wp`) while nginx is stopped | exit 0 | exit 1: they reload nginx too. `--wp` has added WordPress all the same |
 | `delete` that could not remove a part (e.g. MySQL is down) | exit 0 | exit 1 |
 | `update` without any flag, but nginx rejects its configuration, or the site does not exist, is deactivated or not e2sp's | exit 0 | exit 1 |
 | `update --ssl` of a site that serves HTTPS | exit 1 | exit 0, nothing to do |
@@ -123,6 +123,7 @@ Sites made by 0.1.2 work on without a change, unless their name has uppercase le
 | `delete` of a WordPress site | leaves the MySQL grant | revokes it |
 | `activate`, `deactivate` that nginx rejects, or whose new config name exists | stays renamed; the other file is overwritten | undone; refused. Exit 1 |
 | `spawn` with an existing database or SSL directory, or without MySQL | fails on the way, rolled back | refused before any change |
+| `spawn` of a WordPress site, or `update --wp`, if another site has the same database name (`a.b.com`, `a-b.com`), even one without a database or not e2sp's | done | refused, exit 1 |
 | `spawn` of a name that has only a `.conf.deactivated` | created | refused, exit 1 |
 | Name with uppercase letters | kept | lowercased; a site that has such a name is refused by every command: rename or remove it by hand |
 | Two runs at once | overlap | the second [waits](#several-runs-at-once), up to 2400 s |
