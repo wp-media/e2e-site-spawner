@@ -13,7 +13,7 @@ use crate::utils::php::PhpVersion;
 /// One sub-step `update` can run, with what it needs to run.
 ///
 /// Adding a step means adding a variant, its [`UpdateStep::changes_config`] arm,
-/// its `UpdateStep::run` arm (in `cli::update`), and its place in
+/// its `SiteUpdate::run_step` arm (in `cli::update`), and its place in
 /// [`UpdateStep::requested`]; the compiler flags every match to update.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum UpdateStep {
@@ -220,7 +220,9 @@ impl StepOutcome {
 pub(super) enum UpdatePart {
     /// A requested step.
     Step(UpdateStep),
-    /// The final check and reload of Nginx; recorded only if it failed.
+    /// The check and reload of Nginx, before the steps (`--ssl` on a site with
+    /// HTTPS) or after them; recorded only if one failed, and only once
+    /// ([`Records::push_nginx_failure`]).
     NginxReload,
     /// The switch of the WordPress URLs to `https://`.
     WordpressUrls,
@@ -302,6 +304,23 @@ impl Records {
         restores
             .find(|undone| undone.step() == StepCode::NginxConfig)
             .is_some_and(|last| !last.is_ok())
+    }
+
+    /// Records that Nginx could not load the config. There is at most one such
+    /// record per run: a second failure (before and after the steps) joins the
+    /// first, with the lines of both, its own code and the worse state.
+    ///
+    /// # Arguments
+    ///
+    /// * `error`, `lines` - Of the failure.
+    pub(super) fn push_nginx_failure(&mut self, error: StepError, lines: Vec<String>) {
+        let mut all = self.parts.iter_mut();
+        let Some(first) = all.find(|record| record.part == UpdatePart::NginxReload) else {
+            return self.push(UpdatePart::NginxReload, StepOutcome::Failed(error), lines);
+        };
+        let state = first.state().max(error.state);
+        first.outcome = StepOutcome::Failed(StepError { state, ..error });
+        first.lines.extend(lines);
     }
 
     /// All records, in order.
@@ -397,10 +416,10 @@ impl Records {
 /// changed it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Reload {
-    /// Yes, unless a step failed, and without a word if it works: an earlier run
-    /// may have ended between its change and its reload.
+    /// Yes, also if a step failed, and without a word if it works: an earlier
+    /// run may have ended between its change and its reload.
     Quietly,
-    /// No: it was reloaded before the steps.
+    /// No: it was reloaded before the steps, or that failed and is reported.
     Done,
     /// Yes, whatever failed: WordPress is about to rely on the HTTPS block that
     /// is on the disk.
@@ -410,8 +429,8 @@ pub(super) enum Reload {
 /// Where `cli::update::nginx::finish_update` left Nginx.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum NginxApply {
-    /// Nginx was left alone at the end: no step changed the config, and one
-    /// failed or Nginx had been reloaded before the steps ([`Reload::Done`]).
+    /// Nginx was left alone at the end: no step changed the config, and the
+    /// reload was done or tried before the steps ([`Reload::Done`]).
     NotNeeded,
     /// The config passed `nginx -t` and Nginx was reloaded, whether or not a
     /// step changed anything.
@@ -639,6 +658,31 @@ mod tests {
             (none.php(), none.wordpress(), none.ssl()),
             (None, None, None)
         );
+    }
+
+    #[test]
+    fn nginx_has_one_record_with_every_failure() {
+        use SiteState::{Partial, RolledBack, Unchanged};
+        let (reload, config) = (ErrorCode::NginxReloadFailed, ErrorCode::NginxConfigFailed);
+        for (first, second, state) in [
+            (Partial, Unchanged, Partial),
+            (Unchanged, Partial, Partial),
+            (Unchanged, RolledBack, RolledBack),
+        ] {
+            let mut all = Records::default();
+            all.push_nginx_failure(StepError::undone(reload, first), vec!["1".into()]);
+            all.push(UpdatePart::Setup, FAILED, vec!["other".into()]);
+            all.push_nginx_failure(StepError::undone(config, second), vec!["2".into()]);
+            let records: Vec<&StepRecord> = all.iter().collect();
+            let expected = StepRecord {
+                part: UpdatePart::NginxReload,
+                outcome: StepOutcome::Failed(StepError::undone(config, state)),
+                lines: vec!["1".into(), "2".into()],
+            };
+            assert_eq!(records.len(), 2);
+            assert_eq!(*records[0], expected);
+            assert_eq!(records[1].lines, ["other"]);
+        }
     }
 
     #[test]

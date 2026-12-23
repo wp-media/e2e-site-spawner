@@ -2,10 +2,12 @@
 //! `docs/plans/json-output.md`, J5.2 "Combining".
 
 use super::nginx::may_run_undone_php;
-use crate::cli::outcome::{CommandError, ErrorCode};
+use crate::cli::outcome::{CommandError, ErrorCode, SiteState};
 use crate::cli::recovery::RELOAD_NGINX;
 use crate::cli::setup::update::shell_quote;
-use crate::cli::update_steps::{Records, StepError, StepFailure, StepOutcome, StepRecord};
+use crate::cli::update_steps::{
+    Records, StepError, StepFailure, StepOutcome, StepRecord, UpdatePart,
+};
 
 /// The error of an `update`, if any part failed; else it succeeded.
 ///
@@ -61,11 +63,22 @@ pub(super) fn recovery(records: &Records, unused_ssl_dir: Option<&str>) -> Vec<S
     let not_reloaded = records
         .failures()
         .any(|(_, error)| error.code == ErrorCode::NginxReloadFailed);
-    let reload = not_reloaded || may_run_undone_php(records);
+    let reload = not_reloaded || early_reload_failed(records) || may_run_undone_php(records);
     certificates
         .into_iter()
         .chain(reload.then(|| RELOAD_NGINX.to_string()))
         .collect()
+}
+
+/// Whether the reload before the steps failed and `--php` was then taken back
+/// (pure). Both are one record, with the code of the second failure; only the
+/// first makes it `partial`. Nginx still has not loaded the config.
+fn early_reload_failed(records: &Records) -> bool {
+    let of_nginx = |record: &StepRecord| record.part == UpdatePart::NginxReload;
+    records.php() == Some(StepOutcome::Undone)
+        && records
+            .failures()
+            .any(|(record, error)| of_nginx(record) && error.state == SiteState::Partial)
 }
 
 /// Whether the `--ssl` step of this run made certificates that outlive its HTTPS
@@ -83,9 +96,7 @@ mod tests {
     use super::*;
     use crate::cli::outcome::SiteState::{Partial, RolledBack, Unchanged};
     use crate::cli::outcome::{RollbackStep, StepCode};
-    use crate::cli::update_steps::{
-        FAILED, LEFT_MODIFIED, PRESENT, UpdatePart, UpdateStep, ver, wp_step,
-    };
+    use crate::cli::update_steps::{FAILED, LEFT_MODIFIED, PRESENT, UpdateStep, ver, wp_step};
 
     /// `--ssl` that failed, was undone and said why in two lines.
     fn ssl() -> StepRecord {
@@ -163,7 +174,12 @@ mod tests {
         let steps = [UpdateStep::Php(ver("8.3")), UpdateStep::Ssl];
         let mut records = Records::of(&steps, &outcomes);
         if let Some(code) = nginx {
-            let failed = StepOutcome::Failed(StepError::partial(code));
+            let state = if restores == [true] {
+                RolledBack
+            } else {
+                Partial
+            };
+            let failed = StepOutcome::Failed(StepError::undone(code, state));
             records.push(UpdatePart::NginxReload, failed, vec![]);
         }
         let config = StepCode::NginxConfig;
@@ -173,6 +189,23 @@ mod tests {
         };
         records.add_undone(restores.iter().map(step).collect());
         records
+    }
+
+    /// The second failure of nginx hides the code of the first, not its command.
+    #[test]
+    fn recovery_reloads_nginx_if_the_early_reload_failed_too() {
+        use ErrorCode::{NginxConfigFailed, NginxReloadFailed};
+        for (early, expected) in [(true, vec![RELOAD_NGINX]), (false, vec![])] {
+            let mut records = Records::default();
+            if early {
+                records.push_nginx_failure(StepError::partial(NginxReloadFailed), vec![]);
+            }
+            let php = UpdatePart::Step(UpdateStep::Php(ver("8.3")));
+            records.push(php, StepOutcome::Undone, vec![]);
+            let second = StepError::undone(NginxConfigFailed, RolledBack);
+            records.push_nginx_failure(second, vec![]);
+            assert_eq!(recovery(&records, None), expected, "early: {early}");
+        }
     }
 
     /// Every rule of the plan for `recovery`.

@@ -243,11 +243,7 @@ impl SetupFailure {
     /// ([`WpCliError::redacted`]).
     fn redacted(self, secrets: &[&str]) -> Self {
         match self {
-            Self::Command(error) => Self::Command(
-                secrets
-                    .iter()
-                    .fold(error, |error, secret| error.redacted(secret)),
-            ),
+            Self::Command(error) => Self::Command(hide_secrets(error, secrets)),
             Self::Mismatch { expected, actual } => Self::Mismatch {
                 expected,
                 actual: secrets
@@ -597,6 +593,13 @@ fn secrets_of(plan: &[SetupStep]) -> Vec<&str> {
     secrets
 }
 
+/// `error` without any of `secrets` in what the command printed.
+fn hide_secrets(error: WpCliError, secrets: &[&str]) -> WpCliError {
+    secrets
+        .iter()
+        .fold(error, |error, secret| error.redacted(secret))
+}
+
 /// Runs one step and checks its output.
 ///
 /// # Arguments
@@ -714,6 +717,21 @@ pub fn is_installed(runner: &impl RunStep) -> Result<bool, WpCliError> {
         timeout: WP_CLI_LOCAL_TIMEOUT,
     };
     interpret_is_installed(runner.run(&check))
+}
+
+/// [`is_installed`] before `plan` runs. Code of the site may know a password of
+/// the profile already, so all secrets of the plan are hidden in the error.
+///
+/// # Arguments
+///
+/// * `runner` - See [`is_installed`].
+/// * `plan` - The whole plan, from [`plan_setup`].
+///
+/// # Errors
+///
+/// See [`is_installed`].
+pub fn is_installed_before(runner: &impl RunStep, plan: &[SetupStep]) -> Result<bool, WpCliError> {
+    is_installed(runner).map_err(|error| hide_secrets(error, &secrets_of(plan)))
 }
 
 #[cfg(test)]

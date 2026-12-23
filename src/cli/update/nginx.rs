@@ -5,11 +5,9 @@
 use std::fs;
 
 use super::Host;
-use crate::cli::catch_up::{NotCaughtUp, catch_up};
+use crate::cli::catch_up::{NotCaughtUp, catch_up, text as catch_up_text};
 use crate::cli::outcome::{ErrorCode, RollbackStep, SiteState, StepCode};
-use crate::cli::update_steps::{
-    NginxApply, Records, Reload, StepError, StepFailure, StepOutcome, UpdatePart,
-};
+use crate::cli::update_steps::{NginxApply, Records, Reload, StepError, StepFailure, StepOutcome};
 use crate::nginx::config::{ConfigCheckError, NginxConfig, validate_nginx_configuration};
 use crate::nginx::{ReloadError, overwrite_nginx_file, reload_nginx, reload_nginx_quietly};
 use crate::utils::diag::{
@@ -44,11 +42,12 @@ impl NginxHost for Host {
 /// What [`finish_update`] does with Nginx once every sub-step ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FinalNginxAction {
-    /// No step changed the config, and there is no other reason; leave Nginx
-    /// alone.
+    /// No step changed the config, and the reload was done or tried before the
+    /// steps; leave Nginx alone.
     Nothing,
-    /// No step changed the config and none failed: have Nginx load what is on
-    /// the disk before success is reported ([`catch_up`]).
+    /// No step changed the config: have Nginx load what is on the disk
+    /// ([`catch_up`]), also if a step failed. An earlier run may have ended
+    /// before its reload, and nobody else would tell.
     CatchUp,
     /// Validate the combined config and reload (restoring it if invalid).
     ApplyChanges,
@@ -72,7 +71,7 @@ impl FinalNginxAction {
             Self::RestorePreUpdate
         } else if records.config_changed() || reload == Reload::Always {
             Self::ApplyChanges
-        } else if reload == Reload::Done || records.failures().next().is_some() {
+        } else if reload == Reload::Done {
             Self::Nothing
         } else {
             Self::CatchUp
@@ -195,8 +194,8 @@ fn nginx_state(apply: NginxApply, running: RunningNginx) -> SiteState {
 ///
 /// Reloads (after `nginx -t`) whenever a successful step changed the config,
 /// even if another step failed, so completed work is not left inactive. If
-/// nothing changed and nothing failed, Nginx is reloaded too, silently: success
-/// must mean that it runs what is on the disk.
+/// nothing changed, Nginx is reloaded too, silently: "nothing to change" must
+/// mean that it runs what is on the disk, whatever became of the other steps.
 ///
 /// # Arguments
 ///
@@ -217,11 +216,17 @@ pub(super) fn finish_update(
     records: &mut Records,
 ) -> NginxApply {
     let running = RunningNginx::after_steps(records);
+    let step_failed = records.failures().next().is_some();
+    let problem = not_loaded_problem(&nginx_config.site_name, step_failed);
     let apply = match FinalNginxAction::after(records, reload) {
         FinalNginxAction::Nothing => NginxApply::NotNeeded,
-        FinalNginxAction::CatchUp => load_unchanged(host, &nginx_config.site_name),
+        FinalNginxAction::CatchUp => load_unchanged(host, &problem),
         FinalNginxAction::ApplyChanges => {
-            apply_nginx_changes(host, nginx_config, pre_update_config, running)
+            if records.config_changed() {
+                apply_nginx_changes(host, nginx_config, pre_update_config, running)
+            } else {
+                reload_unchanged(host, &problem)
+            }
         }
         FinalNginxAction::RestorePreUpdate => {
             retry_pre_update_restore(nginx_config, pre_update_config, running)
@@ -232,21 +237,33 @@ pub(super) fn finish_update(
     apply
 }
 
+/// What it means if Nginx cannot load a config that no step changed (pure).
+///
+/// # Arguments
+///
+/// * `site_name` - The site.
+/// * `step_failed` - A step failed, so maybe the config should have changed.
+fn not_loaded_problem(site_name: &str, step_failed: bool) -> String {
+    let unchanged = if step_failed {
+        format!("This update did not change the Nginx config of site '{site_name}'")
+    } else {
+        format!("The Nginx config of site '{site_name}' needed no change")
+    };
+    format!("{unchanged}, but Nginx could not be reloaded and may still use an older one.")
+}
+
 /// Has Nginx load the site's config, which no step changed.
 ///
 /// # Arguments
 ///
 /// * `host` - Runs nginx.
-/// * `site_name` - The site.
+/// * `problem` - From [`not_loaded_problem`].
 ///
 /// # Returns
 ///
 /// [`NginxApply::Reloaded`], silently; else, reported, which part failed.
-fn load_unchanged(host: &impl NginxHost, site_name: &str) -> NginxApply {
-    let problem = format!(
-        "The Nginx config of site '{site_name}' needed no change, but Nginx could not be reloaded and may still use an older one."
-    );
-    let Err(failed) = load_config(host, &problem) else {
+fn load_unchanged(host: &impl NginxHost, problem: &str) -> NginxApply {
+    let Err(failed) = load_config(host, problem) else {
         return NginxApply::Reloaded;
     };
     record_error_line(&failed.text); // printed already
@@ -275,7 +292,8 @@ pub(super) fn load_config(host: &impl NginxHost, problem: &str) -> Result<(), No
 ///
 /// If a step had left the config modified, which is why it was restored, that
 /// step has failed already: the result belongs to its record. A restore that
-/// worked undoes the changes of the other steps.
+/// worked undoes the changes of the other steps. Else it joins what failed
+/// before the steps, if anything did ([`Records::push_nginx_failure`]).
 ///
 /// # Arguments
 ///
@@ -294,8 +312,7 @@ fn record_result(
         error.state = error.state.max(state);
         step_lines.extend(lines);
     } else if let Some(code) = nginx_code(apply) {
-        let failed = StepOutcome::Failed(StepError::undone(code, state));
-        records.push(UpdatePart::NginxReload, failed, lines);
+        records.push_nginx_failure(StepError::undone(code, state), lines);
     }
     if apply == NginxApply::Restored {
         records.undo_config_changes();
@@ -399,6 +416,39 @@ fn apply_nginx_changes(
             running,
         ));
     }
+    reload_checked(host)
+}
+
+/// [`apply_nginx_changes`] if no step changed the config ([`Reload::Always`]):
+/// there is nothing to restore, and nothing to say about undone changes.
+///
+/// # Arguments
+///
+/// * `host` - Runs nginx.
+/// * `problem` - From [`not_loaded_problem`].
+///
+/// # Returns
+///
+/// [`NginxApply::Reloaded`]; else, reported, [`NginxApply::CheckFailed`] or
+/// [`NginxApply::ReloadFailed`].
+fn reload_unchanged(host: &impl NginxHost, problem: &str) -> NginxApply {
+    if let Err(e) = host.check() {
+        error_line(&catch_up_text(problem, &e.to_string()));
+        return NginxApply::CheckFailed;
+    }
+    reload_checked(host)
+}
+
+/// Reloads Nginx once the config passed its check, and says how that went.
+///
+/// # Arguments
+///
+/// * `host` - Runs nginx.
+///
+/// # Returns
+///
+/// [`NginxApply::Reloaded`] or [`NginxApply::ReloadFailed`].
+fn reload_checked(host: &impl NginxHost) -> NginxApply {
     if let Err(e) = host.reload() {
         let text = |error: &str| format!("✗ Failed to reload Nginx: {error}");
         err!("{}", text(&e.to_string()));
@@ -488,7 +538,9 @@ mod tests {
     use super::*;
     use crate::cli::update_steps::NginxApply::*;
     use crate::cli::update_steps::StepOutcome::{Changed, Skipped, Unchanged};
-    use crate::cli::update_steps::{FAILED, LEFT_MODIFIED, PRESENT, UpdateStep, ver, wp_step};
+    use crate::cli::update_steps::{
+        FAILED, LEFT_MODIFIED, PRESENT, UpdatePart, UpdateStep, ver, wp_step,
+    };
     use tempfile::TempDir;
 
     #[test]
@@ -578,9 +630,11 @@ mod tests {
             // Nothing to change, or nothing in the config.
             ([Unchanged, Unchanged], CatchUp),
             ([Changed, Unchanged], CatchUp),
-            // WordPress alone never touches the config.
-            ([Changed, FAILED], Nothing),
-            ([FAILED, FAILED], Nothing),
+            // An earlier run may have changed it without a reload, and a repeat
+            // that fails for another reason must not leave it so.
+            ([Changed, FAILED], CatchUp),
+            ([FAILED, FAILED], CatchUp),
+            ([PRESENT, Skipped], CatchUp),
             ([Changed, Changed], ApplyChanges),
             // Completed work is not left inactive.
             ([FAILED, Changed], ApplyChanges),
@@ -602,6 +656,7 @@ mod tests {
         // Once is enough, but a change needs its own reload.
         let done = |records: &mut Records| FinalNginxAction::after(records, Reload::Done);
         assert_eq!(done(&mut wp_ssl([Unchanged, Unchanged])), Nothing);
+        assert_eq!(done(&mut wp_ssl([FAILED, PRESENT])), Nothing);
         assert_eq!(done(&mut wp_ssl([Unchanged, Changed])), ApplyChanges);
     }
 
@@ -738,6 +793,28 @@ mod tests {
         (apply, records, fs::read_to_string(on_disk).unwrap())
     }
 
+    /// A config on the disk that no step changed, and [`finish_update`] with
+    /// `records` and `reload`; `before` is a pre-update config that must never
+    /// be written.
+    fn finish_unchanged(host: &FakeNginx, reload: Reload, records: &mut Records) -> NginxApply {
+        let tmp = nginx_writable_tmp();
+        let config = config_in(tmp.path());
+        fs::write(&config.nginx_config_file_path, "on disk").unwrap();
+        let apply = finish_update(host, &config, "before", reload, records);
+        let on_disk = fs::read_to_string(&config.nginx_config_file_path).unwrap();
+        assert_eq!(on_disk, "on disk");
+        assert_eq!(take_error_lines(), [""; 0]);
+        apply
+    }
+
+    /// nginx whose `nginx -t` fails.
+    fn invalid() -> FakeNginx {
+        FakeNginx {
+            check: Err(ConfigCheckError::Invalid("injected".into())),
+            reload: Err(refused()),
+        }
+    }
+
     /// The only failure in `records`: its code, state and lines.
     fn only_failure(records: &Records) -> (ErrorCode, SiteState, String) {
         let failures: Vec<_> = records.failures().collect();
@@ -826,6 +903,113 @@ mod tests {
             let problem = "✗ The Nginx config of site 'example.com' needed no change, but";
             assert!(text.starts_with(problem) && text.contains(cause), "{text}");
         }
+    }
+
+    /// The step's failure stays, whether or not Nginx could catch up; if not,
+    /// that is a second one.
+    #[test]
+    fn a_failed_step_does_not_keep_nginx_from_catching_up() {
+        let steps = [UpdateStep::Php(ver("8.3")), wp_step()];
+        let records = || Records::of(&steps, &[Unchanged, PRESENT]);
+        let (works, reload_fails) = (
+            FakeNginx {
+                check: Ok(()),
+                reload: Ok(()),
+            },
+            FakeNginx {
+                check: Ok(()),
+                reload: Err(refused()),
+            },
+        );
+        let mut caught_up = records();
+        let apply = finish_unchanged(&works, Reload::Quietly, &mut caught_up);
+        assert_eq!((apply, caught_up), (Reloaded, records()));
+
+        for (host, expected, code, cause) in [
+            (
+                reload_fails,
+                ReloadFailed,
+                ErrorCode::NginxReloadFailed,
+                "| why",
+            ),
+            (
+                invalid(),
+                CheckFailed,
+                ErrorCode::NginxConfigFailed,
+                "injected",
+            ),
+        ] {
+            let mut records = records();
+            let apply = finish_unchanged(&host, Reload::Quietly, &mut records);
+            assert_eq!(apply, expected);
+            assert_eq!(records.wordpress(), Some(PRESENT));
+            let failures: Vec<_> = records.failures().collect();
+            let [_, (nginx, error)] = failures[..] else {
+                panic!("{failures:?}")
+            };
+            assert_eq!(nginx.part, UpdatePart::NginxReload);
+            assert_eq!(error, StepError::partial(code));
+            let text = nginx.lines.join("\n");
+            let problem =
+                "✗ This update did not change the Nginx config of site 'example.com', but";
+            assert!(text.starts_with(problem) && text.contains(cause), "{text}");
+        }
+    }
+
+    /// A resumed switch: Nginx may run an older config, and there is nothing to
+    /// restore.
+    #[test]
+    fn a_failed_check_without_a_change_restores_nothing_and_does_not_say_so() {
+        let mut records = Records::of(&[UpdateStep::Ssl], &[Unchanged]);
+        let apply = finish_unchanged(&invalid(), Reload::Always, &mut records);
+        assert_eq!(apply, CheckFailed);
+        let (code, state, text) = only_failure(&records);
+        assert_eq!(
+            (code, state),
+            (ErrorCode::NginxConfigFailed, SiteState::Partial)
+        );
+        assert_eq!(
+            text,
+            "✗ The Nginx config of site 'example.com' needed no change, but Nginx could not be \
+             reloaded and may still use an older one.\nNginx error: \ninjected\n  \
+             Fix the cause, then run: sudo nginx -t && sudo systemctl reload nginx"
+        );
+    }
+
+    /// Without a change, the other results are those of a reload.
+    #[test]
+    fn a_resumed_switch_needs_the_reload() {
+        for (reload, expected) in [(Ok(()), Reloaded), (Err(refused()), ReloadFailed)] {
+            let mut records = Records::of(&[UpdateStep::Ssl], &[Unchanged]);
+            let host = FakeNginx {
+                check: Ok(()),
+                reload,
+            };
+            let apply = finish_unchanged(&host, Reload::Always, &mut records);
+            assert_eq!(apply, expected);
+            assert_eq!(records.failures().count(), usize::from(!apply.succeeded()));
+        }
+    }
+
+    /// The reload before the steps failed, then the one for the new PHP version.
+    #[test]
+    fn a_second_failed_reload_joins_the_first() {
+        let mut records = Records::default();
+        let first = StepError::partial(ErrorCode::NginxReloadFailed);
+        records.push_nginx_failure(first, vec!["✗ first".into()]);
+        records.push(UpdatePart::Step(UpdateStep::Ssl), Skipped, vec![]);
+        let php = UpdatePart::Step(UpdateStep::Php(ver("8.3")));
+        records.push(php, Changed, vec![]);
+        let lines = vec!["✗ second".into()];
+        record_result(&mut records, Restored, RunningNginx::PreUpdate, lines);
+        let (code, state, text) = only_failure(&records);
+        // The restore itself left nothing, but the first failure did.
+        assert_eq!(
+            (code, state),
+            (ErrorCode::NginxConfigFailed, SiteState::Partial)
+        );
+        assert_eq!(text, "✗ first\n✗ second");
+        assert_eq!(records.php(), Some(StepOutcome::Undone));
     }
 
     #[test]

@@ -3565,6 +3565,56 @@ x67_license = "X67-LICENSE-VALUE-123"
         assert_eq!(x67_option(&stat.site, "x67_license"), X67_SECRETS[1]);
     }
 
+    /// Code of the site that knows the secrets of the profile prints them when
+    /// WP-CLI asks whether WordPress is installed: before the steps, and again
+    /// right before the setup.
+    #[test]
+    #[ignore]
+    fn test_x67_installed_check_never_shows_a_secret_as_root() {
+        let _root = root_test_lock();
+        if !x67_may_run(
+            "test_x67_installed_check_never_shows_a_secret_as_root",
+            true,
+        ) {
+            return;
+        }
+        let _config = ConfigFileGuard::install(X67_PROFILE_TOML);
+        let mut cleanup = x67_guard("x67-leak.e2sp.test");
+        let site = cleanup.site.0;
+        x67_ok(&mut cleanup, &["spawn", site]);
+        let wp_config = format!("{}/wp-config.php", cleanup.site.root());
+        // WP-CLI refuses a config without the last line.
+        let config =
+            |code: &str| format!("<?php\n{code}\nrequire_once ABSPATH . 'wp-settings.php';\n");
+        let [password, licence] = X67_SECRETS;
+        let leak = config(&format!(
+            "fwrite(STDERR, 'Error: leak {password} {licence} end'); exit(255);"
+        ));
+        let assert_masked = |out: std::process::Output| {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_no_secret(&stderr);
+            assert_eq!(out.status.code(), Some(1), "{stderr}");
+            let question = "cannot tell whether WordPress is installed";
+            assert!(stderr.contains(question), "{stderr}");
+            assert!(stderr.contains("leak *** *** end"), "{stderr}");
+        };
+        let update = ["update", site, "--setup", "--profile", "x67secret"];
+
+        std::fs::write(&wp_config, &leak).unwrap();
+        assert_masked(cmd!().args(update).output().unwrap());
+
+        // "Not installed" at first; the reload between the two checks changes it.
+        std::fs::write(&wp_config, config("exit(1);")).unwrap();
+        let hostile = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(hostile.path(), &leak).unwrap();
+        let swap = format!(
+            "[ \"$1\" != -s ] || cat '{}' > '{wp_config}'\nexec /usr/sbin/nginx \"$@\"",
+            hostile.path().display()
+        );
+        let (_dir, path) = urls_path_shim("nginx", &swap);
+        assert_masked(cmd!().args(update).env("PATH", path).output().unwrap());
+    }
+
     /// `update --wp --ssl --setup` on a WordPress site that already serves
     /// HTTPS: `--ssl` is a no-op, `--wp` is refused (already present), nothing
     /// changes, and the printed re-run drops both flags (with a note for each
@@ -7244,7 +7294,8 @@ exit $code"#
 
     /// `update --php` killed before its reload: the config names the new version
     /// and nginx runs the old one. The repeat has nothing to change, but says so
-    /// only once nginx has loaded the config.
+    /// only once nginx has loaded the config: also if `--wp` fails in both runs,
+    /// because the site has a WordPress.
     #[test]
     #[ignore]
     fn test_repeat_of_a_killed_php_switch_reaches_nginx_as_root() {
@@ -7274,11 +7325,27 @@ exit $code"#
         assert!(stdout.contains("nothing to change"), "{stdout}");
         assert!(!stdout.contains("reloaded"), "{stdout}");
         assert_runs("8.5");
+
+        let wp_config = format!("{}/wp-config.php", cleanup.site.root());
+        std::fs::write(wp_config, "<?php\n").unwrap();
+        let update = ["update", site, "--php", "8.3", "--wp"];
+        killed_before_reload(&cleanup.site.conf(), "php8.3-fpm", &update);
+        assert_runs("8.5");
+        let (code, stdout, stderr) = x67_run(&mut cleanup, &update);
+        assert_eq!(code, Some(1), "{stderr}");
+        assert!(stdout.contains("nothing to change"), "{stdout}");
+        assert!(
+            stderr.contains("WordPress seems to already exist"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("reload"), "{stderr}");
+        assert_runs("8.3");
     }
 
     /// `update --ssl` killed before its last reload: nginx has never seen the
-    /// HTTPS block. The repeat is not refused as "not live", with and without a
-    /// WordPress whose URLs are still to be switched.
+    /// HTTPS block. The repeat of the static site is not refused as "not live".
+    /// (With URLs still to be switched, the reload comes at the end:
+    /// `UrlSwitch::Resume`.)
     #[test]
     #[ignore]
     fn test_repeat_of_a_killed_ssl_update_serves_https_as_root() {
