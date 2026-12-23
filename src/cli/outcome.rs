@@ -85,11 +85,11 @@ codes! {
         NginxInvalid = "nginx_invalid",
         /// Not a domain name, or too long for a database name.
         InvalidSiteName = "invalid_site_name",
-        /// `spawn` of a site whose directory or config exists.
+        /// `spawn` of a site whose config exists.
         SiteExists = "site_exists",
         /// The site is deactivated.
         SiteDeactivated = "site_deactivated",
-        /// `update` or `activate` of a site that does not exist.
+        /// `update` or `activate` of a site without any config.
         SiteNotFound = "site_not_found",
         /// The site's config is not e2sp's, or a symlink.
         SiteNotManaged = "site_not_managed",

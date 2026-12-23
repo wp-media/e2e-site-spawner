@@ -564,14 +564,16 @@ fn check_existing_managed_site(nginx_config: &NginxConfig) -> Result<(), Command
     check_name_and_paths(nginx_config)?;
     check_nginx_configuration("updating")?;
     let configs = SiteConfigs::inspect(&nginx_config.nginx_config_file_path);
-    let root_exists = Path::new(&nginx_config.root).exists();
-    if let Some(refusal) = update_refusal(&configs, root_exists) {
+    if let Some(refusal) = update_refusal(&configs) {
         // `Missing` implies neither own config exists.
         if refusal == UpdateRefusal::Missing {
             check_case_variant(site_name, &config_site_names(NGINX_CONF_D_PATH))?;
         }
-        let line = update_refusal_message(site_name, refusal);
-        return Err(CommandError::refusal(update_refusal_code(refusal), &[line]));
+        let mut lines = vec![update_refusal_message(site_name, refusal)];
+        if refusal == UpdateRefusal::Missing {
+            lines.extend(no_config_hint(nginx_config));
+        }
+        return Err(CommandError::refusal(update_refusal_code(refusal), &lines));
     }
     Ok(())
 }
@@ -583,6 +585,23 @@ fn update_refusal_code(refusal: UpdateRefusal) -> ErrorCode {
         UpdateRefusal::Unmanaged => ErrorCode::SiteNotManaged,
         UpdateRefusal::Deactivated => ErrorCode::SiteDeactivated,
     }
+}
+
+/// What to do about a directory of a site that has no config.
+///
+/// # Arguments
+///
+/// * `nginx_config` - The site.
+///
+/// # Returns
+///
+/// `None` if there is no such directory.
+fn no_config_hint(nginx_config: &NginxConfig) -> Option<String> {
+    let (site_name, root) = (&nginx_config.site_name, &nginx_config.root);
+    fs::symlink_metadata(root).ok()?;
+    Some(format!(
+        "  '{root}' is there, but no Nginx config: `e2sp delete {site_name}` lists what is left of the site."
+    ))
 }
 
 /// The `✗` line `update` prints when it refuses a site.
@@ -974,6 +993,21 @@ mod tests {
     fn an_update_without_a_flag_reports_only_the_name() {
         let done = update_site("not a name", None, false, None, None);
         assert_eq!(done, Ok(nothing_requested("not a name")));
+    }
+
+    #[test]
+    fn only_a_directory_without_config_gets_the_hint() {
+        let tmp = TempDir::new().unwrap();
+        let config = config_in(tmp.path());
+        let config = NginxConfig {
+            root: tmp.path().join("site").to_str().unwrap().into(),
+            ..config
+        };
+        assert_eq!(no_config_hint(&config), None);
+        fs::create_dir(&config.root).unwrap();
+        let hint = no_config_hint(&config).unwrap();
+        assert!(hint.contains(&config.root), "{hint}");
+        assert!(hint.contains("`e2sp delete example.com`"), "{hint}");
     }
 
     #[test]

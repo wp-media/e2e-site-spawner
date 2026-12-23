@@ -210,12 +210,12 @@ pub fn delete_decision(configs: &SiteConfigs) -> DeleteDecision {
 /// Why `update` refuses a site.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateRefusal {
-    /// Neither a config nor the site directory exists.
+    /// It has no config, whatever else exists under its name.
     Missing,
     /// Only a managed `<site>.conf.deactivated` exists: activate it first.
     Deactivated,
-    /// No managed active config (hand-written, unreadable, or only the site
-    /// directory / an unmanaged deactivated config exists).
+    /// Its config is not e2sp's: hand-written or unreadable, active or, without
+    /// an active one, deactivated.
     Unmanaged,
 }
 
@@ -225,18 +225,15 @@ pub enum UpdateRefusal {
 /// # Arguments
 ///
 /// * `configs` - The site's inspected configs.
-/// * `root_exists` - Whether the site directory exists.
 ///
 /// # Returns
 ///
 /// `None` when the active config is managed, else the reason to refuse.
-pub fn update_refusal(configs: &SiteConfigs, root_exists: bool) -> Option<UpdateRefusal> {
+pub fn update_refusal(configs: &SiteConfigs) -> Option<UpdateRefusal> {
     match (configs.active, configs.deactivated) {
         (ConfigFileState::Managed, _) => None,
         (ConfigFileState::Absent, ConfigFileState::Managed) => Some(UpdateRefusal::Deactivated),
-        (ConfigFileState::Absent, ConfigFileState::Absent) if !root_exists => {
-            Some(UpdateRefusal::Missing)
-        }
+        (ConfigFileState::Absent, ConfigFileState::Absent) => Some(UpdateRefusal::Missing),
         _ => Some(UpdateRefusal::Unmanaged),
     }
 }
@@ -425,34 +422,19 @@ mod tests {
     #[test]
     fn update_refusal_covers_every_state_pair() {
         use UpdateRefusal::{Deactivated, Missing, Unmanaged as NotManaged};
-        for root_exists in [false, true] {
-            for deactivated in STATES {
-                assert_eq!(
-                    update_refusal(&configs(Managed, deactivated), root_exists),
-                    None
-                );
-                assert_eq!(
-                    update_refusal(&configs(Unmanaged, deactivated), root_exists),
-                    Some(NotManaged)
-                );
-            }
-            assert_eq!(
-                update_refusal(&configs(Absent, Managed), root_exists),
-                Some(Deactivated)
-            );
-            assert_eq!(
-                update_refusal(&configs(Absent, Unmanaged), root_exists),
-                Some(NotManaged)
-            );
+        for deactivated in STATES {
+            assert_eq!(update_refusal(&configs(Managed, deactivated)), None);
+            let refused = update_refusal(&configs(Unmanaged, deactivated));
+            assert_eq!(refused, Some(NotManaged));
         }
-        assert_eq!(
-            update_refusal(&configs(Absent, Absent), false),
-            Some(Missing)
-        );
-        assert_eq!(
-            update_refusal(&configs(Absent, Absent), true),
-            Some(NotManaged)
-        );
+        for (deactivated, refusal) in [
+            (Managed, Deactivated),
+            (Unmanaged, NotManaged),
+            (Absent, Missing),
+        ] {
+            let refused = update_refusal(&configs(Absent, deactivated));
+            assert_eq!(refused, Some(refusal));
+        }
     }
 
     /// Content with either marker is managed; anything else unmanaged, never absent.

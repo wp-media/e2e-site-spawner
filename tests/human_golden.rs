@@ -950,6 +950,12 @@ fn golden_update_refusals_as_root() {
             let _hand_written = conf("golden-up-none.e2sp.test.conf");
             golden.check("update-unmanaged", 1, &php(unknown));
         }
+        {
+            let _directory = TestFile::create(format!("/var/www/html/{unknown}/x"), "");
+            golden.check("update-no-config", 1, &php(unknown));
+            golden.check("spawn-no-config", 1, &e2sp(&["spawn", unknown]));
+        }
+        std::fs::remove_dir(format!("/var/www/html/{unknown}")).unwrap();
         spawn_static(&site);
         let config = config_of(&site);
         let before = std::fs::read_to_string(&config).unwrap();

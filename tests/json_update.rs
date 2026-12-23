@@ -308,6 +308,47 @@ fn update_refusals_as_root() {
     assert_refused(&update(&site, &php), "site_deactivated");
 }
 
+/// A site directory without any config is no site for any command: `spawn` and
+/// `delete` call it a leftover, `update` and `activate` find no site, and for
+/// `deactivate` there is nothing to do.
+#[test]
+#[ignore]
+fn a_directory_without_config_is_no_site_as_root() {
+    let _root = root_test_lock();
+    if !may_run("a_directory_without_config_is_no_site_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-bare.e2sp.test");
+    std::fs::create_dir(format!("/var/www/html/{}", site.0)).unwrap();
+    let ended = |args: &[&str]| -> (Option<i32>, serde_json::Value) {
+        let out = e2sp(&[&[args[0], site.0, "--json"], &args[1..]].concat());
+        (
+            out.status.code(),
+            serde_json::from_slice(&out.stdout).unwrap(),
+        )
+    };
+    for (args, code) in [
+        (&["spawn"][..], "leftovers_found"),
+        (&["spawn", "--no-wp", "--ssl"], "leftovers_found"),
+        (&["delete"], "leftovers_found"),
+        (&["activate"], "site_not_found"),
+        (&["update", "--wp"], "site_not_found"),
+        (&["update", "--ssl"], "site_not_found"),
+    ] {
+        let (status, document) = ended(args);
+        assert_eq!(
+            (status, &document["error"]["code"]),
+            (Some(1), &code.into())
+        );
+        assert_eq!(document["error"]["state"], "unchanged", "{args:?}");
+    }
+    let (status, document) = ended(&["deactivate"]);
+    assert_eq!(
+        (status, &document["result"]["exists"]),
+        (Some(0), &false.into())
+    );
+}
+
 /// `--php` alone: done, nothing to do, and each failure from `nginx -t` on.
 /// `recovery` is run as given.
 #[test]

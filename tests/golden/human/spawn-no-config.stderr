@@ -1,0 +1,2 @@
+✗ Site 'golden-up-none.e2sp.test' seems to already exist: '/var/www/html/golden-up-none.e2sp.test' is there, but no Nginx config. Cannot continue.
+  Nothing was changed. `e2sp delete golden-up-none.e2sp.test` lists what is left under the name; or choose another name.
