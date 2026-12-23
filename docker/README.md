@@ -203,7 +203,7 @@ Not covered: public DNS, Let's Encrypt's own limits and wording, IPv6 validation
 
 ## README example tests
 
-`*_as_root` in `tests/readme_examples.rs` (domains `readme-*.e2sp.test`, `E2SP_E2E=1` only, `complete_as_root` needs the fake acme.sh): the shell examples of the README's "Use from scripts and agents", taken from its text, run as written in every branch, with a `sudo` that takes `-n`. They are why the image has `jq`. Offline.
+`*_as_root` in `tests/readme_examples.rs` (domains `readme-*.e2sp.test`, `E2SP_E2E=1` only, `complete_as_root` and `done_flags_as_root` need the fake acme.sh): the shell examples of the README's "Use from scripts and agents", taken from its text, run as written in every branch, with a `sudo` that takes `-n`. They are why the image has `jq`. `finish_setup_as_root` downloads wordpress.org, the others are offline.
 
 ## Host lock tests
 

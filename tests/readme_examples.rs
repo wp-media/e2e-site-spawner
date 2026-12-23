@@ -34,7 +34,15 @@ const README: &str = include_str!("../README.md");
 const GUIDE: &str = "\n## Use from scripts and agents\n";
 
 /// Every example, each with a root test below that takes all its branches.
-const EXAMPLES: [&str; 5] = ["call", "complete", "list", "mask", "recover"];
+const EXAMPLES: [&str; 7] = [
+    "call",
+    "complete",
+    "done-flags",
+    "finish-setup",
+    "list",
+    "mask",
+    "recover",
+];
 
 // ===== Reading the README =====
 
@@ -212,11 +220,16 @@ impl Shell {
     /// Runs the example `name` for the site `site`, as a script that stops at
     /// the first error: an example must fit into both kinds.
     fn run(&self, name: &str, site: &str) -> Ran {
+        self.run_with(name, &[("site", site)])
+    }
+
+    /// [`Self::run`] with the shell variables `variables`.
+    fn run_with(&self, name: &str, variables: &[(&str, &str)]) -> Ran {
         let examples = examples();
         let out = Command::new("bash")
             .args(["-euc", &examples[name]])
             .env("PATH", self.stubs.path())
-            .env("site", site)
+            .envs(variables.iter().copied())
             .current_dir(self.dir.path())
             .output()
             .unwrap();
@@ -414,4 +427,120 @@ fn recover_as_root() {
     shell.e2sp(&["activate", site.0]);
     assert_eq!(shell.run("recover", ""), Ran::with(1, "", person));
     assert!(!Path::new(&config_of(&site)).exists());
+}
+
+/// `done-flags` names exactly the flags that would be refused: a tool that
+/// follows the rule for repeating an `update` ends, though the first run fails
+/// in one part and the second in another.
+#[test]
+#[ignore]
+fn done_flags_as_root() {
+    let _root = root_test_lock();
+    let test = "done_flags_as_root";
+    if !may_run(test) || !fake_acme_or_skip(test) {
+        return;
+    }
+    let site = Site::fresh("readme-repeat.e2sp.test");
+    spawn_static(&site);
+    let wp_cli = SimulatedWpCli::install();
+    let shell = Shell::new(Stubs::new().wordpress(&WORDPRESS_FILES, ""));
+    let path = shell.stubs.path();
+    let update = |flags: &[&str], env: &[(&str, &str)]| {
+        let args = [&["update", site.0], flags, &["--json"]].concat();
+        let out = e2sp_with(&args, &[&[("PATH", &*path)], env].concat());
+        std::fs::write(shell.file("result.json"), &out.stdout).unwrap();
+        let document = json::document::<UpdateResult>(&out);
+        let error = document.error.map(|error| (error.code, error.state));
+        (error, shell.run("done-flags", "").stdout)
+    };
+    let failed = |code: &str| Some((code.to_string(), "partial".to_string()));
+
+    // The certificate is refused, so the setup does not run.
+    let all = ["--php", "8.3", "--wp", "--ssl", "--setup"];
+    let first = update(&all, &[ACME_REFUSES]);
+    assert_eq!(first, (failed("ssl_failed"), "--wp\n".to_string()));
+
+    // As the rule says; now a step after the installation fails.
+    let rest = ["--php", "8.3", "--ssl", "--setup"];
+    wp_cli.set("fails", "rewrite structure");
+    let second = update(&rest, &[]);
+    let expected = (failed("wordpress_setup_failed"), "--setup\n".to_string());
+    assert_eq!(second, expected);
+
+    // `--setup` again would be refused before anything runs.
+    wp_cli.set("fails", "");
+    let refused = Some(("wordpress_already_installed".into(), "unchanged".into()));
+    assert_eq!(update(&rest, &[]), (refused, "--setup\n".to_string()));
+    let last = update(&["--php", "8.3", "--ssl"], &[]);
+    assert_eq!(last, (None, String::new()));
+    let (error, done) = update(&["--wp"], &[]);
+    assert_eq!(
+        (error.unwrap().0, &*done),
+        ("already_enabled".into(), "--wp\n")
+    );
+}
+
+/// `finish-setup` completes the setup of a real WordPress wherever it stopped,
+/// and can be repeated. Downloads wordpress.org.
+#[test]
+#[ignore]
+fn finish_setup_as_root() {
+    let _root = root_test_lock();
+    if !may_run("finish_setup_as_root") {
+        return;
+    }
+    let site = Site::fresh("readme-finish.e2sp.test");
+    let out = e2sp(&["spawn", site.0]);
+    assert!(out.status.success(), "{out:?}");
+    let url = format!("http://{}", site.0);
+    let get = |args: &[&str]| {
+        let out = wp(&site, args);
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .trim_end()
+            .to_string()
+    };
+    let install = [
+        "core",
+        "install",
+        &format!("--url={url}"),
+        "--title=x",
+        "--admin_user=test",
+        "--admin_email=a@x.test",
+        "--admin_password=lost-password",
+        "--skip-email",
+    ];
+    assert!(wp(&site, &install).status.success());
+    let shell = Shell::new(Stubs::new());
+    // As after a kill before the administrator was there, then before its role
+    // was set, then when everything is done.
+    let states: [&[&str]; 3] = [
+        &["user", "delete", "test", "--yes"],
+        &["user", "set-role", "test", "subscriber"],
+        &["cli", "version"],
+    ];
+    for (round, state) in states.into_iter().enumerate() {
+        assert!(wp(&site, state).status.success(), "{state:?}");
+        let [admin, second] = ["admin", "second"].map(|who| format!("{who} 'x' $1 {round}"));
+        let ran = shell.run_with(
+            "finish-setup",
+            &[
+                ("site", site.0),
+                ("admin_password", &admin),
+                ("second_password", &second),
+            ],
+        );
+        assert_eq!((ran.code, &*ran.stdout), (Some(0), ""), "{ran:?}");
+        for (user, role, password) in [
+            ("test", "administrator", &admin),
+            ("non-admin", "contributor", &second),
+        ] {
+            assert_eq!(get(&["user", "get", user, "--field=roles"]), role);
+            assert!(can_log_in(&site, &url, user, password), "{user}");
+        }
+        assert_eq!(get(&["option", "get", "timezone_string"]), "UTC");
+        assert_eq!(get(&["option", "get", "blog_public"]), "0");
+        let permalinks = get(&["option", "get", "permalink_structure"]);
+        assert_eq!(permalinks, "/%postname%/");
+    }
 }

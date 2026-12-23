@@ -525,7 +525,7 @@ The site is called `site` in every `result` but that of `list`, where it is `nam
 | --- | --- | --- |
 | `unchanged` | This run changed nothing. | Fix the cause, run again. |
 | `rolled_back` | It changed something and undid all of it. | The same. |
-| `partial` | Something remains (wanted or not), or e2sp cannot prove otherwise. | Run the commands in `recovery` **at once, as root, in this order**. If it is `[]`, a person must look: `message`, `details` and the log say what remains. |
+| `partial` | Something remains (wanted or not), or e2sp cannot prove otherwise. | Run the commands in `recovery` **at once, as root, in this order**. If it is `[]`, a person must look: `message`, `details` and the log say what remains. Only an `update` is often `partial` just because one part worked and another did not: see [repeating it](#repeating-an-update). |
 
 <!-- example: recover -->
 ```bash
@@ -538,7 +538,7 @@ done || { echo "not cleaned up, a person must look" >&2; exit 1; }
 - **`recovery`** finishes or undoes only what this run touched. After a `spawn` it removes what that run created, e.g. `rm -r /var/www/html/shop.example.com`: if all commands work, nothing is left and you can `spawn` again. If one fails (e.g. MySQL is down), fix the cause and go on with that command, but only while nobody has used the name again: **later the same path or database can belong to a new site**. `nginx -t && nginx -s reload` fails while nginx is stopped: starting nginx is enough then.
 - **`rollback`** lists what was taken back, in order; `null` if nothing was. `step` is `nginx_config`, `site_directory`, `ssl_directory`, `acme_registration`, `database` or `nginx_reload`.
 - **A `message` that ends with a colon** goes on in `details`.
-- **Retry automatically** only after `busy`, `wordpress_download_failed` and `database_failed`, a few times with a pause, and never while the state is `partial`. Do not loop on `ssl_failed`: Let's Encrypt limits failed attempts.
+- **Retry automatically** only after `busy`, `wordpress_download_failed` and `database_failed`, a few times with a pause, and never while the state is `partial` (except [an `update`](#repeating-an-update)). Do not loop on `ssl_failed`: Let's Encrypt limits failed attempts.
 - **Four harmless leftovers never count as a change**, so `unchanged` and `rolled_back` are said in spite of them: the shared WP-CLI state directory, which `--setup` creates on first use; the public challenge file in `.well-known/acme-challenge/` after an acme.sh that was killed at its time limit; the updated settings (install paths, reload command) of an acme.sh registration that existed before; and what acme.sh keeps under `/root/.acme.sh` when a failed `--ssl` has unregistered the domain: `<site>_ecc/` (key, certificates, `<site>.conf.removed`; no renewals), which a later `--ssl` reuses or replaces, and its account at the CA.
 
 `error.code` names the step or check that failed. Two rules where several can fail: a failed removal in `delete` is always `delete_incomplete`; one failed entry in the `steps` of `update` gives its own code, several give `update_failed`. The causes are in [`steps`](#steps-of-delete-and-update). A time limit has no code of its own: `message` says so.
@@ -629,7 +629,7 @@ jq -e '.ok and all(.result.steps[]?; .status != "kept" and .status != "skipped")
   jq -r '.result.wordpress.users[]?.password | gsub("%"; "%25") | "::add-mask::" + .' result.json
   ```
 
-- **`***` in a message or on stderr** (without `--json` too) is a password or option value that WordPress or WP-CLI printed in an error. Every one of the run is hidden, whichever step printed it, also if colour codes, control characters or other white space were printed inside it, but only from 8 bytes on, and not if it was changed otherwise, e.g. escaped or cut.
+- **`***` in a message or on stderr** (without `--json` too) is a password or option value that WordPress or WP-CLI printed in an error. Every one of the run is hidden, whichever step printed it, also if colour codes or control characters were printed inside it, or if white space that is part of it was printed as other white space (e.g. a line break for a space). It is not recognized if it is shorter than 8 bytes, or changed otherwise: escaped, cut, or broken by white space it does not have.
 
 ### Compatibility
 
@@ -785,9 +785,27 @@ sudo -n e2sp list --json >list.json 2>e2sp.log && jq -r '.result.sites[] | selec
 
 - **`rollback`** has `nginx_config` (twice if a second try was needed), `ssl_directory` and `acme_registration` of a failed `ssl`, and `database` of a failed `wordpress`.
 - **`recovery`** removes what this run made and nothing uses, and reloads nginx. A certificate that was taken back: first `acme.sh --remove`, or it would go on renewing it, then the SSL directory, or the next `--ssl` is refused with `leftovers_found`. After a failed step, only what `rollback` lists with `ok: false`, except `nginx_config` (a person must repair it: `recovery` is `[]` then).
-- Everything else that is `partial` needs a person, e.g. WordPress files after a failed `wordpress`, which are among the files of the site. Only a config that was restored at the second try (two `nginx_config` entries, the last `ok`) is `partial` without anything to do for nginx.
+- **`partial` with `recovery: []`** mostly means that something wanted is there, e.g. a new PHP version next to a failed `ssl`. The WordPress files of a failed `wordpress` stay too, among the files of the site; a repeat writes over them. Only a config that could not be restored needs a person before anything else.
 - **acme.sh knew the domain before the run:** that registration is neither removed nor in `recovery`. But it now has this run's paths and reload command, until the next `--ssl` replaces them or `delete` removes it: while the SSL directory is missing, its renewals fail.
-- **What a repeat answers:** what is done is `unchanged`, and a switch of the WordPress URLs is finished. If the run was killed in the middle of a step, the repeat refuses what it finds, and a person must look: `already_enabled` or `database_exists` for `--wp` (with `wp-config.php` there, leave out the flag if the site works), `leftovers_found` or `filesystem_failed` for `--ssl` (`/etc/nginx/ssl/<site>` is left). With `--setup`: see below.
+#### Repeating an `update`
+
+One rule, after a failure and after a run without a complete document, whatever `state` is:
+
+1. Save the logins in `result.wordpress.users`, if there are any: a repeat does not have them.
+2. Run `recovery`, if there is any, at once.
+3. Fix the cause (`message`, `details`). A person must do it if the last `nginx_config` in `rollback` has `ok: false`: the site's config is broken.
+4. Run the same command again, without the flags that are done and would be refused:
+
+   <!-- example: done-flags -->
+   ```bash
+   jq -r '(.result.steps[]? | select(.step == "wordpress" and (.status == "changed" or .code == "already_enabled")) | "--wp"),
+     (select(.result.wordpress.installed == true or .error.code == "wordpress_already_installed") | "--setup")' result.json
+   ```
+
+   `--php` and `--ssl` can stay: what is done is `unchanged`, nginx is reloaded, and a switch of the WordPress URLs is finished. If no flag is left, there is nothing to repeat. If `--setup` is left out although it failed, [finish it by hand](#logins-of-update---setup).
+
+- **If the repeat fails in the same way, a person must look**; do not loop. That is so for what a run killed in the middle of a step has left: `database_exists` for `--wp`, `leftovers_found` or `filesystem_failed` for `--ssl` (`/etc/nginx/ssl/<site>` is there).
+- **`already_enabled` for `--wp`** only means that there is a `wp-config.php`. After a killed run, look whether the site works before you go on without the flag.
 
 #### Logins of `update --setup`
 
@@ -808,10 +826,37 @@ sudo -n e2sp list --json >list.json 2>e2sp.log && jq -r '.result.sites[] | selec
 - After a later step failed, `details` has the commands that finish the setup, one per remaining step, each after a `#` line that says what it does. They are not in `recovery`, because some read a secret from `$VALUE`: for a user the `password` in `users`, for an option the value in the profile. If `details` end with `[truncated]`, which takes dozens of custom options, stderr has all of them. `update --setup` itself is refused from then on (`wordpress_already_installed`).
 - **`installed: null` after `wordpress_setup_failed`:** fix the cause and repeat `update --setup`, which generates new passwords.
   - If that answers `wordpress_already_installed`, the administrator of the **first** document is the right one, but it may be missing or lack its role: WordPress counts as installed before it has both. If the login fails or has no admin rights, run the two commands of the first `details`: `wp user create … --role=administrator` (fails if the user exists), then `wp user set-role … administrator`.
-  - The other settings and the second user are missing then, too: set them by hand.
+  - The other settings and the second user are missing then, too: [set them](#finishing-a-setup-by-hand).
 - `core install` that finds WordPress installed is `wordpress_already_installed` here, as the site stays, but `wordpress_setup_failed` in `spawn`, which takes the site back.
 - The same codes with `result: null` mean that the check before the first step refused.
-- **No complete document:** repeat the command without `--wp` if there is a `wp-config.php` (else `already_enabled`, and the setup is `skipped`). If the answer is `wordpress_already_installed`, the killed run had installed WordPress and its generated passwords are lost: set new ones, as `www-data`, with `wp user update <user> --skip-email --prompt=user_pass --path=/var/www/html/<site>`. `Invalid user` means that the user is missing: `wp user create <user> <email> --role=<role> --prompt=user_pass --path=…`. After exit 3, stderr has these commands ready to paste.
+- **No complete document:** repeat the command without `--wp` if there is a `wp-config.php` (else `already_enabled`, and the setup is `skipped`). If the answer is `wordpress_already_installed`, the killed run had installed WordPress, but nobody knows how far it got, and its generated passwords are lost: [finish by hand](#finishing-a-setup-by-hand). After exit 3 only the passwords are lost: stderr has commands, ready to paste, that set new ones.
+
+#### Finishing a setup by hand
+
+For a site that counts as installed, but whose setup was killed or stopped somewhere. **A login that works does not prove that the setup is complete:** the administrator may be a `subscriber` or have no role, the second user may be missing, and so may the time zone, the permalinks and `blog_public`, without which search engines may index the site. This sets all of it, with new passwords, and can be repeated:
+
+<!-- example: finish-setup -->
+```bash
+# site, admin_password and second_password are set; php8.5: the PHP version of the site
+site_wp() {
+  (cd / && sudo -n runuser -u www-data -- env -i PATH=/usr/bin:/bin HOME=/var/cache/e2sp/wp-cli/home \
+    /usr/bin/php8.5 /usr/local/bin/wp --skip-packages --path="/var/www/html/$site" "$@" >/dev/null)
+}
+set_user() {   # login, email, role, password
+  if site_wp user get "$1" 2>/dev/null; then
+    printf '%s\n' "$4" | site_wp user update "$1" --skip-email --prompt=user_pass
+  else
+    printf '%s\n' "$4" | site_wp user create "$1" "$2" --role="$3" --prompt=user_pass
+  fi && site_wp user set-role "$1" "$3"
+}
+set_user test "admin@$site" administrator "$admin_password" &&
+  set_user non-admin "non-admin@$site" contributor "$second_password" &&
+  site_wp option update timezone_string UTC &&
+  site_wp rewrite structure '/%postname%/' &&
+  site_wp option update blog_public 0
+```
+
+These are the values of the built-in profile. With [your own](#setup-profiles), use its users, time zone, permalinks and `blog_public`, and set what else it has: the language (`site_wp language core install <locale> --activate`) and each option (`site_wp option update <name> <value>`). stdout is dropped because WP-CLI prints the passwords there.
 
 ## What gets provisioned?
 
