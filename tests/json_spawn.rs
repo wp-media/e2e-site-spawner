@@ -726,7 +726,17 @@ fn spawn_refusals_as_root() {
     let long = format!("json-{}name.e2sp.test", "long-".repeat(9));
     assert_refused(&e2sp(&["spawn", &long, "--json"]), "invalid_site_name");
     {
-        let _deactivated = conf("json-no.e2sp.test.conf.deactivated");
+        let deactivated = format!("{CONF_D}/json-no.e2sp.test.conf.deactivated");
+        {
+            // Not e2sp's, so `activate` would refuse it as well.
+            let _hand_written = conf("json-no.e2sp.test.conf.deactivated");
+            assert_refused(&spawn(&[]), "site_not_managed");
+        }
+        std::fs::create_dir(&deactivated).unwrap();
+        let directory = spawn(&[]);
+        std::fs::remove_dir(&deactivated).unwrap();
+        assert_refused(&directory, "site_not_managed");
+        let _deactivated = TestFile::create(&deactivated, "######E2SP-HTTP-CONFIGURATION######\n");
         assert_refused(&spawn(&[]), "site_deactivated");
         // Normally its directory exists; next to an active config, `activate`
         // would not help.

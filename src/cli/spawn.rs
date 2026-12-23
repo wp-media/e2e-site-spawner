@@ -331,15 +331,20 @@ fn check_spawn(
 ///
 /// # Errors
 ///
-/// `site_deactivated`; `site_exists` for an active config; `leftovers_found` for
-/// a directory without any config: no other command takes that for a site
-/// either. Printed.
+/// `site_deactivated`, or `site_not_managed` if the deactivated config is not
+/// e2sp's, which `activate` refuses; `site_exists` for an active config;
+/// `leftovers_found` for a directory without any config: no other command takes
+/// that for a site either. Printed.
 fn check_name_unused(config: &NginxConfig) -> Result<(), CommandError> {
     let site_name = &config.site_name;
     let configs = SiteConfigs::inspect(&config.nginx_config_file_path);
     let has_active = configs.active != ConfigFileState::Absent;
     if !has_active && let Some(lines) = deactivated_spawn_refusal(site_name, &configs) {
-        return Err(CommandError::refusal(ErrorCode::SiteDeactivated, &lines));
+        let code = match configs.deactivated {
+            ConfigFileState::Managed => ErrorCode::SiteDeactivated,
+            _ => ErrorCode::SiteNotManaged,
+        };
+        return Err(CommandError::refusal(code, &lines));
     }
     // An active config that cannot be looked up counts as one.
     if has_active {
@@ -957,6 +962,7 @@ fn setup_failed(text: String) -> ProvisionError {
 mod tests {
     use super::*;
     use crate::cli::outcome::StepCode;
+    use crate::constants::NGINX_HTTP_CONFIG_MARKER;
     use std::cell::{Cell, RefCell};
     use std::path::PathBuf;
 
@@ -1392,7 +1398,7 @@ mod tests {
         assert_eq!(check_name_unused(&config), Ok(()));
 
         let deactivated = format!("{}.deactivated", config.nginx_config_file_path);
-        std::fs::write(&deactivated, "").unwrap();
+        std::fs::write(&deactivated, NGINX_HTTP_CONFIG_MARKER).unwrap();
         let refused = check_name_unused(&config).unwrap_err();
         assert_eq!(refused.code(), ErrorCode::SiteDeactivated);
 
@@ -1413,6 +1419,24 @@ mod tests {
         std::fs::remove_file(&config.nginx_config_file_path).unwrap();
         std::fs::create_dir(&config.root).unwrap();
         assert_eq!(code(&config), ErrorCode::LeftoversFound);
+    }
+
+    /// `activate` would refuse it as well, so the code must not promise that.
+    #[test]
+    fn a_deactivated_config_of_somebody_else_is_not_managed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap().to_string();
+        let config = NginxConfig::new("a.test".into(), root.clone(), root, false);
+        let deactivated = format!("{}.deactivated", config.nginx_config_file_path);
+        let code = || check_name_unused(&config).unwrap_err().code();
+        std::fs::write(&deactivated, "server {}").unwrap();
+        assert_eq!(code(), ErrorCode::SiteNotManaged);
+        std::fs::remove_file(&deactivated).unwrap();
+        std::fs::create_dir(&deactivated).unwrap();
+        assert_eq!(code(), ErrorCode::SiteNotManaged);
+        // Its directory changes nothing.
+        std::fs::create_dir(&config.root).unwrap();
+        assert_eq!(code(), ErrorCode::SiteNotManaged);
     }
 
     #[test]

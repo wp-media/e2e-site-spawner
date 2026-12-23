@@ -558,9 +558,9 @@ done || { echo "not cleaned up, a person must look" >&2; exit 1; }
 | `invalid_site_name` | all but `list` | No valid domain name, or too long for a database name |
 | `name_conflict` | all but `list` | Another site's name differs only in letter case, or (`spawn`, `update --wp`) has the same database name |
 | `site_exists` | `spawn` | The name has an active config |
-| `site_deactivated` | `spawn`, `update` | The site is deactivated: `activate` serves it again |
+| `site_deactivated` | `spawn`, `update` | The site is deactivated, by e2sp: `activate` serves it again |
 | `site_not_found` | `activate`, `update` | The name has no config, even if its site directory exists |
-| `site_not_managed` | `activate`, `deactivate`, `delete`, `update` | The config is not e2sp's, or a symlink |
+| `site_not_managed` | all but `list` | The config is not e2sp's, or a symlink. `spawn`: that is so for a `.conf.deactivated` (an active config is `site_exists`) |
 | `target_exists` | `activate`, `deactivate` | Both config names exist |
 | `leftovers_found` | `spawn`, `update --ssl`, `delete` | Something of the name is there already. `spawn`: the site directory, without a config. `--ssl`: the SSL directory, which no nginx config uses. `delete`: the things that `details` lists, without an e2sp config |
 | `database_exists` | `spawn`, `update --wp` | The database of that name exists already |
