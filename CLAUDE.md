@@ -64,6 +64,7 @@ src/
 │   ├── setup.rs             # --setup preflight, spawn setup run, summary, failure hints
 │   ├── setup/end.rs         # how update --setup ended → code, state, `installed`, reported logins (pure); the credentials rule
 │   ├── setup/update.rs      # update --setup: context, guards, re-run plan, manual-finish commands
+│   ├── setup/incomplete.rs  # an interrupted install blocks --setup: `wordpress_incomplete`, reset in `recovery` only if nothing can be lost
 │   └── update_steps.rs      # update sub-steps and Records: outcome, code, state, lines of every part (pure data shared by update, https_urls and setup/update)
 ├── nginx/
 │   ├── command.rs           # run_nginx: every nginx command, bounded in time and output
@@ -99,6 +100,7 @@ src/
     ├── trust.rs             # root-trust rules (owner, no g/w-write, real dirs): config + acme.sh
     ├── untrusted.rs         # site/child output made safe to print (clean_line, quoted `    | ` blocks)
     ├── validators.rs        # RFC-1035 domain (site-name) validation
+    ├── wp_tables.rs         # does a database hold a WordPress without address, and is it proven empty? (bounded `wp db query`)
     ├── wp_config_scan.rs    # wp-config.php files that may use a database (before a DROP is suggested)
     ├── wp_cli.rs            # sandboxed WP-CLI runner (as www-data, env -i, cwd /, per-step timeout)
     ├── wp_urls.rs           # siteurl/home http → https: read (wp eval), decide (pure), WP-CLI writes
@@ -350,8 +352,8 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 1296 unit + 68 integration + 33 golden + 176 JSON + 29 e2e-shard
-pass; 288 are `#[ignore]`d (52 unit + 119 integration + 32 golden + 85 JSON: root / Nginx / MySQL / WP-CLI /
+**zero warnings**. `cargo test --locked`: 1314 unit + 68 integration + 33 golden + 176 JSON + 29 e2e-shard
+pass; 291 are `#[ignore]`d (52 unit + 119 integration + 32 golden + 88 JSON: root / Nginx / MySQL / WP-CLI /
 network / acme.sh), all green in the Docker e2e stack on both databases (the 11
 `test_pebble_*` ones in its Pebble leg, skipped elsewhere).
 **Keep it green — do not introduce new fmt/clippy violations, test failures, or

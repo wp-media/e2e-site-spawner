@@ -67,6 +67,9 @@ pub mod wp_setup;
 /// decides (pure) and plans the WP-CLI writes.
 pub mod wp_urls;
 
+/// Tells whether a database holds a WordPress that is only half installed.
+pub mod wp_tables;
+
 /// Finds the `wp-config.php` files that may use a database.
 pub mod wp_config_scan;
 

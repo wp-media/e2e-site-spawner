@@ -121,8 +121,9 @@ fn has_text(value: &serde_json::Value, text: &str) -> bool {
 /// Checks the rules by which the error follows from the steps.
 fn assert_error_follows(error: &ErrorObject, refused: bool, steps: &[&Step]) {
     if refused {
-        assert_eq!(error.state, "unchanged");
-        assert_eq!((error.recovery.len(), &error.rollback), (0, &None));
+        assert_eq!((&*error.state, &error.rollback), ("unchanged", &None));
+        // The one refusal whose cause a command can take away.
+        assert!(error.recovery.is_empty() || error.code == "wordpress_incomplete");
         return;
     }
     let failed: Vec<_> = steps.iter().filter_map(|step| step.code.as_ref()).collect();
@@ -1768,7 +1769,7 @@ fn assert_repeat_is_refused(site: &Site) {
 }
 
 /// Runs the commands in `text` that complete the administrator, as they are, with
-/// `password`. Returns whether each worked.
+/// `password`. The one for the roles must work. Returns whether each other one did.
 fn complete_admin(text: &str, password: &str) -> [bool; 2] {
     let run = |comment: &str| {
         let mut lines = text.lines().map(str::trim_start);
@@ -1779,13 +1780,14 @@ fn complete_admin(text: &str, password: &str) -> [bool; 2] {
         shell.args(["-c", command]).env("VALUE", password);
         shell.output().unwrap().status.success()
     };
+    assert!(run("# restore the roles of WordPress"));
     [
         run("# create user test (reads the password"),
         run("# set role of user test"),
     ]
 }
 
-/// `core install` dies before WordPress has its administrator, before the
+/// `core install` dies before WordPress has roles, its administrator, before the
 /// administrator has its role, or when all is done: a repeat is refused, and the
 /// login of the first run works, at the latest after the commands it named. With
 /// the real WordPress; downloads wordpress.org.
@@ -1805,6 +1807,8 @@ fn update_half_installed_administrator_is_completed_by_hand_as_root() {
         String::from_utf8_lossy(&role.stdout).trim_end().to_string()
     };
     let cases = [
+        // There are no roles yet either.
+        ("pre_update_option_wp_user_roles", "", [true, true]),
         ("update_option_blogname", "", [true, true]),
         ("user_register", "subscriber", [false, true]),
         ("wp_install", "administrator", [false, true]),
@@ -1849,6 +1853,198 @@ fn update_half_installed_administrator_is_completed_by_hand_as_root() {
     assert_eq!(complete_admin(&log, password), [true, true]);
     assert!(can_log_in(&site, &url, "test", password));
     assert_eq!(role(), "administrator");
+}
+
+/// The name of the database of `site`.
+fn database_of(site: &Site) -> String {
+    format!("wp_{}", site.0.replace(['.', '-'], "_"))
+}
+
+/// Runs `sql` in the database of `site`.
+fn sql_in(site: &Site, sql: &str) {
+    assert!(Database::sql(&format!("USE {}; {sql}", database_of(site))));
+}
+
+/// Gives `site` an empty database and interrupts `update --setup` right before
+/// its `core install` runs the first query with `sql` in it, with the real
+/// WordPress.
+fn interrupt_before(site: &Site, sql: &str) {
+    const HANGS: &str = "/tmp/e2sp-test-install-hangs";
+    let _ = std::fs::remove_file(HANGS);
+    sql_in(
+        site,
+        &format!("DROP DATABASE {0}; CREATE DATABASE {0}", database_of(site)),
+    );
+    let plugins = format!("/var/www/html/{}/wp-content/mu-plugins", site.0);
+    std::fs::create_dir_all(&plugins).unwrap();
+    let plugin = format!(
+        "<?php add_filter('query', function ($sql) {{ if (str_contains($sql, '{sql}')) {{ touch('{HANGS}'); sleep(60); }} return $sql; }});"
+    );
+    std::fs::write(format!("{plugins}/hangs.php"), plugin).unwrap();
+    let mut killed = Command::new(E2SP);
+    killed.args(update_args(site, &["--setup"]));
+    let (status, stdout) = interrupt_when(killed, Path::new(HANGS));
+    assert_eq!(status.signal(), Some(Signal::SIGINT as i32));
+    assert!(stdout.is_empty(), "{stdout:?}");
+    std::fs::remove_file(HANGS).unwrap();
+    std::fs::remove_dir_all(plugins).unwrap();
+}
+
+/// The error of `update <site> --setup <flags>`, which must refuse because the
+/// installation is incomplete. Without `--json` the text is the same.
+fn incomplete(site: &Site, flags: &[&str]) -> ErrorObject {
+    let flags = [&["--setup"], flags].concat();
+    let document = document(&update(site, &flags));
+    assert_eq!(document.result, None);
+    let error = document.error.expect("error");
+    assert_eq!(error.code, "wordpress_incomplete", "{error:?}");
+    let human = e2sp(&[&["update", site.0], &flags[..]].concat());
+    assert_eq!(human.status.code(), Some(1));
+    for line in error.details.iter().chain([&error.message]) {
+        assert!(log(&human).contains(line), "{line}");
+    }
+    error
+}
+
+/// `core install` is interrupted before WordPress has its options table: nothing
+/// but `recovery`, run as given, helps; then both logins work. As soon as
+/// something could be lost, or another site may use the database, a person must
+/// look. With the real WordPress; downloads wordpress.org.
+#[test]
+#[ignore]
+fn update_setup_after_an_interrupted_install_as_root() {
+    let _root = root_test_lock();
+    if !may_run("update_setup_after_an_interrupted_install_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-cut.e2sp.test");
+    let other = Site::fresh("json-up-cut-other.e2sp.test");
+    spawn_static(&site);
+    updated(&update(&site, &["--wp"]));
+    interrupt_before(&site, "CREATE TABLE wp_options");
+
+    let reset = " db reset --yes --defaults";
+    let config = format!("/etc/nginx/conf.d/{}.conf", site.0);
+    let before = std::fs::read_to_string(&config).unwrap();
+    for flags in [&[][..], &["--php", "8.3"], &["--ssl"], &["--wp"]] {
+        let error = incomplete(&site, flags);
+        assert_eq!(error.recovery.len(), 1, "{error:?}");
+        assert!(error.recovery[0].ends_with(reset), "{error:?}");
+        assert!(error.details[1].ends_with(reset), "{error:?}");
+    }
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), before);
+
+    // Each of these is enough to keep the command out of `recovery`.
+    let a_person_must_look = |why: &str| {
+        let error = incomplete(&site, &[]);
+        assert!(error.recovery.is_empty(), "{error:?}");
+        assert!(error.details[0].contains(why), "{error:?}");
+        assert!(error.details[1].contains("everything"), "{error:?}");
+    };
+    sql_in(&site, "INSERT INTO wp_users (user_login) VALUES ('a')");
+    a_person_must_look("there is data in the tables");
+    sql_in(&site, "DELETE FROM wp_users; CREATE TABLE shop (id INT)");
+    a_person_must_look("tables or views");
+    sql_in(
+        &site,
+        "DROP TABLE shop, wp_links; CREATE VIEW wp_links AS SELECT 1 AS a",
+    );
+    a_person_must_look("tables or views");
+    sql_in(&site, "DROP VIEW wp_links");
+    let root = format!("/var/www/html/{}", other.0);
+    std::fs::create_dir(&root).unwrap();
+    let names_it = format!("<?php define('DB_NAME', '{}');", database_of(&site));
+    std::fs::write(format!("{root}/wp-config.php"), names_it).unwrap();
+    a_person_must_look(other.0);
+    std::fs::remove_dir_all(&root).unwrap();
+    {
+        // Another name, but the same database name.
+        let name = "json-up.cut.e2sp.test";
+        let server = format!("server {{ listen 80; server_name {name}; }}\n");
+        let _config = TestFile::create(format!("/etc/nginx/conf.d/{name}.conf"), &server);
+        a_person_must_look(name);
+    }
+
+    recover(&incomplete(&site, &[]));
+    let result = updated(&update(&site, &["--setup"]));
+    let url = format!("http://{}", site.0);
+    for user in &wordpress(&result).users {
+        assert_login_works(&site, &url, user);
+    }
+    assert_eq!(logins(wordpress(&result)), both(Some(true), Some(true)));
+}
+
+/// `core install` is interrupted when WordPress has its options table, but no
+/// address in it. An empty one changes nothing: `recovery` helps. With a row, here
+/// the `cron` of WordPress itself, a person must look. With the real WordPress;
+/// downloads wordpress.org.
+#[test]
+#[ignore]
+fn update_setup_after_an_interrupted_install_with_options_as_root() {
+    let _root = root_test_lock();
+    if !may_run("update_setup_after_an_interrupted_install_with_options_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-cut-late.e2sp.test");
+    spawn_static(&site);
+    updated(&update(&site, &["--wp"]));
+    let option_names = || {
+        let sql = "SELECT option_name FROM wp_options";
+        let names = wp(
+            &site,
+            &["db", "query", sql, "--skip-column-names", "--defaults"],
+        );
+        assert!(names.status.success(), "{names:?}");
+        String::from_utf8(names.stdout).unwrap()
+    };
+
+    interrupt_before(&site, "INSERT INTO wp_options (option_name");
+    assert_eq!(option_names(), "cron\n");
+    let error = incomplete(&site, &[]);
+    assert!(error.recovery.is_empty(), "{error:?}");
+    assert!(error.details[0].contains("there is data in the tables"));
+
+    interrupt_before(&site, "CREATE TABLE wp_postmeta");
+    assert_eq!(option_names(), "");
+    let error = incomplete(&site, &[]);
+    assert_eq!(error.recovery.len(), 1, "{error:?}");
+    recover(&error);
+    let result = updated(&update(&site, &["--setup"]));
+    let url = format!("http://{}", site.0);
+    for user in &wordpress(&result).users {
+        assert_login_works(&site, &url, user);
+    }
+    assert_eq!(logins(wordpress(&result)), both(Some(true), Some(true)));
+}
+
+/// The tables appear after the check before the steps: the check right before
+/// `core install` says the same, and nothing is lost by its `recovery` either.
+#[test]
+#[ignore]
+fn update_setup_finds_an_interrupted_install_late_as_root() {
+    let _root = root_test_lock();
+    if !may_run("update_setup_finds_an_interrupted_install_late_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-late.e2sp.test");
+    spawn_static(&site);
+    updated(&update(&site, &["--wp"]));
+    let create = format!(
+        "mysql {} -e 'CREATE TABLE wp_users (id INT)'",
+        database_of(&site)
+    );
+    let args = update_args(&site, &["--php", "8.3", "--setup"]);
+    let out = Stubs::nginx("-s reload", 1, &create).e2sp(&args);
+    let (error, result) = failed(&out, "wordpress_incomplete", "partial");
+    assert_eq!(endings(&result), [("php", "changed"), ("setup", "failed")]);
+    assert_eq!(wordpress(&result).installed, None);
+    assert_eq!(wordpress(&result).users, []);
+    assert_eq!(error.recovery.len(), 1, "{error:?}");
+    let then = format!("Then run: sudo e2sp update {} --setup", site.0);
+    assert_eq!(error.details.last(), Some(&then));
+    recover(&error);
+    let result = updated(&update(&site, &["--setup"]));
+    assert_eq!(logins(wordpress(&result)), both(Some(true), Some(true)));
 }
 
 /// All flags together, with the real WordPress: both logins work over HTTPS.

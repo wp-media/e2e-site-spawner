@@ -963,7 +963,7 @@ impl StateOwners {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::bounded_process::{KILL_GRACE, wait_until};
+    use crate::utils::bounded_process::{KILL_GRACE, OUTPUT_LIMIT, wait_until};
     use nix::sys::signal::Signal;
     use std::os::unix::fs::symlink;
     use std::os::unix::process::ExitStatusExt;
@@ -1247,6 +1247,27 @@ mod tests {
     fn execute_decodes_invalid_utf8_lossily() {
         let out = execute("l", &sh("printf 'a\\377b'"), None).expect("ok");
         assert_eq!(out, "a\u{FFFD}b");
+    }
+
+    /// The output limit falls into the password: all that is kept of it is
+    /// dropped, on a failure as well as on a timeout.
+    #[test]
+    fn a_password_cut_at_the_output_limit_is_not_shown() {
+        const SECRET: &str = "Secret-pass-word-1";
+        let fill = OUTPUT_LIMIT - SECRET.len() / 2;
+        let print = format!(
+            "{{ head -c {} /dev/zero | tr '\\0' x; echo; printf '{SECRET}'; }} >&2",
+            fill - 1
+        );
+        for (then, limit) in [("exit 1", 60), ("sleep 60", 2)] {
+            let script = format!("{print}; {then}");
+            let limit = Duration::from_secs(limit);
+            let error = execute_within("l", &sh(&script), None, limit).unwrap_err();
+            assert!(format!("{error:?}").contains("Secret-pa"), "it is cut");
+            let shown = format!("{:?}", error.redacted(&[SECRET]));
+            assert!(!shown.contains("Secret"), "{then}");
+            assert!(shown.contains("output truncated"), "{then}");
+        }
     }
 
     #[test]
