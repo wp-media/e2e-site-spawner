@@ -8,11 +8,11 @@ use std::path::Path;
 use crate::cli::commands::{
     NewSiteAction, SpawnSteps, build_spawn_config, check_fpm_available, check_name_and_paths,
     check_name_conflict, check_nginx_configuration, check_site_name, check_spawn_obstacle,
-    deactivated_spawn_refusal, leftover_hint,
+    database_report, deactivated_spawn_refusal, leftover_hint,
 };
 use crate::cli::outcome::{
-    CommandError, CommandOutput, DatabaseReport, ErrorCode, Outcome, Report, SiteState,
-    SpawnReport, WarningCode, WordpressReport,
+    CommandError, CommandOutput, ErrorCode, Outcome, Report, SiteState, SpawnReport, WarningCode,
+    WordpressReport,
 };
 use crate::cli::recovery::{Aftermath, Left, Rollback};
 use crate::cli::setup::{
@@ -243,11 +243,7 @@ impl Spawned {
             installed: Some(setup.is_some()),
             profile: setup.map(|setup| setup.profile_name().to_string()),
             login_url: login_url(&site_url(config)),
-            database: DatabaseReport {
-                name: db::create_db_name(&config.site_name),
-                user: DB_USER,
-                host: DB_HOST,
-            },
+            database: database_report(&config.site_name),
             users: setup.map(PreparedSetup::users).unwrap_or_default(),
         }
     }
@@ -456,7 +452,7 @@ impl ProvisionError {
 /// # Arguments
 ///
 /// * `binary` - The acme.sh this run uses.
-fn acme_path(binary: &AcmeBinary) -> String {
+pub(super) fn acme_path(binary: &AcmeBinary) -> String {
     match binary {
         AcmeBinary::Found(path) => path.to_string_lossy().into_owned(),
         // Then nothing was registered and no command names it.

@@ -157,6 +157,22 @@ pub struct DeleteResult {
     pub steps: Vec<Step>,
 }
 
+/// `result` of `update`.
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateResult {
+    pub site: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub url: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub php_version: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub ssl: Option<bool>,
+    pub steps: Vec<Step>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub wordpress: Option<Wordpress>,
+}
+
 /// One entry of `result.steps`.
 #[derive(Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]

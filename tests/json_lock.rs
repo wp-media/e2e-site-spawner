@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use nix::sys::signal::{SigHandler, Signal, kill, killpg, signal};
 use nix::unistd::{Pid, getpgid};
 
-use json::{DeleteResult, Document, ErrorObject, SpawnResult};
+use json::{DeleteResult, Document, ErrorObject, SpawnResult, UpdateResult};
 use spawn_env::*;
 use support::{e2e_image_or_skip, fake_acme_or_skip, root_test_lock};
 
@@ -296,6 +296,12 @@ fn wait_zero_gives_up_at_once_as_root() {
     let out = e2sp(&[LOCKING[1], &["--wait", "0", "--json"]].concat());
     let delete: Document<DeleteResult> = json::document(&out);
     assert_eq!((delete.error, delete.result), (Some(error), None));
+    let out = e2sp(&[LOCKING[4], &["--wait", "0", "--json"]].concat());
+    let update: Document<UpdateResult> = json::document(&out);
+    assert_eq!(update.command.as_deref(), Some("update"));
+    let error = update.error.expect("error");
+    assert_eq!((&*error.code, &*error.state), ("busy", "unchanged"));
+    assert_eq!((&*error.message, update.result), (active, None));
     Site::assert_absent("lock-none.e2sp.test");
     for args in [&["list"][..], &["list", "--json"]] {
         assert!(e2sp(args).status.success());

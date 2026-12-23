@@ -1,0 +1,7 @@
+Preparing to update site: json-up-php.e2sp.test
+✓ Site 'json-up-php.e2sp.test' switched to PHP 8.3
+nginx: injected
+✗ Failed to reload Nginx: Nginx reload failed with status: exit status: 1
+  The config is updated and valid; apply it with:
+    sudo nginx -t && sudo systemctl reload nginx
+✗ Update of site 'json-up-php.e2sp.test' finished with errors.

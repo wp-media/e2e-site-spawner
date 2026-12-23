@@ -228,24 +228,24 @@ fn check_delete(site: &Site, force: bool) -> Result<Checked, CommandError> {
 /// One entry per step, in order.
 fn remove_everything(site: &Site, approved: &Approved) -> Vec<StepReport> {
     let mut steps = vec![report_delete_step(
-        StepCode::SiteDirectory,
+        Removal::SiteDirectory,
         "Attempting to delete site resources",
         remove_site_dir_step(&site.nginx.root),
     )];
     steps.extend(remove_site_configs(&site.configs, &approved.configs));
     steps.push(report_delete_step(
-        StepCode::AcmeRegistration,
+        Removal::AcmeRegistration,
         "Attempting to remove site from acme (Deactivate SSL renewal)",
         unregister_acme_step(site.name(), approved.acme_registered),
     ));
     steps.push(report_delete_step(
-        StepCode::SslDirectory,
+        Removal::SslDirectory,
         "Attempting to remove SSL files",
         remove_ssl_dir_step(site.nginx.ssl_root.as_deref()),
     ));
     let db_name = db::create_db_name(site.name());
     steps.push(report_delete_step(
-        StepCode::Database,
+        Removal::Database,
         &format!("Attempting to drop database '{db_name}'"),
         drop_database_step(site.name(), &db_name, &site.configured),
     ));
@@ -706,15 +706,42 @@ impl StepDone {
     }
 }
 
-/// The error code of a removal step that failed (pure).
-fn failure_code(step: StepCode) -> ErrorCode {
-    match step {
-        StepCode::SiteDirectory | StepCode::NginxConfig | StepCode::SslDirectory => {
-            ErrorCode::FilesystemFailed
+/// A part of a site that `delete` removes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Removal {
+    /// The site directory.
+    SiteDirectory,
+    /// A config file.
+    NginxConfig,
+    /// The acme.sh registration.
+    AcmeRegistration,
+    /// The SSL directory.
+    SslDirectory,
+    /// The database and its grant.
+    Database,
+}
+
+impl Removal {
+    /// Its name in the document.
+    fn step(self) -> StepCode {
+        match self {
+            Self::SiteDirectory => StepCode::SiteDirectory,
+            Self::NginxConfig => StepCode::NginxConfig,
+            Self::AcmeRegistration => StepCode::AcmeRegistration,
+            Self::SslDirectory => StepCode::SslDirectory,
+            Self::Database => StepCode::Database,
         }
-        StepCode::AcmeRegistration => ErrorCode::SslFailed,
-        StepCode::Database => ErrorCode::DatabaseFailed,
-        StepCode::NginxReload => ErrorCode::NginxReloadFailed,
+    }
+
+    /// The error code if it cannot be removed.
+    fn failure_code(self) -> ErrorCode {
+        match self {
+            Self::SiteDirectory | Self::NginxConfig | Self::SslDirectory => {
+                ErrorCode::FilesystemFailed
+            }
+            Self::AcmeRegistration => ErrorCode::SslFailed,
+            Self::Database => ErrorCode::DatabaseFailed,
+        }
     }
 }
 
@@ -723,14 +750,18 @@ fn failure_code(step: StepCode) -> ErrorCode {
 ///
 /// # Arguments
 ///
-/// * `step` - The part of the site it removes.
+/// * `removal` - The part of the site it removes.
 /// * `label` - What the step does, e.g. `Attempting to remove SSL files`.
 /// * `result` - The step's outcome; `Err` holds the `✗` message.
 ///
 /// # Returns
 ///
 /// The document's entry.
-fn report_delete_step(step: StepCode, label: &str, result: Result<StepDone, String>) -> StepReport {
+fn report_delete_step(
+    removal: Removal,
+    label: &str,
+    result: Result<StepDone, String>,
+) -> StepReport {
     out_part!("{label}...");
     match result {
         Ok(done) => {
@@ -738,12 +769,12 @@ fn report_delete_step(step: StepCode, label: &str, result: Result<StepDone, Stri
             if let Some(note) = done.note() {
                 out!("✓ {note}");
             }
-            done.report(step)
+            done.report(removal.step())
         }
         Err(e) => {
             out!("{}", " failed".bright_red());
             err!("✗ {e}");
-            StepReport::failed(step, failure_code(step), &e)
+            StepReport::failed(removal.step(), removal.failure_code(), &e)
         }
     }
 }
@@ -775,7 +806,7 @@ fn remove_site_configs(configs: &SiteConfigs, roles: &[ConfigRole]) -> Vec<StepR
     if roles.is_empty() {
         let note = "No Nginx configuration found, skipping removal.";
         return vec![report_delete_step(
-            StepCode::NginxConfig,
+            Removal::NginxConfig,
             "Attempting to remove Nginx configuration",
             Ok(StepDone::absent(note)),
         )];
@@ -786,7 +817,7 @@ fn remove_site_configs(configs: &SiteConfigs, roles: &[ConfigRole]) -> Vec<StepR
             .map(|()| StepDone::Removed)
             .map_err(|e| format!("Failed to remove Nginx configuration file: {e}"));
         let label = format!("Attempting to remove Nginx configuration '{path}'");
-        report_delete_step(StepCode::NginxConfig, &label, result)
+        report_delete_step(Removal::NginxConfig, &label, result)
     };
     roles.iter().map(remove).collect()
 }
@@ -1235,7 +1266,7 @@ mod tests {
     #[test]
     fn test_report_delete_step_returns_the_entry_of_each_ending() {
         let step = StepCode::Database;
-        let report = |result| report_delete_step(step, "a", result);
+        let report = |result| report_delete_step(Removal::Database, "a", result);
         let reason = KeepReason::UsedByOtherSite;
         for (result, entry) in [
             (Ok(StepDone::Removed), StepReport::removed(step)),
@@ -1257,14 +1288,27 @@ mod tests {
     #[test]
     fn each_removal_step_has_its_failure_code() {
         let codes = [
-            (StepCode::SiteDirectory, ErrorCode::FilesystemFailed),
-            (StepCode::NginxConfig, ErrorCode::FilesystemFailed),
-            (StepCode::SslDirectory, ErrorCode::FilesystemFailed),
-            (StepCode::AcmeRegistration, ErrorCode::SslFailed),
-            (StepCode::Database, ErrorCode::DatabaseFailed),
+            (Removal::SiteDirectory, ErrorCode::FilesystemFailed),
+            (Removal::NginxConfig, ErrorCode::FilesystemFailed),
+            (Removal::SslDirectory, ErrorCode::FilesystemFailed),
+            (Removal::AcmeRegistration, ErrorCode::SslFailed),
+            (Removal::Database, ErrorCode::DatabaseFailed),
         ];
-        for (step, code) in codes {
-            assert_eq!(failure_code(step), code);
+        for (removal, code) in codes {
+            assert_eq!(removal.failure_code(), code);
+        }
+    }
+
+    #[test]
+    fn each_removal_step_has_its_name_in_the_document() {
+        for (removal, name) in [
+            (Removal::SiteDirectory, "site_directory"),
+            (Removal::NginxConfig, "nginx_config"),
+            (Removal::AcmeRegistration, "acme_registration"),
+            (Removal::SslDirectory, "ssl_directory"),
+            (Removal::Database, "database"),
+        ] {
+            assert_eq!(serde_json::to_value(removal.step()).unwrap(), name);
         }
     }
 
@@ -1423,13 +1467,14 @@ mod tests {
     /// the site's own config is still there.
     #[test]
     fn no_rerun_is_suggested_that_would_be_refused() {
-        let failed = |step| StepReport::failed(step, failure_code(step), "x");
+        let failed =
+            |removal: Removal| StepReport::failed(removal.step(), removal.failure_code(), "x");
         let twin = site(Ok(vec!["a.test".into(), "A.test".into()]));
         let recovery = |site, step| error_of(site, &[failed(step)])["recovery"].clone();
-        assert_eq!(recovery(&twin, StepCode::Database), serde_json::json!([]));
+        assert_eq!(recovery(&twin, Removal::Database), serde_json::json!([]));
         for (site, step) in [
-            (&twin, StepCode::NginxConfig),
-            (&site(Err("denied".into())), StepCode::Database),
+            (&twin, Removal::NginxConfig),
+            (&site(Err("denied".into())), Removal::Database),
         ] {
             assert_eq!(recovery(site, step).as_array().unwrap().len(), 1);
         }

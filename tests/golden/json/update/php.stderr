@@ -1,0 +1,5 @@
+Preparing to update site: json-up-php.e2sp.test
+✓ Site 'json-up-php.e2sp.test' switched to PHP 8.3
+<DATE> [notice] <PID>: signal process started
+✓ Nginx reloaded successfully
+✓ Site 'json-up-php.e2sp.test' updated successfully

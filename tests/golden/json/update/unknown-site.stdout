@@ -1,0 +1,1 @@
+{"schema_version":1,"e2sp_version":"<VERSION>","command":"update","ok":false,"result":null,"error":{"code":"site_not_found","message":"Site 'json-none.e2sp.test' does not exist. Cannot update.","details":[],"state":"unchanged","recovery":[],"rollback":null},"warnings":[]}

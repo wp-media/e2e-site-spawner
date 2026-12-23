@@ -1,5 +1,5 @@
 //! What a failed `spawn` leaves behind: the `state`, `recovery` and `rollback`
-//! of its error (pure). Contract and reasons: `docs/plans/json-output.md`, J2.1.
+//! of its error (pure). `update` shares the commands. Contract and reasons: `docs/plans/json-output.md`, J2.1.
 
 use std::collections::BTreeSet;
 
@@ -84,7 +84,7 @@ impl Left {
     }
 
     /// The rollback step that removes it. `None`: no step does.
-    fn removed_by(&self) -> Option<StepCode> {
+    pub fn removed_by(&self) -> Option<StepCode> {
         match self {
             Self::Database(_) | Self::Grant(_) => Some(StepCode::Database),
             Self::AcmeRegistration => Some(StepCode::AcmeRegistration),
@@ -230,9 +230,9 @@ fn state_after(changed: bool, clean: bool) -> SiteState {
 /// # Arguments
 ///
 /// * `left` - What stays.
-/// * `config` - The spawn's config.
+/// * `config` - The site's config.
 /// * `acme` - Path of acme.sh.
-fn recovery_commands(left: &BTreeSet<Left>, config: &NginxConfig, acme: &str) -> Vec<String> {
+pub fn recovery_commands(left: &BTreeSet<Left>, config: &NginxConfig, acme: &str) -> Vec<String> {
     let mut commands: Vec<String> = left
         .iter()
         .flat_map(|left| left.commands(config, acme))

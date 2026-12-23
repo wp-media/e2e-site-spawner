@@ -916,42 +916,6 @@ fn golden_toggle_steps_fail_as_root() {
 // `update-all`, `update-ssl-{fails,coloured}` and some `update-setup-*` are
 // above. Offline: WordPress is a tiny archive, WP-CLI `SimulatedWpCli`.
 
-/// Deletes `site` and what acme.sh keeps of it, then creates it again, static.
-fn respawn_static(site: &Site) {
-    drop(Site(site.0));
-    Site::assert_absent(site.0);
-    spawn_static(site);
-}
-
-/// [`respawn_static`] with a WordPress, which is not installed yet.
-fn respawn_wordpress(site: &Site) {
-    drop(Site(site.0));
-    Site::assert_absent(site.0);
-    let stubs = Stubs::new().wordpress(&WORDPRESS_FILES, "");
-    let out = stubs.e2sp(&["spawn", site.0]);
-    assert!(out.status.success(), "{out:?}");
-}
-
-/// The nginx config of `site`.
-fn config_of(site: &Site) -> String {
-    format!("{CONF_D}/{}.conf", site.0)
-}
-
-/// Runs `e2sp <args>` with `stubs` and without root's right to ignore file
-/// modes, for scripts that make a directory read-only. The modes are restored.
-fn e2sp_with_modes(stubs: &Stubs, args: &[&str]) -> Output {
-    let _logs = NGINX_LOGS.map(|path| TestMode::set(path, 0o666));
-    let _modes = [CONF_D, NoSslParent::PATH].map(|path| TestMode::set(path, 0o755));
-    e2sp_limited(&WITHOUT_DAC, args, &[("PATH", &stubs.path())])
-}
-
-/// nginx whose `run`-th `-t` fails and makes `conf.d` read-only, so that no
-/// config can be restored.
-fn nginx_blocking_restore(run: u32) -> Stubs {
-    let action = format!("{{ chmod 0555 {CONF_D}; echo 'nginx: injected' >&2; false; }}");
-    Stubs::nginx("-t", run, &action)
-}
-
 /// Every refusal of `update` before its first change, in the order of the
 /// checks, and an `update` without anything to do.
 #[test]
@@ -1282,11 +1246,6 @@ fn golden_update_restore_retried_as_root() {
         golden.check("update-restore-retried", 1, &out);
     });
     assert_eq!(std::fs::read(config_of(&site)).unwrap(), before);
-}
-
-/// Undoes [`nginx_blocking_restore`].
-fn unblock_restore() -> String {
-    format!("chmod 0755 {CONF_D}")
 }
 
 /// Runs a shell command; returns whether it succeeded.

@@ -39,7 +39,7 @@ use std::path::{Path, PathBuf};
 use colored::Colorize;
 
 use crate::cli::catch_up::NotCaughtUp;
-use crate::cli::outcome::{ErrorCode, SiteState};
+use crate::cli::outcome::{ErrorCode, SiteState, WarningCode};
 use crate::cli::setup::php_fallback_warning;
 use crate::cli::setup::update::{has_wp_config, manual_step_lines, update_ssl_outcome};
 use crate::cli::update_steps::{
@@ -48,8 +48,8 @@ use crate::cli::update_steps::{
 use crate::constants::{HTTPS_LIVE_TIMEOUT, WP_CLI_PATH};
 use crate::nginx::config::NginxConfig;
 use crate::nginx::https_block::HttpsBlock;
-use crate::utils::diag::error_line;
-use crate::utils::term::{err, out};
+use crate::utils::diag::{self, error_line};
+use crate::utils::term::out;
 use crate::utils::tls_probe::{HttpsProblem, check_https};
 use crate::utils::wp_cli::{RunStep, WpCli, WpCliError, check_phar, ensure_wp_cli_state_dir};
 use crate::utils::wp_setup::{SslOutcome, is_installed};
@@ -111,7 +111,8 @@ pub(super) enum SslRefusal {
 pub(super) struct UpdateRun {
     /// Outcome of the `--ssl` step.
     ssl: SslOutcome,
-    /// `--wp` added WordPress in this run, so it cannot be installed yet.
+    /// `--wp` added WordPress in this run, maybe not completely, so it cannot be
+    /// installed yet.
     wordpress_added: bool,
     /// Where the final apply left Nginx.
     apply: NginxApply,
@@ -127,7 +128,9 @@ impl UpdateRun {
     pub(super) fn collect(records: &Records, apply: NginxApply) -> Self {
         Self {
             ssl: update_ssl_outcome(records),
-            wordpress_added: records.wordpress() == Some(StepOutcome::Changed),
+            wordpress_added: records
+                .wordpress()
+                .is_some_and(StepOutcome::may_have_added_wordpress),
             apply,
         }
     }
@@ -336,6 +339,15 @@ impl UrlSwitch {
         }
     }
 
+    /// Records the warning of an `--ssl` that was refused because the URLs cannot
+    /// be read, without printing it: the refusal has said the same.
+    fn record_unsaid_warning(&self, nginx_config: &NginxConfig) {
+        if let Self::Refused(SslRefusal::UrlsUnknown(cause)) = self {
+            let text = unknown_lines(cause, nginx_config).join("\n");
+            diag::record(WarningCode::WordpressUrlsUnknown, None, &text);
+        }
+    }
+
     /// Picks what to do once the update steps ran (pure).
     fn action(self, run: UpdateRun) -> UrlAction {
         match self {
@@ -377,6 +389,7 @@ impl UrlSwitch {
     /// are not live. `None` if there is nothing to tell: no `--ssl`, no
     /// WordPress that was there before, or no HTTPS.
     pub(super) fn finish(self, nginx_config: &NginxConfig, run: UpdateRun) -> Option<StepOutcome> {
+        self.record_unsaid_warning(nginx_config);
         let unsaid = self.unsaid_outcome();
         let state = match self.action(run) {
             UrlAction::Nothing => return unsaid,
@@ -455,7 +468,7 @@ fn inspect_site(nginx_config: &NginxConfig) -> WpUrlState {
     }
     let cli = runner_for(nginx_config);
     if let Some(warning) = php_fallback_warning(cli.php_choice(), nginx_config.php_version) {
-        err!("{} {warning}", "⚠".yellow());
+        warn(WarningCode::PhpCliFallback, &warning);
     }
     inspect_wordpress(&cli, &nginx_config.site_name)
 }
@@ -497,7 +510,9 @@ fn unknown(error: &WpCliError) -> WpUrlState {
 ///
 /// `Failed` (already reported) if any URL of `plan.changes` was not switched.
 fn switch_urls(cli: &WpCli, plan: &UrlPlan, nginx_config: &NginxConfig) -> StepOutcome {
-    plan.kept.iter().for_each(|kept| warn(&kept_line(kept)));
+    for kept in &plan.kept {
+        warn(WarningCode::WordpressUrlKept, &kept_line(kept));
+    }
     if plan.changes.is_empty() {
         if plan.kept.is_empty() {
             out!("✓ WordPress already uses https:// URLs");
@@ -869,17 +884,20 @@ fn report_state(state: &WpUrlState, nginx_config: &NginxConfig) {
             "  WordPress is not installed yet; finish it at https://{site_name} so it uses https"
         ),
         WpUrlState::Multisite => warn(
+            WarningCode::WordpressMultisite,
             "WordPress multisite: its URLs were left unchanged; switch the network's sites to https by hand",
         ),
         WpUrlState::Unknown(cause) => {
-            warn(&unknown_lines(cause, nginx_config).join("\n"));
+            let text = unknown_lines(cause, nginx_config).join("\n");
+            warn(WarningCode::WordpressUrlsUnknown, &text);
         }
     }
 }
 
-/// Prints `message` to stderr after a yellow `⚠`.
-fn warn(message: &str) {
-    err!("{} {message}", "⚠".yellow());
+/// Prints `message` to stderr after a yellow `⚠`, and records it as the warning
+/// `code`.
+fn warn(code: WarningCode, message: &str) {
+    diag::warn(code, None, &format!("{} {message}", "⚠".yellow()));
 }
 
 /// Reports `lines` as the error of the current step.
@@ -1304,6 +1322,9 @@ mod tests {
                 ..run(NginxApply::Reloaded)
             }
         );
+        // A later part of `--wp` failed.
+        let partly = StepOutcome::Failed(StepError::partial(ErrorCode::FilesystemFailed));
+        assert_eq!(collect(&[ok, partly, ok]), collect(&[ok, ok, ok]));
         // An existing WordPress refused `--wp`: it may well be installed.
         assert_eq!(collect(&[ok, PRESENT, ok]), run(NginxApply::Reloaded));
         assert_eq!(collect(&[ok, ok, FAILED]).ssl, SslOutcome::Failed);
@@ -1559,6 +1580,61 @@ mod tests {
         let refusal = UrlSwitch::Refused(SslRefusal::UrlsUnknown("x".to_string()));
         assert_eq!(finish(refusal, NginxApply::NotNeeded), Some(Skipped));
         assert_eq!(finish(UrlSwitch::NotRequested, NginxApply::Reloaded), None);
+    }
+
+    /// Each state has its warning once, whatever led to it, and only the refusal
+    /// that names the cause itself prints nothing more.
+    #[test]
+    fn finish_records_what_it_could_not_do() {
+        let (_sites, config) = site_on_disk(true);
+        let unknown = || WpUrlState::Unknown("no phar".to_string());
+        let plan = |values: [&str; 2]| {
+            let [siteurl, home] = values;
+            inspect_wordpress(&installed(report(false, siteurl, home)), SITE)
+        };
+        let warned = |switch: UrlSwitch| {
+            diag::take();
+            switch.finish(&config, run(NginxApply::NotNeeded));
+            let warnings = serde_json::to_value(diag::take()).unwrap();
+            let field = |field: &str| -> Vec<String> {
+                let all = warnings.as_array().unwrap().iter();
+                all.map(|w| w[field].as_str().unwrap_or_default().to_string())
+                    .collect()
+            };
+            assert!(field("path").iter().all(String::is_empty));
+            (field("code"), field("message").join("\n"))
+        };
+        for (state, codes, text) in [
+            (WpUrlState::NotWordPress, vec![], ""),
+            (WpUrlState::NotInstalled, vec![], ""),
+            (plan([HTTPS, HTTPS]), vec![], ""),
+            (
+                WpUrlState::Multisite,
+                vec!["wordpress_multisite"],
+                "WordPress multisite: its URLs were left unchanged",
+            ),
+            (
+                unknown(),
+                vec!["wordpress_urls_unknown"],
+                "WordPress URLs not checked: no phar",
+            ),
+            (
+                plan(["http://a.test", "http://b.test"]),
+                vec!["wordpress_url_kept"; 2],
+                "WordPress siteurl left unchanged (http://a.test)",
+            ),
+        ] {
+            let (found, message) = warned(UrlSwitch::AlreadyEnabled(Some(state.clone())));
+            assert_eq!(found, codes, "{state:?}");
+            assert!(message.starts_with(text), "{message}");
+            let refusal = SslRefusal::NotLive(HttpsProblem::NotServed, Some(state));
+            assert_eq!(warned(UrlSwitch::Refused(refusal)).0, codes);
+        }
+        let refusal = SslRefusal::UrlsUnknown("no phar".to_string());
+        let (found, message) = warned(UrlSwitch::Refused(refusal));
+        assert_eq!(found, ["wordpress_urls_unknown"]);
+        assert!(message.starts_with("WordPress URLs not checked: no phar"));
+        assert_eq!(warned(UrlSwitch::NotRequested).0, [""; 0]);
     }
 
     #[test]

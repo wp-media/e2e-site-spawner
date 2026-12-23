@@ -157,6 +157,16 @@ codes! {
         Database = "database",
         /// nginx loading the configuration again.
         NginxReload = "nginx_reload",
+        /// `update --php`: the PHP version in the config.
+        Php = "php",
+        /// `update --wp`: WordPress files and database.
+        Wordpress = "wordpress",
+        /// `update --ssl`: certificate and HTTPS block.
+        Ssl = "ssl",
+        /// `update --ssl`: the URLs WordPress has stored.
+        WordpressUrls = "wordpress_urls",
+        /// `update --setup`: the installation of WordPress.
+        Setup = "setup",
     }
 }
 
@@ -185,6 +195,12 @@ codes! {
         /// acme.sh cannot be asked whether it knows the domain; no trace of it
         /// was found on the disk.
         AcmeUnusable = "acme_unusable",
+        /// `update --ssl` left a WordPress URL as it is, on purpose.
+        WordpressUrlKept = "wordpress_url_kept",
+        /// `update --ssl` never changes the URLs of a multisite.
+        WordpressMultisite = "wordpress_multisite",
+        /// The URLs of WordPress cannot be read, so they may still be `http`.
+        WordpressUrlsUnknown = "wordpress_urls_unknown",
     }
 }
 
@@ -425,6 +441,25 @@ pub struct DeleteReport {
     pub steps: Vec<StepReport>,
 }
 
+/// `result` of `update`: what the site has now, whatever was asked for.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct UpdateReport {
+    /// Site name.
+    pub site: String,
+    /// Its address; `https` only if its HTTPS block is active. This and the next
+    /// two: `None` if the config cannot be read, or nothing was requested.
+    pub url: Option<String>,
+    /// PHP version `X.Y`; `None` also if not detectable.
+    pub php_version: Option<String>,
+    /// Whether HTTPS is configured, as in [`SiteReport::ssl`].
+    pub ssl: Option<bool>,
+    /// What became of each part of the run, in order.
+    pub steps: Vec<StepReport>,
+    /// The WordPress this run was to add; `None` if none was asked for, or there
+    /// is no `wp-config.php`.
+    pub wordpress: Option<WordpressReport>,
+}
+
 /// One entry of `result.steps`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StepReport {
@@ -444,13 +479,20 @@ pub struct StepReport {
 pub enum StepStatus {
     /// It was there and is gone.
     Removed,
-    /// It was not there: nothing to do, the goal is reached. Not `skipped`, which
-    /// is reserved for something wanted that was not done.
+    /// It was not there: nothing to do, the goal is reached. Not `skipped`.
     Absent,
     /// Left alone on purpose, which is no failure: it is, or may be, there.
     Kept,
     /// It did not work.
     Failed,
+    /// It changed something, which is still there.
+    Changed,
+    /// Nothing had to be changed: the goal is reached.
+    Unchanged,
+    /// It worked, but its change was taken back because of something else.
+    Undone,
+    /// Wanted, but not done: the goal is not reached. No failure of its own.
+    Skipped,
 }
 
 /// `code` of a step.
@@ -484,6 +526,27 @@ impl StepReport {
     pub fn failed(step: StepCode, code: ErrorCode, cause: &str) -> Self {
         let reason = Some(StepReason::Error(code));
         Self::new(step, StepStatus::Failed, reason, cause)
+    }
+
+    /// A step whose change is there. This and the next three: `note` tells more,
+    /// if not empty.
+    pub fn changed(step: StepCode, note: &str) -> Self {
+        Self::new(step, StepStatus::Changed, None, note)
+    }
+
+    /// A step that had nothing to change.
+    pub fn unchanged(step: StepCode, note: &str) -> Self {
+        Self::new(step, StepStatus::Unchanged, None, note)
+    }
+
+    /// A step whose change was taken back.
+    pub fn undone(step: StepCode, note: &str) -> Self {
+        Self::new(step, StepStatus::Undone, None, note)
+    }
+
+    /// A step that was wanted, but not done.
+    pub fn skipped(step: StepCode, note: &str) -> Self {
+        Self::new(step, StepStatus::Skipped, None, note)
     }
 
     /// An entry whose `text` becomes `messages`, without a leading `✗ `.
@@ -550,6 +613,8 @@ pub enum Report {
     Delete(DeleteReport),
     /// `activate` and `deactivate`.
     Toggle(ToggleReport),
+    /// `update`.
+    Update(Box<UpdateReport>),
 }
 
 /// What a command reports besides an error: also a part of [`CommandError`].
@@ -698,6 +763,13 @@ impl CommandError {
     /// run touched, in order.
     pub fn with_recovery(mut self, commands: Vec<String>) -> Self {
         self.recovery = commands;
+        self
+    }
+
+    /// The same error with the `steps` that took changes back; none means that
+    /// there was no rollback.
+    pub fn with_rollback(mut self, steps: Vec<RollbackStep>) -> Self {
+        self.rollback = Some(steps).filter(|steps| !steps.is_empty());
         self
     }
 

@@ -39,7 +39,7 @@ docker run --rm -v "$PWD:$PWD" -v "$target:$target" -w "$PWD" e2sp-e2e:nginx \
 ```
 
 - Filter tests: append `-- <name filter>` (passed to every binary; with `--acme pebble` it selects from `tests.txt`), e.g. `-- qa_`.
-- Threads: the runner passes `--test-threads=1` (readable output). Every root test also holds a per-binary lock (`tests/support/mod.rs`; `test_every_ignored_{,golden_,json_,json_spawn_,json_delete_,json_lock_,json_toggle_}test_takes_the_root_lock` enforce it for each file in `tests/`), so running a binary with more threads is safe too.
+- Threads: the runner passes `--test-threads=1` (readable output). Every root test also holds a per-binary lock (`tests/support/mod.rs`; `test_every_ignored_{,golden_,json_,json_spawn_,json_delete_,json_lock_,json_toggle_,json_update_}test_takes_the_root_lock` enforce it for each file in `tests/`), so running a binary with more threads is safe too.
 - Explore interactively: `docker run --rm -it -v "$PWD:$PWD" -w "$PWD" e2sp-e2e:nginx` (then e.g. `target/debug/e2sp spawn a.test`, `curl -H 'Host: a.test' http://127.0.0.1`).
 - PHP versions: `--build-arg PHP_VERSIONS="…"` (default `8.1 8.3 8.5`). Keep all three for the test suite: `test_spawn_with_php_as_root` uses 8.3, `test_update_php_as_root` switches 8.1 → 8.5, and the `qa_*` tests use the default 8.5. Without 8.1 or 8.3 the two `--php` tests still pass, but only through their "not available" branch.
 - Needs internet: the fixture and every WordPress spawn download `wordpress.org/latest.tar.gz` (the `test_mirror_*` tests a pinned `wordpress.org/wordpress-<ver>.tar.gz`, set through `[wordpress] download_url`).
@@ -108,6 +108,7 @@ Build arg `ACME=pebble` replaces the fake by the real acme.sh, whose `--server l
 | `issue_and_renew` | chain up to Pebble's root, conf, no token left; `--renew` skips, `--renew --force` (what e2sp tells users) installs, reloads and serves the new certificate; `update --ssl` no-op |
 | `respawn_reuses_or_reissues` | `delete` → `--remove`; re-spawn restores the registration without any CA request; foreign webroot → `--issue --force` |
 | `refused_validation_reverts_{spawn,update}` | DNS failure: checklist shown, rollback, unregistered (or an older registration kept); re-run works |
+| `recovery_unregisters_an_undone_certificate` (`json-up-pebble.e2sp.test`) | `recovery` of an `update --ssl` that was taken back: `acme.sh --list` has the domain no more; a later `--ssl` works |
 | `failed_reload_reverts_spawn` | failing reload command: rollback; re-run reuses the certificate |
 | `rate_limit_reverts_spawn`, `bad_nonce` | 429 reason and retry time shown, rollback; one `badNonce` retried by acme.sh, 20 in a row end it (~23 s) |
 | `interrupted_issue_leaves_token`, `issue_timeout_leaves_token_and_rolls_back` | Ctrl-C and time limit during the challenge: no process left, but the HTTP-01 token stays in the webroot until `delete` (known, see the plan) |
@@ -198,9 +199,11 @@ Not covered: public DNS, Let's Encrypt's own limits and wording, IPv6 validation
 
 `*_as_root` in `tests/json_toggle.rs` (domains `toggle*.e2sp.test`, `E2SP_E2E=1` only): how each `activate --json` and `deactivate --json` ends, offline; golden files in `tests/golden/json/toggle/`. A rename that breaks the configuration is made with the real nginx, also in the way only `nginx -t` notices, and must be undone; `recovery` is run as given, and nginx must then serve the site or not.
 
+`*_as_root` in `tests/json_update.rs` (domains `json-up-*.e2sp.test`, `E2SP_E2E=1`, fake acme.sh): how `update --json` ends for each kind of failure, with golden files in `tests/golden/json/update/`; offline, WP-CLI is `SimulatedWpCli`. The strict reader also checks that `error` follows from `steps`. `recovery` runs as pasted, and an update killed at its reload is repeated.
+
 ## Host lock tests
 
-`*_as_root` in `tests/json_lock.rs` (domains `lock-*.e2sp.test`, `E2SP_E2E=1` only, three need the fake acme.sh): the test itself or a slowed-down run has `/run/e2sp.lock`. A `spawn` waits, changes nothing and goes on after the release; two spawns of one name; `--wait 0` and an expired wait for every command; Ctrl-C while waiting; `kill -9` during `acme.sh --issue` (only e2sp has the file open, the lock is free while a grandchild lives on); the rollback has the lock, writing the login or the document does not; a symlink, a directory, a file open to others or of another user as lock file. `every_command_works_under_the_lock` runs `spawn`, `deactivate`, `activate`, `update` and `delete`, the first four also with a failure to undo: stubs of nginx, acme.sh and curl note for each call whether the lock is held, and a process that waits for the lock records the site's files and database at the release, which must be the final state.
+`*_as_root` in `tests/json_lock.rs` (domains `lock-*.e2sp.test`, `E2SP_E2E=1` only, three need the fake acme.sh): the test itself or a slowed-down run has `/run/e2sp.lock`. A `spawn` waits, changes nothing and goes on after the release; two spawns of one name; `--wait 0` (also as documents) and an expired wait for every command; Ctrl-C while waiting; `kill -9` during `acme.sh --issue` (only e2sp has the file open, the lock is free while a grandchild lives on); the rollback has the lock, writing the login or the document does not; a symlink, a directory, a file open to others or of another user as lock file. `every_command_works_under_the_lock` runs `spawn`, `deactivate`, `activate`, `update` and `delete`, the first four also with a failure to undo: stubs of nginx, acme.sh and curl note for each call whether the lock is held, and a process that waits for the lock records the site's files and database at the release, which must be the final state.
 
 ## Golden output tests
 
@@ -210,7 +213,7 @@ Regenerate after an intended change of the output, then review `git diff`. These
 
 ```bash
 E2SP_UPDATE_GOLDEN=1 cargo test --test human_golden  # as a normal user: cases without root
-# Steps 1-3 above, with `-e E2SP_UPDATE_GOLDEN=1` for `docker run` and `-- golden_` (`-- spawn_` for `tests/golden/json/spawn/`, `-- delete_` for `delete/`, `-- toggle_` for `toggle/`) at the end
+# Steps 1-3 above, with `-e E2SP_UPDATE_GOLDEN=1` for `docker run` and `-- golden_` (`-- spawn_` for `tests/golden/json/spawn/`, `-- delete_` for `delete/`, `-- toggle_` for `toggle/`, `-- update_` for `update/`) at the end
 ```
 
 ## CI

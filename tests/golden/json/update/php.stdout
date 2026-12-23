@@ -1,0 +1,1 @@
+{"schema_version":1,"e2sp_version":"<VERSION>","command":"update","ok":true,"result":{"site":"json-up-php.e2sp.test","url":"http://json-up-php.e2sp.test","php_version":"8.3","ssl":false,"steps":[{"step":"php","status":"changed","code":null,"messages":[]}],"wordpress":null},"error":null,"warnings":[]}

@@ -279,6 +279,9 @@ pub fn revert_site_spawn(
     rollback
 }
 
+/// Why the rollback step of a database failed although the database is gone.
+pub const GRANT_LEFT: &str = "the database was dropped, but its grant could not be revoked";
+
 /// Records how dropping the spawn's database went, and prints a failure.
 ///
 /// # Arguments
@@ -293,7 +296,7 @@ fn record_drop(db_name: &str, dropped: Result<DropOutcome, db::DbError>, rollbac
         Ok(DropOutcome::GrantLeft) => rollback.failed(
             StepCode::Database,
             Left::Grant(db_name.to_string()),
-            "the database was dropped, but its grant could not be revoked",
+            GRANT_LEFT,
         ),
         Err(e) => {
             err!("✗ Failed to drop database: {}: {}", db_name, e);

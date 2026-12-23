@@ -56,9 +56,9 @@ src/
 │   ├── spawn.rs             # spawn: check_spawn (changes nothing), provision (never rolls back), transact (the one rollback)
 │   ├── toggle.rs            # deactivate / activate: rename, `nginx -t` (else undo), reload, as one transaction
 │   ├── update.rs            # update: check_update (changes nothing) → run_parts: steps, final nginx result, URL switch, setup; a record per part
-│   ├── update/              # php.rs, ssl.rs, wordpress.rs: the steps and their undo; nginx.rs: final check, reload or restore; failure.rs: the error made from the records (pure)
+│   ├── update/              # php.rs, ssl.rs, wordpress.rs: the steps and their undo; nginx.rs: final nginx result; failure.rs: error and `recovery` (pure); report.rs: `result` of --json, read from the disk
 │   ├── catch_up.rs          # nothing to change on the disk: check and reload nginx before saying so (delete, toggles, update)
-│   ├── recovery.rs          # what a failed spawn leaves: `state`, `recovery` commands, rollback report (pure)
+│   ├── recovery.rs          # what a failed spawn leaves: `state`, `recovery` commands (`update` shares them), rollback report (pure)
 │   ├── https_urls.rs        # update --ssl beyond the certificate: already-on-https no-op, WordPress URLs to https, resume, messages
 │   ├── spawn_checks.rs      # spawn preflight: existing SSL dir / database, DB name length (nothing changed)
 │   ├── setup.rs             # --setup preflight, spawn setup run, summary, failure hints
@@ -68,7 +68,7 @@ src/
 │   ├── command.rs           # run_nginx: every nginx command, bounded in time and output
 │   ├── config.rs            # NginxConfig, NginxProtocol, config generation & `nginx -t`
 │   ├── conf_scan.rs         # cross-site checks: shared DB names, letter-case variants, `nginx -T` dump / path references
-│   ├── https_block.rs       # is e2sp's HTTPS block active in a site config? any `server` block at all? (tokenizer, pure)
+│   ├── https_block.rs       # is e2sp's HTTPS block active in a site config? any `server` block or TLS at all? (tokenizer, pure)
 │   ├── managed.rs           # managed-marker state + rename/delete/update decisions (fail closed)
 │   ├── php_fpm.rs           # detect/rewrite a config's PHP-FPM version
 │   └── utils.rs             # create/append config files, reload, managed-marker checks
@@ -77,7 +77,7 @@ src/
     ├── bounded_process.rs   # run a command under a wall-clock limit (own process group, SIGKILL on expiry, parent-death SIGTERM): WP-CLI, acme.sh, curl/tar, nginx
     ├── bounded_process/signals.rs # SIGINT/TERM/HUP to e2sp: SIGKILL the run's group, then die of the signal
     ├── db.rs                # MySQL create/drop/exists (DbError), bounded sessions (lock-wait + I/O limits), db-name derivation
-    ├── diag.rs              # per thread: warnings for the --json document (drained once by main), error lines of the current update step (never a password)
+    ├── diag.rs              # per thread: warnings for the --json document (drained once by main), error lines of the current update step (never a password) and what it took back
     ├── download_url.rs      # DownloadUrl: wordpress.org or [wordpress] mirror, strict https validation
     ├── fs_atomic.rs         # rename_noreplace (atomic, never overwrites)
     ├── fs_new.rs            # create/fill files and dirs, append: a failed step is undone (else FileCreationError::Leftover)
@@ -108,8 +108,9 @@ tests/
 ├── json_delete.rs           # delete --json: every ending, recovery run as given (+ #[ignore] root cases)
 ├── json_lock.rs             # host lock and --wait (+ #[ignore] root cases)
 ├── json_toggle.rs           # activate / deactivate --json: every ending (+ #[ignore] root cases)
+├── json_update.rs           # update --json: every kind of ending, recovery run as given (+ #[ignore] root cases)
 ├── golden/json/codes.txt    # every published --json code, append only
-├── golden/json/{spawn,delete,toggle}/ # whole documents and their logs; regenerate like golden/human
+├── golden/json/{spawn,delete,toggle,update}/ # whole documents and their logs; regenerate like golden/human
 ├── golden/human/            # golden files; regenerate, never edit by hand (docker/README.md)
 └── support/
     ├── json.rs              # strict reader of the --json document
@@ -345,9 +346,9 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 1224 unit + 67 integration + 33 golden + 142 JSON + 29 e2e-shard
-pass; 259 are `#[ignore]`d (50 unit + 119 integration + 32 golden + 58 JSON: root / Nginx / MySQL / WP-CLI /
-network / acme.sh), all green in the Docker e2e stack on both databases (the 10
+**zero warnings**. `cargo test --locked`: 1254 unit + 68 integration + 33 golden + 176 JSON + 29 e2e-shard
+pass; 271 are `#[ignore]`d (50 unit + 119 integration + 32 golden + 70 JSON: root / Nginx / MySQL / WP-CLI /
+network / acme.sh), all green in the Docker e2e stack on both databases (the 11
 `test_pebble_*` ones in its Pebble leg, skipped elsewhere).
 **Keep it green — do not introduce new fmt/clippy violations, test failures, or
 rustdoc warnings.**
