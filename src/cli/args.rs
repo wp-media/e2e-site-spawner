@@ -135,7 +135,8 @@ const WAIT_ARG: &str = "wait";
 ///   `--setup` (finish a not-yet-installed WordPress via WP-CLI, after the
 ///   other steps and only if they and the nginx apply succeeded; counts as an
 ///   update on its own), `--profile <NAME>` (setup
-///   profile, same rules as on `spawn`; requires `--setup`)
+///   profile, same rules as on `spawn`; requires `--setup`), `--json`
+///   (machine-readable; not yet with `--setup`, exit 2)
 ///
 /// #### `list`
 /// Shows every configured site with its status, SSL, WordPress, PHP version
@@ -328,7 +329,16 @@ pub fn build_cli() -> Command {
                     e2sp update example.e2e.rocketlabsqa.ovh --php 8.5 --ssl # Switch to 8.5, then add SSL on 8.5\n    \
                     e2sp update example.e2e.rocketlabsqa.ovh --wp --setup    # Add WordPress and install it (no wizard)\n    \
                     e2sp update example.e2e.rocketlabsqa.ovh --setup         # Finish the install of an existing WordPress site\n    \
-                    e2sp update example.e2e.rocketlabsqa.ovh --setup --profile qa # Same, with the 'qa' profile from the config file")
+                    e2sp update example.e2e.rocketlabsqa.ovh --setup --profile qa # Same, with the 'qa' profile from the config file\n    \
+                    e2sp update example.e2e.rocketlabsqa.ovh --ssl --json --wait 60 # For scripts: one JSON document on stdout\n\n\
+                    JSON OUTPUT (--json, not yet with --setup):\n    \
+                    result          what the site has now, also after a failure: url, php_version, ssl, wordpress (null without --wp)\n    \
+                    result.steps    what became of each part: changed | unchanged | undone (taken back at the end) | failed | skipped\n    \
+                    skipped         wanted, but not done: check for it even if ok is true\n    \
+                    error.code      of the failed step; update_failed if several failed\n    \
+                    error.recovery  commands that finish or undo the run; run them at once, as root, in order\n    \
+                    Repeating an update is safe, but --wp is refused (already_enabled) once wp-config.php exists\n    \
+                    Full reference: README, \"Use from scripts and agents\"")
                 .arg(
                     site_name_arg("The name of the site to update"),
                 )
@@ -360,6 +370,7 @@ pub fn build_cli() -> Command {
                 // `update --setup` conflicts with nothing, so `requires`
                 // alone always applies (unlike spawn's `--no-wp`).
                 .arg(profile_arg())
+                .arg(json_arg().conflicts_with("setup").help("Print the result as one JSON document on stdout; all other output goes to stderr. Not yet with --setup"))
                 .arg(wait_arg()),
         )
         .subcommand(
@@ -947,11 +958,22 @@ mod tests {
         assert!(!requested(&["list"]));
         assert!(!requested(&["delete", "x.com"]));
         assert!(requested(&["delete", "x.com", "--force", "--json"]));
+        assert!(requested(&["update", "x.com", "--json"]));
+        let every_flag = "update x.com --php 8.3 --wp --ssl --wait 0 --json";
+        assert!(requested(&every_flag.split(' ').collect::<Vec<_>>()));
+        assert!(!requested(&["update", "x.com", "--setup"]));
         for (args, kind) in [
             (&["list", "--json=true"][..], ErrorKind::TooManyValues),
             (&["list", "--json", "--json"], ErrorKind::ArgumentConflict),
             (&["--json", "list"], ErrorKind::UnknownArgument),
-            (&["update", "x.com", "--json"], ErrorKind::UnknownArgument),
+            (
+                &["update", "x.com", "--json", "--setup"],
+                ErrorKind::ArgumentConflict,
+            ),
+            (
+                &["update", "x.com", "--setup", "--profile=a", "--json"],
+                ErrorKind::ArgumentConflict,
+            ),
         ] {
             assert_eq!(parse(args).expect_err("rejected").kind(), kind, "{args:?}");
         }

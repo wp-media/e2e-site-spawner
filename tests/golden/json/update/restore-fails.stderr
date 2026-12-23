@@ -1,0 +1,13 @@
+Preparing to update site: json-up-php.e2sp.test
+✓ Site 'json-up-php.e2sp.test' switched to PHP 8.3
+✗ Nginx configuration validation failed after updating; not reloading.
+Nginx error: 
+Nginx configuration validation failed:
+    | nginx: injected
+Attempting to revert Nginx configuration...
+✗ CRITICAL: Failed to revert Nginx configuration file: Failed to write file: '/etc/nginx/conf.d/json-up-php.e2sp.test.conf': Permission denied (os error 13)
+  The Nginx configuration may be in an invalid state.
+  Manual intervention required to fix '/etc/nginx/conf.d/json-up-php.e2sp.test.conf'.
+  Nginx was not reloaded and still runs the pre-update configuration.
+  Do not reload Nginx until `sudo nginx -t` passes again.
+✗ Update of site 'json-up-php.e2sp.test' finished with errors.

@@ -28,11 +28,11 @@
 //! process.
 
 use crate::cli::outcome::{
-    CommandError, CommandOutput, ErrorCode, Outcome, Report, SiteReport, SiteState, Warning,
-    WarningCode,
+    CommandError, CommandOutput, DatabaseReport, ErrorCode, Outcome, Report, SiteReport, SiteState,
+    Warning, WarningCode,
 };
 use crate::cli::spawn_checks::check_spawn_obstacles;
-use crate::constants::{NGINX_CONF_D_PATH, NGINX_HTTPS_CONFIG_MARKER, SITES_PATH};
+use crate::constants::{DB_HOST, DB_USER, NGINX_CONF_D_PATH, SITES_PATH};
 use crate::nginx::conf_scan::{NameConflict, case_variants, config_site_names, name_conflict};
 use crate::nginx::config::validate_nginx_configuration;
 use crate::nginx::https_block::has_server_block;
@@ -47,6 +47,7 @@ use crate::utils::sites::FileCreationError;
 use crate::utils::term::out;
 use crate::utils::validators::validate_site_name;
 use crate::utils::wp_config_scan::wp_configs_naming_db;
+use crate::utils::wp_setup::config_has_https;
 use colored::*;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -643,7 +644,7 @@ fn colorize_feature(feature: &SiteFeature) -> String {
 /// # Returns
 ///
 /// The single version every block agrees on, or `None`.
-fn detect_site_php_version(content: &str) -> Option<PhpVersion> {
+pub(super) fn detect_site_php_version(content: &str) -> Option<PhpVersion> {
     nginx::php_fpm::detect_php_version(content).ok()
 }
 
@@ -806,10 +807,19 @@ fn managed_site_info(name: &str, is_active: bool, content: &str, sites_root: &Pa
         name: name.to_string(),
         is_managed: true,
         is_symlink: false,
-        has_ssl: content.contains(NGINX_HTTPS_CONFIG_MARKER),
+        has_ssl: config_has_https(content),
         has_wordpress: file_exists(&sites_root.join(name).join("wp-config.php")),
         php_version: detect_site_php_version(content),
         is_active,
+    }
+}
+
+/// The database e2sp gives the site `site_name`, for the document.
+pub(super) fn database_report(site_name: &str) -> DatabaseReport {
+    DatabaseReport {
+        name: db::create_db_name(site_name),
+        user: DB_USER,
+        host: DB_HOST,
     }
 }
 

@@ -1,0 +1,6 @@
+Preparing to update site: json-up-php.e2sp.test
+✗ Nginx configuration validation failed after the PHP switch: Nginx configuration validation failed:
+    | nginx: injected
+Attempting to revert Nginx configuration...
+✓ Successfully reverted Nginx configuration to original state
+✗ Update of site 'json-up-php.e2sp.test' finished with errors.

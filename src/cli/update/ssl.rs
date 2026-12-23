@@ -900,6 +900,10 @@ mod tests {
         assert_eq!(cleanup, SslDirCleanup::Failed);
         let undone = diag::take_undone();
         assert!(undone[0].step() == StepCode::SslDirectory && !undone[0].is_ok());
+        // Gone is what was wanted.
+        remove_ssl_directory(tmp.path().join("none").to_str().unwrap());
+        let gone = RollbackStep::done(StepCode::SslDirectory);
+        assert_eq!(diag::take_undone(), [gone]);
         diag::take_error_lines();
     }
 

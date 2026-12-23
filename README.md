@@ -136,7 +136,7 @@ Database names fold `.` and `-` to `_` (`wp_<site>`), so `a-b.example.com` and `
 | `delete <site> [--force] [--json]` | Removes nginx configs (`.conf` and/or `.conf.deactivated`), site files, SSL certificates, and the MySQL database. Refuses sites not managed by e2sp; `--force` only cleans leftovers of a site with no e2sp config. `--json`: [for programs](#delete-from-a-program). |
 | `deactivate <site> [--json]` | Renames the nginx config to `.conf.deactivated` to take the site offline without deleting assets. Refuses sites not managed by e2sp. `--json`: [one JSON document](#toggle-json-output). |
 | `activate <site> [--json]` | Reverts the `.deactivated` config back to `.conf` and reloads nginx. Refuses sites not managed by e2sp. `--json`: [one JSON document](#toggle-json-output). |
-| `update <site> [--wp] [--ssl] [--php X.Y] [--setup [--profile NAME]]` | Switches an existing site's PHP-FPM version, adds WordPress to a static site and/or enables SSL on an HTTP-only deployment (an installed WordPress is switched to `https` URLs). `--php` has no default (omitted = keep the current version). `--setup` then finishes a not-yet-installed WordPress (no wizard), with values from a [setup profile](#setup-profiles). |
+| `update <site> [--wp] [--ssl] [--php X.Y] [--setup [--profile NAME]] [--json]` | Switches an existing site's PHP-FPM version, adds WordPress to a static site and/or enables SSL on an HTTP-only deployment (an installed WordPress is switched to `https` URLs). `--php` has no default (omitted = keep the current version). `--setup` then finishes a not-yet-installed WordPress (no wizard), with values from a [setup profile](#setup-profiles). `--json`: [for programs](#update-from-a-program), not yet with `--setup`. |
 | `list [--json]` | Displays all configured sites with their status, features, and management information. `--json` prints them as [one JSON document](#json-output). |
 
 Every command but `list` also takes `--wait <SECONDS>`, see [Several runs at once](#several-runs-at-once).
@@ -344,6 +344,7 @@ Extends an existing site in-place. Only active sites managed by e2sp: a hand-wri
   - Re-running `update <site> --ssl` finishes an incomplete switch (exit 0): no new certificate, only an nginx reload and what is still on `http://`. While the URLs cannot be read it exits 1, since something may be left to do.
   - Behind a proxy or CDN that ends TLS and reaches this server over plain http, WordPress needs `X-Forwarded-Proto` handling (e.g. in `wp-config.php`), or `https` URLs can cause a redirect loop in wp-admin.
 - `--profile NAME` – uses profile `NAME` from [`/etc/e2sp/config.toml`](#setup-profiles) instead of `default`, exactly as on `spawn` (loaded before any step; requires `--setup`, exit 2 otherwise; invalid names exit 2), e.g. `sudo e2sp update example.com --wp --setup --profile qa`.
+- `--json` – for programs: one JSON document on stdout, everything else on stderr, see [`update` from a program](#update-from-a-program). Not yet with `--setup` (exit 2).
 
 Steps run in the order `--php` → `--wp` → `--ssl` (→ `--setup`, see above), each even if another failed — except `--ssl`, which is skipped (and counted as failed) when `--php` failed, because its HTTPS block would not match the HTTP block. If a successful step changed the nginx config, the combined result is validated and nginx is reloaded so the change takes effect; if that final validation fails, the config is restored to its pre-update state. If nothing had to be changed in it and no step failed, nginx is reloaded all the same, without a word: success means that nginx got the reload, also when an earlier run was killed before its own. If nginx cannot be checked or reloaded then (e.g. it is stopped), the update exits 1. If a step's own rollback fails, the update restores the pre-update config (which also undoes earlier successful nginx changes, such as a `--php` switch in the same run), does not reload nginx, and keeps any certificates or WordPress files the successful steps created; the exit status is `1`. After `--php` with `--ssl`, nginx may then still run the new PHP version, because acme.sh reloads it when installing the certificate: the output says so and prints the command that makes nginx load the restored config. The command exits with status `1` if any requested step (including `--setup`), the validation, the reload, or a needed switch of the WordPress URLs to https failed.
 
@@ -448,7 +449,7 @@ Directories and special files named `*.conf` are left out without a warning.
 
 ## Use from scripts and agents
 
-`spawn`, `delete`, `activate`, `deactivate` and `list` accept `--json`; `update` answers it with a usage error (exit 2) and does nothing.
+Every command accepts `--json`. Only `update --setup` does not yet: with `--json` it is a usage error (exit 2) and does nothing.
 
 ### Calling it
 
@@ -479,7 +480,7 @@ fi
 | 3 | The document could not be written (reader gone, disk full), whatever the run did. stderr says so, and what is left to do | empty or cut |
 | other, or a signal | e2sp or `sudo` was killed | empty or cut |
 
-**No complete document, and neither exit 1 nor 2: the outcome is unknown.** The site may exist, half or complete; look at the log and `list --json`. Clean up automatically only if the name was free before the run: `list --json` had neither the site nor a warning about its config, and `/var/www/html/<site>` and `/etc/nginx/ssl/<site>` did not exist, and if nobody else can have used it since (your run may have been killed while it waited for theirs). Then `sudo -n e2sp delete <site>` removes what the run created (and an older acme.sh registration of the name), except for the WordPress download: a killed `spawn` can leave a root-only `/tmp/e2sp-wp-download-*` (the archive alone is about 40 MB); remove such directories while no e2sp runs. After `activate`, `deactivate` or `delete`, just run the same command again ([toggles](#toggle-json-output), [`delete`](#delete-from-a-program)). It never asks. Do not add `--force`: if `delete` refuses, a person must look.
+**No complete document, and neither exit 1 nor 2: the outcome is unknown.** The site may exist, half or complete; look at the log and `list --json`. Clean up automatically only if the name was free before the run: `list --json` had neither the site nor a warning about its config, and `/var/www/html/<site>` and `/etc/nginx/ssl/<site>` did not exist, and if nobody else can have used it since (your run may have been killed while it waited for theirs). Then `sudo -n e2sp delete <site>` removes what the run created (and an older acme.sh registration of the name), except for the WordPress download: a killed `spawn` can leave a root-only `/tmp/e2sp-wp-download-*` (the archive alone is about 40 MB); remove such directories while no e2sp runs. After `activate`, `deactivate` or `delete`, just run the same command again ([toggles](#toggle-json-output), [`delete`](#delete-from-a-program)); after `update` too, but read [what a repeat can answer](#update-from-a-program). It never asks. Do not add `--force`: if `delete` refuses, a person must look.
 
 `--help` and `--version` print text and exit 0.
 
@@ -636,7 +637,7 @@ Retry automatically only after `busy`, `wordpress_download_failed` and `database
 | `kept` | Left alone on purpose, so no failure (`ok` can be `true`): it is, or may be, still there | The reason. `used_by_other_site`: the database name belongs to another site too |
 | `failed` | It did not work | An error code |
 
-**If nothing may be left, check for `kept` too**: `jq -e '.ok and all(.result.steps[]; .status != "kept")'`. Later versions may keep more, with new reasons; treat an unknown one as "still there, a person decides". A `step` can appear twice (an active and a deactivated config), and `nginx_reload` appears only if it failed. `skipped` is not used by `delete`: in other commands it will mean "wanted, but not done", never "nothing to do".
+**If nothing may be left, check for `kept` too**: `jq -e '.ok and all(.result.steps[]; .status != "kept")'`. Later versions may keep more, with new reasons; treat an unknown one as "still there, a person decides". A `step` can appear twice (an active and a deactivated config), and `nginx_reload` appears only if it failed. `skipped` is not used by `delete`: in `update` it means "wanted, but not done", never "nothing to do".
 
 | `error.code` of `delete` | Cause, and what `recovery` holds |
 | --- | --- |
@@ -651,6 +652,81 @@ Retry automatically only after `busy`, `wordpress_download_failed` and `database
 Warnings: `acme_unusable` (acme.sh cannot be asked, but nothing on the disk says that it knows the domain), `grant_not_revoked` and `mysql_session_not_ended` as above.
 
 **No complete document:** `delete` stops where it was killed. Run it again; if it then answers `leftovers_found`, and only if you know that the site was yours and the name was not used again, finish with `--force`. The 40 minutes above are enough for `delete` too.
+
+### `update` from a program
+
+`update shop.example.com --php 8.3 --ssl --json`, wrapped here, `messages` and `details` shortened: nginx rejects both changes together, so the config is taken back.
+
+```json
+{
+  "schema_version": 1,
+  "e2sp_version": "0.2.0",
+  "command": "update",
+  "ok": false,
+  "result": {
+    "site": "shop.example.com",
+    "url": "http://shop.example.com",
+    "php_version": "8.5",
+    "ssl": false,
+    "steps": [
+      {"step": "php", "status": "undone", "code": null, "messages": []},
+      {"step": "ssl", "status": "undone", "code": null, "messages": []},
+      {"step": "nginx_reload", "status": "failed", "code": "nginx_config_failed", "messages": ["Nginx configuration validation failed after updating; not reloading.", "…"]}
+    ],
+    "wordpress": null
+  },
+  "error": {
+    "code": "nginx_config_failed",
+    "message": "Nginx configuration validation failed after updating; not reloading.",
+    "details": ["…"],
+    "state": "partial",
+    "recovery": ["rm -r /etc/nginx/ssl/shop.example.com", "nginx -t && nginx -s reload"],
+    "rollback": [{"step": "nginx_config", "ok": true, "message": null}]
+  },
+  "warnings": []
+}
+```
+
+- **`url`, `php_version` and `ssl` are what the config on the disk says after the run**, also when `ok` is `false`, never what was asked for. All three are `null` if it cannot be read; `php_version` also if its `fastcgi_pass` lines do not agree. `ssl`: the config has e2sp's HTTPS block, as in `list`. `url` has `https` only if that block is active, not e.g. commented out. nginx follows a moment after e2sp has ended.
+- `wordpress` is `null` unless `--wp` was given and there is a `wp-config.php` now. `installed`: `false` if this run added WordPress (finish it at `login_url`), `null` if it was there before: nobody asked it. `database` has the names e2sp uses. `users` is `[]`.
+- Without any of `--php`, `--wp` and `--ssl` nothing is looked at, not even the name: `ok: true`, `steps: []`, everything but `site` is `null`.
+- `result` is `null` when the run was refused before its first step (`state` is `unchanged`) or hit a bug (`internal_error`).
+
+`steps` has every requested part in the order it ran (`php`, `wordpress`, `ssl`; an `ssl` that has nothing to do comes first), then `nginx_reload`, only if nginx could not be checked or reloaded (first, if that was needed before the steps), and `wordpress_urls`, only if `--ssl` met a WordPress that was there before:
+
+| `status` | Meaning |
+| --- | --- |
+| `changed` | Done, and it is there. If `nginx_reload` failed, it is on the disk, but maybe not live |
+| `unchanged` | Nothing had to be changed, e.g. `--ssl` on a site that serves HTTPS, or a WordPress whose URLs e2sp leaves alone (see the warnings) |
+| `undone` | It worked, but its change of the config was taken back at the end |
+| `skipped` | **Wanted, but not done**; `messages`, another entry or a warning says why |
+| `failed` | It did not work; `code` is an error code |
+
+**`ok: true` can come with `skipped`**: a new certificate is a success even if e2sp cannot ask WordPress for its URLs (`wordpress_urls`, warning `wordpress_urls_unknown`), which may then still be `http`. If everything must be done: `jq -e '.ok and all(.result.steps[]; .status != "skipped")'`.
+
+| `error.code` of `update` | Cause |
+| --- | --- |
+| `update_failed` | Several entries of `steps` failed: each has its code. With one, `error.code` is that code |
+| `already_enabled` | `--wp`: there is a `wp-config.php`. `--ssl`: there is an HTTPS block, but it is disabled, edited or does not work, or the WordPress URLs cannot be read |
+| `leftovers_found`, `database_exists` | Certificate files without an HTTPS block; the database of that name exists |
+| `php_undetectable` | The config has no `fastcgi_pass` e2sp can rewrite, or `--ssl` cannot tell the PHP version: `details` or `message` say what helps |
+| `nginx_config_failed` | nginx rejects the result, which was taken back (`rollback`), or, with `rollback: null`, a configuration that this run did not change |
+| `nginx_reload_failed` | The config is valid, but maybe not loaded. `recovery` finishes the job; while nginx is stopped, start it instead |
+| `wordpress_urls_failed` | HTTPS works or was there before, but a WordPress URL was not switched to it: `details` say what to do. One of the two can be switched |
+| `site_not_found`, `site_not_managed`, `site_deactivated`, `name_conflict` | Refused: no such site; its config is not e2sp's or a symlink; `activate` it first; clash with another site |
+| `ssl_failed`, `wordpress_download_failed`, `database_failed`, `filesystem_failed` | That step failed |
+| `php_unavailable`, `acme_unavailable`, `config_invalid`, `nginx_invalid`, `invalid_site_name`, `busy`, `lock_failed`, `usage`, `not_root`, `internal_error` | As for `spawn` |
+
+- **`rollback`** lists what was taken back, in order, `null` if nothing was: `nginx_config` (twice if a second try was needed), `ssl_directory` and `acme_registration` of a failed `ssl`, `database` of a failed `wordpress`.
+- **`recovery`** has at most two commands: the removal of certificates that this run made and nothing uses (else `--ssl` is refused with `leftovers_found`), and the reload of nginx. Everything else that is `partial` needs a person, e.g. WordPress files after a failed `wordpress`, which are among the files of the site.
+- **No complete document, or trying again:** run the same command again. What is done is `unchanged`, nginx is reloaded, and a switch of the WordPress URLs is finished. If the run was killed in the middle of a step, the repeat refuses what it finds, and a person must look: `already_enabled` or `database_exists` for `--wp` (with `wp-config.php` there, leave out the flag if the site works), `leftovers_found` or `filesystem_failed` for `--ssl` (`/etc/nginx/ssl/<site>` is left).
+
+| Warning of `update` | Meaning |
+| --- | --- |
+| `wordpress_url_kept` | One per WordPress URL that `--ssl` left alone: another host, a custom port, or set by a constant; `message` says which |
+| `wordpress_multisite` | The URLs of a multisite are never changed |
+| `wordpress_urls_unknown` | The URLs cannot be read and may still be `http` |
+| `php_cli_fallback`, `ssl_ownership_failed`, `grant_not_revoked`, `mysql_session_not_ended` | As for `spawn` |
 
 ### Passwords
 
@@ -669,7 +745,7 @@ Warnings: `acme_unusable` (acme.sh cannot be asked, but nothing on the disk says
 - Every field shown here is always present; "none" or "not known" is `null` or `[]`.
 - New fields, codes and values can appear at any time. Ignore unknown fields; treat an unknown error code as a failure, an unknown `state` as `partial`, and an unknown warning as information.
 - A situation keeps its `error.code`: finer detail comes in new fields, new codes are for new situations.
-- Read `result` even when `ok` is `false`: `activate` and `deactivate` then say what exists now, `delete` what happened to each part, and with later commands it can hold the only copy of a password.
+- Read `result` even when `ok` is `false`: `activate`, `deactivate` and `update` then say what exists now, `delete` and `update` what happened to each part, and with later versions it can hold the only copy of a password.
 - A removal, a new meaning, or another code or exit code for the same situation raises `schema_version`. It is one number for all commands: stop on a higher one.
 - `path` and `password` are exact and can hold any character, except that a `password` has no line feed, carriage return or NUL. Bytes of a `path` that are not UTF-8 appear as `U+FFFD`, so do not open such a path.
 

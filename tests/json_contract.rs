@@ -124,8 +124,8 @@ fn not_root_is_a_document() {
     assert!(!log.contains('\u{1b}'), "{log}");
 }
 
-/// Whatever clap rejects before a `--`, `--json` itself included. Commands
-/// without `--json` are among them.
+/// Whatever clap rejects before a `--`, `--json` itself included. A flag that
+/// does not go with `--json` is among them.
 #[test]
 fn usage_errors_are_documents() {
     let hostile = "\u{1b}[31m\"\\\u{202e}\u{7}";
@@ -141,7 +141,7 @@ fn usage_errors_are_documents() {
         &["frobnicate", "--json"],
         &["spawn", "--json"],
         &["spawn", "x.e2sp.test", "--php", "abc", "--json"],
-        &["update", "x.e2sp.test", "--json"],
+        &["update", "x.e2sp.test", "--setup", "--json"],
     ] {
         let out = e2sp(args);
         assert_eq!(refusal(document(&out)), "usage", "{args:?}");

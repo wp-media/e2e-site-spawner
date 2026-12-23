@@ -1,0 +1,11 @@
+Preparing to update site: json-up-php.e2sp.test
+✓ Site 'json-up-php.e2sp.test' switched to PHP 8.3
+✗ Nginx configuration validation failed after updating; not reloading.
+Nginx error: 
+Nginx configuration validation failed:
+    | nginx: injected
+Attempting to revert Nginx configuration...
+✓ Successfully reverted Nginx configuration to original state
+  Nginx was not reloaded; all Nginx changes of this update were undone.
+  Files the successful steps created (certificates, WordPress) were kept.
+✗ Update of site 'json-up-php.e2sp.test' finished with errors.

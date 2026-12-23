@@ -12,6 +12,7 @@
 mod failure;
 mod nginx;
 mod php;
+mod report;
 mod ssl;
 mod wordpress;
 
@@ -42,6 +43,7 @@ use crate::utils::term::{err, out};
 use failure::{recovery, update_error};
 use nginx::{finish_update, load_config, read_nginx_config_backup};
 use php::{resolve_update_php, update_with_php};
+use report::{nothing_requested, update_report};
 use ssl::update_with_ssl;
 use wordpress::{WpNextSteps, refuse_existing_wordpress, update_with_wordpress};
 
@@ -113,15 +115,17 @@ use wordpress::{WpNextSteps, refuse_existing_wordpress, update_with_wordpress};
 ///
 /// # Returns
 ///
-/// `Ok` only if every requested step (setup included) succeeded and any needed
-/// reload went through, or if nothing was requested.
+/// An [`UpdateReport`](crate::cli::outcome::UpdateReport), if every requested
+/// step (setup included) succeeded and any needed reload went through, or if
+/// nothing was requested.
 ///
 /// # Errors
 ///
 /// Already printed. The first check that failed ([`check_update`]), with
 /// nothing changed. Otherwise, after the steps: a step failed, the final Nginx
 /// validation or reload failed, a needed switch of the WordPress URLs to
-/// `https://` did not happen, or setup was skipped or failed.
+/// `https://` did not happen, or setup was skipped or failed. Such an error has
+/// the report too.
 ///
 /// # Example
 ///
@@ -148,7 +152,7 @@ pub fn update_site(
 ) -> Outcome {
     if !update_requested(wordpress.is_some(), ssl, php, setup.is_some()) {
         out!("No updates specified for site '{}'. Exiting.", site_name);
-        return Ok(CommandOutput::default());
+        return Ok(nothing_requested(site_name));
     }
     let checked = check_update(site_name, wordpress.is_some(), ssl, php, setup.as_ref())?;
     out!("Preparing to update site: {}", site_name);
@@ -221,7 +225,8 @@ fn check_update(
 ///
 /// # Errors
 ///
-/// Whatever failed, printed ([`update_outcome`]), with its [`recovery`].
+/// Whatever failed, printed ([`update_outcome`]), with its [`recovery`] and the
+/// report.
 fn apply_update(
     checked: CheckedUpdate,
     wordpress: Option<DownloadUrl>,
@@ -248,10 +253,15 @@ fn apply_update(
         setup,
     };
     run_parts(&mut parts, &steps, &mut records);
+    let report = update_report(&config, &records);
+    let Err(error) = update_outcome(&config.site_name, &records) else {
+        return Ok(report::updated(report));
+    };
     let ssl_dir = config.ssl_root.as_deref();
     let unused_ssl_dir = ssl_dir.filter(|_| !ssl_dir_referenced(&config));
-    update_outcome(&config.site_name, &records)
-        .map_err(|error| error.with_recovery(recovery(&records, unused_ssl_dir)))
+    Err(error
+        .with_recovery(recovery(&records, unused_ssl_dir))
+        .with_output(report::failed(report)))
 }
 
 /// The parts of an `update` that change something. A trait, so that the tests
@@ -402,7 +412,8 @@ impl SiteUpdate<'_> {
     }
 }
 
-/// Prints the update's final status line and returns its outcome.
+/// Prints the update's final status line and returns its outcome, without the
+/// report.
 ///
 /// # Arguments
 ///
@@ -594,6 +605,7 @@ mod tests {
     use crate::cli::spawn::spawn_site;
     use crate::cli::update_steps::{FAILED, LEFT_MODIFIED, ver, wp_step};
     use crate::test_support::{e2e_image_or_skip, root_test_lock};
+    use crate::utils::diag;
     use tempfile::TempDir;
 
     #[test]
@@ -847,7 +859,36 @@ mod tests {
         assert_eq!(parts.told, [(2, reload_failed), (3, reload_failed)]);
     }
 
+    /// Whatever a step takes back is in the error, also if the part itself has no
+    /// record.
+    #[test]
+    fn the_error_has_what_the_parts_took_back() {
+        use crate::cli::outcome::{RollbackStep, StepCode};
+        take_undone(); // Of another test, if all run in one thread.
+        let mut records = Records::default();
+        let undone = [
+            RollbackStep::done(StepCode::NginxConfig),
+            RollbackStep::failed(StepCode::SslDirectory, "x"),
+        ];
+        diag::record_undone(undone[0].clone());
+        let failed = failed_with(ErrorCode::SslFailed, SiteState::Partial);
+        let step = UpdatePart::Step(UpdateStep::Ssl);
+        record(&mut records, step, Some(failed));
+        diag::record_undone(undone[1].clone());
+        record(&mut records, UpdatePart::Setup, None);
+        let expected = CommandError::new(ErrorCode::SslFailed, SiteState::Partial, "");
+        let expected = expected.with_rollback(undone.to_vec());
+        assert_eq!(update_outcome("x.com", &records), Err(expected));
+    }
+
     // ===== Checks =====
+
+    /// Nobody looks at the site, not even at its name.
+    #[test]
+    fn an_update_without_a_flag_reports_only_the_name() {
+        let done = update_site("not a name", None, false, None, None);
+        assert_eq!(done, Ok(nothing_requested("not a name")));
+    }
 
     #[test]
     fn an_unreadable_config_is_refused_with_the_printed_text() {
@@ -979,9 +1020,14 @@ mod tests {
             ),
         ];
         let expected = CommandError::new(ErrorCode::UpdateFailed, unchanged, &text.join("\n"));
-        assert_eq!(both, expected);
+        assert_eq!(both.with_output(CommandOutput::default()), expected);
 
         let done = update_site(site, None, false, Some(ver("8.1")), None);
-        assert_eq!(done, Ok(CommandOutput::default()));
+        let done = serde_json::to_value(done.unwrap().result).unwrap();
+        assert_eq!(
+            (&done["php_version"], &done["ssl"]),
+            (&"8.1".into(), &false.into())
+        );
+        assert_eq!(done["steps"][0]["status"], "changed");
     }
 }

@@ -1,0 +1,9 @@
+Preparing to update site: json-up-urls.e2sp.test
+✓ SSL is already enabled for site 'json-up-urls.e2sp.test'; finishing the switch of WordPress to https
+<DATE> [warn] <PID>: the "listen ... http2" directive is deprecated, use the "http2" directive instead in /etc/nginx/conf.d/json-up-urls.e2sp.test.conf:34
+<DATE> [notice] <PID>: signal process started
+✓ Nginx reloaded successfully
+⚠ WordPress home left unchanged (http://elsewhere.test): it points to another host
+Switching WordPress to https with WP-CLI...
+✓ WordPress siteurl: http://json-up-urls.e2sp.test -> https://json-up-urls.e2sp.test
+✓ Site 'json-up-urls.e2sp.test' updated successfully

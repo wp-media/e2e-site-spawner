@@ -1,0 +1,6 @@
+Preparing to update site: json-up-urls.e2sp.test
+✗ WordPress URLs not checked: read the WordPress site URLs failed (exit 1): Error: injected
+  If WordPress is installed, siteurl and home may still use http://.
+  Fix the cause (WP-CLI at /usr/local/bin/wp, php8.5-cli, php8.5-mysql or the site itself), then run: sudo e2sp update json-up-urls.e2sp.test --ssl
+  Without WP-CLI: change both URLs in wp-admin > Settings > General.
+✗ Update of site 'json-up-urls.e2sp.test' finished with errors.

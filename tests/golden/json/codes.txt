@@ -57,3 +57,8 @@ error wordpress_urls_failed
 warning wordpress_url_kept
 warning wordpress_multisite
 warning wordpress_urls_unknown
+step php
+step wordpress
+step ssl
+step wordpress_urls
+step setup

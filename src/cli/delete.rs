@@ -1300,6 +1300,19 @@ mod tests {
     }
 
     #[test]
+    fn each_removal_step_has_its_name_in_the_document() {
+        for (removal, name) in [
+            (Removal::SiteDirectory, "site_directory"),
+            (Removal::NginxConfig, "nginx_config"),
+            (Removal::AcmeRegistration, "acme_registration"),
+            (Removal::SslDirectory, "ssl_directory"),
+            (Removal::Database, "database"),
+        ] {
+            assert_eq!(serde_json::to_value(removal.step()).unwrap(), name);
+        }
+    }
+
+    #[test]
     fn remove_site_dir_step_tells_removed_from_absent() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().join("site");
