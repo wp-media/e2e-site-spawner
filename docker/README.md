@@ -56,7 +56,7 @@ docker/run-shards.sh --shards 4 --image e2sp-e2e:nginx --out target/e2e-out -- \
 docker rm e2sp-e2e-{1..4}                          # kept for their logs
 ```
 
-- **Split:** every container lists the ignored tests of all binaries and gives each to the least loaded shard, slowest first. New tests and binaries need no change; add a test to `slow-tests.txt` only if it takes far longer than the rest.
+- **Split:** every container lists the ignored tests of all binaries and gives each to the least loaded shard, slowest first. New tests and binaries need no change; a test of 20 s or more belongs in `slow-tests.txt`, else it counts as 2.5 s and the split gets uneven (nothing else). Seconds per test: `docker logs -t` of the kept containers.
 - **No test can be lost.** The run fails if: a binary cannot list its tests; a shard did not pass exactly its tests (libtest accepts unknown names silently) or skipped one that is not for the Pebble leg; a container fails; the shards saw different test lists, or together did not run each test exactly once. `tests/e2e_shards.rs` (plain `cargo test`) breaks each of these on purpose.
 - `--shards 1` is one normal run, in any runner mode (CI's Pebble leg).
 

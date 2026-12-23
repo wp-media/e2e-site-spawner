@@ -1,7 +1,19 @@
-# Tests that wait for a real 60 s limit: NAME SECONDS. Only balances the shards
-# (shards.sh): a test that is not listed still runs. List only tests far slower
-# than the rest; a name that no longer exists fails the run.
-test_hanging_nginx_ends_at_the_limit_and_undoes_as_root 62
+# Tests of 20 s or more: NAME SECONDS (mean of a 4-shard run on MariaDB and one
+# on MySQL). They wait for a real 60 s limit or install WordPress several times.
+# Only balances the shards (shards.sh): a test that is not listed still runs and
+# counts as 2.5 s, the average of the others. A name that no longer exists fails
+# the run.
+test_hanging_nginx_ends_at_the_limit_and_undoes_as_root 68
 test_unload_survives_a_failing_or_hanging_nginx_as_root 61
-test_unload_after_a_first_reload_killed_at_its_limit_as_root 62
-spawn_first_reload_killed_at_its_limit_as_root 62
+test_unload_after_a_first_reload_killed_at_its_limit_as_root 60
+spawn_first_reload_killed_at_its_limit_as_root 60
+test_unwritable_output_lost_login_is_reported_as_root 51
+update_half_installed_administrator_is_completed_by_hand_as_root 40
+test_non_admin_update_and_manual_finish_as_root 36
+spawn_setup_steps_fail_without_showing_a_password_as_root 33
+spawn_setup_returns_working_logins_as_root 33
+update_setup_after_an_interrupted_install_as_root 32
+finish_setup_as_root 27
+spawn_setup_returns_profile_passwords_as_root 25
+spawn_setup_with_a_lost_document_as_root 22
+test_urls_port_443_taken_never_switches_as_root 21
