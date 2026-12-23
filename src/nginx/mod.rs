@@ -3,6 +3,10 @@
 //! This module exposes the building blocks used to generate, validate,
 //! and apply Nginx configurations for managed sites.
 
+/// Where a site config looks for ACME challenges: recognised and replaced as
+/// exact text.
+pub mod challenge;
+
 /// Runs the `nginx` program under a time limit.
 mod command;
 

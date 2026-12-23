@@ -113,6 +113,16 @@ pub const ACME_CONFIG_HOME: &str = "/root/.acme.sh";
 /// [`crate::utils::acme_bin`].
 pub const ACME_SH_FALLBACK_PATH: &str = "/root/.acme.sh/acme.sh";
 
+/// Directory outside every site in which Nginx looks for ACME HTTP-01 tokens
+/// first: `<ACME_CHALLENGE_ROOT>/.well-known/acme-challenge/<token>`. A token
+/// that is not there is looked up in the site's own directory, so everything
+/// works without this directory.
+///
+/// Site roots are writable by any local user, who could redirect what acme.sh
+/// writes there as root. e2sp does not use this directory as webroot yet: see
+/// `docs/plans/acme-challenge-dir.md` (P3).
+pub const ACME_CHALLENGE_ROOT: &str = "/var/lib/e2sp/acme";
+
 /// Directory for Nginx site configuration files.
 ///
 /// Each spawned site gets its own `.conf` file in this directory.
@@ -142,6 +152,7 @@ pub const NGINX_CONF_D_PATH: &str = "/etc/nginx/conf.d";
 /// The template contains placeholders that are replaced during site creation:
 /// - `!{{site_name}}!` - The domain name
 /// - `!{{site_path}}!` - The document root path
+/// - `!{{acme_root}}!` - [`ACME_CHALLENGE_ROOT`]
 /// - `!{{php_fpm_socket}}!` - The PHP-FPM socket path
 ///
 /// # Contents
@@ -164,6 +175,7 @@ pub const NGINX_HTTP_TEMPLATE: &str = include_str!("./assets/http.conf.template"
 /// The template contains placeholders that are replaced during site creation:
 /// - `!{{site_name}}!` - The domain name
 /// - `!{{site_path}}!` - The document root path
+/// - `!{{acme_root}}!` - [`ACME_CHALLENGE_ROOT`]
 /// - `!{{php_fpm_socket}}!` - The PHP-FPM socket path
 /// - `!{{ssl_path}}!` - Path to SSL certificates
 ///

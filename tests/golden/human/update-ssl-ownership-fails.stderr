@@ -1,4 +1,4 @@
 ✗ Failed to set SSL directory ownership: Failed to set permissions: User 'golden-gone' not found
   HTTPS still works; fix it with: sudo chown -R golden-gone:root /etc/nginx/ssl/golden-up-https.e2sp.test
-<DATE> [warn] <PID>: the "listen ... http2" directive is deprecated, use the "http2" directive instead in /etc/nginx/conf.d/golden-up-https.e2sp.test.conf:34
+<DATE> [warn] <PID>: the "listen ... http2" directive is deprecated, use the "http2" directive instead in /etc/nginx/conf.d/golden-up-https.e2sp.test.conf:40
 <DATE> [notice] <PID>: signal process started
