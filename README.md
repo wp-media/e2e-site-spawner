@@ -692,7 +692,7 @@ Warnings: `acme_unusable` (acme.sh cannot be asked, but nothing on the disk says
 - Without any of `--php`, `--wp` and `--ssl` nothing is looked at, not even the name: `ok: true`, `steps: []`, everything but `site` is `null`.
 - `result` is `null` when the run was refused before its first step (`state` is `unchanged`) or hit a bug (`internal_error`).
 
-`steps` has every requested part in the order it ran (`php`, `wordpress`, `ssl`; an `ssl` that has nothing to do comes first), then `nginx_reload`, only if nginx could not be checked or reloaded (first, if that failed before the steps: `ssl` is then `skipped`, but another part can be `changed` and live), and `wordpress_urls`, only if `--ssl` met a WordPress that was there before:
+`steps` has every requested part in the order it ran (`php`, `wordpress`, `ssl`; an `ssl` that has nothing to do comes first), then `nginx_reload`, only if nginx could not be checked or reloaded, beyond what a failed step says already (first, if that failed before the steps: `ssl` is then `skipped`, but another part can be `changed` and live), and `wordpress_urls`, only if `--ssl` met a WordPress that was there before:
 
 | `status` | Meaning |
 | --- | --- |

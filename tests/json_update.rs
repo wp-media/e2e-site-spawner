@@ -39,6 +39,13 @@ const RELOAD: &str = "nginx -t && nginx -s reload";
 const RELOADS_FAIL: &str = "[ \"$1\" != -s ] || { echo 'nginx: injected' >&2; exit 1; }\n\
      exec /usr/sbin/nginx \"$@\"";
 
+/// nginx whose second check and every reload fail.
+const CHECK_2_AND_RELOADS_FAIL: &str = "echo \"$*\" >> \"$dir/runs\"\n\
+     case \"$1:$(grep -cx -e -t \"$dir/runs\")\" in\n\
+     -t:2|-s:*) echo 'nginx: injected' >&2; exit 1 ;;\n\
+     esac\n\
+     exec /usr/sbin/nginx \"$@\"";
+
 /// The password e2sp writes into `wp-config.php`; the document leaves it out.
 const DB_PASSWORD: &str = "pleaseadvise";
 
@@ -294,6 +301,16 @@ fn update_php_as_root() {
         assert_eq!(endings(&result), [("php", "failed")]);
         assert_eq!(rollback(&error), [("nginx_config", true)]);
         assert!(error.recovery.is_empty());
+        // The same document if the fault stays: it is one failure.
+        let stays = Stubs::nginx("-t", 2, NGINX_BREAKS).e2sp(&args);
+        assert_eq!((&stays.stdout, &stays.stderr), (&out.stdout, &out.stderr));
+        // But if only the reload fails after that, it is another one.
+        let stubs = Stubs::new().with("nginx", CHECK_2_AND_RELOADS_FAIL);
+        let (error, result) = failed(&stubs.e2sp(&args), "update_failed", "partial");
+        let two = [("php", "failed"), ("nginx_reload", "failed")];
+        assert_eq!(endings(&result), two);
+        assert_eq!(error.recovery, [RELOAD]);
+        recover(&error);
 
         let out = Stubs::nginx("-t", 3, NGINX_FAILS).e2sp(&args);
         golden.check("undone", 1, &out);
@@ -519,6 +536,13 @@ fn update_ssl_as_root() {
         let (error, _) = failed(&out, "nginx_config_failed", "rolled_back");
         let all = [("nginx_config", true), certificate[0], certificate[1]];
         assert_eq!(rollback(&error), all);
+        // The same if the fault stays.
+        respawn_static(&site);
+        let out = Stubs::nginx("-t", 2, NGINX_BREAKS).e2sp(&ssl);
+        let (error, result) = failed(&out, "nginx_config_failed", "rolled_back");
+        assert_eq!(endings(&result), [("ssl", "failed")]);
+        assert_eq!(rollback(&error), all);
+        assert!(error.recovery.is_empty() && !Path::new(&ssl_dir).exists());
 
         // nginx rejects both changes together. acme.sh has reloaded it with the
         // new PHP version.
@@ -561,9 +585,15 @@ fn update_ssl_as_root() {
         assert_eq!(endings(&result), not_loaded);
         assert_eq!(error.recovery, [RELOAD]);
 
+        // HTTPS was live when a step met a fault that stays: also one failure.
+        let back = update_args(&site, &["--php", "8.5", "--ssl"]);
+        let out = Stubs::nginx("-t", 3, NGINX_BREAKS).e2sp(&back);
+        let (error, result) = failed(&out, "nginx_config_failed", "rolled_back");
+        assert_eq!(endings(&result), [("ssl", "unchanged"), ("php", "failed")]);
+        assert!(error.recovery.is_empty());
+
         // Only that reload fails: the one after `--php` makes everything live,
         // but HTTPS was never judged.
-        let back = update_args(&site, &["--php", "8.5", "--ssl"]);
         let with_php = [not_loaded[0], not_loaded[1], ("php", "changed")];
         let out = Stubs::nginx("-s reload", 1, NGINX_FAILS).e2sp(&back);
         let (error, result) = failed(&out, "nginx_reload_failed", "partial");
