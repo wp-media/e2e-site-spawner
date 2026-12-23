@@ -1,4 +1,4 @@
-//! What the root tests of `spawn` share (`human_golden.rs`, `json_spawn.rs`):
+//! What the root tests with injected failures share (`human_golden.rs`, `json_spawn.rs`):
 //! runs of e2sp in a known environment, guards that remove what a test leaves,
 //! and ways to make each step fail offline.
 
@@ -388,6 +388,10 @@ pub const WORDPRESS_FILES: [&str; 3] = ["index.php", "wp-config-sample.php", "wp
 
 /// nginx failing in a way its real version would not word.
 pub const NGINX_FAILS: &str = "{ echo 'nginx: injected' >&2; false; }";
+
+/// [`NGINX_FAILS`] for this and every later command of the stub.
+pub const NGINX_BREAKS: &str =
+    "{ printf '#!/bin/sh\\necho nginx: injected >&2; exit 1\\n' >\"$0\"; exec \"$0\"; }";
 
 /// Panics if anything of `site` is left but what `acme.sh --remove` keeps.
 pub fn assert_unregistered(site: &Site) {

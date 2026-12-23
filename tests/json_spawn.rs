@@ -1051,9 +1051,6 @@ fn spawn_ends_partial_when_nginx_stays_broken_as_root() {
         return;
     }
     const RECOVERY: &str = "nginx -t && nginx -s reload";
-    // From its second reload on, every nginx command fails.
-    let broken =
-        "{ printf '#!/bin/sh\\necho nginx: injected >&2; exit 1\\n' >\"$0\"; exec \"$0\"; }";
     let site = Site::fresh("json-broken.e2sp.test");
     let args = ["spawn", site.0, "--no-wp", "--json"];
     let recover = || {
@@ -1062,7 +1059,7 @@ fn spawn_ends_partial_when_nginx_stays_broken_as_root() {
         assert_nothing_left(&site);
     };
 
-    let error = document(&Stubs::nginx("-s reload", 2, broken).e2sp(&args)).error;
+    let error = document(&Stubs::nginx("-s reload", 2, NGINX_BREAKS).e2sp(&args)).error;
     let error = error.expect("error");
     assert_eq!(
         (&*error.code, &*error.state),
@@ -1078,7 +1075,7 @@ fn spawn_ends_partial_when_nginx_stays_broken_as_root() {
     assert_eq!(error.recovery, [RECOVERY]);
     recover();
 
-    let stubs = Stubs::nginx("-s reload", 2, broken);
+    let stubs = Stubs::nginx("-s reload", 2, NGINX_BREAKS);
     let lost = run_into(&args, &[("PATH", &stubs.path())], full_disk());
     assert_eq!(lost.status.code(), Some(3));
     let log = log(&lost);
