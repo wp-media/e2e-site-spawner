@@ -962,22 +962,10 @@ mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    // Counter for unique test directory names
-    static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-    // Helper function to create test paths in /tmp with unique names
-    fn create_test_dir() -> std::path::PathBuf {
-        let counter = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
-        let test_dir = format!("/tmp/nginx_test_{}_{}", std::process::id(), counter);
-        fs::create_dir_all(&test_dir).unwrap();
-        std::path::PathBuf::from(test_dir)
-    }
-
-    // Helper to clean up test directories
-    fn cleanup_test_dir(path: &std::path::Path) {
-        let _ = fs::remove_dir_all(path);
+    /// Creates a `TempDir` under `/tmp`, an allowed nginx prefix.
+    fn tmp_dir() -> tempfile::TempDir {
+        tempfile::TempDir::new_in("/tmp").unwrap()
     }
 
     // ===== Path Validation Tests =====
@@ -1088,8 +1076,8 @@ mod tests {
     /// Tests successful creation of a valid nginx configuration file
     #[test]
     fn test_create_valid_nginx_file() {
-        let test_dir = create_test_dir();
-        let file_path = test_dir.join("test.conf");
+        let test_dir = tmp_dir();
+        let file_path = test_dir.path().join("test.conf");
         let content = "server { listen 80; server_name example.com; }";
 
         let result = create_nginx_file(file_path.to_str().unwrap(), content);
@@ -1113,14 +1101,12 @@ mod tests {
                 "File should have 644 permissions"
             );
         }
-
-        cleanup_test_dir(&test_dir);
     }
 
     /// Tests creation with various valid nginx configurations
     #[test]
     fn test_create_nginx_file_various_configs() {
-        let test_dir = create_test_dir();
+        let test_dir = tmp_dir();
 
         let test_cases = vec![
             ("minimal.conf", "server { listen 80; }"),
@@ -1142,15 +1128,13 @@ mod tests {
         ];
 
         for (filename, content) in test_cases {
-            let file_path = test_dir.join(filename);
+            let file_path = test_dir.path().join(filename);
             let result = create_nginx_file(file_path.to_str().unwrap(), content);
             assert!(result.is_ok(), "Failed to create {}", filename);
 
             let written = fs::read_to_string(&file_path).unwrap();
             assert_eq!(written, content);
         }
-
-        cleanup_test_dir(&test_dir);
     }
 
     /// Tests that path traversal attempts are rejected during file creation
@@ -1163,8 +1147,8 @@ mod tests {
     /// Tests that non-.conf files are rejected
     #[test]
     fn test_reject_non_conf_extension() {
-        let test_dir = create_test_dir();
-        let file_path = test_dir.join("test.txt");
+        let test_dir = tmp_dir();
+        let file_path = test_dir.path().join("test.txt");
 
         let result = create_nginx_file(file_path.to_str().unwrap(), "content");
         assert!(matches!(result, Err(FileCreationError::InvalidPath(_))));
@@ -1180,8 +1164,8 @@ mod tests {
     /// Tests that empty content is rejected
     #[test]
     fn test_reject_empty_content() {
-        let test_dir = create_test_dir();
-        let file_path = test_dir.join("test.conf");
+        let test_dir = tmp_dir();
+        let file_path = test_dir.path().join("test.conf");
 
         // Test various forms of empty content
         let empty_contents = vec!["", "   ", "\t\n", "\n\n\n"];
@@ -1194,15 +1178,13 @@ mod tests {
                 content.escape_debug()
             );
         }
-
-        cleanup_test_dir(&test_dir);
     }
 
     /// Tests that existing files cannot be overwritten
     #[test]
     fn test_reject_existing_file() {
-        let test_dir = create_test_dir();
-        let file_path = test_dir.join("test.conf");
+        let test_dir = tmp_dir();
+        let file_path = test_dir.path().join("test.conf");
         let content = "server { listen 80; }";
 
         // Create file first time - should succeed
@@ -1221,15 +1203,13 @@ mod tests {
         } else {
             panic!("Expected FileWriteFailed error");
         }
-
-        cleanup_test_dir(&test_dir);
     }
 
     /// Tests that parent directories are created if missing
     #[test]
     fn test_create_parent_directories() {
-        let test_dir = create_test_dir();
-        let nested_path = test_dir.join("nested/deep/dir/test.conf");
+        let test_dir = tmp_dir();
+        let nested_path = test_dir.path().join("nested/deep/dir/test.conf");
         let content = "server { listen 80; }";
 
         let result = create_nginx_file(nested_path.to_str().unwrap(), content);
@@ -1238,8 +1218,6 @@ mod tests {
 
         // Verify all parent directories were created
         assert!(nested_path.parent().unwrap().exists());
-
-        cleanup_test_dir(&test_dir);
     }
 
     // ===== Overwrite Tests =====
@@ -1255,11 +1233,6 @@ mod tests {
         let owner = fs::metadata(&temp).unwrap().uid();
         let found = crate::nginx::temp_files::temp_files_of(&target, owner);
         assert_eq!(found.unwrap(), [temp]);
-    }
-
-    /// Creates a `TempDir` under `/tmp`, an allowed nginx prefix.
-    fn tmp_dir() -> tempfile::TempDir {
-        tempfile::TempDir::new_in("/tmp").unwrap()
     }
 
     /// Overwriting an existing file replaces its contents and keeps its mode.
@@ -1444,8 +1417,8 @@ mod tests {
     /// Tests successful appending to an existing file
     #[test]
     fn test_append_to_existing_file() {
-        let test_dir = create_test_dir();
-        let file_path = test_dir.join("test.conf");
+        let test_dir = tmp_dir();
+        let file_path = test_dir.path().join("test.conf");
         let initial_content = "server { listen 80; }";
         let append_content = "location / { return 200; }";
 
@@ -1464,15 +1437,13 @@ mod tests {
             full_content,
             format!("{}\n{}", initial_content, append_content)
         );
-
-        cleanup_test_dir(&test_dir);
     }
 
     /// Tests multiple appends maintain proper formatting
     #[test]
     fn test_multiple_appends() {
-        let test_dir = create_test_dir();
-        let file_path = test_dir.join("test.conf");
+        let test_dir = tmp_dir();
+        let file_path = test_dir.path().join("test.conf");
 
         // Create initial file
         create_nginx_file(file_path.to_str().unwrap(), "server {").unwrap();
@@ -1499,15 +1470,13 @@ mod tests {
         for (i, expected) in appends.iter().enumerate() {
             assert_eq!(lines[i + 1], *expected);
         }
-
-        cleanup_test_dir(&test_dir);
     }
 
     /// Tests that appending to non-existent files fails
     #[test]
     fn test_append_to_non_existent_file() {
-        let test_dir = create_test_dir();
-        let file_path = test_dir.join("nonexistent.conf");
+        let test_dir = tmp_dir();
+        let file_path = test_dir.path().join("nonexistent.conf");
 
         let result = append_to_nginx_file(file_path.to_str().unwrap(), "content");
         assert!(result.is_err());
@@ -1520,15 +1489,13 @@ mod tests {
         } else {
             panic!("Expected FileWriteFailed error");
         }
-
-        cleanup_test_dir(&test_dir);
     }
 
     /// Tests that empty content cannot be appended
     #[test]
     fn test_append_empty_content() {
-        let test_dir = create_test_dir();
-        let file_path = test_dir.join("test.conf");
+        let test_dir = tmp_dir();
+        let file_path = test_dir.path().join("test.conf");
 
         // Create initial file
         create_nginx_file(file_path.to_str().unwrap(), "server { }").unwrap();
@@ -1545,8 +1512,6 @@ mod tests {
             );
             assert!(matches!(result, Err(FileCreationError::InvalidPath(_))));
         }
-
-        cleanup_test_dir(&test_dir);
     }
 
     /// Tests append with path validation
@@ -1570,8 +1535,8 @@ mod tests {
     /// Tests the complete workflow: create, append, and verify
     #[test]
     fn test_complete_workflow() {
-        let test_dir = create_test_dir();
-        let file_path = test_dir.join("workflow.conf");
+        let test_dir = tmp_dir();
+        let file_path = test_dir.path().join("workflow.conf");
         let path_str = file_path.to_str().unwrap();
 
         // Step 1: Create initial config
@@ -1591,8 +1556,6 @@ mod tests {
         assert!(final_content.contains("listen 80"));
         assert!(final_content.contains("location /"));
         assert!(final_content.ends_with("}\n}"));
-
-        cleanup_test_dir(&test_dir);
     }
 
     /// Tests concurrent file operations behavior
@@ -1601,8 +1564,8 @@ mod tests {
         use std::sync::{Arc, Barrier};
         use std::thread;
 
-        let test_dir = create_test_dir();
-        let file_path = Arc::new(test_dir.join("concurrent.conf"));
+        let test_dir = tmp_dir();
+        let file_path = Arc::new(test_dir.path().join("concurrent.conf"));
         let barrier = Arc::new(Barrier::new(2));
 
         // Create initial file
@@ -1633,8 +1596,6 @@ mod tests {
         let content = fs::read_to_string(file_path.as_ref()).unwrap();
         assert!(content.contains("# Thread 1"));
         assert!(content.contains("# Thread 2"));
-
-        cleanup_test_dir(&test_dir.to_path_buf());
     }
 
     // ===== Nginx Reload Tests =====
