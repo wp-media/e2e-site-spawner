@@ -77,6 +77,10 @@ codes! {
         FilesystemFailed = "filesystem_failed",
         /// e2sp panicked: a bug.
         InternalError = "internal_error",
+        /// Another e2sp run is active.
+        Busy = "busy",
+        /// The lock file cannot be used.
+        LockFailed = "lock_failed",
         /// The nginx configuration is broken already.
         NginxInvalid = "nginx_invalid",
         /// Not a domain name, or too long for a database name.

@@ -46,3 +46,5 @@ warning grant_not_revoked
 warning mysql_session_not_ended
 warning ssl_ownership_failed
 warning index_not_created
+error busy
+error lock_failed

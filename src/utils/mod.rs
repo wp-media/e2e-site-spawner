@@ -24,6 +24,9 @@ pub mod fs_atomic;
 /// Creates files and directories, undoing a creation that fails halfway.
 pub mod fs_new;
 
+/// One lock per host, so that e2sp runs take turns.
+pub mod host_lock;
+
 /// Leftovers of a site name without an e2sp config (`delete` guard).
 pub mod leftovers;
 
