@@ -51,7 +51,7 @@ Every field listed in this contract is always present; "no value" is `null` or `
 | `message` | string | One line for people |
 | `details` | string array | More lines for people |
 | `state` | string | `unchanged`: this run changed nothing. `rolled_back`: it changed something, and all of it is undone. `partial`: a change remains (wanted or not), or e2sp cannot prove otherwise. **When in doubt: `partial`**. Four harmless leftovers never count: see below |
-| `recovery` | string array | Shell commands, to run as root in order, that finish or undo **only what this run touched**. `[]`: nothing to run, or a person must look |
+| `recovery` | string array | Shell commands, to run as root in order, that finish or undo **only what this run touched** (one exception: the invariant below). `[]`: nothing to run, or a person must look |
 | `rollback` | array or null | `[{step, ok, message}]` in execution order; `null` when no rollback ran |
 
 **Not counted in `state` (decided):** `unchanged` and `rolled_back` ignore exactly these four harmless leftovers:
@@ -63,7 +63,9 @@ Every field listed in this contract is always present; "no value" is `null` or `
 
 **Invariant: e2sp's rollback and `recovery` never destroy anything this run did not create.** So a failed spawn names its exact leftovers, e.g. `rm -r /var/www/html/<site>`, and never `e2sp delete --force`: that removes everything carrying the name, including an acme.sh registration that existed before. (`delete` itself removes what the user asked for; its recovery may repeat that command.)
 
-**Run `recovery` immediately, before any other run for this name; otherwise discard it.** Later, the same path or database name can belong to a new site.
+**One exception (decided): `wordpress_incomplete`**, the only `unchanged` with `recovery`. The command deletes the tables that an earlier, interrupted `core install` left, as `--setup` can never work before that. Nothing can be lost: it is only given if the database has nothing but tables of WordPress itself, all proven empty, and no other site may use it ([J5.3](#j53-update---setup---json)). e2sp never runs it itself.
+
+**Run `recovery` immediately, before any other run for this name; otherwise discard it.** Later, the same path or database name can belong to a new site, and the database that `wordpress_incomplete` empties can hold a finished one.
 
 ### Text and passwords
 
@@ -354,7 +356,7 @@ The numbers are those of the phases; code and tests refer to them.
   - The document escapes control characters from U+007F on, line separators (U+0085, U+2028, U+2029) and invisible or text-reversing characters as `\uXXXX`: some readers split lines there (Python's `splitlines`), terminals obey some. Parsed values are the same.
   - A secret in the WP-CLI output of an error becomes `***`, in human mode too (`WpCliError::redacted`; `utils::redact` cleans the text first, or cleaning would put the halves of a secret together): PHP of the site can write anything there. Every secret of the run, not only the step's own. Only the exact value, from 8 bytes on; an escaped or cut form is not recognized.
   - A lost document of a success always says that the site was created and stays; with generated passwords, the reset commands follow. After a `partial` failure the `recovery` commands follow.
-  - A deactivated site is `site_deactivated` with the `activate` hint also if its directory exists, as it normally does, in human mode too. An active config next to it, or a directory alone, is `site_exists`.
+  - A deactivated site is `site_deactivated` with the `activate` hint also if its directory exists, as it normally does, in human mode too. An active config is `site_exists`; a directory alone is `leftovers_found`, as for `delete`: to `update` and `activate` it is no site either (`site_not_found`).
   - What nginx says about a failed reload is printed apart, so the document adds it: to `details`, and to the `nginx_reload` step of the rollback (`ReloadError::with_output`, `sites::StillLoaded`).
   - The log says `Login: see the JSON result` where the login would be.
 
@@ -411,7 +413,8 @@ This is the worst case: a language download that hangs after the database exists
   - **`recovery` must differ:** `delete <site> --force` would remove what this run kept because it was not proven. After such a run `recovery` must not contain `--force`: name the exact rest, or `[]`.
 - **`removed` is never said of something that was not there,** or the rule above would later turn it into another status. So the document tells a missing site directory and a missing database as `absent`, although the text only says `ok`. `db::drop_database_if_present` asks before the drop: the note of `DROP DATABASE IF EXISTS` is missing with `sql_notes = 0` or `max_error_count = 0`, and MariaDB is going to remove `sql_notes`.
 - Codes of failed steps: `site_directory`, `nginx_config`, `ssl_directory` → `filesystem_failed`; `acme_registration` → `ssl_failed`; `database` → `database_failed`, also when it is not dropped because nobody can tell which sites use it. A grant that stays is only the warning `grant_not_revoked`, exit 0.
-- Nothing to delete → `ok: true`, `existed: false`. `steps` has only a `kept` database that another site uses, so that "is anything left?" has the same answer in every run, a failed `nginx_reload`, and the `absent` database of the next line.
+- Nothing to delete → `ok: true`, `existed: false`. `steps` has only a `kept` database that another site uses, so that "is anything left?" has the same answer in every run, a failed `nginx_reload`, and the two `absent` entries of the next lines.
+- **Temporary configs** (`nginx::temp_files`: `conf.d/.<site>.conf.<pid>.<hash>.tmp`, regular files of root), left by a run killed while it replaced the config, are removed, one `nginx_config` entry each. If the site does not exist: one `absent` entry with a message, `existed: false`.
 - **A grant without its database** (a run killed between `DROP` and `REVOKE`) is revoked in every `delete`, also when nothing else of the site exists, but never if another configured site may use the name, or if the database exists. The `database` step is then `absent` with a message, **not `removed`**: no data was there. `existed` stays `false`: a grant alone is no site. If the revoke fails: warning `grant_not_revoked`, exit 0.
 - **Nothing to delete reloads nginx too** (`nginx -t`, reload; silent if both work): after a `delete` killed before its reload nothing is left on the disk, but nginx still serves the site, HTTPS included, and a repeat must end that. If it fails: rows 1 and 2 below with `existed: false`, also `partial`: this run changed nothing, but e2sp cannot prove that nothing of the site remains. In human mode this is exit 1 as well (was 0), also with a stopped nginx.
 - Outcome after the removals (state always `partial`):
@@ -439,7 +442,7 @@ This is the worst case: a language download that hangs after the database exists
 
 **After the run, `ssl`, `php_version` and `url` are read from the config on disk**, never from the request: an undone change must not show up as done. `null` if unreadable. `ssl` and `php_version` use the detection of `list`. **`url` is `https` only if e2sp's HTTPS block is active on port 443 with e2sp's certificate** (`https_block_in`), as for `--setup`: with a disabled or edited block `ssl` is `true`, as in `list`, but only `http` is sure to work. `wordpress`: `null` unless `--wp` or `--setup` was requested and `wp-config.php` exists at the end. With `--wp` alone: `installed: false` if this run added the files, also if a later part of the step failed, `null` if they were there before; `users: []`.
 
-**No update requested** (before the name is even checked): `ok: true`, `steps: []`, everything else except `site` is `null`.
+**No update requested:** name, nginx configuration and site are checked as in every update (or a script that builds an empty flag list gets a success for a site that does not exist); then `ok: true`, `steps: []`, everything else except `site` is `null`. No reload.
 
 **Failed steps:**
 
@@ -455,19 +458,22 @@ This is the worst case: a language download that hangs after the database exists
 | `wordpress` | download or extraction | `wordpress_download_failed` | partial: files may be there |
 | `wordpress` | database not created | `database_failed` | partial: files stay |
 | `wordpress` | `wp-config.php`, uploads directory or ownership | `filesystem_failed` | partial |
-| `ssl` | HTTPS block exists but is disabled, edited, not e2sp's, not live (expired certificate included), the config refers to the SSL directory (`ExistingSsl`), or the WordPress URLs cannot be read | `already_enabled` | unchanged |
-| `ssl` | SSL directory exists and the config does not refer to it | `leftovers_found` | unchanged |
+| `ssl` | e2sp's HTTPS block is commented out (or only its `listen`), or not live (expired certificate included), or that cannot be checked | `https_not_working` | unchanged |
+| `ssl` | the config has TLS that e2sp does not recognise (edited, not e2sp's), or only e2sp's marker or a mention of the SSL directory (`ExistingSsl`) | `already_enabled` | unchanged |
+| `ssl` | SSL directory exists, the config does not refer to it, and no other config uses it (`nginx::dir_use`: `nginx -T`, `conf.d`) | `leftovers_found` | unchanged |
+| `ssl` | the same, but another config uses it, or that cannot be checked: no `rm` is suggested, it would break nginx for the whole host | `files_in_use` | unchanged |
 | `ssl` | registration cannot be checked | `ssl_failed` | unchanged |
 | `ssl` | SSL directory not created | `filesystem_failed` | unchanged; partial with `Leftover` |
 | `ssl` | certificate not issued or installed | `ssl_failed` | rolled_back; partial if the directory or the new registration stayed |
 | `ssl` | config not read or not extended | `filesystem_failed` | as above; partial if the restore failed |
 | `ssl` | `nginx -t` fails with the HTTPS block | `nginx_config_failed` | same |
 
+- **`https_not_working` has its own code (decided):** `already_enabled` sounds harmless, so a tool would take an expired certificate for done.
 - PHP already at that version: `unchanged`, no error, but see the next point. SSL not tried because PHP failed: `skipped`, not a failure of its own.
 - **nginx always gets a reload in this run.** If no step changed the config, `update` runs `cli::catch_up` as `delete` and the toggles do: silent if it works, human mode too, not for "no update requested"; before `wordpress_urls` and `setup`. Else the repeat of a run that ended before its reload says "nothing to change" while nginx runs the old PHP version. Also if a step failed (`--php X --wp` on a site that has WordPress), unless that step left the config modified. If it fails (and is no known fault, see `CheckFailed` below): step `nginx_reload`, `failed`, with its code; state `partial`; `recovery`: see "Combining".
   - **With `--ssl` on an existing HTTPS block, the reload comes before `check_site_https`** (`UrlSwitch::prepare`), and not again at the end. If it fails, nobody can tell whether HTTPS works: `nginx_reload` is `failed` as above and `ssl` `skipped` (`UrlSwitch::NotLoaded`); the other steps still run.
   - **At most one `nginx_reload` entry per run:** if the reload after the steps fails too, it joins the first (messages of both in order, the later code, the worse state). If only the first failed, the entry stays, next to e.g. a `php: changed` that is live by then: exit 1 is right, as HTTPS was never judged.
-- **`--ssl` on a site that already serves HTTPS is a no-op** (exit 0, `UrlSwitch::AlreadyEnabled`): `ssl` is `unchanged`, `ok: true`. Same with other flags, `--setup` included. Only the refusals in the table give `already_enabled` (exit 1).
+- **`--ssl` on a site that already serves HTTPS is a no-op** (exit 0, `UrlSwitch::AlreadyEnabled`): `ssl` is `unchanged`, `ok: true`. Same with other flags, `--setup` included. Only the refusals in the table fail (exit 1).
 
 **Final nginx result** (`NginxApply`):
 
@@ -492,11 +498,14 @@ This is the worst case: a language download that hangs after the database exists
 | Nothing to switch | `unchanged` | same warnings |
 | Multisite | `unchanged` | warning `wordpress_multisite` |
 | WordPress not installed yet | `unchanged` | there is nothing to switch yet |
-| Site or WP-CLI cannot be asked | `skipped` | warning `wordpress_urls_unknown`; `ok: true`, exit 0 as today (decided): consumers check for `skipped`, see the README |
+| Site or WP-CLI cannot be asked, certificate new | `skipped` | warning `wordpress_urls_unknown`; `ok: true`, exit 0 as today (decided): consumers check for `skipped`, see the README |
+| The same, HTTPS set up before and live (`UrlSwitch::UrlsUnknown`) | `failed` | `wordpress_urls_failed`, state unchanged: `ssl` is `unchanged`, as HTTPS works |
+| The same, HTTPS not live or nginx not reloaded | `skipped` | warning `wordpress_urls_unknown`, next to the failed `ssl` or `nginx_reload` |
 | Postponed because the reload failed | `skipped` | |
-| HTTPS not live (expired certificate included), or any URL not switched (write failed, read-back failed, a plugin overrides it) | `failed` | `wordpress_urls_failed`, state unchanged only if HTTPS is not live, or every write failed and both database rows are what they were; else partial (also for an overridden value: the option was written) |
+| A URL is to be switched, but HTTPS is not live (expired certificate included) | `failed` | `https_not_working`, state unchanged: one code for dead HTTPS, whatever the stored URLs are |
+| Any URL not switched (write failed, read-back failed, a plugin overrides it) | `failed` | `wordpress_urls_failed`, state unchanged only if every write failed and both database rows are what they were; else partial (also for an overridden value: the option was written) |
 
-In a **resumed** switch and in the no-op the SSL step does not run (`UrlSwitch::replaces_ssl_step`): `ssl` is `unchanged`, then `wordpress_urls` with what was found. If `--ssl` is refused (`UrlSwitch::Refused`), `ssl` fails with `already_enabled` and `wordpress_urls` still reports what was found; when the refusal is *because* the URLs cannot be read, the human text appears once, in `ssl`, and `wordpress_urls` is `skipped` with the `wordpress_urls_unknown` warning. Each URL is written independently, so a `failed` `wordpress_urls` may have switched one of them.
+In a **resumed** switch and in the no-op the SSL step does not run (`UrlSwitch::replaces_ssl_step`): `ssl` is `unchanged`, then `wordpress_urls` with what was found. If HTTPS is not live (`UrlSwitch::NotLive`), `ssl` fails with `https_not_working` and `wordpress_urls` still reports what was found. Each URL is written independently, so a `failed` `wordpress_urls` may have switched one of them.
 
 **Combining:**
 - `error.code`: the code of the only `failed` entry, or `update_failed` with several. `skipped` and `undone` do not count.
@@ -524,6 +533,7 @@ Entry `setup`. `installed` and `users`:
 | Second check: already installed | `failed`, `wordpress_already_installed` | `true` | `[]`: these passwords are not the site's |
 | Second check: no `wp-config.php` | `failed`, `not_wordpress` | object is `null` | |
 | Second check could not run | `failed`, `setup_preflight_failed` | `null` | `[]`: `core install` never started |
+| Second check: an interrupted install | `failed`, `wordpress_incomplete` | `null` | `[]`: the same |
 | `core install` never started | `failed`, `wordpress_setup_failed` | `false` | `[]` |
 | `core install` started, any failure | `failed`, `wordpress_setup_failed` | `null` | all; administrator `created: null`, others `false` |
 | `core install` says already installed | `failed`, `wordpress_already_installed` | `true` | `[]` |
@@ -533,12 +543,23 @@ Entry `setup`. `installed` and `users`:
 - `wordpress` is `null` without a `wp-config.php` only if `users` is empty: a file that disappears must not take the only copy of a password with it.
 
 - **Credentials are left out only when it is proven that this run's `core install` never started or did nothing.** Proof of "never started" is `NotFound`, `Insecure`, `InsecureParent` or `Io`. **`Spawn` is not proof:** it is also returned after the command ran, even after exit 0 ("writing stdin of…", `bounded_process.rs:652`). Match the variants without a wildcard, so a new one must be classified.
+- **Interrupted install** (`cli::setup::incomplete`, `utils::wp_tables`; both checks). `core install` creates its tables first and stores the address later; WordPress refuses everything in between ("One or more database tables are unavailable"), its own installer included. Measured by cutting the real `core install` (WordPress 7.2) at 18 points:
+
+| Cut | Tables | Answer of a repeat |
+|---|---|---|
+| before the first table | none | works |
+| before the options have a row | all empty, the options table missing or not | `wordpress_incomplete`, `recovery` |
+| before `siteurl` | the options have a row, e.g. only `cron` | `wordpress_incomplete`, `recovery: []` |
+| later | `siteurl` is there | `wordpress_already_installed` |
+
+  - `recovery` also needs: every table is one of WordPress's with the site's prefix (no view, no other table), the database is the one e2sp makes for this site, and no other site or `wp-config.php` may use it. On any doubt `[]`, and the text says why; if somebody else may use the database, it has no command at all.
+  - Asked with `wp db query`: the account, server and client of the reset. `--defaults` in both: WP-CLI skips the host's MySQL option files otherwise, and in the MySQL image the client then looks for the wrong socket. If the database cannot be asked, `setup_preflight_failed` stays.
 - The state of a failed `setup` is `unchanged` if `core install` never started or did nothing, else `partial`.
 - Commands to finish by hand can need a secret on stdin, so they stay in `details`, not in `recovery`.
 - The second user's `created` is `wp_setup::non_admin_state(plan, failed)`: `Created` → `true`, `Unknown` → `null`, `NotCreated` → `false`; after a failed `core install` it is `NotCreated`, as in the table.
 - **Log and `details` are the same lines** (`document_failure_lines`), never with a password: the cause, `Login: see the JSON result`, the commands to finish by hand. The one for a second user that was not created says to use its password from the document, also one from the profile, which the caller may not know. Without `--json` only the cause is recorded, as the printed lines hold passwords.
 - After a `core install` that may have worked, the text says so instead of "WordPress was not installed", which would contradict `installed: null`. Human output decides by `SetupEnd` too and shows the administrator's login, never recorded for the error: a generated password must be shown at least once.
-- **Half an administrator:** WordPress counts as installed as soon as its options exist, then come the user and its role. So the text after such a failure has `wp user create` and `wp user set-role` for the administrator (`complete_admin_steps`): run in order they are right in every case.
+- **Half an administrator:** WordPress counts as installed as soon as its options exist, then come the roles, the user and its role. So the text after such a failure has `wp role reset --all`, `wp user create` and `wp user set-role` for the administrator (`restore_roles_step`, `complete_admin_steps`): run in order they are right in every case. The first one would take capabilities from the standard roles that a plugin added: it is for a new site only.
 - **"Already installed" is proof only as a line of its own** (`check_fresh_install`): WP-CLI repeats the command, title included. As a part of a line without WP-CLI's success line it is `InstallUnknown`.
 - **Lost document:** a reset command for each generated password whose user exists or may exist (`created` not `false`); after `InstallUnknown` also that the user may be missing.
 
