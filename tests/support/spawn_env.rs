@@ -700,6 +700,12 @@ impl Stubs {
         self.with("curl", script)
     }
 
+    /// The archive does not fit on the disk: the real curl finds it full.
+    pub fn full_download_disk(self) -> Self {
+        let script = "exec /usr/bin/curl -sS --output /dev/full file:///etc/passwd";
+        self.with("curl", script)
+    }
+
     /// `PATH` that finds the scripts first.
     pub fn path(&self) -> String {
         let path = std::env::var("PATH").unwrap();

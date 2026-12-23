@@ -844,7 +844,14 @@ fn run_tool(
     })
 }
 
-/// Maps a failed `curl` run to the user-facing error.
+/// curl's exit code "could not write data to a local file system or similar": the
+/// only one of a download that says so (26 and 37 are about reading, 27 is about
+/// memory).
+const CURL_WRITE_ERROR: i32 = 23;
+
+/// Maps a failed `curl` run to the user-facing error, whose text is the same
+/// whether the download failed or the archive could not be written
+/// ([`CURL_WRITE_ERROR`], e.g. a full `/tmp`).
 ///
 /// The `Command failed with status exit status: N:` text is matched by the CI
 /// e2e retry (`.github/workflows/e2e.yml`, `WP_DOWNLOAD_NET_ERROR`): keep both
@@ -852,7 +859,13 @@ fn run_tool(
 /// ([`DownloadLimits::backstop`]) deliberately does not match it: curl
 /// ignoring its own limits is no network blip.
 fn download_error(error: ToolError) -> FileCreationError {
-    FileCreationError::DownloadFailed(match error {
+    let failure = match &error {
+        ToolError::Exit { status, .. } if status.code() == Some(CURL_WRITE_ERROR) => {
+            FileCreationError::FileWriteFailed
+        }
+        _ => FileCreationError::DownloadFailed,
+    };
+    failure(match error {
         ToolError::Spawn(e) => format!("Failed to execute curl: {e}"),
         ToolError::Exit { status, stderr } => {
             format!("Command failed with status {status}:{}", quoted(&stderr))
@@ -951,7 +964,8 @@ fn with_cleanup(
 /// [`FileCreationError::InvalidPath`] if `site_root` is relative (the tools
 /// run from `/`); [`FileCreationError::DownloadFailed`] if curl cannot run or
 /// fails, or the archive cannot be extracted and is not proven intact;
-/// [`FileCreationError::FileWriteFailed`] if an intact one cannot be extracted,
+/// [`FileCreationError::FileWriteFailed`] if curl cannot write the archive, an
+/// intact one cannot be extracted,
 /// or the private directory cannot be created or, after a successful install,
 /// removed. The last two in [`FileCreationError::DownloadLeft`] if the directory
 /// stays.
@@ -1014,8 +1028,8 @@ fn download_and_extract(
 /// [`FileCreationError::DownloadFailed`] if the download fails after all
 /// retries (network, HTTP error, timeout), the archive is damaged, or
 /// `curl`/`tar`/`runuser` are missing; [`FileCreationError::FileWriteFailed`] if
-/// an intact archive cannot be extracted (including where the web server user
-/// cannot write) or that outlives [`WORDPRESS_EXTRACT_TIMEOUT`] (killed);
+/// the archive cannot be written to `/tmp` (e.g. it is full), or an intact one
+/// cannot be extracted (including where the web server user cannot write) or that outlives [`WORDPRESS_EXTRACT_TIMEOUT`] (killed);
 /// [`FileCreationError::InsufficientPermissions`] if `/tmp` is not a
 /// root-owned, sticky (or not world-writable) directory.
 pub fn put_wordpress_in_site_directory(
@@ -4091,6 +4105,25 @@ require_once ABSPATH . 'wp-settings.php';
             fs::write(&tarball, damaged).unwrap();
             assert!(is_download_failure(&absent), "{} bytes", damaged.len());
         }
+    }
+
+    /// A full `/tmp` is not worth a retry, whatever else curl reports may be.
+    #[test]
+    fn only_curls_write_error_is_no_failed_download() {
+        use std::os::unix::process::ExitStatusExt;
+        let error = |raw| {
+            download_error(ToolError::Exit {
+                status: process::ExitStatus::from_raw(raw),
+                stderr: "curl: x".into(),
+            })
+        };
+        assert!(!error(23 << 8).is_download_failure());
+        assert!(error(23 << 8).to_string().contains("exit status: 23:"));
+        // The last one is a signal with that number.
+        for raw in [6 << 8, 18 << 8, 22 << 8, 26 << 8, 27 << 8, 28 << 8, 23] {
+            assert!(error(raw).is_download_failure(), "{raw}");
+        }
+        assert!(download_error(ToolError::Spawn("none".into())).is_download_failure());
     }
 
     #[test]

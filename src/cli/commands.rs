@@ -203,8 +203,9 @@ pub(super) fn leftover_hint(error: &FileCreationError) -> Option<String> {
 }
 
 /// The stable code for WordPress files that were not installed (pure):
-/// `wordpress_download_failed` if another download may help, i.e. it failed or
-/// brought no intact archive, else `filesystem_failed`.
+/// `wordpress_download_failed` if the download failed (also without `curl`) or no
+/// intact archive is proven (also without `tar`), else `filesystem_failed`, e.g.
+/// for a full disk.
 ///
 /// # Arguments
 ///

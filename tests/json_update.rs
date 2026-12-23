@@ -490,6 +490,10 @@ fn update_wordpress_as_root() {
     assert_eq!((error.rollback, result.wordpress), (None, None));
     let damaged = Stubs::new().damaged_wordpress().e2sp(&args);
     failed(&damaged, "wordpress_download_failed", "partial");
+    let full = Stubs::new().full_download_disk().e2sp(&args);
+    let (error, result) = failed(&full, "filesystem_failed", "partial");
+    assert!(log(&full).contains("exit status: 23:"));
+    assert_eq!((error.rollback, result.wordpress), (None, None));
     // The archive is fine, but the web server user cannot write to the site.
     let root = format!("/var/www/html/{}", site.0);
     let locked = with(
