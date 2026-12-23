@@ -295,8 +295,12 @@ pub fn build_cli() -> Command {
                 .long_about("Deactivates the site (making it inaccessible) while preserving all data including files, database, SSL certificates, and Nginx configuration. Refuses (exit 1, nothing changed) a site whose Nginx config is not managed by e2sp. Nginx is reloaded also when the site is deactivated already, so repeating an interrupted run finishes it")
                 .after_help("EXAMPLES:\n    \
                     e2sp deactivate example.e2e.rocketlabsqa.ovh         # Temporarily disable site access\n    \
-                    e2sp deactivate example.e2e.rocketlabsqa.ovh --json  # The same for scripts: one JSON document on stdout\n    \
-                    JSON reference: README, \"Toggle JSON output\"")
+                    e2sp deactivate example.e2e.rocketlabsqa.ovh --json  # For scripts: one JSON document on stdout\n\n\
+                    JSON OUTPUT (--json):\n    \
+                    result.active   whether the site is active now; null if there is no such site (exists: false)\n    \
+                    result.changed  whether this run changed that; nginx is reloaded all the same, so repeat a run that was killed\n    \
+                    error.recovery  commands that finish or undo the run; run them at once, as root, in order\n    \
+                    Full reference: README, \"Use from scripts and agents\"")
                 .arg(
                     site_name_arg("The name of the site to deactivate"),
                 )
@@ -309,8 +313,12 @@ pub fn build_cli() -> Command {
                 .long_about("Reactivates a previously deactivated site, restoring access while keeping all existing data, configuration, and SSL certificates intact. Refuses (exit 1, nothing changed) a site that does not exist or whose Nginx config is not managed by e2sp. Nginx is reloaded also when the site is active already, so repeating an interrupted run finishes it")
                 .after_help("EXAMPLES:\n    \
                     e2sp activate example.e2e.rocketlabsqa.ovh         # Re-enable site access\n    \
-                    e2sp activate example.e2e.rocketlabsqa.ovh --json  # The same for scripts: one JSON document on stdout\n    \
-                    JSON reference: README, \"Toggle JSON output\"")
+                    e2sp activate example.e2e.rocketlabsqa.ovh --json  # For scripts: one JSON document on stdout\n\n\
+                    JSON OUTPUT (--json):\n    \
+                    result.active   whether the site is active now; null if there is no such site (exists: false)\n    \
+                    result.changed  whether this run changed that; nginx is reloaded all the same, so repeat a run that was killed\n    \
+                    error.recovery  commands that finish or undo the run; run them at once, as root, in order\n    \
+                    Full reference: README, \"Use from scripts and agents\"")
                 .arg(
                     site_name_arg("The name of the site to activate"),
                 )
@@ -382,14 +390,14 @@ pub fn build_cli() -> Command {
                             SSL configuration, WordPress installation, and other relevant details")
                 .after_help("EXAMPLES:\n    \
                     e2sp list                  # Show all configured sites\n    \
-                    e2sp list --json           # The same for scripts: one JSON document on stdout\n\n\
+                    e2sp list --json           # For scripts: one JSON document on stdout\n\n\
                     OUTPUT FORMAT:\n    \
                     Managed sites:   <site> - <features> - (active|deactivated)\n    \
                     Unmanaged sites: <site> - (active|deactivated) - not managed by e2sp\n    \
                     Symlinked sites: <site> - (active|deactivated) - not managed by e2sp (symlink)\n\n    \
                     <features> is a comma-separated list, in this order:\n    \
                     • ssl          HTTPS is configured (only when present)\n    \
-                    • wp           WordPress is installed (only when present)\n    \
+                    • wp           There is a wp-config.php; WordPress may still need its wizard (only when present)\n    \
                     • php X.Y      PHP-FPM version (php ? if it cannot be detected)\n\n    \
                     Example:\n    \
                       example.com - ssl, wp, php 8.5 - (active)\n    \
@@ -397,7 +405,11 @@ pub fn build_cli() -> Command {
                     A summary with total, active, deactivated and managed counts follows.\n\n\
                     NOTES:\n    \
                     Sites are detected by scanning Nginx configuration files in /etc/nginx/conf.d/\n    \
-                    Symlinked configs are never followed and always count as unmanaged")
+                    Symlinked configs are never followed and always count as unmanaged\n\n\
+                    JSON OUTPUT (--json):\n    \
+                    result.sites  name, active, managed, symlink, ssl, has_wordpress, php_version of each; null: unknown or not managed\n    \
+                    warnings      config files that are not listed, and why\n    \
+                    Full reference: README, \"Use from scripts and agents\"")
                 .arg(json_arg()),
         )
 }
@@ -947,6 +959,21 @@ mod tests {
                 let (_, toggle) = matches.subcommand().unwrap();
                 assert_eq!(json_requested(toggle), expected, "{args:?}");
             }
+        }
+    }
+
+    /// Every command says the same about `--json`: a block of its own that ends
+    /// with where the rest is.
+    #[test]
+    fn every_command_documents_its_json_output() {
+        for command in build_cli().get_subcommands_mut() {
+            let name = command.get_name().to_string();
+            let json = command.get_arguments().find(|arg| arg.get_id() == JSON_ARG);
+            assert!(json.is_some(), "{name}");
+            let help = command.render_long_help().to_string();
+            assert!(help.contains("\nJSON OUTPUT (--json):\n"), "{name}");
+            let reference = "Full reference: README, \"Use from scripts and agents\"";
+            assert!(help.trim_end().ends_with(reference), "{name}: {help}");
         }
     }
 

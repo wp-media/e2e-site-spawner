@@ -124,6 +124,30 @@ fn not_root_is_a_document() {
     assert!(!log.contains('\u{1b}'), "{log}");
 }
 
+/// The arguments `command` requires, by the usage line of its `--help`: a value
+/// that fits each.
+fn required_values(command: &str) -> Vec<&'static str> {
+    let help = String::from_utf8(e2sp(&[command, "--help"]).stdout).unwrap();
+    let usage = help.lines().find(|line| line.starts_with("Usage: "));
+    let required = usage.expect("usage").matches('<').count();
+    vec!["contract.e2sp.test"; required]
+}
+
+/// A new command without `--json`, or one that does not answer with a document
+/// of its name, fails here.
+#[test]
+fn every_command_answers_with_a_document() {
+    if is_root() {
+        return; // It would really run them.
+    }
+    for command in json::commands(E2SP) {
+        let args = [&[&*command], &*required_values(&command), &["--json"]].concat();
+        let document = document(&e2sp(&args));
+        assert_eq!(document.command.as_deref(), Some(&*command));
+        assert_eq!(refusal(document), "not_root", "{args:?}");
+    }
+}
+
 /// Whatever clap rejects before a `--`, `--json` itself included. A flag that
 /// does not go with `--json` is among them.
 #[test]

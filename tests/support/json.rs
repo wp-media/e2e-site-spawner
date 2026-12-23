@@ -8,7 +8,7 @@
 
 #![allow(dead_code, reason = "each including test crate uses a subset")]
 
-use std::process::Output;
+use std::process::{Command, Output};
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -209,6 +209,25 @@ impl Step {
 pub enum PasswordSource {
     Generated,
     Profile,
+}
+
+/// Every subcommand of the program `e2sp`, as its `--help` lists them.
+///
+/// # Panics
+///
+/// When the list is missing or empty.
+pub fn commands(e2sp: &str) -> Vec<String> {
+    let help = Command::new(e2sp).arg("--help").output().unwrap();
+    let help = String::from_utf8(help.stdout).expect("UTF-8");
+    let (_, list) = help.split_once("\nCommands:\n").expect("the commands");
+    let names = list.lines().take_while(|line| !line.is_empty());
+    let names = names.filter_map(|line| line.split_whitespace().next());
+    let commands: Vec<String> = names
+        .filter(|name| *name != "help") // clap's own
+        .map(String::from)
+        .collect();
+    assert!(!commands.is_empty(), "{help}");
+    commands
 }
 
 /// The document of a finished `--json` run.
