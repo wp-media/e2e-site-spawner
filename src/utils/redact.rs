@@ -184,8 +184,9 @@ mod tests {
     #[test]
     fn a_secret_that_is_a_part_of_another_leaves_no_rest() {
         let secrets = ["Secret-1", "Secret-1-long", "Se\0\0\0\0\0\0cret-1"];
-        assert_hidden("Secret-1-long Secret-1", &secrets, 2);
-        assert_hidden("Secr\0et-1-long Secr\0et-1", &secrets, 2);
+        for text in ["Secret-1-long Secret-1", "Secr\0et-1-long Secr\0et-1"] {
+            assert_eq!(hide_secrets(text, &secrets), "*** ***");
+        }
     }
 
     /// `aab` starts at the second character: a search must not skip it.
