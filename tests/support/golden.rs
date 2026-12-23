@@ -30,8 +30,9 @@ const PASSWORD_MASK: &str = "<PASSWORD>";
 /// [`KNOWN_RUNS`].
 const SECRET_RUN: usize = 16;
 
-/// Longer runs in e2sp's own texts: the host of the WP-CLI download.
-const KNOWN_RUNS: [&str; 1] = ["githubusercontent"];
+/// Longer runs in e2sp's own texts: the host of the WP-CLI download, and the
+/// random part in the names of the temporary configs that a test makes.
+const KNOWN_RUNS: [&str; 2] = ["githubusercontent", "0123456789abcdef"];
 
 /// Prefix nginx puts before its messages: date, time, level, pid#tid.
 static NGINX_PREFIX: LazyLock<Regex> = LazyLock::new(|| {

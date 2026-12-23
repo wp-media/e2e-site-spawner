@@ -28,6 +28,7 @@ use crate::nginx::config::{
 };
 use crate::nginx::dir_use::dir_users;
 use crate::nginx::managed::{ConfigRole, DeleteDecision, SiteConfigs, delete_decision};
+use crate::nginx::temp_files::temp_files_of;
 use crate::nginx::{ReloadError, reload_nginx, reload_nginx_quietly};
 use crate::utils::db::DroppedDatabase;
 use crate::utils::leftovers::{
@@ -35,6 +36,7 @@ use crate::utils::leftovers::{
 };
 use crate::utils::ssl::{self, remove_site_from_acme};
 use crate::utils::term::{err, out, out_part};
+use crate::utils::trust::ROOT_UID;
 use crate::utils::{db, sites};
 
 /// Deletes a site: its directory, its managed nginx configs (active and
@@ -136,6 +138,14 @@ impl Site {
     fn name(&self) -> &str {
         &self.nginx.site_name
     }
+
+    /// The temporary files of its config that a killed run left. None if `conf.d`
+    /// cannot be read: `delete` fails or refuses for that anyway, as it then
+    /// cannot tell who uses the database.
+    fn temp_configs(&self) -> Vec<PathBuf> {
+        let config = Path::new(&self.nginx.nginx_config_file_path);
+        temp_files_of(config, ROOT_UID).unwrap_or_default()
+    }
 }
 
 /// The answer of [`check_delete`].
@@ -233,6 +243,7 @@ fn remove_everything(site: &Site, approved: &Approved) -> Vec<StepReport> {
         remove_site_dir_step(&site.nginx.root),
     )];
     steps.extend(remove_site_configs(&site.configs, &approved.configs));
+    steps.extend(remove_temp_configs(&site.temp_configs()));
     steps.push(report_delete_step(
         Removal::AcmeRegistration,
         "Attempting to remove site from acme (Deactivate SSL renewal)",
@@ -285,8 +296,9 @@ fn load_without_site(site_name: &str, step_failed: bool) -> Option<StepReport> {
 }
 
 /// Ends the `delete` of a site of which nothing exists, after an earlier run that
-/// may have been killed: a grant left by its database is revoked, and nginx, which
-/// may still serve the site from memory, is reloaded ([`catch_up`]).
+/// may have been killed: temporary files of its config are removed, a grant left by
+/// its database is revoked, and nginx, which may still serve the site from memory,
+/// is reloaded ([`catch_up`]).
 ///
 /// # Arguments
 ///
@@ -295,11 +307,13 @@ fn load_without_site(site_name: &str, step_failed: bool) -> Option<StepReport> {
 ///
 /// # Returns
 ///
-/// An entry for the database if it is kept or left a grant, and one if nginx was
-/// not reloaded.
+/// An entry for the config if there were temporary files, one for the database if
+/// it is kept or left a grant, and one if nginx was not reloaded.
 fn finish_absent_site(site: &Site, shared: &[Leftover]) -> Vec<StepReport> {
     let site_name = site.name();
-    let mut steps: Vec<StepReport> = shared.iter().filter_map(kept_leftover).collect();
+    let swept = sweep_temp_configs(&site.temp_configs());
+    let mut steps: Vec<StepReport> = swept.iter().map(config_entry).collect();
+    steps.extend(shared.iter().filter_map(kept_leftover));
     let revoked = revoke_leftover_grant(site);
     steps.extend(revoked.iter().map(|done| done.report(StepCode::Database)));
     let problem = format!(
@@ -311,14 +325,70 @@ fn finish_absent_site(site: &Site, shared: &[Leftover]) -> Vec<StepReport> {
         steps.push(StepReport::failed(step, failed.code, &failed.text));
         return steps;
     }
+    if any_failed(&steps) {
+        err!("{}", partial_delete_message(site_name));
+        return steps;
+    }
     out!("✓ Site '{site_name}' does not exist; nothing to delete.");
     for leftover in shared {
         out!("  Note: {leftover}.");
     }
-    if let Some(note) = revoked.as_ref().and_then(StepDone::note) {
-        out!("  Note: {note}");
-    }
+    let done = swept.iter().flatten().chain(&revoked);
+    done.filter_map(StepDone::note)
+        .for_each(|note| out!("  Note: {note}"));
     steps
+}
+
+/// Removes the temporary files of a config that does not exist itself.
+///
+/// # Arguments
+///
+/// * `files` - From [`Site::temp_configs`].
+///
+/// # Returns
+///
+/// `None` without files. They do not make the config `removed`, as it was not
+/// there; the note names them.
+///
+/// # Errors
+///
+/// Why a file could not be removed, printed.
+fn sweep_temp_configs(files: &[PathBuf]) -> Option<Result<StepDone, String>> {
+    let first = files.first()?;
+    let (dir, count) = (first.parent().unwrap_or(first).display(), files.len());
+    let failures: Vec<String> = files
+        .iter()
+        .filter_map(|file| remove_temp_config(file).err())
+        .collect();
+    if failures.is_empty() {
+        let note = format!(
+            "The Nginx configuration was gone already; {count} temporary file(s) that an interrupted run had left in {dir} were removed."
+        );
+        return Some(Ok(StepDone::absent(note)));
+    }
+    let failures = failures.join("\n");
+    err!("✗ {failures}");
+    Some(Err(failures))
+}
+
+/// Removes one temporary config file.
+///
+/// # Errors
+///
+/// The message, without `✗`.
+fn remove_temp_config(file: &Path) -> Result<(), String> {
+    let path = file.display();
+    fs::remove_file(file)
+        .map_err(|e| format!("Failed to remove temporary Nginx configuration file '{path}': {e}"))
+}
+
+/// The document's entry of [`sweep_temp_configs`].
+fn config_entry(swept: &Result<StepDone, String>) -> StepReport {
+    let removal = Removal::NginxConfig;
+    match swept {
+        Ok(done) => done.report(removal.step()),
+        Err(e) => StepReport::failed(removal.step(), removal.failure_code(), e),
+    }
 }
 
 /// Revokes the grant that an earlier `delete`, killed after its `DROP DATABASE`,
@@ -822,6 +892,25 @@ fn remove_site_configs(configs: &SiteConfigs, roles: &[ConfigRole]) -> Vec<StepR
     roles.iter().map(remove).collect()
 }
 
+/// Removes the temporary files of a site's config, which hold a copy of it.
+///
+/// # Arguments
+///
+/// * `files` - From [`Site::temp_configs`].
+///
+/// # Returns
+///
+/// One entry per file, like for a config.
+fn remove_temp_configs(files: &[PathBuf]) -> Vec<StepReport> {
+    let remove = |file: &PathBuf| {
+        let path = file.display();
+        let label = format!("Attempting to remove temporary Nginx configuration '{path}'");
+        let result = remove_temp_config(file).map(|()| StepDone::Removed);
+        report_delete_step(Removal::NginxConfig, &label, result)
+    };
+    files.iter().map(remove).collect()
+}
+
 /// `delete`'s acme.sh step: stops renewals (see
 /// [`unregister_deleted_site_from_acme`]).
 ///
@@ -1198,6 +1287,57 @@ mod tests {
         let steps = remove_site_configs(&configs, &[]);
         assert_eq!(statuses(&steps), [StepStatus::Absent]);
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
+    /// A file that can be removed and, a directory, one that cannot.
+    fn temp_configs_in(tmp: &TempDir) -> [PathBuf; 2] {
+        let [file, stuck] = ["file", "stuck"].map(|name| tmp.path().join(name));
+        fs::write(&file, "").unwrap();
+        fs::create_dir(&stuck).unwrap();
+        [file, stuck]
+    }
+
+    #[test]
+    fn each_temporary_config_has_an_entry_like_a_config() {
+        let tmp = TempDir::new().unwrap();
+        let files = temp_configs_in(&tmp);
+        let steps = remove_temp_configs(&files);
+        assert_eq!(statuses(&steps), [StepStatus::Removed, StepStatus::Failed]);
+        assert!(
+            steps
+                .iter()
+                .all(|step| step.step() == StepCode::NginxConfig)
+        );
+        assert_eq!(steps[1].error_code(), Some(ErrorCode::FilesystemFailed));
+        assert!(steps[1].text().contains("stuck"), "{}", steps[1].text());
+        assert!(!files[0].exists());
+        assert_eq!(remove_temp_configs(&[]), []);
+    }
+
+    /// The document says `existed: false`: nothing may be called `removed`.
+    #[test]
+    fn temporary_configs_of_an_absent_site_are_one_note_or_a_failure() {
+        assert_eq!(sweep_temp_configs(&[]), None);
+        let tmp = TempDir::new().unwrap();
+        let [file, stuck] = temp_configs_in(&tmp);
+        let swept = sweep_temp_configs(std::slice::from_ref(&file)).unwrap();
+        assert!(!file.exists());
+        let entry = config_entry(&swept);
+        assert_eq!(
+            (entry.step(), entry.status()),
+            (StepCode::NginxConfig, StepStatus::Absent)
+        );
+        assert!(
+            entry.text().contains("; 1 temporary file(s)"),
+            "{}",
+            entry.text()
+        );
+
+        // One cannot be removed: the others still are.
+        fs::write(&file, "").unwrap();
+        let entry = config_entry(&sweep_temp_configs(&[stuck, file.clone()]).unwrap());
+        assert_eq!(entry.error_code(), Some(ErrorCode::FilesystemFailed));
+        assert!(entry.text().contains("stuck") && !file.exists());
     }
 
     #[test]
