@@ -1,6 +1,6 @@
 # Plan — Automatic WordPress setup (`--setup`) and plugin provisioning
 
-**Status (2026-12-11):** P0–P6.9, P8 and the [shipped follow-ups](#shipped-follow-ups) merged into `feat/wp-auto-setup`; P7 (plugins) waits for approval. Last E2E data point: GHA CI run on `48cd464`, 88/88 ignored tests green. Open items: [Follow-ups](#follow-ups), incl. the [QA-VM checklist](#qa-vm-checklist) and [approved items B, D, F](#approved-in-progress-go-given-2026-12-22).
+**Status (2026-12-23):** done but for P7 (plugins), which waits for approval: P0–P6.9, P8 and the [shipped follow-ups](#shipped-follow-ups), `--json` for every command included, are merged into `feat/wp-auto-setup`. Open: [Follow-ups](#follow-ups), incl. the [QA-VM checklist](#qa-vm-checklist); the merge into `develop`.
 
 ## TLDR
 
@@ -325,17 +325,15 @@ Tests the **whole tool** in a throwaway all-in-one container laid out like a QA 
 
     A missing site root or a failed check also keeps. Kept → step skipped with a notice naming `e2sp delete <site> --force`, exit 0.
   - Do not negate `is_static_managed_site`: it is `false` on any doubt, which would mean "drop".
-  - `delete --json` is shipped with today's behaviour and does not wait for this: a kept resource becomes a step with `status: "kept"` and a new reason in `code` ([J4.2](json-output.md#j42-delete---json-)). The README announces that later versions may keep more, and that a repeat is then refused with `leftovers_found`; `recovery` must not name `--force` for something kept.
+  - `delete --json` is shipped with today's behaviour and does not wait for this: a kept resource becomes a step with `status: "kept"` and a new reason in `code` ([J4.2](json-output.md#j42-delete---json)). The README announces that later versions may keep more, and that a repeat is then refused with `leftovers_found`; `recovery` must not name `--force` for something kept.
   - Cost: an interrupted spawn, or certificates kept by a restored update, need the extra `--force` run.
 
-### Approved, in progress (go given 2026-12-22)
-Each one gets its own worktree, implementation, fresh audit, and merge.
-- **F. JSON output (`--json`) for automations and agents:** plan in [`json-output.md`](json-output.md), audited twice and approved for implementation (phases J0.1–J6). User requirement: with `--json`, the WordPress passwords **must** be in the document.
-- Not chosen:
-  - SHA-1 check of the WordPress download.
-  - Exact-name grants: `_` in a grant's DB name is a wildcard, so the shared `wordpress` user's grant on `wp_a_b` also matches `wpXaXb`. This was already the case before this work.
+### Not chosen
+- SHA-1 check of the WordPress download.
+- Exact-name grants: `_` in a grant's DB name is a wildcard, so the shared `wordpress` user's grant on `wp_a_b` also matches `wpXaXb`. This was already the case before this work.
 
 ### Shipped follow-ups
+- **JSON output (`--json`) for automations and agents** (was item F): every command; contract, decisions and reasons in [`json-output.md`](json-output.md). User requirement: the WordPress passwords **must** be in the document.
 - **Real acme.sh in the Docker e2e** (item D): image variant `ACME=pebble` (acme.sh 3.1.8 + Pebble 2.10.3, pinned) and CI job `E2E (nginx-pebble)`, 13 tests; design in [docker/README.md](../../docker/README.md#real-acmesh-pebble). Findings:
   - **Fixed:** since acme.sh 3.0.8 a refused validation is reported as `Verification error`, not `Verify error`, so e2sp no longer showed its DNS/port 80 checklist (`ssl::is_validation_failure` knows both; the fake had the old wording and hid it).
   - A killed `--issue` (time limit or Ctrl-C) leaves its HTTP-01 token in `<webroot>/.well-known/acme-challenge/`: acme.sh removes it only itself, and later issuances remove only their own. `spawn`'s rollback and `delete` remove it with the site; after `update --ssl` it stays. Not a secret (public by design), harmless; `error.state` ignores it ([contract](json-output.md#envelope)).
