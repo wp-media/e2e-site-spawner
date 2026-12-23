@@ -44,7 +44,7 @@ Setting up WordPress with WP-CLI (profile 'default')...
 ✓ set permalink structure
 ✓ set option blog_public
 ✓ create user non-admin
-<DATE> [warn] <PID>: the "listen ... http2" directive is deprecated, use the "http2" directive instead in /etc/nginx/conf.d/json-setup-ssl.e2sp.test.conf:34
+<DATE> [warn] <PID>: the "listen ... http2" directive is deprecated, use the "http2" directive instead in /etc/nginx/conf.d/json-setup-ssl.e2sp.test.conf:40
 <DATE> [notice] <PID>: signal process started
 
 ✓ WordPress is installed and configured:

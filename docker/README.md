@@ -112,8 +112,13 @@ Build arg `ACME=pebble` replaces the fake by the real acme.sh, whose `--server l
 | `failed_reload_reverts_spawn` | failing reload command: rollback; re-run reuses the certificate |
 | `rate_limit_reverts_spawn`, `bad_nonce` | 429 reason and retry time shown, rollback; one `badNonce` retried by acme.sh, 20 in a row end it (~23 s) |
 | `interrupted_issue_leaves_token`, `issue_timeout_leaves_token_and_rolls_back` | Ctrl-C and time limit during the challenge: no process left, but the HTTP-01 token stays in the webroot until `delete` (known, see the plan) |
+| `challenge_locations_renew` (`challenge-renew.e2sp.test`) | forced renewal with the site directory and with `/var/lib/e2sp/acme` as webroot, over port 80 and through a redirect to HTTPS |
 
 Not covered: public DNS, Let's Encrypt's own limits and wording, IPv6 validation, acme.sh's cron.
+
+## ACME challenge tests
+
+`test_challenge_*_as_root` (domains `challenge-*.e2sp.test`): `locations_serve_tokens` (fake acme.sh, `E2SP_E2E=1` only, as it replaces `/var/lib/e2sp`): both server blocks serve a token from `/var/lib/e2sp/acme` or else from the site (`text/plain`, as tokens have no extension); a missing one is a 404 and PHP files are sent, not run, also without that directory and behind a redirect of port 80. `legacy_site_keeps_working` (also in the Pebble leg): `update --ssl`, `--php`, `deactivate`, `activate` and `delete` on configs of e2sp 0.1.x.
 
 ## Lifecycle tests
 
