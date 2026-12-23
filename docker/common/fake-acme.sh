@@ -153,8 +153,9 @@ verify_http01() {
         _created=""
     fi
     _token=$(openssl rand -hex 16)
-    mkdir -p "$_challenge"
-    printf '%s' "$_token" >"$_challenge/$_token"
+    # Readable for nginx under any umask, as acme.sh does it.
+    (umask ugo+rx && mkdir -p "$_challenge" && printf '%s' "$_token" >"$_challenge/$_token")
+    chmod a+r "$_challenge/$_token"
     # A few tries, 1 s apart (POSIX sleep): `nginx -s reload` (just run by
     # e2sp) returns before the new workers serve the site's server block.
     _try=0
