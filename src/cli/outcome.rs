@@ -73,6 +73,10 @@ codes! {
         NotWordpress = "not_wordpress",
         /// `update --setup` on a site whose WordPress is installed.
         WordpressAlreadyInstalled = "wordpress_already_installed",
+        /// `update --setup` on a site whose database has tables, but no
+        /// installed WordPress. If `recovery` is set, it empties the database
+        /// and a repeat works; if not, a person must look.
+        WordpressIncomplete = "wordpress_incomplete",
         /// A file or directory cannot be read, created or changed.
         FilesystemFailed = "filesystem_failed",
         /// e2sp panicked: a bug.
@@ -85,23 +89,24 @@ codes! {
         NginxInvalid = "nginx_invalid",
         /// Not a domain name, or too long for a database name.
         InvalidSiteName = "invalid_site_name",
-        /// `spawn` of a site whose directory or config exists.
+        /// `spawn` of a site whose config exists.
         SiteExists = "site_exists",
         /// The site is deactivated.
         SiteDeactivated = "site_deactivated",
-        /// `update` or `activate` of a site that does not exist.
+        /// `update` or `activate` of a site without any config.
         SiteNotFound = "site_not_found",
         /// The site's config is not e2sp's, or a symlink.
         SiteNotManaged = "site_not_managed",
         /// Another site has this name in other letter case, or the same
         /// database name.
         NameConflict = "name_conflict",
-        /// Something of a site without config is there already.
+        /// Something of the site is there already although no nginx config
+        /// uses it.
         LeftoversFound = "leftovers_found",
         /// The site's database exists.
         DatabaseExists = "database_exists",
-        /// Another nginx config uses files `delete` would remove, or that
-        /// cannot be checked.
+        /// Another nginx config uses files that `delete` would remove, or that
+        /// are in the way of `--ssl`; or that cannot be checked.
         FilesInUse = "files_in_use",
         /// `activate` or `deactivate` would overwrite a config.
         TargetExists = "target_exists",
@@ -121,10 +126,15 @@ codes! {
         WordpressSetupFailed = "wordpress_setup_failed",
         /// The database server cannot be asked, or refuses.
         DatabaseFailed = "database_failed",
-        /// `update` was asked for something the site has already, and cannot
-        /// tell that it works.
+        /// `update` was asked for something the site has already, in a form that
+        /// e2sp did not make or does not recognise.
         AlreadyEnabled = "already_enabled",
-        /// HTTPS works, but a WordPress URL was not switched to it.
+        /// The site has e2sp's HTTPS block, but it is commented out, or nginx
+        /// does not serve the site with a valid certificate, or that cannot be
+        /// checked.
+        HttpsNotWorking = "https_not_working",
+        /// HTTPS works, but a WordPress URL was not switched to it, or cannot be
+        /// read.
         WordpressUrlsFailed = "wordpress_urls_failed",
         /// `delete` could not remove everything.
         DeleteIncomplete = "delete_incomplete",
@@ -687,7 +697,8 @@ pub struct CommandError {
     details: Vec<SafeText>,
     /// What this run left behind.
     state: SiteState,
-    /// Shell commands that finish or undo what this run touched.
+    /// Shell commands that finish or undo what this run touched, or that make a
+    /// repeat possible (`wordpress_incomplete`).
     recovery: Vec<String>,
     /// The rollback's steps, in the order they ran; `None` without a rollback.
     rollback: Option<Vec<RollbackStep>>,
@@ -782,8 +793,14 @@ impl CommandError {
         if self.recovery.is_empty() {
             return Vec::new();
         }
-        let what =
-            "  Something of this run is left. Run these commands at once, as root, in this order:";
+        let what = match self.state {
+            SiteState::Unchanged => {
+                "  Run these commands at once, as root, in this order, then try again:"
+            }
+            SiteState::RolledBack | SiteState::Partial => {
+                "  Something of this run is left. Run these commands at once, as root, in this order:"
+            }
+        };
         let commands = self.recovery.iter().map(|command| format!("    {command}"));
         std::iter::once(what.to_string()).chain(commands).collect()
     }
@@ -1102,6 +1119,16 @@ mod tests {
         assert_eq!(lost_document_lines(&with_output(Vec::new())), ["  a"]);
         let both = lost_document_lines(&with_output(vec!["rm -r /a".into()]));
         assert_eq!(both[1..], ["    rm -r /a", "  a"]);
+    }
+
+    /// Nothing is of this run then, so the text must not say so.
+    #[test]
+    fn commands_of_a_run_that_changed_nothing_allow_a_repeat() {
+        let state = SiteState::Unchanged;
+        let error = CommandError::new(ErrorCode::WordpressIncomplete, state, "x");
+        let lines = lost_document_lines(&Err(error.with_recovery(vec!["reset".into()])));
+        let what = "  Run these commands at once, as root, in this order, then try again:";
+        assert_eq!(lines, [what, "    reset"]);
     }
 
     /// `result`, `error` and the error's own warnings in one document.

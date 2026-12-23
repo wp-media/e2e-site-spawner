@@ -484,6 +484,23 @@ fn set_role_step(login: &str, role: &str) -> SetupStep {
     )
 }
 
+/// Creates the roles of WordPress again: a `core install` that stopped halfway can
+/// leave an installed site without any, and then no user can get one. Not part of
+/// the plan; printed before [`complete_admin_steps`].
+///
+/// Changes nothing if WordPress has its own roles, as after every other failure.
+/// Only meant for a new site: from the standard roles it also takes away what a
+/// plugin added. Other roles stay.
+pub fn restore_roles_step() -> SetupStep {
+    step(
+        "restore the roles of WordPress".to_string(),
+        &["role", "reset", "--all"],
+        None,
+        Expectation::Success,
+        WP_CLI_LOCAL_TIMEOUT,
+    )
+}
+
 /// The steps that complete the administrator of a `core install` that stopped
 /// halfway: WordPress counts as installed before the user exists, and the user
 /// exists before it has its role. Not part of the plan; printed after a failed
@@ -1410,6 +1427,14 @@ mod tests {
         );
         assert_eq!(step.cli.stdin, None);
         assert!(!step.stdin_secret);
+    }
+
+    /// As no user: there may be none yet.
+    #[test]
+    fn restore_roles_step_is_for_all_roles() {
+        let step = restore_roles_step();
+        assert_eq!(step.cli.args, args(&["role", "reset", "--all"]));
+        assert_eq!((step.cli.stdin, step.stdin_secret), (None, false));
     }
 
     #[test]

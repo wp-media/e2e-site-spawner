@@ -17,6 +17,7 @@
 //! [`end`](crate::cli::setup::end) how it ended.
 
 pub mod end;
+mod incomplete;
 pub mod update;
 
 use std::fmt;

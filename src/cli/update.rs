@@ -70,7 +70,7 @@ use wordpress::{WpNextSteps, refuse_existing_wordpress, update_with_wordpress};
 ///
 /// # Behavior
 ///
-/// Does nothing if nothing is requested. Otherwise it validates the
+/// Without any flag it only checks the name and the site. Otherwise it validates the
 /// site name and the current Nginx configuration, confirms the site exists,
 /// is active and is managed by e2sp and its config is a regular file (not a symlink), backs
 /// up its Nginx config, resolves the PHP version the update writes (`php`,
@@ -108,7 +108,7 @@ use wordpress::{WpNextSteps, refuse_existing_wordpress, update_with_wordpress};
 /// WordPress is then switched to `https://` URLs with WP-CLI
 /// (`cli::https_urls`), only once Nginx really serves HTTPS. On a site whose
 /// e2sp HTTPS block is already active, `ssl` finishes a pending switch, or is
-/// a no-op when nothing is left and HTTPS is live; else it refuses. Failing
+/// a no-op when nothing is left and HTTPS is live; else the update fails. Failing
 /// to switch never undoes SSL; a missing WP-CLI only warns.
 ///
 /// `setup` runs last, only if every requested step succeeded and the final
@@ -126,8 +126,8 @@ use wordpress::{WpNextSteps, refuse_existing_wordpress, update_with_wordpress};
 ///
 /// # Errors
 ///
-/// Already printed. The first check that failed ([`check_update`]), with
-/// nothing changed. Otherwise, after the steps: a step failed, the final Nginx
+/// Already printed. The first check that failed ([`check_site`],
+/// [`check_update`]), with nothing changed. Otherwise, after the steps: a step failed, the final Nginx
 /// validation or reload failed, a needed switch of the WordPress URLs to
 /// `https://` did not happen, or setup was skipped or failed. Such an error has
 /// the report too.
@@ -157,6 +157,7 @@ pub fn update_site(
     setup: Option<SetupRequest>,
 ) -> Outcome {
     if !update_requested(wordpress.is_some(), ssl, php, setup.is_some()) {
+        check_site(site_name, ssl)?;
         out!("No updates specified for site '{}'. Exiting.", site_name);
         return Ok(nothing_requested(site_name));
     }
@@ -212,9 +213,7 @@ fn check_update(
     php: Option<PhpVersion>,
     setup: Option<&NamedProfile>,
 ) -> Result<CheckedUpdate, CommandError> {
-    check_site_name(site_name)?;
-    let base_config = build_spawn_config(site_name, ssl, PhpVersion::default_version());
-    check_existing_managed_site(&base_config)?;
+    let base_config = check_site(site_name, ssl)?;
     if wp {
         check_name_conflict(site_name, NewSiteAction::AddWordPress)?;
     }
@@ -232,6 +231,27 @@ fn check_update(
         pre_update_config,
         setup,
     })
+}
+
+/// The checks of every `update`, whatever it is asked for: the name, the host's
+/// Nginx configuration, and that the site exists, is e2sp's and is active.
+///
+/// # Arguments
+///
+/// * `site_name`, `ssl` - See [`check_update`].
+///
+/// # Returns
+///
+/// The site's paths; its PHP version is not known yet.
+///
+/// # Errors
+///
+/// The first check that failed, printed.
+fn check_site(site_name: &str, ssl: bool) -> Result<NginxConfig, CommandError> {
+    check_site_name(site_name)?;
+    let config = build_spawn_config(site_name, ssl, PhpVersion::default_version());
+    check_existing_managed_site(&config)?;
+    Ok(config)
 }
 
 /// Runs the requested steps, applies their Nginx changes once, then switches
@@ -284,8 +304,10 @@ fn apply_update(
     };
     let left = left_behind(&records, removable(&config, parts.new_registration));
     let acme = acme_path(acme_binary());
+    let mut recovery = recovery_commands(&left, &config, &acme);
+    recovery.extend_from_slice(setup.as_ref().map_or(&[], EndedSetup::recovery));
     Err(error
-        .with_recovery(recovery_commands(&left, &config, &acme))
+        .with_recovery(recovery)
         .with_output(with_lost_logins(report::failed(report), setup.as_ref())))
 }
 
@@ -564,14 +586,16 @@ fn check_existing_managed_site(nginx_config: &NginxConfig) -> Result<(), Command
     check_name_and_paths(nginx_config)?;
     check_nginx_configuration("updating")?;
     let configs = SiteConfigs::inspect(&nginx_config.nginx_config_file_path);
-    let root_exists = Path::new(&nginx_config.root).exists();
-    if let Some(refusal) = update_refusal(&configs, root_exists) {
+    if let Some(refusal) = update_refusal(&configs) {
         // `Missing` implies neither own config exists.
         if refusal == UpdateRefusal::Missing {
             check_case_variant(site_name, &config_site_names(NGINX_CONF_D_PATH))?;
         }
-        let line = update_refusal_message(site_name, refusal);
-        return Err(CommandError::refusal(update_refusal_code(refusal), &[line]));
+        let mut lines = vec![update_refusal_message(site_name, refusal)];
+        if refusal == UpdateRefusal::Missing {
+            lines.extend(no_config_hint(nginx_config));
+        }
+        return Err(CommandError::refusal(update_refusal_code(refusal), &lines));
     }
     Ok(())
 }
@@ -583,6 +607,23 @@ fn update_refusal_code(refusal: UpdateRefusal) -> ErrorCode {
         UpdateRefusal::Unmanaged => ErrorCode::SiteNotManaged,
         UpdateRefusal::Deactivated => ErrorCode::SiteDeactivated,
     }
+}
+
+/// What to do about a directory of a site that has no config.
+///
+/// # Arguments
+///
+/// * `nginx_config` - The site.
+///
+/// # Returns
+///
+/// `None` if there is no such directory.
+fn no_config_hint(nginx_config: &NginxConfig) -> Option<String> {
+    let (site_name, root) = (&nginx_config.site_name, &nginx_config.root);
+    fs::symlink_metadata(root).ok()?;
+    Some(format!(
+        "  '{root}' is there, but no Nginx config: `e2sp delete {site_name}` lists what is left of the site."
+    ))
 }
 
 /// The `✗` line `update` prints when it refuses a site.
@@ -969,11 +1010,27 @@ mod tests {
 
     // ===== Checks =====
 
-    /// Nobody looks at the site, not even at its name.
+    /// A script whose list of flags is empty must not get a success for a site
+    /// that does not exist. The checks after the name need a host with nginx.
     #[test]
-    fn an_update_without_a_flag_reports_only_the_name() {
-        let done = update_site("not a name", None, false, None, None);
-        assert_eq!(done, Ok(nothing_requested("not a name")));
+    fn an_update_without_a_flag_checks_the_name_too() {
+        let refused = update_site("not a name", None, false, None, None).unwrap_err();
+        assert_eq!(refused.code(), ErrorCode::InvalidSiteName);
+    }
+
+    #[test]
+    fn only_a_directory_without_config_gets_the_hint() {
+        let tmp = TempDir::new().unwrap();
+        let config = config_in(tmp.path());
+        let config = NginxConfig {
+            root: tmp.path().join("site").to_str().unwrap().into(),
+            ..config
+        };
+        assert_eq!(no_config_hint(&config), None);
+        fs::create_dir(&config.root).unwrap();
+        let hint = no_config_hint(&config).unwrap();
+        assert!(hint.contains(&config.root), "{hint}");
+        assert!(hint.contains("`e2sp delete example.com`"), "{hint}");
     }
 
     #[test]

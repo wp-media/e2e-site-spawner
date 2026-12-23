@@ -121,8 +121,9 @@ fn has_text(value: &serde_json::Value, text: &str) -> bool {
 /// Checks the rules by which the error follows from the steps.
 fn assert_error_follows(error: &ErrorObject, refused: bool, steps: &[&Step]) {
     if refused {
-        assert_eq!(error.state, "unchanged");
-        assert_eq!((error.recovery.len(), &error.rollback), (0, &None));
+        assert_eq!((&*error.state, &error.rollback), ("unchanged", &None));
+        // The one refusal whose cause a command can take away.
+        assert!(error.recovery.is_empty() || error.code == "wordpress_incomplete");
         return;
     }
     let failed: Vec<_> = steps.iter().filter_map(|step| step.code.as_ref()).collect();
@@ -285,27 +286,84 @@ fn update_refusals_as_root() {
     if !may_run("update_refusals_as_root") {
         return;
     }
+    let site = Site::fresh("json-up-no.e2sp.test");
+    spawn_static(&site);
     golden_test(&golden_dir(), E2SP, |golden| {
-        let out = e2sp(&["update", "not a name", "--json"]);
+        let out = update(&site, &[]);
         golden.check("nothing-requested", 0, &out);
         let result = updated(&out);
-        assert_eq!((result.site.as_str(), result.url), ("not a name", None));
+        assert_eq!((result.site.as_str(), result.url), (site.0, None));
         assert_eq!((result.steps, result.ssl), (vec![], None));
         let unknown = e2sp(&["update", "json-none.e2sp.test", "--php", "8.3", "--json"]);
         golden.check("unknown-site", 1, &unknown);
         assert_refused(&unknown, "site_not_found");
     });
-    let site = Site::fresh("json-up-no.e2sp.test");
-    spawn_static(&site);
     let php = ["--php", "8.3"];
-    let nginx = Stubs::nginx("-t", 1, NGINX_FAILS);
-    assert_refused(&nginx.e2sp(&update_args(&site, &php)), "nginx_invalid");
+    // A list of flags that happens to be empty changes no refusal.
+    for flags in [&php[..], &[]] {
+        let refused = |name: &str, code| {
+            let out = e2sp(&[&["update", name, "--json"], flags].concat());
+            assert_refused(&out, code);
+        };
+        refused("not a name", "invalid_site_name");
+        refused("json-none.e2sp.test", "site_not_found");
+        {
+            let hand_written = format!("{CONF_D}/json-none.e2sp.test.conf");
+            let _config = TestFile::create(hand_written, "server {}\n");
+            refused("json-none.e2sp.test", "site_not_managed");
+        }
+        let nginx = Stubs::nginx("-t", 1, NGINX_FAILS);
+        assert_refused(&nginx.e2sp(&update_args(&site, flags)), "nginx_invalid");
+    }
     assert_refused(&update(&site, &["--php", "7.4"]), "php_unavailable");
     let no_acme = Stubs::new().with("acme.sh", "exit 1");
     let out = no_acme.e2sp(&update_args(&site, &["--ssl"]));
     assert_refused(&out, "acme_unavailable");
     assert!(e2sp(&["deactivate", site.0]).status.success());
     assert_refused(&update(&site, &php), "site_deactivated");
+    assert_refused(&update(&site, &[]), "site_deactivated");
+}
+
+/// A site directory without any config is no site for any command: `spawn` and
+/// `delete` call it a leftover, `update` and `activate` find no site, and for
+/// `deactivate` there is nothing to do.
+#[test]
+#[ignore]
+fn a_directory_without_config_is_no_site_as_root() {
+    let _root = root_test_lock();
+    if !may_run("a_directory_without_config_is_no_site_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-bare.e2sp.test");
+    std::fs::create_dir(format!("/var/www/html/{}", site.0)).unwrap();
+    let ended = |args: &[&str]| -> (Option<i32>, serde_json::Value) {
+        let out = e2sp(&[&[args[0], site.0, "--json"], &args[1..]].concat());
+        (
+            out.status.code(),
+            serde_json::from_slice(&out.stdout).unwrap(),
+        )
+    };
+    for (args, code) in [
+        (&["spawn"][..], "leftovers_found"),
+        (&["spawn", "--no-wp", "--ssl"], "leftovers_found"),
+        (&["delete"], "leftovers_found"),
+        (&["activate"], "site_not_found"),
+        (&["update"], "site_not_found"),
+        (&["update", "--wp"], "site_not_found"),
+        (&["update", "--ssl"], "site_not_found"),
+    ] {
+        let (status, document) = ended(args);
+        assert_eq!(
+            (status, &document["error"]["code"]),
+            (Some(1), &code.into())
+        );
+        assert_eq!(document["error"]["state"], "unchanged", "{args:?}");
+    }
+    let (status, document) = ended(&["deactivate"]);
+    assert_eq!(
+        (status, &document["result"]["exists"]),
+        (Some(0), &false.into())
+    );
 }
 
 /// `--php` alone: done, nothing to do, and each failure from `nginx -t` on.
@@ -754,13 +812,136 @@ fn update_ssl_never_advises_to_remove_used_certificates_as_root() {
         let nginx = Command::new("nginx").arg("-t").output().unwrap();
         assert!(nginx.status.success(), "{nginx:?}");
     }
-    // Now nothing uses them, and the advice clears the way.
-    write(&http_only);
-    let out = update(&site, &["--ssl"]);
-    failed(&out, "leftovers_found", "unchanged");
-    assert!(log(&out).contains(&format!("sudo rm -r {ssl_dir}")));
-    std::fs::remove_dir_all(&ssl_dir).unwrap();
+    let args = update_args(&site, &["--ssl"]);
+    let assert_in_use = |out: &Output, user: &str| {
+        let (error, _) = failed(out, "files_in_use", "unchanged");
+        assert!(error.recovery.is_empty() && !log(out).contains("rm -r"));
+        assert!(log(out).contains(user), "{error:?}");
+        assert!(Path::new(&ssl_dir).join("fullchain.pem").exists());
+    };
+    // The site's own config includes the file that uses them.
+    let tls = format!(
+        "listen 443 ssl; ssl_certificate {ssl_dir}/fullchain.pem; \
+         ssl_certificate_key {ssl_dir}/privkey.pem;"
+    );
+    {
+        let snippet = "/etc/nginx/snippets/json-up-port.conf";
+        let _snippet = TestFile::create(snippet, &tls);
+        let include = format!("server {{\n    include {snippet};");
+        write(&http_only.replacen("server {", &include, 1));
+        assert_in_use(&e2sp(&args), &format!("- {snippet}"));
+        write(&http_only);
+    }
+    // So does another config, active or not.
+    for suffix in ["conf", "conf.deactivated"] {
+        let other = format!("{CONF_D}/json-up-other.e2sp.test.{suffix}");
+        let _other = TestFile::create(&other, &format!("server {{ {tls} }}\n"));
+        assert_in_use(&e2sp(&args), &format!("- {other}"));
+    }
+    // Nobody can tell.
+    let blind = Stubs::nginx("-T", 1, NGINX_FAILS);
+    assert_in_use(&blind.e2sp(&args), "nginx: injected");
+
+    // Now nothing uses them, and the advice clears the way. The same without
+    // certificates, as a killed `--ssl` can leave it.
+    let remove = format!("rm -r {ssl_dir}");
+    for _ in 0..2 {
+        let out = e2sp(&args);
+        failed(&out, "leftovers_found", "unchanged");
+        assert!(log(&out).contains(&format!("sudo {remove}")));
+        let removed = Command::new("sh").args(["-c", &remove]).status();
+        assert!(removed.unwrap().success());
+        std::fs::create_dir(&ssl_dir).unwrap();
+    }
+    std::fs::remove_dir(&ssl_dir).unwrap();
     updated(&update(&site, &["--ssl"]));
+}
+
+/// Replaces the certificate of `site` by a self-signed one that has expired.
+fn install_expired_certificate(site: &Site) {
+    let file = |name: &str| format!("{}/{}/{name}.pem", NoSslParent::PATH, site.0);
+    let made = Command::new("openssl")
+        .args(["req", "-x509", "-newkey", "ec", "-nodes"])
+        .args(["-pkeyopt", "ec_paramgen_curve:P-256"])
+        .args(["-subj", &format!("/CN={}", site.0)])
+        .args(["-not_before", "20200101000000Z"])
+        .args(["-not_after", "20210101000000Z"])
+        .args(["-keyout", &file("privkey"), "-out", &file("fullchain")])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+}
+
+/// HTTPS that is set up, but does not work, has one code, whatever is wrong and
+/// whichever entry finds it: it must not look like something that is done.
+#[test]
+#[ignore]
+fn https_that_does_not_work_has_its_own_code_as_root() {
+    let _root = root_test_lock();
+    if !may_run("https_that_does_not_work_has_its_own_code_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-dead.e2sp.test");
+    spawn_complete(&site);
+    let (http, https) = (format!("http://{}", site.0), format!("https://{}", site.0));
+    let wp_cli = SimulatedWpCli::install();
+    let refused = |flags: &[&str]| {
+        let out = update(&site, flags);
+        let (error, result) = failed(&out, "https_not_working", "unchanged");
+        assert_eq!((error.recovery.len(), error.rollback), (0, None));
+        result
+    };
+    let enabled = std::fs::read_to_string(config_of(&site)).unwrap();
+    let disabled = enabled.replace("listen 443", "# listen 443");
+    std::fs::write(config_of(&site), disabled).unwrap();
+    let result = refused(&["--ssl"]);
+    assert_eq!(endings(&result), [("ssl", "failed")]);
+    assert_site(&result, &http, "8.5", true);
+    std::fs::write(config_of(&site), enabled).unwrap();
+
+    install_expired_certificate(&site);
+    wp_cli.installed(&https, &https);
+    let result = refused(&["--ssl"]);
+    let found = [("ssl", "failed"), ("wordpress_urls", "unchanged")];
+    assert_eq!(endings(&result), found);
+    // A switch is pending: the certificate is only looked at before it.
+    wp_cli.installed(&http, &http);
+    let result = refused(&["--ssl"]);
+    let found = [("ssl", "unchanged"), ("wordpress_urls", "failed")];
+    assert_eq!(endings(&result), found);
+    wp_cli.not_installed();
+    let found = [("ssl", "failed"), ("setup", "skipped")];
+    assert_eq!(endings(&refused(&["--ssl", "--setup"])), found);
+}
+
+/// A config that only mentions the SSL directory has no HTTPS block: the command
+/// printed for the skipped setup asks for `--ssl` again, or WordPress would get
+/// an `http` address. It works as printed once the cause is fixed.
+#[test]
+#[ignore]
+fn update_setup_repeats_ssl_without_an_https_block_as_root() {
+    let _root = root_test_lock();
+    if !may_run("update_setup_repeats_ssl_without_an_https_block_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-mention.e2sp.test");
+    let _wp_cli = SimulatedWpCli::install();
+    respawn_wordpress(&site);
+    let config = std::fs::read_to_string(config_of(&site)).unwrap();
+    let mention = format!("{config}# old: {}/{}/x\n", NoSslParent::PATH, site.0);
+    std::fs::write(config_of(&site), mention).unwrap();
+    let flags = ["--ssl", "--setup"];
+    let out = update(&site, &flags);
+    let (_, result) = failed(&out, "already_enabled", "unchanged");
+    assert_eq!(endings(&result), [("ssl", "failed"), ("setup", "skipped")]);
+    let command = format!("then run: sudo e2sp update {} --ssl --setup\n", site.0);
+    assert!(log(&out).contains(&command), "{}", log(&out));
+    assert!(!log(&out).contains("is not repeated"), "{}", log(&out));
+    std::fs::write(config_of(&site), config).unwrap();
+    let result = updated(&update(&site, &flags));
+    let https = format!("https://{}", site.0);
+    assert_site(&result, &https, "8.5", true);
+    assert_eq!(wordpress(&result).login_url, format!("{https}/wp-admin"));
 }
 
 /// `--ssl` on a site with HTTPS and an installed WordPress: a switch of its URLs
@@ -811,16 +992,13 @@ fn update_resumes_the_url_switch_as_root() {
             entries("unchanged")
         );
 
-        // The refusal says why; the warning says it for the URLs.
+        // HTTPS works, so only the switch failed; a warning would repeat it.
         wp_cli.set("fails", "eval");
         let out = ssl();
         golden.check("urls-unknown", 1, &out);
-        let (error, result) = failed(&out, "already_enabled", "unchanged");
-        assert_eq!(
-            endings(&result),
-            [("ssl", "failed"), ("wordpress_urls", "skipped")]
-        );
-        assert_eq!(warned(&out), ["wordpress_urls_unknown"]);
+        let (error, result) = failed(&out, "wordpress_urls_failed", "unchanged");
+        assert_eq!(endings(&result), entries("failed"));
+        assert_eq!(warned(&out), [""; 0]);
         assert_eq!(log(&out).matches(&error.message).count(), 1);
 
         // One of the two is switched.
@@ -1591,7 +1769,7 @@ fn assert_repeat_is_refused(site: &Site) {
 }
 
 /// Runs the commands in `text` that complete the administrator, as they are, with
-/// `password`. Returns whether each worked.
+/// `password`. The one for the roles must work. Returns whether each other one did.
 fn complete_admin(text: &str, password: &str) -> [bool; 2] {
     let run = |comment: &str| {
         let mut lines = text.lines().map(str::trim_start);
@@ -1602,13 +1780,14 @@ fn complete_admin(text: &str, password: &str) -> [bool; 2] {
         shell.args(["-c", command]).env("VALUE", password);
         shell.output().unwrap().status.success()
     };
+    assert!(run("# restore the roles of WordPress"));
     [
         run("# create user test (reads the password"),
         run("# set role of user test"),
     ]
 }
 
-/// `core install` dies before WordPress has its administrator, before the
+/// `core install` dies before WordPress has roles, its administrator, before the
 /// administrator has its role, or when all is done: a repeat is refused, and the
 /// login of the first run works, at the latest after the commands it named. With
 /// the real WordPress; downloads wordpress.org.
@@ -1628,6 +1807,8 @@ fn update_half_installed_administrator_is_completed_by_hand_as_root() {
         String::from_utf8_lossy(&role.stdout).trim_end().to_string()
     };
     let cases = [
+        // There are no roles yet either.
+        ("pre_update_option_wp_user_roles", "", [true, true]),
         ("update_option_blogname", "", [true, true]),
         ("user_register", "subscriber", [false, true]),
         ("wp_install", "administrator", [false, true]),
@@ -1672,6 +1853,198 @@ fn update_half_installed_administrator_is_completed_by_hand_as_root() {
     assert_eq!(complete_admin(&log, password), [true, true]);
     assert!(can_log_in(&site, &url, "test", password));
     assert_eq!(role(), "administrator");
+}
+
+/// The name of the database of `site`.
+fn database_of(site: &Site) -> String {
+    format!("wp_{}", site.0.replace(['.', '-'], "_"))
+}
+
+/// Runs `sql` in the database of `site`.
+fn sql_in(site: &Site, sql: &str) {
+    assert!(Database::sql(&format!("USE {}; {sql}", database_of(site))));
+}
+
+/// Gives `site` an empty database and interrupts `update --setup` right before
+/// its `core install` runs the first query with `sql` in it, with the real
+/// WordPress.
+fn interrupt_before(site: &Site, sql: &str) {
+    const HANGS: &str = "/tmp/e2sp-test-install-hangs";
+    let _ = std::fs::remove_file(HANGS);
+    sql_in(
+        site,
+        &format!("DROP DATABASE {0}; CREATE DATABASE {0}", database_of(site)),
+    );
+    let plugins = format!("/var/www/html/{}/wp-content/mu-plugins", site.0);
+    std::fs::create_dir_all(&plugins).unwrap();
+    let plugin = format!(
+        "<?php add_filter('query', function ($sql) {{ if (str_contains($sql, '{sql}')) {{ touch('{HANGS}'); sleep(60); }} return $sql; }});"
+    );
+    std::fs::write(format!("{plugins}/hangs.php"), plugin).unwrap();
+    let mut killed = Command::new(E2SP);
+    killed.args(update_args(site, &["--setup"]));
+    let (status, stdout) = interrupt_when(killed, Path::new(HANGS));
+    assert_eq!(status.signal(), Some(Signal::SIGINT as i32));
+    assert!(stdout.is_empty(), "{stdout:?}");
+    std::fs::remove_file(HANGS).unwrap();
+    std::fs::remove_dir_all(plugins).unwrap();
+}
+
+/// The error of `update <site> --setup <flags>`, which must refuse because the
+/// installation is incomplete. Without `--json` the text is the same.
+fn incomplete(site: &Site, flags: &[&str]) -> ErrorObject {
+    let flags = [&["--setup"], flags].concat();
+    let document = document(&update(site, &flags));
+    assert_eq!(document.result, None);
+    let error = document.error.expect("error");
+    assert_eq!(error.code, "wordpress_incomplete", "{error:?}");
+    let human = e2sp(&[&["update", site.0], &flags[..]].concat());
+    assert_eq!(human.status.code(), Some(1));
+    for line in error.details.iter().chain([&error.message]) {
+        assert!(log(&human).contains(line), "{line}");
+    }
+    error
+}
+
+/// `core install` is interrupted before WordPress has its options table: nothing
+/// but `recovery`, run as given, helps; then both logins work. As soon as
+/// something could be lost, or another site may use the database, a person must
+/// look. With the real WordPress; downloads wordpress.org.
+#[test]
+#[ignore]
+fn update_setup_after_an_interrupted_install_as_root() {
+    let _root = root_test_lock();
+    if !may_run("update_setup_after_an_interrupted_install_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-cut.e2sp.test");
+    let other = Site::fresh("json-up-cut-other.e2sp.test");
+    spawn_static(&site);
+    updated(&update(&site, &["--wp"]));
+    interrupt_before(&site, "CREATE TABLE wp_options");
+
+    let reset = " db reset --yes --defaults";
+    let config = format!("/etc/nginx/conf.d/{}.conf", site.0);
+    let before = std::fs::read_to_string(&config).unwrap();
+    for flags in [&[][..], &["--php", "8.3"], &["--ssl"], &["--wp"]] {
+        let error = incomplete(&site, flags);
+        assert_eq!(error.recovery.len(), 1, "{error:?}");
+        assert!(error.recovery[0].ends_with(reset), "{error:?}");
+        assert!(error.details[1].ends_with(reset), "{error:?}");
+    }
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), before);
+
+    // Each of these is enough to keep the command out of `recovery`.
+    let a_person_must_look = |why: &str| {
+        let error = incomplete(&site, &[]);
+        assert!(error.recovery.is_empty(), "{error:?}");
+        assert!(error.details[0].contains(why), "{error:?}");
+        assert!(error.details[1].contains("everything"), "{error:?}");
+    };
+    sql_in(&site, "INSERT INTO wp_users (user_login) VALUES ('a')");
+    a_person_must_look("there is data in the tables");
+    sql_in(&site, "DELETE FROM wp_users; CREATE TABLE shop (id INT)");
+    a_person_must_look("tables or views");
+    sql_in(
+        &site,
+        "DROP TABLE shop, wp_links; CREATE VIEW wp_links AS SELECT 1 AS a",
+    );
+    a_person_must_look("tables or views");
+    sql_in(&site, "DROP VIEW wp_links");
+    let root = format!("/var/www/html/{}", other.0);
+    std::fs::create_dir(&root).unwrap();
+    let names_it = format!("<?php define('DB_NAME', '{}');", database_of(&site));
+    std::fs::write(format!("{root}/wp-config.php"), names_it).unwrap();
+    a_person_must_look(other.0);
+    std::fs::remove_dir_all(&root).unwrap();
+    {
+        // Another name, but the same database name.
+        let name = "json-up.cut.e2sp.test";
+        let server = format!("server {{ listen 80; server_name {name}; }}\n");
+        let _config = TestFile::create(format!("/etc/nginx/conf.d/{name}.conf"), &server);
+        a_person_must_look(name);
+    }
+
+    recover(&incomplete(&site, &[]));
+    let result = updated(&update(&site, &["--setup"]));
+    let url = format!("http://{}", site.0);
+    for user in &wordpress(&result).users {
+        assert_login_works(&site, &url, user);
+    }
+    assert_eq!(logins(wordpress(&result)), both(Some(true), Some(true)));
+}
+
+/// `core install` is interrupted when WordPress has its options table, but no
+/// address in it. An empty one changes nothing: `recovery` helps. With a row, here
+/// the `cron` of WordPress itself, a person must look. With the real WordPress;
+/// downloads wordpress.org.
+#[test]
+#[ignore]
+fn update_setup_after_an_interrupted_install_with_options_as_root() {
+    let _root = root_test_lock();
+    if !may_run("update_setup_after_an_interrupted_install_with_options_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-cut-late.e2sp.test");
+    spawn_static(&site);
+    updated(&update(&site, &["--wp"]));
+    let option_names = || {
+        let sql = "SELECT option_name FROM wp_options";
+        let names = wp(
+            &site,
+            &["db", "query", sql, "--skip-column-names", "--defaults"],
+        );
+        assert!(names.status.success(), "{names:?}");
+        String::from_utf8(names.stdout).unwrap()
+    };
+
+    interrupt_before(&site, "INSERT INTO wp_options (option_name");
+    assert_eq!(option_names(), "cron\n");
+    let error = incomplete(&site, &[]);
+    assert!(error.recovery.is_empty(), "{error:?}");
+    assert!(error.details[0].contains("there is data in the tables"));
+
+    interrupt_before(&site, "CREATE TABLE wp_postmeta");
+    assert_eq!(option_names(), "");
+    let error = incomplete(&site, &[]);
+    assert_eq!(error.recovery.len(), 1, "{error:?}");
+    recover(&error);
+    let result = updated(&update(&site, &["--setup"]));
+    let url = format!("http://{}", site.0);
+    for user in &wordpress(&result).users {
+        assert_login_works(&site, &url, user);
+    }
+    assert_eq!(logins(wordpress(&result)), both(Some(true), Some(true)));
+}
+
+/// The tables appear after the check before the steps: the check right before
+/// `core install` says the same, and nothing is lost by its `recovery` either.
+#[test]
+#[ignore]
+fn update_setup_finds_an_interrupted_install_late_as_root() {
+    let _root = root_test_lock();
+    if !may_run("update_setup_finds_an_interrupted_install_late_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-late.e2sp.test");
+    spawn_static(&site);
+    updated(&update(&site, &["--wp"]));
+    let create = format!(
+        "mysql {} -e 'CREATE TABLE wp_users (id INT)'",
+        database_of(&site)
+    );
+    let args = update_args(&site, &["--php", "8.3", "--setup"]);
+    let out = Stubs::nginx("-s reload", 1, &create).e2sp(&args);
+    let (error, result) = failed(&out, "wordpress_incomplete", "partial");
+    assert_eq!(endings(&result), [("php", "changed"), ("setup", "failed")]);
+    assert_eq!(wordpress(&result).installed, None);
+    assert_eq!(wordpress(&result).users, []);
+    assert_eq!(error.recovery.len(), 1, "{error:?}");
+    let then = format!("Then run: sudo e2sp update {} --setup", site.0);
+    assert_eq!(error.details.last(), Some(&then));
+    recover(&error);
+    let result = updated(&update(&site, &["--setup"]));
+    assert_eq!(logins(wordpress(&result)), both(Some(true), Some(true)));
 }
 
 /// All flags together, with the real WordPress: both logins work over HTTPS.

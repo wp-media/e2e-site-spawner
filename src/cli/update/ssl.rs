@@ -6,13 +6,14 @@ use std::path::Path;
 
 use super::Host;
 use super::nginx::{read_nginx_config_backup, restore_nginx_config};
-use crate::cli::commands::leftover_hint;
+use crate::cli::commands::{leftover_hint, ssl_dir_in_use_lines};
 use crate::cli::outcome::{ErrorCode, RollbackStep, SiteState, StepCode, WarningCode};
 use crate::cli::update_steps::StepError;
 use crate::constants::NGINX_CONF_PREFIX;
 use crate::nginx::conf_scan::config_uses_path;
 use crate::nginx::config::{ConfigCheckError, validate_nginx_configuration};
-use crate::nginx::https_block::has_tls;
+use crate::nginx::dir_use::all_dir_users;
+use crate::nginx::https_block::{has_tls, is_https_block_disabled};
 use crate::nginx::{self, append_to_nginx_file};
 use crate::utils::diag::{self, error_line};
 use crate::utils::sites::{self, FileCreationError, get_sudo_user};
@@ -23,6 +24,8 @@ use crate::utils::wp_setup::config_has_https;
 /// The programs the step runs. A trait, so that the tests can make each of them
 /// fail.
 pub(super) trait SslHost {
+    /// See [`all_dir_users`].
+    fn dir_users(&self, dir: &str) -> Result<Vec<String>, String>;
     /// See [`ssl::is_registered_with_acme`].
     fn is_registered(&self, site_name: &str) -> Result<bool, String>;
     /// See [`ssl::generate_ssl`].
@@ -38,6 +41,10 @@ pub(super) trait SslHost {
 }
 
 impl SslHost for Host {
+    fn dir_users(&self, dir: &str) -> Result<Vec<String>, String> {
+        all_dir_users(dir)
+    }
+
     fn is_registered(&self, site_name: &str) -> Result<bool, String> {
         ssl::is_registered_with_acme(site_name)
     }
@@ -63,7 +70,7 @@ impl SslHost for Host {
 ///
 /// # Arguments
 ///
-/// * `host` - Runs acme.sh.
+/// * `host` - Runs acme.sh and nginx.
 /// * `nginx_config` - The site; see [`update_with_ssl`].
 ///
 /// # Returns
@@ -77,7 +84,7 @@ pub(super) fn check_ssl_fits(
     host: &impl SslHost,
     nginx_config: &nginx::config::NginxConfig,
 ) -> Result<bool, StepError> {
-    refuse_existing_ssl(nginx_config, &nginx_config.ssl_dir())?;
+    refuse_existing_ssl(host, nginx_config, &nginx_config.ssl_dir())?;
     out!("Attempting to enable SSL for this site...");
     acme_registration_before_update(host, &nginx_config.site_name)
 }
@@ -252,9 +259,13 @@ fn undone_state(ssl_root: &str, released: bool) -> SiteState {
 /// What a site's config already has of SSL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExistingSsl {
-    /// An HTTPS block: e2sp's, in whatever state, or another one on any port.
+    /// e2sp's HTTPS block, commented out.
+    Disabled,
+    /// TLS that e2sp did not write, or does not recognise any more: edited, on
+    /// another port, with another certificate.
     Block,
-    /// Only a mention of the site's SSL directory, maybe in a comment.
+    /// No HTTPS block, but e2sp's marker of one or a mention of the site's SSL
+    /// directory, maybe in a comment.
     Mention,
 }
 
@@ -266,9 +277,13 @@ impl ExistingSsl {
     /// * `config` - The site's Nginx config.
     /// * `ssl_root` - Its SSL directory.
     fn find(config: &str, ssl_root: &str) -> Option<Self> {
-        if config_has_https(config) || has_tls(config) {
+        let mentions =
+            || config_has_https(config) || config_uses_path(config, ssl_root, NGINX_CONF_PREFIX);
+        if is_https_block_disabled(config) {
+            Some(Self::Disabled)
+        } else if has_tls(config) {
             Some(Self::Block)
-        } else if config_uses_path(config, ssl_root, NGINX_CONF_PREFIX) {
+        } else if mentions() {
             Some(Self::Mention)
         } else {
             None
@@ -284,14 +299,20 @@ impl ExistingSsl {
     /// * `ssl_root` - Its SSL directory.
     fn refusal(self, site_name: &str, ssl_root: &str) -> [String; 2] {
         let (found, remedy) = match self {
+            Self::Disabled => (
+                "has e2sp's HTTPS block, but commented out".to_string(),
+                "Enable that block again (or remove it), run".to_string(),
+            ),
             Self::Block => (
-                "has an HTTPS block".to_string(),
+                "has an HTTPS block that e2sp does not recognise".to_string(),
                 format!(
-                    "If that block is commented out, edited or uses a certificate other than {ssl_root}/fullchain.pem: restore it (or remove it and {ssl_root}), run"
+                    "If that block was edited or uses a certificate other than {ssl_root}/fullchain.pem: restore it (or remove it), run"
                 ),
             ),
             Self::Mention => (
-                format!("refers to {ssl_root}"),
+                format!(
+                    "has no HTTPS block, but e2sp's marker of one or a reference to {ssl_root}"
+                ),
                 "Take those lines out of the config (comments too), run".to_string(),
             ),
         };
@@ -302,6 +323,17 @@ impl ExistingSsl {
             format!("  {remedy} `sudo nginx -t && sudo systemctl reload nginx`, then retry."),
         ]
     }
+
+    /// The error of the refused step (pure). Without an HTTPS block, `--ssl` is
+    /// what the site still needs: it belongs into the command that is printed for
+    /// a skipped `--setup` ([`crate::cli::update_steps::StepFailure::AlreadyPresent`] keeps it out).
+    fn error(self) -> StepError {
+        match self {
+            Self::Disabled => StepError::https_not_working(),
+            Self::Block => StepError::already_enabled(),
+            Self::Mention => StepError::unchanged(ErrorCode::AlreadyEnabled),
+        }
+    }
 }
 
 /// Refuses `update --ssl` when SSL was (partially) set up already, before
@@ -309,16 +341,17 @@ impl ExistingSsl {
 ///
 /// # Arguments
 ///
+/// * `host` - Runs nginx.
 /// * `nginx_config` - The site being updated.
 /// * `ssl_root` - The site's SSL directory.
 ///
 /// # Errors
 ///
-/// Already reported: `already_enabled` if the config has something of SSL
-/// ([`ExistingSsl`]); `leftovers_found` when only certificate files exist (e.g.
-/// kept by a restore), naming the directory to remove, which the config then
-/// certainly does not use; `filesystem_failed` if the config cannot be read.
+/// Already reported: `https_not_working` or `already_enabled` if the config has
+/// something of SSL ([`ExistingSsl`]); `filesystem_failed` if the config cannot be read; or see
+/// [`refuse_ssl_directory`].
 fn refuse_existing_ssl(
+    host: &impl SslHost,
     nginx_config: &nginx::config::NginxConfig,
     ssl_root: &str,
 ) -> Result<(), StepError> {
@@ -328,18 +361,85 @@ fn refuse_existing_ssl(
     if let Some(existing) = ExistingSsl::find(&config, ssl_root) {
         let lines = existing.refusal(site_name, ssl_root);
         lines.iter().for_each(|line| error_line(line));
-        return Err(StepError::already_enabled());
+        return Err(existing.error());
     }
-    if ssl::check_if_ssl_files_exist(ssl_root) {
-        error_line(&format!(
-            "✗ SSL seems to already exist for site '{site_name}': certificate files are in '{ssl_root}' but its config has no HTTPS block. Cannot update."
-        ));
-        error_line(&format!(
-            "  If they are left over (e.g. kept by a restored update), remove them, then retry: sudo rm -r {ssl_root}"
-        ));
-        return Err(StepError::unchanged(ErrorCode::LeftoversFound));
+    refuse_ssl_directory(host, site_name, ssl_root)
+}
+
+/// Refuses an SSL directory that is there although the site's config does not
+/// name it: a killed `--ssl` leaves one, maybe empty, and a restore keeps it.
+/// Anything at the path counts, a dangling symlink too.
+///
+/// # Arguments
+///
+/// * `host` - Runs nginx.
+/// * `site_name` - The site being updated.
+/// * `ssl_root` - Its SSL directory.
+///
+/// # Errors
+///
+/// Already reported: `files_in_use` if any other config uses it, or that cannot
+/// be checked; `leftovers_found` if none does, and only then with the command
+/// that removes it; `filesystem_failed` if the path cannot be looked up.
+fn refuse_ssl_directory(
+    host: &impl SslHost,
+    site_name: &str,
+    ssl_root: &str,
+) -> Result<(), StepError> {
+    match fs::symlink_metadata(ssl_root) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            error_line(&format!(
+                "✗ Cannot check whether the SSL directory '{ssl_root}' already exists: {e}"
+            ));
+            return Err(StepError::unchanged(ErrorCode::FilesystemFailed));
+        }
     }
-    Ok(())
+    let (code, lines) = match ssl_dir_in_use_lines(&host.dir_users(ssl_root)) {
+        Some(why) => {
+            let headline = format!(
+                "✗ SSL cannot be enabled for site '{site_name}': its SSL directory '{ssl_root}' already exists. Cannot update."
+            );
+            let lines = std::iter::once(headline).chain(why).collect();
+            (ErrorCode::FilesInUse, lines)
+        }
+        None => {
+            let certificates = ssl::check_if_ssl_files_exist(ssl_root);
+            let lines = unused_directory_lines(site_name, ssl_root, certificates);
+            (ErrorCode::LeftoversFound, lines)
+        }
+    };
+    lines.iter().for_each(|line| error_line(line));
+    Err(StepError::unchanged(code))
+}
+
+/// Message for an SSL directory that no Nginx config uses (pure).
+///
+/// # Arguments
+///
+/// * `site_name` - The site being updated.
+/// * `ssl_root` - Its SSL directory.
+/// * `certificates` - It has certificate files.
+fn unused_directory_lines(site_name: &str, ssl_root: &str, certificates: bool) -> Vec<String> {
+    if certificates {
+        return vec![
+            format!(
+                "✗ SSL seems to already exist for site '{site_name}': certificate files are in '{ssl_root}' but its config has no HTTPS block. Cannot update."
+            ),
+            format!(
+                "  If they are left over (e.g. kept by a restored update), remove them, then retry: sudo rm -r {ssl_root}"
+            ),
+        ];
+    }
+    vec![
+        format!(
+            "✗ SSL cannot be enabled for site '{site_name}': '{ssl_root}' already exists, without certificate files. Cannot update."
+        ),
+        format!(
+            "  No Nginx config uses it. If it is left over (e.g. from an update that was killed), remove it, then retry: sudo rm -r {ssl_root}"
+        ),
+    ]
 }
 
 /// Checks whether acme.sh tracks the site before `update --ssl` runs it, so a
@@ -413,7 +513,7 @@ fn release_acme_registration(
 fn create_ssl_directory(ssl_root: &str) -> Result<(), StepError> {
     if let Err(e) = sites::create_directory_if_not_exists(ssl_root, Some(0o750)) {
         error_line(&format!("✗ Failed to create SSL directory: {e}"));
-        if let Some(hint) = ssl_directory_hint(&e, ssl_root) {
+        if let Some(hint) = leftover_hint(&e) {
             error_line(&hint);
         }
         return Err(directory_error(&e));
@@ -430,27 +530,6 @@ fn directory_error(error: &FileCreationError) -> StepError {
         FileCreationError::Leftover { .. } => StepError::partial(code),
         _ => StepError::unchanged(code),
     }
-}
-
-/// What to do about an SSL directory `update --ssl` could not create.
-///
-/// # Arguments
-///
-/// * `error` - Why it could not be created.
-/// * `ssl_root` - The directory.
-///
-/// # Returns
-///
-/// [`leftover_hint`] for this run's own directory; a hint about an earlier
-/// attempt if anything else is there (a dangling symlink too); else `None`.
-fn ssl_directory_hint(error: &FileCreationError, ssl_root: &str) -> Option<String> {
-    leftover_hint(error).or_else(|| {
-        fs::symlink_metadata(ssl_root).is_ok().then(|| {
-            format!(
-                "  '{ssl_root}' is likely left over from an earlier attempt; inspect it and remove it manually before retrying."
-            )
-        })
-    })
 }
 
 /// Hands the SSL directory to `{sudo_user}:root`, matching what `spawn` does.
@@ -598,6 +677,7 @@ fn remove_ssl_directory(ssl_root: &str) -> SslDirCleanup {
 mod tests {
     use super::super::tests::{ORIGINAL_CONFIG, config_in, nginx_writable_tmp};
     use super::*;
+    use crate::cli::update_steps::StepFailure;
     use crate::constants::NGINX_HTTPS_CONFIG_MARKER;
     use std::cell::Cell;
     use std::path::PathBuf;
@@ -676,21 +756,6 @@ mod tests {
     }
 
     #[test]
-    fn test_ssl_directory_hint_tells_own_leftover_from_an_earlier_one() {
-        let tmp = TempDir::new().expect("create temp dir");
-        let path = tmp.path().join("x.com").to_string_lossy().into_owned();
-        let exists = FileCreationError::DirectoryCreationFailed("exists".into());
-        assert_eq!(ssl_directory_hint(&exists, &path), None);
-
-        std::os::unix::fs::symlink(tmp.path().join("missing"), &path).expect("symlink");
-        let earlier = ssl_directory_hint(&exists, &path).expect("a dangling symlink counts");
-        assert!(earlier.contains("from an earlier attempt"), "{earlier}");
-
-        let own = ssl_directory_hint(&leftover_error(&path), &path).expect("hint");
-        assert!(own.starts_with("  Remove '"), "{own}");
-    }
-
-    #[test]
     fn test_append_https_block_appends_exactly_one_block() {
         let tmp = nginx_writable_tmp();
         let config = config_in(tmp.path());
@@ -721,20 +786,20 @@ mod tests {
         let ssl_root = make_ssl_dir(&tmp).to_string_lossy().into_owned();
         let empty_dir = tmp.path().join("no-ssl").to_string_lossy().into_owned();
         fs::write(&config.nginx_config_file_path, "server {}").unwrap();
-        assert_eq!(refuse_existing_ssl(&config, &empty_dir), Ok(()));
+        assert_eq!(refuse_existing_ssl(&working(), &config, &empty_dir), Ok(()));
         assert_eq!(
-            refuse_existing_ssl(&config, &ssl_root),
+            refuse_existing_ssl(&working(), &config, &ssl_root),
             Err(StepError::unchanged(ErrorCode::LeftoversFound))
         );
         let https = "server {}\nserver { listen 443 ssl; ssl_certificate /x/fullchain.pem; }";
         fs::write(&config.nginx_config_file_path, https).unwrap();
         assert_eq!(
-            refuse_existing_ssl(&config, &empty_dir),
+            refuse_existing_ssl(&working(), &config, &empty_dir),
             Err(StepError::already_enabled())
         );
         // Block and files: the block wins (SSL is set up).
         assert_eq!(
-            refuse_existing_ssl(&config, &ssl_root),
+            refuse_existing_ssl(&working(), &config, &ssl_root),
             Err(StepError::already_enabled())
         );
     }
@@ -742,13 +807,15 @@ mod tests {
     #[test]
     fn existing_ssl_is_a_block_or_a_mention_of_the_directory() {
         const DIR: &str = "/etc/nginx/ssl/x.com";
-        use ExistingSsl::{Block, Mention};
-        let disabled = format!("server {{}}\n{NGINX_HTTPS_CONFIG_MARKER}\n# server {{}}\n");
+        use ExistingSsl::{Block, Disabled, Mention};
+        let marker = format!("server {{}}\n{NGINX_HTTPS_CONFIG_MARKER}\n# server {{}}\n");
+        let disabled = format!("{marker}#   listen 443 ssl;\n");
         for (config, expected) in [
             ("server { listen 80; }", None),
             ("# listen 443 ssl; ssl_certificate /etc/other.pem", None),
             ("# /etc/nginx/ssl/x.com.old/fullchain.pem", None),
-            (&*disabled, Some(Block)),
+            (&*disabled, Some(Disabled)),
+            (&*marker, Some(Mention)),
             ("server { listen 8443 ssl; }", Some(Block)),
             ("server { ssl_certificate /etc/other.pem; }", Some(Block)),
             ("# /etc/nginx/ssl/x.com/fullchain.pem", Some(Mention)),
@@ -756,9 +823,31 @@ mod tests {
         ] {
             assert_eq!(ExistingSsl::find(config, DIR), expected, "{config}");
         }
-        for existing in [Block, Mention] {
+        for (existing, code, failure) in [
+            (
+                Disabled,
+                ErrorCode::HttpsNotWorking,
+                StepFailure::AlreadyPresent,
+            ),
+            (
+                Block,
+                ErrorCode::AlreadyEnabled,
+                StepFailure::AlreadyPresent,
+            ),
+            (
+                Mention,
+                ErrorCode::AlreadyEnabled,
+                StepFailure::ConfigIntact,
+            ),
+        ] {
             let text = existing.refusal("x.com", DIR).join("\n");
-            assert!(text.contains(DIR) && !text.contains("rm -r"), "{text}");
+            assert_eq!(text.contains(DIR), existing != Disabled, "{text}");
+            assert_eq!(text.contains("commented out"), existing == Disabled);
+            assert_eq!(text.contains("no HTTPS block"), existing == Mention);
+            assert!(!text.contains("emove it and"), "{text}");
+            let error = existing.error();
+            assert_eq!((error.code, error.failure), (code, failure));
+            assert_eq!(error.state, SiteState::Unchanged);
         }
     }
 
@@ -773,14 +862,14 @@ mod tests {
             format!("server {{ location /ca {{ alias {ssl_root}/; }} }}"),
         ] {
             fs::write(&config.nginx_config_file_path, text).unwrap();
-            let refused = refuse_existing_ssl(&config, &ssl_root);
-            assert_eq!(refused, Err(StepError::already_enabled()));
+            let refused = refuse_existing_ssl(&working(), &config, &ssl_root).unwrap_err();
+            assert_eq!(refused.code, ErrorCode::AlreadyEnabled);
             let lines = diag::take_error_lines().join("\n");
             assert!(!lines.contains("rm -r"), "{lines}");
         }
         // Nobody can tell whether it is in use.
         fs::remove_file(&config.nginx_config_file_path).unwrap();
-        let refused = refuse_existing_ssl(&config, &ssl_root);
+        let refused = refuse_existing_ssl(&working(), &config, &ssl_root);
         let expected = StepError::unchanged(ErrorCode::FilesystemFailed);
         assert_eq!(refused, Err(expected));
         diag::take_error_lines();
@@ -801,6 +890,8 @@ mod tests {
 
     /// acme.sh and nginx, as one test wants them.
     struct FakeHost {
+        /// Answer to [`SslHost::dir_users`].
+        dir_users: Result<Vec<String>, String>,
         /// Answer to [`SslHost::is_registered`].
         registered: Result<bool, String>,
         /// Runs once the certificate files are there.
@@ -814,6 +905,10 @@ mod tests {
     }
 
     impl SslHost for FakeHost {
+        fn dir_users(&self, _: &str) -> Result<Vec<String>, String> {
+            self.dir_users.clone()
+        }
+
         fn is_registered(&self, _: &str) -> Result<bool, String> {
             self.registered.clone()
         }
@@ -837,6 +932,7 @@ mod tests {
     /// A host on which everything works.
     fn working() -> FakeHost {
         FakeHost {
+            dir_users: Ok(vec![]),
             registered: Ok(false),
             issue: Box::new(|| Ok(())),
             check_nginx: Box::new(|| Ok(())),
@@ -919,12 +1015,103 @@ mod tests {
         assert_eq!(ssl_step(&unknown, &tmp), Err(expected));
         assert!(!tmp.path().join("ssl").exists());
 
-        // Someone else's directory, which stays.
+        // It appears after the check: someone else's, which stays.
         let tmp = nginx_writable_tmp();
+        let config = http_site(&tmp);
         fs::create_dir(tmp.path().join("ssl")).unwrap();
         let expected = StepError::unchanged(ErrorCode::FilesystemFailed);
-        assert_eq!(ssl_step(&working(), &tmp), Err(expected));
+        assert_eq!(update_with_ssl(&working(), &config, false), Err(expected));
+        let lines = diag::take_error_lines().join("\n");
+        assert!(!lines.contains("emove"), "nobody checked its use: {lines}");
         assert!(tmp.path().join("ssl").exists());
+    }
+
+    /// A killed `--ssl` leaves the directory, maybe still empty.
+    #[test]
+    fn anything_at_the_ssl_path_is_a_leftover_if_nothing_uses_it() {
+        let make: [fn(&Path); 4] = [
+            |path| {
+                fs::create_dir(path).unwrap();
+                fs::write(path.join("privkey.pem"), "").unwrap();
+            },
+            |path| fs::create_dir(path).unwrap(),
+            |path| fs::write(path, "").unwrap(),
+            |path| std::os::unix::fs::symlink("/nonexistent/x", path).unwrap(),
+        ];
+        for (index, make) in make.iter().enumerate() {
+            let tmp = TempDir::new().unwrap();
+            let ssl = tmp.path().join("ssl");
+            make(&ssl);
+            let ssl = ssl.to_str().unwrap();
+            let refused = refuse_ssl_directory(&working(), "x.com", ssl);
+            let expected = StepError::unchanged(ErrorCode::LeftoversFound);
+            assert_eq!(refused, Err(expected));
+            let lines = diag::take_error_lines();
+            let has_none = lines[0].contains("without certificate files");
+            assert_eq!(has_none, index > 0, "{lines:?}");
+            assert!(
+                lines[1].ends_with(&format!("sudo rm -r {ssl}")),
+                "{lines:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_leftover_message_says_whether_there_are_certificates() {
+        let headline = |found| unused_directory_lines("x.com", "/s/x.com", found)[0].clone();
+        assert!(headline(true).contains("certificate files are in '/s/x.com'"));
+        assert!(headline(false).contains("without certificate files"));
+    }
+
+    /// Removing it would break nginx for every site.
+    #[test]
+    fn a_directory_that_is_or_may_be_in_use_is_never_to_be_removed() {
+        let tmp = TempDir::new().unwrap();
+        let ssl = make_ssl_dir(&tmp);
+        let ssl = ssl.to_str().unwrap();
+        for (dir_users, text) in [
+            (
+                Ok(vec!["/etc/nginx/a".into(), "/b".into()]),
+                "  - /etc/nginx/a\n  - /b\n",
+            ),
+            (
+                Err("no nginx".to_string()),
+                "cannot be checked whether another Nginx config uses it: no nginx\n",
+            ),
+        ] {
+            let host = FakeHost {
+                dir_users,
+                ..working()
+            };
+            let refused = refuse_ssl_directory(&host, "x.com", ssl);
+            let expected = StepError::unchanged(ErrorCode::FilesInUse);
+            assert_eq!(refused, Err(expected));
+            let lines = diag::take_error_lines().join("\n");
+            assert!(
+                lines.contains(text) && lines.contains("Do not remove it"),
+                "{lines}"
+            );
+            assert!(!lines.contains("rm -r"), "{lines}");
+        }
+    }
+
+    #[test]
+    fn a_free_ssl_path_passes_and_an_unknown_one_does_not() {
+        let tmp = TempDir::new().unwrap();
+        let host = FakeHost {
+            dir_users: Err("asked".into()),
+            ..working()
+        };
+        let check = |name: &str| {
+            let path = tmp.path().join(name);
+            refuse_ssl_directory(&host, "x.com", path.to_str().unwrap())
+        };
+        assert_eq!(check("none"), Ok(()));
+        fs::write(tmp.path().join("file"), "").unwrap();
+        // Neither there nor certainly absent.
+        let expected = StepError::unchanged(ErrorCode::FilesystemFailed);
+        assert_eq!(check("file/ssl"), Err(expected));
+        diag::take_error_lines();
     }
 
     #[test]

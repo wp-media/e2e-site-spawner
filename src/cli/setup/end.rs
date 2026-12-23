@@ -149,12 +149,19 @@ pub(in crate::cli) struct EndedSetup {
     pub(super) setup: PreparedSetup,
     /// How it ended.
     pub(super) end: SetupEnd,
+    /// The commands after which a refused setup works ([`super::incomplete`]).
+    pub(super) recovery: Vec<String>,
 }
 
 impl EndedSetup {
     /// See [`SetupEnd::outcome`].
     pub(in crate::cli) fn outcome(&self) -> StepOutcome {
         self.end.outcome()
+    }
+
+    /// The commands after which a repeat works, for `error.recovery`; mostly none.
+    pub(in crate::cli) fn recovery(&self) -> &[String] {
+        &self.recovery
     }
 
     /// Whether WordPress is installed now; `None` if unknown.
@@ -208,7 +215,11 @@ impl EndedSetup {
     /// [`PreparedSetup::for_tests`] that ended with `end`.
     pub(in crate::cli) fn for_tests(end: SetupEnd) -> Self {
         let setup = PreparedSetup::for_tests();
-        Self { setup, end }
+        Self {
+            setup,
+            end,
+            recovery: Vec::new(),
+        }
     }
 }
 

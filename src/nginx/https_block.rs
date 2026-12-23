@@ -9,7 +9,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use crate::constants::NGINX_CONF_PREFIX;
+use crate::constants::{NGINX_CONF_PREFIX, NGINX_HTTPS_CONFIG_MARKER};
 use crate::nginx::conf_scan::normalize_config_path;
 use crate::utils::wp_setup::config_has_https;
 
@@ -151,17 +151,44 @@ pub fn has_server_block(config: &str) -> bool {
 ///
 /// * `config` - The site's nginx config.
 pub fn has_tls(config: &str) -> bool {
+    listens_with_tls(config) || has_directive(config, |name, _| name == "ssl_certificate")
+}
+
+/// Whether `config` has an active `listen … ssl`, on any port, in whatever
+/// block.
+fn listens_with_tls(config: &str) -> bool {
     let ssl = Token::Word("ssl".to_string());
+    has_directive(config, |name, args| name == "listen" && args.contains(&ssl))
+}
+
+/// Whether `is_it` accepts the name and the arguments of any active directive.
+fn has_directive(config: &str, is_it: impl Fn(&str, &[Token]) -> bool) -> bool {
     tokenize(config)
         .split(|token| !matches!(token, Token::Word(_)))
         .any(|directive| match directive {
-            [Token::Word(name), args @ ..] => match name.as_str() {
-                "listen" => args.contains(&ssl),
-                "ssl_certificate" => true,
-                _ => false,
-            },
+            [Token::Word(name), args @ ..] => is_it(name, args),
             _ => false,
         })
+}
+
+/// Whether e2sp's HTTPS block is there, but commented out, all of it or only its
+/// `listen`: then nothing in `config` listens with TLS.
+///
+/// Not if no commented-out `listen … ssl` follows the marker: it may be in an
+/// `include`d file, or the block is gone.
+///
+/// # Arguments
+///
+/// * `config` - The site's nginx config.
+pub fn is_https_block_disabled(config: &str) -> bool {
+    let Some((_, block)) = config.split_once(NGINX_HTTPS_CONFIG_MARKER) else {
+        return false;
+    };
+    let mut comments = block
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix('#'))
+        .map(|line| line.trim_start_matches(['#', ' ', '\t']));
+    !listens_with_tls(config) && comments.any(listens_with_tls)
 }
 
 /// The address of a `listen` directive serving TLS on port 443, if it is one
@@ -333,6 +360,41 @@ mod tests {
         assert!(addresses(&text).is_empty());
         // Only the `listen` disabled.
         assert!(addresses(&config.replace("listen 443", "#listen 443")).is_empty());
+    }
+
+    #[test]
+    fn a_block_is_disabled_if_its_listen_is_a_comment() {
+        let config = generated();
+        let start = config.find(NGINX_HTTPS_CONFIG_MARKER).unwrap();
+        let (http, https) = config.split_at(start);
+        let commented = |prefix: &str| -> String {
+            let lines = https.lines().map(|line| format!("{prefix}{line}\n"));
+            http.to_string() + &lines.collect::<String>()
+        };
+        for disabled in [
+            commented("# "),
+            commented("#"),
+            commented("#\t"),
+            commented("\t## "),
+            config.replace("listen 443", "#listen 443"),
+        ] {
+            assert!(is_https_block_disabled(&disabled), "{disabled}");
+        }
+        for other in [
+            // Active, or edited: something listens with TLS.
+            config.clone(),
+            config.replace("listen 443", "listen 8443"),
+            format!("{}\nserver {{ listen 8443 ssl; }}", commented("# ")),
+            // Its `listen` is somewhere else.
+            config.replace("listen 443 ssl http2;", "include listen.conf;"),
+            // The block is gone, or was never there.
+            format!("{http}{NGINX_HTTPS_CONFIG_MARKER}\n{NGINX_HTTPS_CONFIG_MARKER}\n"),
+            format!("{http}{NGINX_HTTPS_CONFIG_MARKER}\n# listen 80;\n"),
+            format!("{http}# listen 443 ssl;\n"),
+            format!("# listen 443 ssl;\n{http}{NGINX_HTTPS_CONFIG_MARKER}\n"),
+        ] {
+            assert!(!is_https_block_disabled(&other), "{other}");
+        }
     }
 
     #[test]

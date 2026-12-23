@@ -55,12 +55,12 @@ fn document(out: &Output) -> Document<DeleteResult> {
         failed |= step.status == "failed";
     }
     if let Some(result) = document.result.as_ref().filter(|result| !result.existed) {
-        // Nothing was removed: only what is still there, or served, is named, or
-        // a grant that was left.
+        // Nothing of the site was removed: only what is still there, or served, is
+        // named, or a grant or temporary files that were left.
         let named = |step: &Step| {
-            step.status == "kept"
-                || step.step == "nginx_reload"
-                || (&*step.step, &*step.status, step.messages.len()) == ("database", "absent", 1)
+            ["kept", "failed"].contains(&&*step.status)
+                || ["database", "nginx_config"].contains(&&*step.step)
+                    && (&*step.status, step.messages.len()) == ("absent", 1)
         };
         assert!(result.steps.iter().all(named), "{result:?}");
     }
@@ -845,6 +845,76 @@ fn grant_without_a_database_is_revoked_as_root() {
         golden.check("static-with-a-grant", 0, &out);
         revoked(&out, true);
     });
+}
+
+/// Temporary files that a killed run left next to the config: those of exactly
+/// this site go with it, or later, once nothing else of it exists.
+#[test]
+#[ignore]
+fn temporary_configs_are_deleted_as_root() {
+    let _root = root_test_lock();
+    if !image_or_skip("temporary_configs_are_deleted_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-temp.e2sp.test");
+    let temp = |config: &str, pid: u32| {
+        let path = format!("{CONF_D}/.{config}.{pid}.0123456789abcdef.tmp");
+        TestFile::create(path, "server {}\n")
+    };
+    let own = |pid| temp("json-temp.e2sp.test.conf", pid);
+    let foreign = [
+        temp("x.json-temp.e2sp.test.conf", 1),
+        temp("json-temp.e2sp.test.conf.deactivated", 1),
+        temp("json.temp.e2sp.test.conf", 1),
+        own(3),
+    ];
+    let chown = Command::new("chown")
+        .arg("www-data")
+        .arg(&foreign[3].0)
+        .status();
+    assert!(chown.unwrap().success());
+    let link = format!("{CONF_D}/.json-temp.e2sp.test.conf.4.0123456789abcdef.tmp");
+    std::os::unix::fs::symlink("/etc/hostname", &link).unwrap();
+    let link = TestFile(link.into());
+    let config_entries = |steps: &[Step]| -> Vec<String> {
+        let configs = steps.iter().filter(|step| step.step == "nginx_config");
+        configs.map(|step| step.status.clone()).collect()
+    };
+    golden_test(&golden_dir(), E2SP, |golden| {
+        spawn_static(&site);
+        let left = [own(1), own(2)];
+        let out = delete(&site, &[]);
+        golden.check("temporary-configs", 0, &out);
+        let result = deleted(&out);
+        assert!(result.existed);
+        assert_eq!(config_entries(&result.steps), ["removed"; 3]);
+        assert!(left.iter().all(|file| !file.0.exists()));
+
+        let left = [own(1), own(2)];
+        let args = ["delete", site.0, "--json"];
+        let out = e2sp_failing(&["nginx_config"], Stubs::new(), &args);
+        assert!(!log(&out).contains("nothing to delete"), "{}", log(&out));
+        assert!(log(&out).contains("only partially deleted"));
+        let stuck = document(&out);
+        let (error, result) = (stuck.error.unwrap(), stuck.result.unwrap());
+        assert_eq!(error.code, "delete_incomplete");
+        assert_eq!(config_entries(&result.steps), ["failed"]);
+        let out = delete(&site, &[]);
+        golden.check("nothing-but-temporary-configs", 0, &out);
+        let result = deleted(&out);
+        assert!(!result.existed);
+        assert_eq!(endings(&result.steps), [("nginx_config", "absent")]);
+        assert!(left.iter().all(|file| !file.0.exists()));
+        assert_eq!(deleted(&delete(&site, &[])).steps, []);
+
+        // `error.recovery` repeats the command with `--force`.
+        let again = own(1);
+        let result = deleted(&delete(&site, &["--force"]));
+        assert_eq!(config_entries(&result.steps), ["absent"]);
+        assert!(!again.0.exists());
+    });
+    let link = std::fs::symlink_metadata(&link.0);
+    assert!(link.is_ok() && foreign.iter().all(|file| file.0.exists()));
 }
 
 // ===== Signals =====

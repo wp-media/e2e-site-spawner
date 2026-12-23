@@ -6,6 +6,7 @@
 
 use std::cmp::Reverse;
 
+use crate::utils::bounded_process::without_cut_line;
 use crate::utils::untrusted::clean_lines;
 
 /// Shortest secret worth looking for, in bytes: the minimum of a password. A
@@ -17,7 +18,8 @@ const MASK: &str = "***";
 
 /// `text`, cleaned ([`clean_lines`]), with every secret replaced by `***`: as it
 /// is, and as the cleaned text would show it, whatever white space is in it. A
-/// changed form (e.g. escaped, reversed or cut) is not recognized.
+/// changed form (e.g. escaped, reversed or cut) is not recognized, so a line that
+/// e2sp itself cut is dropped ([`without_cut_line`]).
 ///
 /// # Arguments
 ///
@@ -27,7 +29,9 @@ pub fn hide_secrets(text: &str, secrets: &[&str]) -> String {
     // First as it is: a control sequence in front can take a part of it along.
     let hidden = longest_first(secrets.to_vec())
         .iter()
-        .fold(text.to_string(), |text, secret| text.replace(secret, MASK));
+        .fold(without_cut_line(text).into_owned(), |text, secret| {
+            text.replace(secret, MASK)
+        });
     let shown = secrets.iter().filter_map(|secret| shown_form(secret));
     longest_first(shown.collect())
         .iter()
@@ -88,6 +92,7 @@ fn strip_form<'a>(text: &'a str, form: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::bounded_process::truncated;
     use crate::utils::untrusted::{clean_line, inline, quoted, quoted_block};
 
     /// Everything the cleaner drops, alone and combined.
@@ -186,6 +191,16 @@ mod tests {
         let secrets = ["Secret-1", "Secret-1-long", "Se\0\0\0\0\0\0cret-1"];
         for text in ["Secret-1-long Secret-1", "Secr\0et-1-long Secr\0et-1"] {
             assert_eq!(hide_secrets(text, &secrets), "*** ***");
+        }
+    }
+
+    /// Whatever part of the secret was kept.
+    #[test]
+    fn a_secret_cut_at_the_output_limit_is_not_shown() {
+        let secret = "Secret-pass-1";
+        for end in 1..=secret.len() {
+            let text = truncated(&format!("a {secret}\nb {}", &secret[..end]));
+            assert_eq!(hide_secrets(&text, &[secret]), truncated("a ***"));
         }
     }
 

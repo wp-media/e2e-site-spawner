@@ -6604,7 +6604,8 @@ admin_user = "Non-Admin"
 
         let (code, out) = pebble_e2sp(&mut cleanup, &["update", site.0, "--ssl"], &[]);
         assert_eq!(code, Some(1), "{out}");
-        assert!(out.contains("remove it manually"), "{out}");
+        let advice = format!("sudo rm -r {}", site.ssl_root());
+        assert!(out.contains(&advice), "{out}");
         std::fs::remove_dir(site.ssl_root()).unwrap();
         pebble_ok(&mut cleanup, &["update", site.0, "--ssl"]);
         assert_renewable_registration(&site);

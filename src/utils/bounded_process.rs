@@ -42,6 +42,7 @@
 //! reported as [`crate::utils::bounded_process::ProcError::TimedOut`] (fails
 //! closed on purpose).
 
+use std::borrow::Cow;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -83,6 +84,21 @@ const TRUNCATED_MARKER: &str = "\n[output truncated by e2sp]\n";
 /// A command can print the marker itself; that only makes its output refused.
 pub fn is_truncated(output: impl AsRef<[u8]>) -> bool {
     output.as_ref().ends_with(TRUNCATED_MARKER.as_bytes())
+}
+
+/// Captured output without its last line if that was cut off at the output limit
+/// (pure): a part of a line, e.g. of a password in it, can no longer be
+/// recognized. Complete output stays as it is.
+///
+/// # Returns
+///
+/// For a cut output: its complete lines, then the marker of [`is_truncated`].
+pub fn without_cut_line(text: &str) -> Cow<'_, str> {
+    let Some(kept) = text.strip_suffix(TRUNCATED_MARKER) else {
+        return Cow::Borrowed(text);
+    };
+    let complete = kept.rfind('\n').map_or("", |end| &kept[..end]);
+    Cow::Owned(format!("{complete}{TRUNCATED_MARKER}"))
 }
 
 /// `text` as a truncated capture, for tests of callers that parse output.
@@ -898,6 +914,23 @@ mod tests {
         // Still recognised when the cut splits a multi-byte character.
         let kept = read_capped("abc\u{e9}\u{e9}".as_bytes(), 4).expect("read");
         assert!(is_truncated(String::from_utf8_lossy(&kept).as_ref()));
+    }
+
+    #[test]
+    fn a_line_cut_at_the_limit_is_dropped() {
+        for (kept, complete) in [
+            ("one\ntwo\nthr", "one\ntwo"),
+            ("one\ntwo\n", "one\ntwo"),
+            ("\nthr", ""),
+            ("thr", ""),
+            ("", ""),
+        ] {
+            let text = without_cut_line(&truncated(kept)).into_owned();
+            assert_eq!(text, truncated(complete), "{kept:?}");
+        }
+        for whole in ["", "one\ntwo", "one\n", "[output truncated by e2sp]\n"] {
+            assert_eq!(without_cut_line(whole), whole);
+        }
     }
 
     #[test]

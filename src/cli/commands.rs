@@ -35,6 +35,7 @@ use crate::cli::spawn_checks::check_spawn_obstacles;
 use crate::constants::{DB_HOST, DB_USER, NGINX_CONF_D_PATH, SITES_PATH};
 use crate::nginx::conf_scan::{NameConflict, case_variants, config_site_names, name_conflict};
 use crate::nginx::config::validate_nginx_configuration;
+use crate::nginx::dir_use::all_dir_users;
 use crate::nginx::https_block::has_server_block;
 use crate::nginx::managed::{ConfigFileState, ConfigRole, SiteConfigs, content_state};
 use crate::nginx::{
@@ -325,7 +326,39 @@ pub(super) fn check_spawn_obstacle(
         |name| db::database_exists(name, None),
         |name| wp_configs_naming_db(SITES_PATH, name),
     )
-    .map_err(|obstacle| CommandError::refusal(obstacle.code(), &obstacle.refusal(site_name)))
+    .map_err(|obstacle| {
+        let obstacle = obstacle.with_ssl_users(all_dir_users);
+        CommandError::refusal(obstacle.code(), &obstacle.refusal(site_name))
+    })
+}
+
+/// What to say about an SSL directory that is in the way, unless it is certain
+/// that no Nginx config uses it (pure): it must not be removed then.
+///
+/// # Arguments
+///
+/// * `users` - From [`all_dir_users`].
+///
+/// # Returns
+///
+/// `None` if nothing uses it: only then may its removal be advised.
+pub(super) fn ssl_dir_in_use_lines(users: &Result<Vec<String>, String>) -> Option<Vec<String>> {
+    match users {
+        Ok(configs) if configs.is_empty() => None,
+        Ok(configs) => {
+            let mut lines = vec!["  Another Nginx config uses it:".to_string()];
+            lines.extend(configs.iter().map(|path| format!("  - {path}")));
+            lines.push(
+                "  Do not remove it: Nginx would reject its whole configuration. Point that config elsewhere (or remove it) first, then retry."
+                    .to_string(),
+            );
+            Some(lines)
+        }
+        Err(e) => Some(vec![
+            format!("  It cannot be checked whether another Nginx config uses it: {e}"),
+            "  Do not remove it before that is known: fix the cause, then retry.".to_string(),
+        ]),
+    }
 }
 
 /// Message for [`check_name_conflict`].
