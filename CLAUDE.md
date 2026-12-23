@@ -62,6 +62,7 @@ src/
 │   ├── https_urls.rs        # update --ssl beyond the certificate: already-on-https no-op, WordPress URLs to https, resume, messages
 │   ├── spawn_checks.rs      # spawn preflight: existing SSL dir / database, DB name length (nothing changed)
 │   ├── setup.rs             # --setup preflight, spawn setup run, summary, failure hints
+│   ├── setup/end.rs         # how update --setup ended → code, state, `installed`, reported logins (pure); the credentials rule
 │   ├── setup/update.rs      # update --setup: context, guards, re-run plan, manual-finish commands
 │   └── update_steps.rs      # update sub-steps and Records: outcome, code, state, lines of every part (pure data shared by update, https_urls and setup/update)
 ├── nginx/
@@ -108,7 +109,7 @@ tests/
 ├── json_delete.rs           # delete --json: every ending, recovery run as given (+ #[ignore] root cases)
 ├── json_lock.rs             # host lock and --wait (+ #[ignore] root cases)
 ├── json_toggle.rs           # activate / deactivate --json: every ending (+ #[ignore] root cases)
-├── json_update.rs           # update --json: every kind of ending, recovery run as given (+ #[ignore] root cases)
+├── json_update.rs           # update --json: every kind of ending, logins of --setup, recovery run as given (+ #[ignore] root cases)
 ├── golden/json/codes.txt    # every published --json code, append only
 ├── golden/json/{spawn,delete,toggle,update}/ # whole documents and their logs; regenerate like golden/human
 ├── golden/human/            # golden files; regenerate, never edit by hand (docker/README.md)
@@ -346,8 +347,8 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 1244 unit + 68 integration + 33 golden + 176 JSON + 29 e2e-shard
-pass; 269 are `#[ignore]`d (50 unit + 119 integration + 32 golden + 68 JSON: root / Nginx / MySQL / WP-CLI /
+**zero warnings**. `cargo test --locked`: 1255 unit + 68 integration + 33 golden + 176 JSON + 29 e2e-shard
+pass; 277 are `#[ignore]`d (50 unit + 119 integration + 32 golden + 76 JSON: root / Nginx / MySQL / WP-CLI /
 network / acme.sh), all green in the Docker e2e stack on both databases (the 10
 `test_pebble_*` ones in its Pebble leg, skipped elsewhere).
 **Keep it green — do not introduce new fmt/clippy violations, test failures, or

@@ -1,0 +1,19 @@
+✓ WordPress setup preflight passed (WP-CLI <VERSION>)
+Preparing to update site: json-up-setup.e2sp.test
+Setting up WordPress with WP-CLI (profile 'default')...
+✓ install WordPress
+✓ set option timezone_string
+✓ verify option timezone_string
+✓ set permalink structure
+✓ set option blog_public
+✗ WordPress setup step 'create user non-admin' failed: create user non-admin failed (exit 1): Error: injected
+  WordPress is installed. Login: see the JSON result
+  WordPress is installed, so `update --setup` will refuse to run again.
+  These setup steps did not complete; finish them by hand:
+    # create user non-admin (reads the password on stdin: set VALUE to the password of this user in the JSON result)
+    cd / && printf '%s\n' "$VALUE" | sudo /usr/sbin/runuser -u www-data -- /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/var/cache/e2sp/wp-cli/home WP_CLI_CACHE_DIR=/var/cache/e2sp/wp-cli/cache WP_CLI_CONFIG_PATH=/dev/null WP_CLI_DISABLE_AUTO_CHECK_UPDATE=1 WP_CLI_FORCE_USER_LOGIN=1 WP_CLI_PACKAGES_DIR=/dev/null/packages /usr/bin/php8.5 /usr/local/bin/wp --path=/var/www/html/json-up-setup.e2sp.test --skip-packages user create non-admin non-admin@json-up-setup.e2sp.test --role=contributor --prompt=user_pass --user=test
+  If 'create user non-admin' says the username is already registered, the failed step had already created it.
+  It then has its password from the JSON result, and only its role is left to set:
+    # set role of user non-admin
+    cd / && sudo /usr/sbin/runuser -u www-data -- /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/var/cache/e2sp/wp-cli/home WP_CLI_CACHE_DIR=/var/cache/e2sp/wp-cli/cache WP_CLI_CONFIG_PATH=/dev/null WP_CLI_DISABLE_AUTO_CHECK_UPDATE=1 WP_CLI_FORCE_USER_LOGIN=1 WP_CLI_PACKAGES_DIR=/dev/null/packages /usr/bin/php8.5 /usr/local/bin/wp --path=/var/www/html/json-up-setup.e2sp.test --skip-packages user set-role non-admin contributor --user=test
+✗ Update of site 'json-up-setup.e2sp.test' finished with errors.

@@ -141,7 +141,7 @@ fn usage_errors_are_documents() {
         &["frobnicate", "--json"],
         &["spawn", "--json"],
         &["spawn", "x.e2sp.test", "--php", "abc", "--json"],
-        &["update", "x.e2sp.test", "--setup", "--json"],
+        &["update", "x.e2sp.test", "--profile", "qa", "--json"],
     ] {
         let out = e2sp(args);
         assert_eq!(refusal(document(&out)), "usage", "{args:?}");

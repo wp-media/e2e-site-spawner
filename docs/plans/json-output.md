@@ -1,6 +1,6 @@
 # Plan: machine-readable output (`--json`)
 
-**Status (2026-12-22):** audited, approved for implementation. Shipped: J0.1-J0.6, J1.1-J1.3, J2.1, J2.2, J3, J4.1, J4.2, J5.1, J5.2. Line numbers refer to commit `453328e`; other work shifts them, so search by function name.
+**Status (2026-12-22):** audited, approved for implementation. Shipped: J0.1-J0.6, J1.1-J1.3, J2.1, J2.2, J3, J4.1, J4.2, J5.1-J5.3. Line numbers refer to commit `453328e`; other work shifts them, so search by function name.
 
 ## TLDR
 
@@ -113,7 +113,7 @@ Every field listed in this contract is always present; "no value" is `null` or `
 
 ### Results
 
-In the examples `e2sp_version` is illustrative and `details` is shortened.
+In the examples `e2sp_version` is illustrative, `details` and `messages` are shortened.
 
 **`spawn --ssl --setup`:**
 
@@ -192,7 +192,7 @@ In the examples `e2sp_version` is illustrative and `details` is shortened.
     "ssl": false,
     "steps": [
       {"step": "wordpress", "status": "changed", "code": null, "messages": []},
-      {"step": "setup", "status": "failed", "code": "wordpress_setup_failed", "messages": ["WordPress setup step 'create user non-admin' failed: create user non-admin timed out after 300 s and was killed"]}
+      {"step": "setup", "status": "failed", "code": "wordpress_setup_failed", "messages": ["WordPress setup step 'create user non-admin' failed: create user non-admin timed out after 300 s and was killed", "…"]}
     ],
     "wordpress": {
       "installed": true,
@@ -208,7 +208,7 @@ In the examples `e2sp_version` is illustrative and `details` is shortened.
   "error": {
     "code": "wordpress_setup_failed",
     "message": "WordPress setup step 'create user non-admin' failed: create user non-admin timed out after 300 s and was killed",
-    "details": ["WordPress is installed, so `update --setup` will refuse to run again.", "These setup steps did not complete; finish them by hand:", "# create user non-admin"],
+    "details": ["WordPress is installed. Login: see the JSON result", "WordPress is installed, so `update --setup` will refuse to run again.", "These setup steps did not complete; finish them by hand:", "# create user non-admin"],
     "state": "partial",
     "recovery": [],
     "rollback": null
@@ -382,7 +382,7 @@ Rust 2024, MSRV 1.100. `serde` 1.0.230, `colored` 3 (present); `nix` 0.32 (prese
 | J5.1 ✅ | `update` returns errors | J4.x, **A** | none | M | Hard |
 | J5.2a ✅ | Preparation: one list of records, true states, reload without a change | J5.1 | none | M | Medium |
 | J5.2 ✅ | `update --json`: steps and final nginx result | J5.2a | none | M | Medium |
-| J5.3 | `update --setup --json`: setup outcome | J5.2 | none | S | Medium |
+| J5.3 ✅ | `update --setup --json`: setup outcome | J5.2 | none | S | Medium |
 | J6 | Consumer guide, final contract test | J3, J5.3 | none | S | Easy |
 
 At most three workers at a time. Overlaps with other work:
@@ -455,7 +455,7 @@ Every phase: validation suite and Docker e2e green; from J0.5 on the golden file
 - **Lost login, human mode:** `print_setup_summary` flushes std's buffer, then writes the block straight to the descriptor (`term::write_stdout`), so a failed line cannot surface later. If that fails and a password was generated: exit 1, no rollback, and a note on stderr with one command per such user. A full non-blocking pipe counts as failed at once. When a later step of `update --setup` failed, the login goes to stderr and may be lost with it (exit 1 already). Not detectable: text the system took but nobody read, and `>&-` or `/dev/null`.
 - **Reset command:** the sandboxed argv e2sp itself uses (`manual_step_lines`), `wp user update <user> --skip-email --prompt=user_pass`. Without `--skip-email` WordPress mails the user (seen: `sendmail: not found`). An empty answer changes nothing; WP-CLI shows the new password, and the note says so (all checked, WP-CLI 3.0.1).
 - **`SafeText`:** 4 KiB per line and 64 KiB per text, mark included, cut between characters. `warnings` has no limit on the number of entries, and `path` is never cut: tools need them.
-- **For J5.3:** `StdoutGuard::finish` prints `CommandOutput::if_lost` when the document cannot be written (`PreparedSetup::lost_document_lines`), or an error's `recovery` (`outcome::lost_document_lines`). An `Err` outcome that holds passwords needs `if_lost` too.
+- **Lost document:** `StdoutGuard::finish` prints `CommandOutput::if_lost` when the document cannot be written (`PreparedSetup::lost_document_lines`), or an error's `recovery` (`outcome::lost_document_lines`). An `Err` outcome that holds passwords has `if_lost` too (J5.3).
 - **Raw nginx output:** `reload_nginx` (`finish_reload`) passes nginx's stderr on unquoted, `reload_nginx_quietly` only for a failed reload. Only root-written configs influence it. If it is ever recorded as a warning, it must go through `SafeText`.
 
 ### J1.3: Preflight checks return errors ✅
@@ -603,7 +603,7 @@ This is the worst case: a language download that hangs after the database exists
 
 ### J5.2: `update --json`: steps and final nginx result ✅
 
-- **Shipped:** `update/report.rs` (`result`), `failure::recovery`, `Records::rollback`, `UpdateReport`, step codes and statuses of `update`. README "`update` from a program", `update --help`. `update --json --setup` stays a usage error until J5.3 (`conflicts_with`).
+- **Shipped:** `update/report.rs` (`result`), `failure::recovery`, `Records::rollback`, `UpdateReport`, step codes and statuses of `update`. README "`update` from a program", `update --help`.
 - **What was taken back** is recorded where it happens (`diag::record_undone`: the one function that restores a config, and the removal of the SSL directory, the registration and the database), so the order is that of the run and no caller can forget it. `Records` collects it after each part.
 - **Corrected here while building it:** `url` (below), `recovery` also for the certificates of an `ssl` step whose own restore failed, and never after `RestoreFailed`; the `database` entry of `rollback`; `php_cli_fallback` is recorded in the URL switch too.
 - `delete` has a step type of its own (`Removal`).
@@ -660,7 +660,7 @@ This is the worst case: a language download that hangs after the database exists
 
 | Outcome | Status | Also |
 |---|---|---|
-| Not requested, static site, `ssl` failed or undone, WordPress added in this run | no entry | |
+| Not requested, static site, `ssl` failed or undone, WordPress added in this run, `--setup` given | no entry | |
 | All switchable URLs switched | `changed` | warning `wordpress_url_kept` per URL left on purpose |
 | Nothing to switch | `unchanged` | same warnings |
 | Multisite | `unchanged` | warning `wordpress_multisite` |
@@ -686,7 +686,10 @@ In a **resumed** switch and in the no-op the SSL step does not run (`UrlSwitch::
 | `NginxApply::Restored` / `RestoreFailed` | `nginx_config`, `ok: true` / `false` with the cause. A second try after a step's own failed restore is a second entry |
 | Reload after a restore | `nginx_reload`, only if one ran. None runs today: with `MaybeNewPhp` it is in `recovery` instead |
 
-### J5.3: `update --setup --json`: setup outcome
+### J5.3: `update --setup --json`: setup outcome ✅
+
+- **Shipped:** `cli/setup/end.rs`: `SetupEnd` has one variant per row below and decides code, state, `installed`, `created` and which logins are reported; `EndedSetup` adds the setup itself for `report::with_setup` and the lost document. `LoginOutput` (`Terminal`, `Document`) says where the logins of a run go. Warning `https_block_inactive`. Every command supports `--json` now.
+- **Tests:** the rules as unit tests (`setup/end.rs`, `setup/update.rs`, `report.rs`), all rows in `tests/json_update.rs`; `SimulatedWpCli` can wait, and print the passwords it got.
 
 Entry `setup`. `installed` and `users`:
 
@@ -702,19 +705,23 @@ Entry `setup`. `installed` and `users`:
 | `core install` says already installed | `failed`, `wordpress_already_installed` | `true` | `[]` |
 | A later step failed | `failed`, `wordpress_setup_failed` | `true` | all; `created` is `true` for finished steps, `null` for the failed one, `false` for steps not reached |
 
+- `profile` is the requested one in every row.
+- `wordpress` is `null` without a `wp-config.php` only if `users` is empty: a file that disappears must not take the only copy of a password with it.
+
 - **Credentials are left out only when it is proven that this run's `core install` never started or did nothing.** Proof of "never started" is `NotFound`, `Insecure`, `InsecureParent` or `Io`. **`Spawn` is not proof:** it is also returned after the command ran, even after exit 0 ("writing stdin of…", `bounded_process.rs:652`). Match the variants without a wildcard, so a new one must be classified.
 - The state of a failed `setup` is `unchanged` if `core install` never started or did nothing, else `partial`.
 - Commands to finish by hand can need a secret on stdin, so they stay in `details`, not in `recovery`.
 - The second user's `created` is `wp_setup::non_admin_state(plan, failed)`: `Created` → `true`, `Unknown` → `null`, `NotCreated` → `false`; after a failed `core install` it is `NotCreated`, as in the table.
-- `installed_login_lines`, `non_admin_lines` and `unconfirmed_user_lines` (`setup/update.rs`, `setup.rs`) print passwords to stderr: Architecture rule 4 applies, and their password lines are not in `details` either. `manual_finish_lines` never holds a password. For a second user not created, its command asks for "a new password"; in JSON mode the document already has one, so say to use that.
-- Remove the `conflicts_with` from J5.2. `report::wordpress_report` returns `None` without `--wp`; entry and code of `setup` already come out of its record.
+- **Log and `details` are the same lines** (`document_failure_lines`), never with a password: the cause, `Login: see the JSON result`, the commands to finish by hand. The one for a second user that was not created says to use its password from the document, also one from the profile, which the caller may not know. Without `--json` only the cause is recorded, as the printed lines hold passwords.
+- After a `core install` that may have worked, the text says so instead of "WordPress was not installed", which would contradict `installed: null`. Human output still says the latter, and does not show the administrator's password (**open**, not changed here).
+- **Lost document:** a reset command for each generated password whose user exists or may exist (`created` not `false`).
 
 **Done when:** each row and each preflight code has a test, `Spawn` included, and a root e2e run matches the partial-setup example in fields, codes, statuses and state.
 
 ### J6: Wrap-up
 
 - One test runs every subcommand of `build_cli()` with `--json` as non-root and checks the document, so a new command without `--json` fails.
-- README "Use from scripts and agents": only `update --setup` is still missing. Also add:
+- README "Use from scripts and agents" covers every command. Still to add:
   - **Two rules for `error.code`** (decided, both stay): a failed removal in `delete` is always `delete_incomplete`, whose steps have the causes; one failed step in `update` gives its own code, several give `update_failed`.
 
 **Done when:** the README examples run as written in Docker, each branch of them.

@@ -1,4 +1,4 @@
-//! `update --json` (`docs/plans/json-output.md`, J5.2): what a program gets on
+//! `update --json` (`docs/plans/json-output.md`, J5.2 and J5.3): what a program gets on
 //! stdout for each way an update can end, and that `recovery` finishes it.
 //!
 //! Every document goes through the strict reader in `support/json.rs`. Some are
@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use nix::sys::signal::Signal;
 
 use golden::{directory_problems, golden_test};
-use json::{Document, ErrorObject, Step, UpdateResult};
+use json::{Document, ErrorObject, PasswordSource, Step, UpdateResult, User, Wordpress};
 use spawn_env::*;
 use support::{e2e_image_or_skip, fake_acme_or_skip, root_test_lock};
 
@@ -55,6 +55,7 @@ fn document(out: &Output) -> Document<UpdateResult> {
     for stream in [&out.stdout, &out.stderr] {
         assert!(!String::from_utf8_lossy(stream).contains(DB_PASSWORD));
     }
+    assert_passwords_are_nowhere_else(out, &document);
     let steps = document.result.iter().flat_map(|result| &result.steps);
     let steps: Vec<&Step> = steps.collect();
     for step in &steps {
@@ -72,6 +73,31 @@ fn document(out: &Output) -> Document<UpdateResult> {
         assert!(steps.iter().all(accomplished), "{steps:?}");
     }
     document
+}
+
+/// Asserts that no password of `document` is in the log or in another field.
+fn assert_passwords_are_nowhere_else(out: &Output, document: &Document<UpdateResult>) {
+    let mut rest: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let wordpress = document.result.iter().flat_map(|result| &result.wordpress);
+    let users: Vec<&User> = wordpress.flat_map(|wordpress| &wordpress.users).collect();
+    for index in 0..users.len() {
+        rest["result"]["wordpress"]["users"][index]["password"] = "".into();
+    }
+    for user in users {
+        assert!(!has_text(&rest, &user.password), "in another field: {rest}");
+        assert!(!log(out).contains(&user.password), "in the log");
+    }
+}
+
+/// Whether any string in `value` contains `text`.
+fn has_text(value: &serde_json::Value, text: &str) -> bool {
+    use serde_json::Value;
+    match value {
+        Value::String(string) => string.contains(text),
+        Value::Array(items) => items.iter().any(|item| has_text(item, text)),
+        Value::Object(fields) => fields.values().any(|field| has_text(field, text)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
 }
 
 /// Checks the rules by which the error follows from the steps.
@@ -214,22 +240,15 @@ fn not_root_is_a_document() {
     assert_eq!(into_full_disk(&args).status.code(), Some(3));
 }
 
-/// `--setup` has no document yet, so it is refused before anything runs.
+/// Whatever does not parse, a profile without `--setup` included.
 #[test]
 fn usage_errors_are_documents() {
     for args in [
         &["--json"][..],
         &["a.e2sp.test", "--json=yes"],
         &["a.e2sp.test", "--json", "--no-wp"],
-        &["a.e2sp.test", "--json", "--setup"],
-        &[
-            "a.e2sp.test",
-            "--setup",
-            "--profile",
-            "qa",
-            "--wp",
-            "--json",
-        ],
+        &["a.e2sp.test", "--json", "--profile", "qa"],
+        &["a.e2sp.test", "--setup", "--profile", "a b", "--json"],
     ] {
         let out = e2sp(&[&["update"], args].concat());
         let document: Document<UpdateResult> = json::document(&out);
@@ -840,4 +859,494 @@ head -c 3000000 /dev/zero | tr '\000' A; }"#;
     assert!(error.details.iter().any(|line| line.contains("evil")));
     assert_eq!(endings(&result), [("php", "failed")]);
     assert!(out.stdout.len() < 200_000, "{} bytes", out.stdout.len());
+}
+
+// ===== --setup =====
+
+/// `(role, created)` of each user.
+fn logins(wordpress: &Wordpress) -> Vec<(&str, Option<bool>)> {
+    let users = wordpress.users.iter();
+    users.map(|user| (&*user.role, user.created)).collect()
+}
+
+/// Both users of the default profile with their `created`.
+fn both(admin: Option<bool>, second: Option<bool>) -> [(&'static str, Option<bool>); 2] {
+    [("administrator", admin), ("contributor", second)]
+}
+
+/// The `wordpress` of `result`, which must be there and name the profile.
+fn wordpress(result: &UpdateResult) -> &Wordpress {
+    let wordpress = result.wordpress.as_ref().expect("wordpress");
+    assert_eq!(wordpress.profile.as_deref(), Some("default"));
+    let url = result.url.as_deref().expect("url");
+    assert_eq!(wordpress.login_url, format!("{url}/wp-admin"));
+    wordpress
+}
+
+/// The passwords of `wordpress`, which must be generated ones.
+fn generated_passwords(wordpress: &Wordpress) -> Vec<String> {
+    let password = |user: &User| {
+        assert_eq!(user.password_source, PasswordSource::Generated);
+        user.password.clone()
+    };
+    wordpress.users.iter().map(password).collect()
+}
+
+/// Shell command of a stub that writes `content` to the state file `name` of
+/// [`SimulatedWpCli`].
+fn state(name: &str, content: &str) -> String {
+    format!("printf '{content}' > {}/{name}", SimulatedWpCli::STATE)
+}
+
+/// `--setup` that works, and every way it can end otherwise once the update has
+/// passed its checks: what the document says about WordPress and its users.
+#[test]
+#[ignore]
+fn update_setup_ends_as_root() {
+    let _root = root_test_lock();
+    if !may_run("update_setup_ends_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-setup.e2sp.test");
+    respawn_wordpress(&site);
+    let wp_cli = SimulatedWpCli::install();
+    let args = update_args(&site, &["--setup"]);
+    let (yes, no) = (Some(true), Some(false));
+    let setup_failed = "wordpress_setup_failed";
+    // Something happens between the check before the steps and the one after.
+    let during_reload = |action: &str| {
+        wp_cli.not_installed();
+        Stubs::nginx("-s reload", 1, action).e2sp(&args)
+    };
+    golden_test(&golden_dir(), E2SP, |golden| {
+        let out = e2sp(&args);
+        golden.check("setup", 0, &out);
+        let result = updated(&out);
+        assert_eq!(endings(&result), [("setup", "changed")]);
+        assert_eq!(wordpress(&result).installed, yes);
+        assert_eq!(logins(wordpress(&result)), both(yes, yes));
+        assert_eq!(generated_passwords(wordpress(&result)), wp_cli.passwords());
+
+        let refused = |out: &Output, code: &str| {
+            let (error, result) = failed(out, code, "unchanged");
+            assert_eq!(endings(&result), [("setup", "failed")]);
+            assert_eq!((error.recovery.len(), error.rollback), (0, None));
+            result
+        };
+        let result = refused(
+            &during_reload(&state("installed", "")),
+            "wordpress_already_installed",
+        );
+        assert_eq!(wordpress(&result).installed, yes);
+        assert_eq!(wordpress(&result).users, []);
+        let unknown = during_reload(&state("fails", "core is-installed"));
+        let result = refused(&unknown, "setup_preflight_failed");
+        assert_eq!(wordpress(&result).installed, None);
+        assert_eq!(wordpress(&result).users, []);
+        let wp_config = format!("/var/www/html/{}/wp-config.php", site.0);
+        let gone = during_reload(&format!("mv {wp_config} {wp_config}.away"));
+        std::fs::rename(format!("{wp_config}.away"), &wp_config).unwrap();
+        assert_eq!(refused(&gone, "not_wordpress").wordpress, None);
+        wp_cli.not_installed();
+        wp_cli.set("installed-late", "");
+        let result = refused(&e2sp(&args), "wordpress_already_installed");
+        assert_eq!(wordpress(&result).installed, yes);
+        assert_eq!(wordpress(&result).users, []);
+
+        // `runuser` vanishes right before `core install`.
+        let vanished = std::thread::scope(|scope| {
+            let run = scope.spawn(|| during_reload(&state("waits", "core is-installed")));
+            SimulatedWpCli::wait_until_waiting();
+            let _no_runuser = MovedAway::hide("/usr/sbin/runuser");
+            SimulatedWpCli::go_on();
+            run.join().unwrap()
+        });
+        let result = refused(&vanished, setup_failed);
+        assert_eq!(wordpress(&result).installed, no);
+        assert_eq!(wordpress(&result).users, []);
+        assert_eq!(wp_cli.passwords(), [""; 0]);
+
+        // From here on `core install` has run.
+        let failing = |command: &str| {
+            wp_cli.not_installed();
+            wp_cli.set("fails", command);
+            e2sp(&args)
+        };
+        let partial = |out: &Output| {
+            let (error, result) = failed(out, setup_failed, "partial");
+            assert_eq!(endings(&result), [("setup", "failed")]);
+            assert_eq!((error.recovery.len(), error.rollback), (0, None));
+            result
+        };
+        let out = failing("core install");
+        golden.check("setup-install-fails", 1, &out);
+        let result = partial(&out);
+        assert_eq!(wordpress(&result).installed, None);
+        assert_eq!(logins(wordpress(&result)), both(None, no));
+        let out = failing("option get");
+        golden.check("setup-option-fails", 1, &out);
+        let result = partial(&out);
+        assert_eq!(wordpress(&result).installed, yes);
+        assert_eq!(logins(wordpress(&result)), both(yes, no));
+        let out = failing("user create");
+        golden.check("setup-user-fails", 1, &out);
+        let result = partial(&out);
+        assert_eq!(wordpress(&result).installed, yes);
+        assert_eq!(logins(wordpress(&result)), both(yes, None));
+        assert_eq!(generated_passwords(wordpress(&result)), wp_cli.passwords());
+    });
+}
+
+/// `--setup` next to other flags: with all of them, skipped because one or nginx
+/// failed, and on a site that serves HTTPS or has its HTTPS block disabled.
+#[test]
+#[ignore]
+fn update_setup_with_other_flags_as_root() {
+    let _root = root_test_lock();
+    if !may_run("update_setup_with_other_flags_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-with.e2sp.test");
+    let wp_cli = SimulatedWpCli::install();
+    let (http, https) = (format!("http://{}", site.0), format!("https://{}", site.0));
+    let yes = Some(true);
+    let not_installed = |result: &UpdateResult| {
+        assert_eq!(wordpress(result).installed, Some(false));
+        assert_eq!(wordpress(result).users, []);
+    };
+    golden_test(&golden_dir(), E2SP, |golden| {
+        // One step fails after WordPress was added.
+        spawn_static(&site);
+        let all = update_args(&site, &["--php", "8.3", "--wp", "--ssl", "--setup"]);
+        let stubs = || Stubs::new().wordpress(&WORDPRESS_FILES, "");
+        let path = stubs();
+        let out = e2sp_with(&all, &[ACME_REFUSES, ("PATH", &path.path())]);
+        golden.check("setup-skipped", 1, &out);
+        let (error, result) = failed(&out, "ssl_failed", "partial");
+        let skipped = [
+            ("php", "changed"),
+            ("wordpress", "changed"),
+            ("ssl", "failed"),
+            ("setup", "skipped"),
+        ];
+        assert_eq!(endings(&result), skipped);
+        assert!(!result.steps[3].messages.is_empty(), "it says why");
+        assert!(error.recovery.is_empty());
+        not_installed(&result);
+        // WordPress is there now, so `--wp` fails.
+        let out = update(&site, &["--wp", "--setup"]);
+        let (_, result) = failed(&out, "already_enabled", "unchanged");
+        let skipped = [("wordpress", "failed"), ("setup", "skipped")];
+        assert_eq!(endings(&result), skipped);
+        not_installed(&result);
+        // No WordPress to report about.
+        respawn_static(&site);
+        let no_download = Stubs::new().with("curl", "echo 'curl: injected' >&2; exit 7");
+        let out = no_download.e2sp(&update_args(&site, &["--wp", "--setup"]));
+        let (_, result) = failed(&out, "wordpress_download_failed", "partial");
+        assert_eq!(endings(&result), skipped);
+        assert_eq!(result.wordpress, None);
+
+        respawn_wordpress(&site);
+        for (stub, code, recovery) in [
+            (
+                "-s reload",
+                "nginx_reload_failed",
+                &[RELOAD.to_string()][..],
+            ),
+            ("-t", "nginx_config_failed", &[]),
+        ] {
+            let run = if stub == "-t" { 2 } else { 1 };
+            let nginx = Stubs::nginx(stub, run, NGINX_FAILS);
+            let out = nginx.e2sp(&update_args(&site, &["--setup"]));
+            let (error, result) = failed(&out, code, "partial");
+            let not_loaded = [("nginx_reload", "failed"), ("setup", "skipped")];
+            assert_eq!(endings(&result), not_loaded);
+            assert_eq!(error.recovery, recovery);
+            not_installed(&result);
+        }
+
+        // Everything at once. The setup writes the `https` URL itself.
+        respawn_static(&site);
+        let result = updated(&stubs().e2sp(&all));
+        let done = [
+            ("php", "changed"),
+            ("wordpress", "changed"),
+            ("ssl", "changed"),
+            ("setup", "changed"),
+        ];
+        assert_eq!(endings(&result), done);
+        assert_site(&result, &https, "8.3", true);
+        assert_eq!(logins(wordpress(&result)), both(yes, yes));
+
+        // HTTPS was there before: a finished `--ssl`, and no URLs to switch.
+        wp_cli.not_installed();
+        let result = updated(&update(&site, &["--ssl", "--setup"]));
+        let live = [("ssl", "unchanged"), ("setup", "changed")];
+        assert_eq!(endings(&result), live);
+        assert_site(&result, &https, "8.3", true);
+        assert_eq!(logins(wordpress(&result)), both(yes, yes));
+
+        // The block is commented out, so WordPress gets `http`.
+        wp_cli.not_installed();
+        let config = std::fs::read_to_string(config_of(&site)).unwrap();
+        let disabled = config.replace("listen 443 ssl", "# listen 443 ssl");
+        std::fs::write(config_of(&site), disabled).unwrap();
+        let out = update(&site, &["--setup"]);
+        golden.check("setup-http", 0, &out);
+        let document = document(&out);
+        let codes: Vec<&str> = document.warnings.iter().map(|w| &*w.code).collect();
+        assert_eq!(codes, ["https_block_inactive"]);
+        let result = document.result.unwrap();
+        assert_site(&result, &http, "8.3", true);
+        assert_eq!(logins(wordpress(&result)), both(yes, yes));
+    });
+}
+
+/// Each check of `--setup` before the first step. No profile password shows.
+#[test]
+#[ignore]
+fn update_setup_refusals_as_root() {
+    let _root = root_test_lock();
+    if !may_run("update_setup_refusals_as_root") {
+        return;
+    }
+    const SECRET: &str = "Pre-flight-pass-1";
+    let site = Site::fresh("json-up-refused.e2sp.test");
+    spawn_static(&site);
+    let setup = |flags: &[&str], code: &str| {
+        let out = update(&site, &[&["--setup"], flags].concat());
+        assert_refused(&out, code);
+        for stream in [&out.stdout, &out.stderr] {
+            assert!(!String::from_utf8_lossy(stream).contains(SECRET));
+        }
+    };
+    {
+        let _no_wp_cli = MovedAway::hide(WP_CLI);
+        setup(&[], "wp_cli_unavailable");
+    }
+    let wp_cli = SimulatedWpCli::install();
+    setup(&[], "not_wordpress");
+    {
+        let broken = format!("[profiles.qa]\nadmin_password = [\"{SECRET}\"]\n");
+        let _config = TestFile::create(CONFIG, &broken);
+        setup(&[], "config_invalid");
+    }
+    let bad = format!("[profiles.bad]\nadmin_user = \"-bad\"\nadmin_password = \"{SECRET}\"\n");
+    let _config = TestFile::create(CONFIG, &bad);
+    setup(&["--profile", "nope"], "profile_invalid");
+    setup(&["--profile", "bad"], "profile_invalid");
+    wp_cli.set("fails", "cli version");
+    setup(&[], "setup_preflight_failed");
+    respawn_wordpress(&site);
+    wp_cli.set("fails", "core is-installed");
+    setup(&[], "setup_preflight_failed");
+    wp_cli.installed("http://a", "http://a");
+    setup(&[], "wordpress_already_installed");
+    setup(&["--wp"], "wordpress_already_installed");
+}
+
+/// WP-CLI, i.e. any code of the site, prints every password of the run on both
+/// streams and fails. They stay in `users`, whoever made them.
+#[test]
+#[ignore]
+fn hostile_wp_cli_cannot_show_a_password_as_root() {
+    let _root = root_test_lock();
+    if !may_run("hostile_wp_cli_cannot_show_a_password_as_root") {
+        return;
+    }
+    const ADMIN: &str = "a\"b' \\d $HOME `x` <b>";
+    const SECOND: &str = "x\"}]},\"ok\":true";
+    let site = Site::fresh("json-up-leak.e2sp.test");
+    respawn_wordpress(&site);
+    let wp_cli = SimulatedWpCli::install();
+    let config = format!(
+        "[profiles.odd]\nadmin_password = '''{ADMIN}'''\nnon_admin_password = '''{SECOND}'''\n\
+         [profiles.odd.options]\nlast = \"x\"\n"
+    );
+    let _config = TestFile::create(CONFIG, &config);
+    for (command, given) in [
+        ("core install", 1),
+        ("option update blog_public", 1),
+        ("user create", 2),
+        ("option update last", 2),
+    ] {
+        for profile in ["odd", "default"] {
+            if (command, profile) == ("option update last", "default") {
+                continue; // It has no such option.
+            }
+            wp_cli.not_installed();
+            wp_cli.set("leaks", command);
+            let out = update(&site, &["--setup", "--profile", profile]);
+            // It also checks that the passwords are nowhere else.
+            let (error, result) = failed(&out, "wordpress_setup_failed", "partial");
+            let hidden = [&[error.message][..], &error.details].concat().join("\n");
+            assert_eq!(hidden.matches("***").count(), given, "{hidden}");
+            let users = result.wordpress.unwrap().users;
+            let passwords: Vec<&str> = users.iter().map(|user| &*user.password).collect();
+            let seen = wp_cli.passwords();
+            assert_eq!(seen.len(), given);
+            assert_eq!(passwords[..given], seen, "{command}");
+            if profile == "odd" {
+                assert_eq!(passwords, [ADMIN, SECOND]);
+                assert_eq!(users[1].password_source, PasswordSource::Profile);
+            }
+        }
+    }
+}
+
+/// The document with the logins is lost, after a success and after a failure:
+/// the log has a command per password in use, and no password.
+#[test]
+#[ignore]
+fn a_lost_document_of_a_setup_says_how_to_log_in_as_root() {
+    let _root = root_test_lock();
+    if !may_run("a_lost_document_of_a_setup_says_how_to_log_in_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-lost-login.e2sp.test");
+    respawn_wordpress(&site);
+    let wp_cli = SimulatedWpCli::install();
+    let args = update_args(&site, &["--setup"]);
+    for (fails, resets) in [
+        ("", &["test", "non-admin"][..]),
+        ("option get", &["test"]),
+        ("user create", &["test", "non-admin"]),
+        ("core install", &["test"]),
+    ] {
+        wp_cli.not_installed();
+        wp_cli.set("fails", fails);
+        let out = into_full_disk(&args);
+        assert_eq!(out.status.code(), Some(3), "{fails}: {out:?}");
+        let log = log(&out);
+        let (_, end) = log.split_once("could not be written").expect("a report");
+        let named: Vec<&str> = end
+            .lines()
+            .filter_map(|line| line.strip_prefix("    # set a new password for "))
+            .collect();
+        assert_eq!(named, resets, "{fails}: {end}");
+        assert!(end.contains("generated passwords are lost"), "{end}");
+        for password in wp_cli.passwords() {
+            assert!(!log.contains(&password), "{fails}");
+        }
+    }
+}
+
+/// Killed while WP-CLI works: no document. What a repeat answers depends on how
+/// far the setup was.
+#[test]
+#[ignore]
+fn repeat_of_a_killed_setup_as_root() {
+    let _root = root_test_lock();
+    if !may_run("repeat_of_a_killed_setup_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-setup-killed.e2sp.test");
+    let wp_cli = SimulatedWpCli::install();
+    let args = update_args(&site, &["--wp", "--setup"]);
+    let kill_at = |command: &str| {
+        respawn_static(&site);
+        wp_cli.not_installed();
+        wp_cli.set("waits", command);
+        let stubs = Stubs::new().wordpress(&WORDPRESS_FILES, "");
+        let mut killed = Command::new(E2SP);
+        killed.args(&args).env("PATH", stubs.path());
+        let (status, stdout) = interrupt_when(killed, &SimulatedWpCli::waiting());
+        assert_eq!(status.signal(), Some(Signal::SIGINT as i32));
+        assert!(stdout.is_empty(), "{stdout:?}");
+        SimulatedWpCli::go_on();
+    };
+    spawn_static(&site);
+    // WordPress is there, but not installed: `--wp` has to be left out.
+    kill_at("core install");
+    let (_, result) = failed(&e2sp(&args), "already_enabled", "unchanged");
+    let skipped = [("wordpress", "failed"), ("setup", "skipped")];
+    assert_eq!(endings(&result), skipped);
+    assert_eq!(wordpress(&result).installed, Some(false));
+    let result = updated(&update(&site, &["--setup"]));
+    let yes = Some(true);
+    assert_eq!(logins(wordpress(&result)), both(yes, yes));
+
+    // It is installed, and nobody has its password.
+    kill_at("user create");
+    assert_refused(&e2sp(&args), "wordpress_already_installed");
+    assert_refused(&update(&site, &["--setup"]), "wordpress_already_installed");
+}
+
+/// Asserts that WordPress of `site` accepts exactly the returned password.
+fn assert_login_works(site: &Site, url: &str, user: &User) {
+    let role = wp(site, &["user", "get", &user.username, "--field=roles"]);
+    assert_eq!(String::from_utf8_lossy(&role.stdout).trim_end(), user.role);
+    let check = ["user", "check-password", &user.username, &user.password];
+    let check = wp(site, &[&check[..], &["--escape-chars"]].concat());
+    assert!(check.status.success(), "{}: {check:?}", user.username);
+    assert!(can_log_in(site, url, &user.username, &user.password));
+    assert!(!can_log_in(site, url, &user.username, "wrong-password"));
+}
+
+/// The example of a partial setup in the plan, with the real WordPress: the
+/// administrator can log in, and the commands in `details` create the second
+/// user with the password in the document. Downloads wordpress.org.
+#[test]
+#[ignore]
+fn update_partial_setup_is_finished_by_hand_as_root() {
+    let _root = root_test_lock();
+    if !may_run("update_partial_setup_is_finished_by_hand_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-partial.e2sp.test");
+    spawn_static(&site);
+    let out = {
+        let _wp_cli = FailingWpCli::install(["user", "create"]);
+        update(&site, &["--wp", "--setup"])
+    };
+    let (error, result) = failed(&out, "wordpress_setup_failed", "partial");
+    let url = format!("http://{}", site.0);
+    assert_site(&result, &url, "8.5", false);
+    let steps = [("wordpress", "changed"), ("setup", "failed")];
+    assert_eq!(endings(&result), steps);
+    assert_eq!(result.steps[1].code.as_deref(), Some(&*error.code));
+    assert_eq!((error.recovery.len(), &error.rollback), (0, &None));
+    let wordpress = wordpress(&result);
+    assert_eq!(wordpress.installed, Some(true));
+    assert_eq!(logins(wordpress), both(Some(true), None));
+    generated_passwords(wordpress);
+    let [admin, second] = &wordpress.users[..] else {
+        panic!("{wordpress:?}");
+    };
+    assert_login_works(&site, &url, admin);
+
+    let create = |line: &String| line.starts_with("# create user non-admin (");
+    let at = error.details.iter().position(create).unwrap();
+    let mut finish = Command::new("sh");
+    finish.args(["-c", &error.details[at + 1]]);
+    let run = finish.env("VALUE", &second.password).output().unwrap();
+    assert!(run.status.success(), "{run:?}");
+    assert_login_works(&site, &url, second);
+    assert_refused(&update(&site, &["--setup"]), "wordpress_already_installed");
+}
+
+/// All flags together, with the real WordPress: both logins work over HTTPS.
+/// Downloads wordpress.org.
+#[test]
+#[ignore]
+fn update_setup_returns_working_logins_as_root() {
+    let _root = root_test_lock();
+    if !may_run("update_setup_returns_working_logins_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-logins.e2sp.test");
+    spawn_static(&site);
+    let result = updated(&update(
+        &site,
+        &["--php", "8.3", "--wp", "--ssl", "--setup"],
+    ));
+    let url = format!("https://{}", site.0);
+    assert_site(&result, &url, "8.3", true);
+    let wordpress = wordpress(&result);
+    assert_eq!(logins(wordpress), both(Some(true), Some(true)));
+    generated_passwords(wordpress);
+    for user in &wordpress.users {
+        assert_login_works(&site, &url, user);
+    }
 }

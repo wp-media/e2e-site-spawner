@@ -201,6 +201,9 @@ codes! {
         WordpressMultisite = "wordpress_multisite",
         /// The URLs of WordPress cannot be read, so they may still be `http`.
         WordpressUrlsUnknown = "wordpress_urls_unknown",
+        /// `update --setup` installs WordPress with an `http` address, as the
+        /// site's HTTPS block is not active.
+        HttpsBlockInactive = "https_block_inactive",
     }
 }
 
@@ -372,7 +375,7 @@ pub struct SpawnReport {
 pub struct WordpressReport {
     /// Whether it is installed, i.e. needs no wizard; `None` if unknown.
     pub installed: Option<bool>,
-    /// The setup profile used; `None` without `--setup`.
+    /// The requested setup profile; `None` without `--setup`.
     pub profile: Option<String>,
     /// Login page (the wizard, if not installed).
     pub login_url: String,
@@ -455,8 +458,8 @@ pub struct UpdateReport {
     pub ssl: Option<bool>,
     /// What became of each part of the run, in order.
     pub steps: Vec<StepReport>,
-    /// The WordPress this run was to add; `None` if none was asked for, or there
-    /// is no `wp-config.php`.
+    /// The WordPress this run was to add or to install; `None` if neither was
+    /// asked for, or there is no `wp-config.php` (and no login to report).
     pub wordpress: Option<WordpressReport>,
 }
 

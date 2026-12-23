@@ -1,0 +1,8 @@
+✓ WordPress setup preflight passed (WP-CLI <VERSION>)
+Preparing to update site: json-up-setup.e2sp.test
+Setting up WordPress with WP-CLI (profile 'default')...
+✗ WordPress setup step 'install WordPress' failed: install WordPress failed (exit 1): Error: injected
+  Make sure the PHP 8.5 CLI and its MySQL extension are installed: sudo apt install php8.5-cli php8.5-mysql
+  WordPress may be installed all the same. Administrator login: see the JSON result.
+  Fix the cause and re-run: sudo e2sp update json-up-setup.e2sp.test --setup (refused if WordPress is installed)
+✗ Update of site 'json-up-setup.e2sp.test' finished with errors.

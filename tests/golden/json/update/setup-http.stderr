@@ -1,0 +1,16 @@
+✓ WordPress setup preflight passed (WP-CLI <VERSION>)
+Preparing to update site: json-up-with.e2sp.test
+⚠ WordPress will use http://json-up-with.e2sp.test: the site's HTTPS block is not recognised as active (commented out, edited, or its certificate is not /etc/nginx/ssl/json-up-with.e2sp.test/fullchain.pem).
+  For https: restore the block, reload Nginx, then run: sudo e2sp update json-up-with.e2sp.test --ssl
+  If HTTPS works with another certificate: change both URLs in wp-admin > Settings > General.
+Setting up WordPress with WP-CLI (profile 'default')...
+✓ install WordPress
+✓ set option timezone_string
+✓ verify option timezone_string
+✓ set permalink structure
+✓ set option blog_public
+✓ create user non-admin
+
+✓ WordPress is installed and configured:
+  Login: see the JSON result
+✓ Site 'json-up-with.e2sp.test' updated successfully

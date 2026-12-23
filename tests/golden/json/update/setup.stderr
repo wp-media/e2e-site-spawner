@@ -1,0 +1,13 @@
+✓ WordPress setup preflight passed (WP-CLI <VERSION>)
+Preparing to update site: json-up-setup.e2sp.test
+Setting up WordPress with WP-CLI (profile 'default')...
+✓ install WordPress
+✓ set option timezone_string
+✓ verify option timezone_string
+✓ set permalink structure
+✓ set option blog_public
+✓ create user non-admin
+
+✓ WordPress is installed and configured:
+  Login: see the JSON result
+✓ Site 'json-up-setup.e2sp.test' updated successfully
