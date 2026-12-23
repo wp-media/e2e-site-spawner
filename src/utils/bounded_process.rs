@@ -1371,6 +1371,9 @@ mod tests {
         child: Child,
         /// Pid of its grandchild `sleep`, once known.
         sleep: Option<i32>,
+        /// Its `TMPDIR`: helpers end by a signal or `process::exit`, which
+        /// drops none of their own `TempDir`s. Removed after [`Helper::drop`].
+        _tmp: TempDir,
     }
 
     impl Helper {
@@ -1379,9 +1382,11 @@ mod tests {
         /// `nohup` or as a background job), then `ignored` are set to
         /// `SIG_IGN` (as `nohup` does for `SIGHUP`).
         fn start(env: (&str, &Path), ignored: &'static [libc::c_int]) -> Self {
+            let tmp = TempDir::new().expect("tempdir");
             let mut cmd = Command::new(std::env::current_exe().expect("test binary"));
             cmd.args([HELPER_TEST, "--exact", "--nocapture", "--test-threads=1"])
                 .env(env.0, env.1)
+                .env("TMPDIR", tmp.path())
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
@@ -1400,6 +1405,7 @@ mod tests {
             Self {
                 child: cmd.spawn().expect("helper"),
                 sleep: None,
+                _tmp: tmp,
             }
         }
 
