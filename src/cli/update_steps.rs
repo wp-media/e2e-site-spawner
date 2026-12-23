@@ -6,7 +6,7 @@
 //! [`crate::cli::https_urls`] and [`crate::cli::setup::update`]. Keeping them
 //! here makes that dependency one-way.
 
-use crate::cli::outcome::{ErrorCode, SiteState};
+use crate::cli::outcome::{ErrorCode, RollbackStep, SiteState, StepCode};
 use crate::utils::download_url::DownloadUrl;
 use crate::utils::php::PhpVersion;
 
@@ -266,23 +266,47 @@ impl StepRecord {
 }
 
 /// Everything an `update` did, in execution order: the only source for the
-/// final Nginx action, the re-run hints, the exit code and the error.
+/// final Nginx action, the re-run hints, the exit code, the error and the steps
+/// in the document.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct Records(Vec<StepRecord>);
+pub(super) struct Records {
+    /// What became of each part.
+    parts: Vec<StepRecord>,
+    /// What was taken back, or was to be, whichever part did it.
+    rollback: Vec<RollbackStep>,
+}
 
 impl Records {
     /// Adds the record of the part that ended last.
     pub(super) fn push(&mut self, part: UpdatePart, outcome: StepOutcome, lines: Vec<String>) {
-        self.0.push(StepRecord {
+        self.parts.push(StepRecord {
             part,
             outcome,
             lines,
         });
     }
 
+    /// Adds what was taken back since the last call.
+    pub(super) fn add_undone(&mut self, steps: Vec<RollbackStep>) {
+        self.rollback.extend(steps);
+    }
+
+    /// Everything that was taken back, in order.
+    pub(super) fn rollback(&self) -> &[RollbackStep] {
+        &self.rollback
+    }
+
+    /// Whether the last restore of the config failed: a person must repair it.
+    pub(super) fn config_is_broken(&self) -> bool {
+        let mut restores = self.rollback.iter().rev();
+        restores
+            .find(|undone| undone.step() == StepCode::NginxConfig)
+            .is_some_and(|last| !last.is_ok())
+    }
+
     /// All records, in order.
     pub(super) fn iter(&self) -> impl Iterator<Item = &StepRecord> {
-        self.0.iter()
+        self.parts.iter()
     }
 
     /// The records of what failed, with the errors.
@@ -331,7 +355,7 @@ impl Records {
     /// ([`StepFailure::ConfigLeftModified`]). At most one can: `--ssl` does not
     /// run after a failed `--php`.
     pub(super) fn left_modified(&mut self) -> Option<(&mut StepError, &mut Vec<String>)> {
-        self.0
+        self.parts
             .iter_mut()
             .find_map(|record| match &mut record.outcome {
                 StepOutcome::Failed(error) if error.failure == StepFailure::ConfigLeftModified => {
@@ -344,7 +368,10 @@ impl Records {
     /// Marks every change of the config as undone, once the pre-update config
     /// is back.
     pub(super) fn undo_config_changes(&mut self) {
-        let changed = self.0.iter_mut().filter(|record| record.changed_config());
+        let changed = self
+            .parts
+            .iter_mut()
+            .filter(|record| record.changed_config());
         changed.for_each(|record| record.outcome = StepOutcome::Undone);
     }
 
@@ -639,6 +666,30 @@ mod tests {
             assert!(!all.config_changed(), "{others:?}");
             all.undo_config_changes();
             assert_eq!(all, records(others));
+        }
+    }
+
+    /// Only the last attempt counts, and only of the config.
+    #[test]
+    fn the_config_is_broken_if_its_last_restore_failed() {
+        let failed = |step| RollbackStep::failed(step, "x");
+        let (config, ssl) = (StepCode::NginxConfig, StepCode::SslDirectory);
+        for (steps, broken) in [
+            (vec![], false),
+            (vec![RollbackStep::done(config)], false),
+            (vec![RollbackStep::done(config), failed(ssl)], false),
+            (vec![failed(config)], true),
+            (vec![failed(config), RollbackStep::done(ssl)], true),
+            (vec![failed(config), RollbackStep::done(config)], false),
+            (vec![RollbackStep::done(config), failed(config)], true),
+        ] {
+            let mut records = Records::default();
+            // In two parts, as the steps report them.
+            let (first, rest) = steps.split_at(steps.len() / 2);
+            records.add_undone(first.to_vec());
+            records.add_undone(rest.to_vec());
+            assert_eq!(records.rollback(), steps);
+            assert_eq!(records.config_is_broken(), broken, "{steps:?}");
         }
     }
 

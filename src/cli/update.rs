@@ -34,12 +34,12 @@ use crate::nginx::conf_scan::{config_references_path, config_site_names};
 use crate::nginx::config::{NginxConfig, validate_nginx_configuration};
 use crate::nginx::ensure_regular_nginx_file;
 use crate::nginx::managed::{SiteConfigs, UpdateRefusal, update_refusal};
-use crate::utils::diag::{error_line, take_error_lines};
+use crate::utils::diag::{error_line, take_error_lines, take_undone};
 use crate::utils::download_url::DownloadUrl;
 use crate::utils::php::PhpVersion;
 use crate::utils::setup_profile::NamedProfile;
 use crate::utils::term::{err, out};
-use failure::update_error;
+use failure::{recovery, update_error};
 use nginx::{finish_update, load_config, read_nginx_config_backup};
 use php::{resolve_update_php, update_with_php};
 use ssl::update_with_ssl;
@@ -221,7 +221,7 @@ fn check_update(
 ///
 /// # Errors
 ///
-/// Whatever failed, printed ([`update_outcome`]).
+/// Whatever failed, printed ([`update_outcome`]), with its [`recovery`].
 fn apply_update(
     checked: CheckedUpdate,
     wordpress: Option<DownloadUrl>,
@@ -248,7 +248,10 @@ fn apply_update(
         setup,
     };
     run_parts(&mut parts, &steps, &mut records);
+    let ssl_dir = config.ssl_root.as_deref();
+    let unused_ssl_dir = ssl_dir.filter(|_| !ssl_dir_referenced(&config));
     update_outcome(&config.site_name, &records)
+        .map_err(|error| error.with_recovery(recovery(&records, unused_ssl_dir)))
 }
 
 /// The parts of an `update` that change something. A trait, so that the tests
@@ -310,7 +313,8 @@ fn run_steps(
     }
 }
 
-/// Records a part together with the error lines printed since the last one.
+/// Records a part together with the error lines printed, and what was taken
+/// back, since the last one.
 ///
 /// # Arguments
 ///
@@ -318,6 +322,7 @@ fn run_steps(
 /// * `part`, `outcome` - What ended, and how; `None` if it did not apply.
 fn record(records: &mut Records, part: UpdatePart, outcome: Option<StepOutcome>) {
     let lines = take_error_lines();
+    records.add_undone(take_undone());
     if let Some(outcome) = outcome {
         records.push(part, outcome, lines);
     }

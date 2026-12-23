@@ -7,7 +7,7 @@ use std::path::Path;
 use super::Host;
 use super::nginx::{read_nginx_config_backup, restore_nginx_config};
 use crate::cli::commands::leftover_hint;
-use crate::cli::outcome::{ErrorCode, SiteState, WarningCode};
+use crate::cli::outcome::{ErrorCode, RollbackStep, SiteState, StepCode, WarningCode};
 use crate::cli::update_steps::StepError;
 use crate::nginx::config::{ConfigCheckError, validate_nginx_configuration};
 use crate::nginx::{self, append_to_nginx_file, check_if_https_in_nginx_config_file};
@@ -300,15 +300,22 @@ fn acme_registration_before_update(
 /// # Returns
 ///
 /// Whether nothing of this update is left in acme.sh. An earlier registration
-/// is not of this update.
+/// is not of this update; it is not recorded as taken back either.
 fn release_acme_registration(
     host: &impl SslHost,
     site_name: &str,
     registered_before: bool,
 ) -> bool {
     let released = host.unregister(site_name, registered_before);
-    if released == Ok(AcmeRollbackAction::KeepPreExisting) {
-        ssl::print_acme_tracking_note(site_name, "update");
+    let step = StepCode::AcmeRegistration;
+    match &released {
+        Ok(AcmeRollbackAction::KeepPreExisting) => {
+            ssl::print_acme_tracking_note(site_name, "update");
+        }
+        Ok(AcmeRollbackAction::Unregister | AcmeRollbackAction::Nothing) => {
+            diag::record_undone(RollbackStep::done(step));
+        }
+        Err(cause) => diag::record_undone(RollbackStep::failed(step, cause)),
     }
     released.is_ok()
 }
@@ -475,8 +482,8 @@ enum SslDirCleanup {
     Failed,
 }
 
-/// Removes the SSL directory created by `update_with_ssl`, reporting the
-/// outcome.
+/// Removes the SSL directory created by `update_with_ssl`, reporting and
+/// recording the outcome.
 ///
 /// Recursive (a symlink is removed, never followed), because after installation
 /// the directory holds the certificate files, which `std::fs::remove_dir` would
@@ -490,18 +497,22 @@ enum SslDirCleanup {
 ///
 /// Whether the directory was removed, absent, or could not be removed.
 fn remove_ssl_directory(ssl_root: &str) -> SslDirCleanup {
+    let step = StepCode::SslDirectory;
     match sites::remove_directory_if_present(ssl_root) {
         Ok(true) => {
             out!("✓ SSL directory '{}' removed", ssl_root);
+            diag::record_undone(RollbackStep::done(step));
             SslDirCleanup::Removed
         }
         Ok(false) => {
             out!("  No SSL directory to remove at '{}'", ssl_root);
+            diag::record_undone(RollbackStep::done(step));
             SslDirCleanup::Absent
         }
         Err(e) => {
             error_line(&format!("✗ Failed to remove SSL directory: {e}"));
             error_line("  Remove it manually before retrying `update --ssl`.");
+            diag::record_undone(RollbackStep::failed(step, &e.to_string()));
             SslDirCleanup::Failed
         }
     }
@@ -828,6 +839,68 @@ mod tests {
                 assert_eq!(host.unregistered.get(), 1, "{code:?} in {parent}");
             }
         }
+    }
+
+    /// What was taken back, in this order; not what was there before the run.
+    #[test]
+    fn ssl_step_records_what_it_took_back() {
+        use StepCode::{AcmeRegistration, NginxConfig, SslDirectory};
+        let done = RollbackStep::done;
+        diag::take_undone();
+        for (unregister, issued, expected) in [
+            (
+                Ok(AcmeRollbackAction::Unregister),
+                false,
+                vec![done(SslDirectory), done(AcmeRegistration)],
+            ),
+            (
+                Ok(AcmeRollbackAction::Nothing),
+                true,
+                vec![
+                    done(NginxConfig),
+                    done(SslDirectory),
+                    done(AcmeRegistration),
+                ],
+            ),
+            (
+                Ok(AcmeRollbackAction::KeepPreExisting),
+                false,
+                vec![done(SslDirectory)],
+            ),
+            (
+                Err("injected".into()),
+                false,
+                vec![
+                    done(SslDirectory),
+                    RollbackStep::failed(AcmeRegistration, "injected"),
+                ],
+            ),
+        ] {
+            let host = FakeHost {
+                issue: Box::new(move || issued.then_some(()).ok_or("injected".into())),
+                check_nginx: Box::new(invalid),
+                unregister,
+                ..working()
+            };
+            assert!(ssl_step(&host, &nginx_writable_tmp()).is_err());
+            assert_eq!(diag::take_undone(), expected);
+        }
+        assert_eq!(ssl_step(&working(), &nginx_writable_tmp()), Ok(()));
+        assert_eq!(diag::take_undone(), []);
+    }
+
+    #[test]
+    fn a_directory_that_stays_is_recorded_with_the_cause() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("file");
+        fs::write(&file, "").unwrap();
+        diag::take_undone();
+        let below_a_file = file.join("ssl");
+        let cleanup = remove_ssl_directory(below_a_file.to_str().unwrap());
+        assert_eq!(cleanup, SslDirCleanup::Failed);
+        let undone = diag::take_undone();
+        assert!(undone[0].step() == StepCode::SslDirectory && !undone[0].is_ok());
+        diag::take_error_lines();
     }
 
     /// The config still names the certificate: it stays, and so does its

@@ -697,6 +697,13 @@ impl CommandError {
         self
     }
 
+    /// The same error with the `steps` that took changes back; none means that
+    /// there was no rollback.
+    pub fn with_rollback(mut self, steps: Vec<RollbackStep>) -> Self {
+        self.rollback = Some(steps).filter(|steps| !steps.is_empty());
+        self
+    }
+
     /// The `recovery` commands with what to do with them, for stderr; empty
     /// without commands.
     fn recovery_lines(&self) -> Vec<String> {

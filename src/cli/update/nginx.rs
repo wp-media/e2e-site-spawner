@@ -6,13 +6,15 @@ use std::fs;
 
 use super::Host;
 use crate::cli::catch_up::{NotCaughtUp, catch_up};
-use crate::cli::outcome::{ErrorCode, SiteState};
+use crate::cli::outcome::{ErrorCode, RollbackStep, SiteState, StepCode};
 use crate::cli::update_steps::{
     NginxApply, Records, Reload, StepError, StepFailure, StepOutcome, UpdatePart,
 };
 use crate::nginx::config::{ConfigCheckError, NginxConfig, validate_nginx_configuration};
 use crate::nginx::{ReloadError, overwrite_nginx_file, reload_nginx, reload_nginx_quietly};
-use crate::utils::diag::{error_line, record_error_line, take_error_lines};
+use crate::utils::diag::{
+    error_line, record_error_line, record_undone, take_error_lines, take_undone,
+};
 use crate::utils::term::{err, out};
 
 /// Runs the nginx program. A trait, so that the tests can make it fail.
@@ -149,6 +151,17 @@ impl RunningNginx {
     }
 }
 
+/// Whether Nginx may run the new PHP version although the config was restored
+/// (pure).
+///
+/// # Arguments
+///
+/// * `records` - Of the whole run.
+pub(super) fn may_run_undone_php(records: &Records) -> bool {
+    records.php() == Some(StepOutcome::Undone)
+        && RunningNginx::after_steps(records) == RunningNginx::MaybeNewPhp
+}
+
 /// Which files outlive a restore of the pre-update config. A failed step
 /// cleans up after itself and reports what it could not remove.
 const FILES_KEPT: &str =
@@ -215,6 +228,7 @@ pub(super) fn finish_update(
         }
     };
     record_result(records, apply, running, take_error_lines());
+    records.add_undone(take_undone());
     apply
 }
 
@@ -422,6 +436,9 @@ pub(super) fn read_nginx_config_backup(nginx_config: &NginxConfig) -> Result<Str
 /// holds it (e.g. after an append that failed and was cut off) is not written:
 /// on a full disk that would fail and report an intact config as broken.
 ///
+/// The one place that takes a config back, so it also records that
+/// ([`record_undone`]).
+///
 /// # Arguments
 ///
 /// * `nginx_config` - The site whose config file is restored.
@@ -440,9 +457,9 @@ pub(super) fn restore_nginx_config(
     if !file_content_is(conf_path, original_nginx_config)
         && let Err(e) = overwrite_nginx_file(conf_path, original_nginx_config)
     {
-        error_line(&format!(
-            "✗ CRITICAL: Failed to revert Nginx configuration file: {e}"
-        ));
+        let cause = format!("Failed to revert Nginx configuration file: {e}");
+        error_line(&format!("✗ CRITICAL: {cause}"));
+        record_undone(RollbackStep::failed(StepCode::NginxConfig, &cause));
         error_line("  The Nginx configuration may be in an invalid state.");
         error_line(&format!(
             "  Manual intervention required to fix '{}'.",
@@ -451,6 +468,7 @@ pub(super) fn restore_nginx_config(
         return Err(());
     }
     out!("✓ Successfully reverted Nginx configuration to original state");
+    record_undone(RollbackStep::done(StepCode::NginxConfig));
     Ok(())
 }
 
@@ -502,6 +520,23 @@ mod tests {
             let outcomes = vec![Changed; steps.len()];
             let running = RunningNginx::after_steps(&Records::of(&steps, &outcomes));
             assert_eq!(running, RunningNginx::PreUpdate, "{steps:?}");
+        }
+    }
+
+    #[test]
+    fn undone_php_may_run_only_if_acme_reloaded_nginx() {
+        use StepOutcome::Undone;
+        let php_ssl = UpdateStep::requested(None, true, Some(ver("8.5")));
+        for (outcomes, expected) in [
+            ([Undone, FAILED], true),
+            ([Undone, Undone], true),
+            ([Undone, PRESENT], false),
+            // Not restored: the config has the new version too.
+            ([Changed, Changed], false),
+            ([Unchanged, Undone], false),
+        ] {
+            let records = Records::of(&php_ssl, &outcomes);
+            assert_eq!(may_run_undone_php(&records), expected, "{outcomes:?}");
         }
     }
 
@@ -687,6 +722,7 @@ mod tests {
             config.nginx_config_file_path = format!("{on_disk}/missing");
         }
         let mut records = Records::of(&[UpdateStep::Php(ver("8.3"))], &[Changed]);
+        take_undone(); // Of another test, if all run in one thread.
         let apply = finish_update(
             host,
             &config,
@@ -720,6 +756,7 @@ mod tests {
         };
         let (apply, records, config) = finish(&works, true);
         assert_eq!((apply, &*config), (Reloaded, "changed"));
+        assert_eq!(records.rollback(), []);
         assert_eq!(records.php(), Some(Changed));
         assert_eq!(records.failures().count(), 0);
     }
@@ -799,6 +836,8 @@ mod tests {
         };
         let (apply, records, config) = finish(&invalid, true);
         assert_eq!((apply, &*config), (Restored, ORIGINAL_CONFIG));
+        let config_step = StepCode::NginxConfig;
+        assert_eq!(records.rollback(), [RollbackStep::done(config_step)]);
         assert_eq!(records.php(), Some(StepOutcome::Undone));
         assert_eq!(records.state(), SiteState::RolledBack);
         let (code, _, text) = only_failure(&records);
@@ -812,6 +851,9 @@ mod tests {
         let (_, state, text) = only_failure(&records);
         assert_eq!(state, SiteState::Partial);
         assert!(text.contains("CRITICAL"), "{text}");
+        let why = text.split_once("CRITICAL: ").unwrap().1.lines().next();
+        let not_restored = RollbackStep::failed(config_step, why.unwrap());
+        assert_eq!(records.rollback(), [not_restored]);
     }
 
     /// A replaced file gets a new inode, so the same one proves no write.

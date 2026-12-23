@@ -2,8 +2,9 @@
 //! the run goes on without records it here, however deep in the call stack, and
 //! `main` puts all of it into the document at the end, also after a failure.
 //!
-//! Also the error lines of the steps of `update`, which print where they fail:
-//! `cli::update` takes them after each step for the text of its error.
+//! Also what the steps of `update` leave for its error: the error lines, which
+//! they print where they fail, and what they took back. `cli::update` takes both
+//! after each step.
 //!
 //! One list per thread, so parallel tests never see each other's. Helper
 //! threads record nothing: whoever waits for them does.
@@ -11,7 +12,7 @@
 use std::cell::RefCell;
 use std::path::Path;
 
-use crate::cli::outcome::{Warning, WarningCode};
+use crate::cli::outcome::{RollbackStep, Warning, WarningCode};
 use crate::utils::term::err;
 
 thread_local! {
@@ -20,6 +21,9 @@ thread_local! {
 
     /// The error lines since the last [`take_error_lines`], in order.
     static ERROR_LINES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+
+    /// What was taken back since the last [`take_undone`], in order.
+    static UNDONE: RefCell<Vec<RollbackStep>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Prints `text` to stderr as it is, then [`record_error_line`]s it.
@@ -40,6 +44,16 @@ pub fn record_error_line(text: &str) {
 /// Removes and returns every error line recorded so far, oldest first.
 pub fn take_error_lines() -> Vec<String> {
     ERROR_LINES.take()
+}
+
+/// Records something the current step took back, or tried to; prints nothing.
+pub fn record_undone(step: RollbackStep) {
+    UNDONE.with_borrow_mut(|undone| undone.push(step));
+}
+
+/// Removes and returns everything taken back so far, oldest first.
+pub fn take_undone() -> Vec<RollbackStep> {
+    UNDONE.take()
 }
 
 /// Prints `text` to stderr as it is, then [`record`]s it.
@@ -94,6 +108,18 @@ mod tests {
         assert_eq!(take(), []);
         assert_eq!(take_error_lines(), ["✗ one", "  two"]);
         assert_eq!(take_error_lines(), [""; 0]);
+    }
+
+    #[test]
+    fn undone_steps_are_taken_once_in_order() {
+        use crate::cli::outcome::StepCode;
+        let steps = [
+            RollbackStep::failed(StepCode::NginxConfig, "x"),
+            RollbackStep::done(StepCode::NginxConfig),
+        ];
+        steps.iter().cloned().for_each(record_undone);
+        assert_eq!(take_undone(), steps);
+        assert_eq!(take_undone(), []);
     }
 
     #[test]

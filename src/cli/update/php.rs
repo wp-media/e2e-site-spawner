@@ -219,8 +219,9 @@ fn write_nginx_config(nginx_config: &NginxConfig, content: &str) -> Result<(), (
 mod tests {
     use super::super::tests::{ORIGINAL_CONFIG, config_in, nginx_writable_tmp};
     use super::*;
+    use crate::cli::outcome::{RollbackStep, StepCode};
     use crate::cli::update_steps::ver;
-    use crate::utils::diag::take_error_lines;
+    use crate::utils::diag::{take_error_lines, take_undone};
     use std::fs;
     use std::path::Path;
     use tempfile::TempDir;
@@ -431,6 +432,27 @@ mod tests {
         });
         let left = StepError::after_restore(code, Err(()));
         assert_eq!(stuck, (Err(left), on_php("8.3")));
+        take_error_lines();
+    }
+
+    /// The record of what was taken back: nothing without a change.
+    #[test]
+    fn php_step_records_its_restore() {
+        let config = StepCode::NginxConfig;
+        let invalid = || Err(ConfigCheckError::Invalid("injected".into()));
+        take_undone();
+        let _ = php_step(&on_php("8.5"), |_| Ok(()));
+        let _ = php_step("server {}", |_| panic!("nothing to check"));
+        assert_eq!(take_undone(), []);
+        let _ = php_step(&on_php("8.5"), |_| invalid());
+        assert_eq!(take_undone(), [RollbackStep::done(config)]);
+        let _ = php_step(&on_php("8.5"), |tmp| {
+            fs::rename(tmp.join("conf.d"), tmp.join("away")).unwrap();
+            invalid()
+        });
+        let undone = take_undone();
+        assert_eq!(undone.len(), 1);
+        assert!(undone[0].step() == config && !undone[0].is_ok());
         take_error_lines();
     }
 

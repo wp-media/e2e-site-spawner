@@ -5,16 +5,16 @@ use std::path::Path;
 
 use super::Host;
 use crate::cli::commands::leftover_hint;
-use crate::cli::outcome::ErrorCode;
+use crate::cli::outcome::{ErrorCode, RollbackStep, StepCode};
 use crate::cli::update_steps::StepError;
 use crate::constants::{
     DB_CHARSET, DB_HOST, DB_PASSWORD, DB_USER, WEB_SERVER_GROUP, WEB_SERVER_USER,
 };
 use crate::nginx::config::NginxConfig;
 use crate::utils::db::{self, DbError, DropOutcome};
-use crate::utils::diag::error_line;
+use crate::utils::diag::{error_line, record_undone};
 use crate::utils::download_url::DownloadUrl;
-use crate::utils::sites::{self, FileCreationError};
+use crate::utils::sites::{self, FileCreationError, GRANT_LEFT};
 use crate::utils::term::out;
 
 /// What the step does to the host. A trait, so that the tests can make each
@@ -218,9 +218,11 @@ fn write_wp_config(host: &impl WordpressHost, root: &str, db_name: &str) -> Resu
     Ok(())
 }
 
-/// Drops the database this step created, and reports it.
+/// Drops the database this step created, reports and records it.
 fn drop_unused_database(host: &impl WordpressHost, db_name: &str) {
-    match host.drop_database(db_name) {
+    let dropped = host.drop_database(db_name);
+    record_undone(drop_step(&dropped));
+    match dropped {
         Ok(_) => out!("  Database '{}' has been removed.", db_name),
         Err(e) => {
             error_line(&format!(
@@ -228,6 +230,17 @@ fn drop_unused_database(host: &impl WordpressHost, db_name: &str) {
             ));
             error_line("  Manual cleanup of the database may be required.");
         }
+    }
+}
+
+/// The rollback step of a dropped database (pure): it failed also if the grant
+/// is still there, as in `spawn`.
+fn drop_step(dropped: &Result<DropOutcome, DbError>) -> RollbackStep {
+    let step = StepCode::Database;
+    match dropped {
+        Ok(DropOutcome::Clean) => RollbackStep::done(step),
+        Ok(DropOutcome::GrantLeft) => RollbackStep::failed(step, GRANT_LEFT),
+        Err(e) => RollbackStep::failed(step, &e.to_string()),
     }
 }
 
@@ -555,6 +568,30 @@ mod tests {
         );
         // What the failed write itself left is named too.
         assert!(lines.contains("\n  Remove '/x/wp-config.php'"), "{lines}");
+    }
+
+    #[test]
+    fn a_dropped_database_is_taken_back() {
+        let step = StepCode::Database;
+        for (dropped, expected) in [
+            (Ok(DropOutcome::Clean), RollbackStep::done(step)),
+            (
+                Ok(DropOutcome::GrantLeft),
+                RollbackStep::failed(step, GRANT_LEFT),
+            ),
+            (
+                Err(no_server()),
+                RollbackStep::failed(step, &no_server().to_string()),
+            ),
+        ] {
+            assert_eq!(drop_step(&dropped), expected);
+        }
+        diag::take_undone();
+        assert!(run_failing(Part::WpConfig).0.is_err());
+        assert_eq!(diag::take_undone(), [drop_step(&Err(no_server()))]);
+        // Files stay, and nothing else is there to take back.
+        assert!(run_failing(Part::Uploads).0.is_err());
+        assert_eq!(diag::take_undone(), []);
     }
 
     #[test]
