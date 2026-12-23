@@ -40,10 +40,11 @@ const LIST_SQL: &str = "SELECT DATABASE(); \
 ///
 /// Every grant whose name (a pattern) matches the database must have all three, as
 /// the server goes by the most specific one. The grant e2sp makes has them. Rights
-/// from elsewhere (global, a role) do not count: then a person looks.
+/// from elsewhere (global, a role) do not count: then a person looks. The cast
+/// makes the comparison exact: the names of two accounts may differ only in case.
 const SEES_ALL_SQL: &str = "SELECT SUM(privilege_type IN ('EXECUTE', 'EVENT', 'TRIGGER')) \
      = 3 * COUNT(DISTINCT table_schema) FROM information_schema.schema_privileges \
-     WHERE grantee = CONCAT('''', REPLACE(CURRENT_USER(), '@', '''@'''), '''') \
+     WHERE CAST(grantee AS BINARY) = CONCAT('''', REPLACE(CURRENT_USER(), '@', '''@'''), '''') \
      AND DATABASE() LIKE table_schema";
 
 /// Kind of a routine, an event or a trigger in the answer to [`LIST_SQL`].

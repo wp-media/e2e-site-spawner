@@ -2003,6 +2003,38 @@ fn update_setup_after_an_interrupted_install_as_root() {
             &format!("GRANT {right} {on_database} TO wordpress@localhost"),
         );
     }
+    // Nor by the rights of another account whose name differs only in case.
+    let hidden = "EXECUTE, EVENT, TRIGGER";
+    sql_in(
+        &site,
+        &format!(
+            "REVOKE {hidden} {on_database} FROM wordpress@localhost; \
+             GRANT SELECT ON mysql.* TO wordpress@localhost; \
+             CREATE USER WORDPRESS@localhost; GRANT ALL {on_database} TO WORDPRESS@localhost"
+        ),
+    );
+    a_person_must_look("than its user can see");
+    sql_in(
+        &site,
+        &format!(
+            "DROP USER WORDPRESS@localhost; REVOKE SELECT ON mysql.* FROM wordpress@localhost; \
+             GRANT {hidden} {on_database} TO wordpress@localhost"
+        ),
+    );
+    // The names in grants are patterns. A weaker one may be the one that counts.
+    sql_in(&site, "GRANT SELECT ON `wp_%`.* TO wordpress@localhost");
+    a_person_must_look("than its user can see");
+    sql_in(&site, "REVOKE SELECT ON `wp_%`.* FROM wordpress@localhost");
+    // With `_` escaped it is still the grant for this database.
+    let escaped = format!("ON `{}`.*", database_of(&site).replace('_', "\\_"));
+    let regrant = |from: &str, to: &str| {
+        let revoke = format!("REVOKE ALL PRIVILEGES {from} FROM wordpress@localhost");
+        let grant = format!("GRANT ALL PRIVILEGES {to} TO wordpress@localhost");
+        sql_in(&site, &format!("{revoke}; {grant}"));
+    };
+    regrant(&on_database, &escaped);
+    assert_eq!(incomplete(&site, &[]).recovery.len(), 1);
+    regrant(&escaped, &on_database);
     // With rights on some tables only, the others are hidden too.
     sql_in(
         &site,
