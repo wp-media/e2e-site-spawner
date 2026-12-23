@@ -390,8 +390,8 @@ pub enum Report {
     },
 }
 
-/// What a command that did its work reports. The default (nothing) is for
-/// commands without `--json`.
+/// What a command reports besides an error: also a part of [`CommandError`].
+/// The default (nothing) is for commands without `--json`.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct CommandOutput {
     /// The command's `result`.
@@ -461,10 +461,11 @@ pub struct CommandError {
     recovery: Vec<String>,
     /// The rollback's steps, in the order they ran; `None` without a rollback.
     rollback: Option<Vec<RollbackStep>>,
-    /// The document's `warnings`, not a part of `error`. A boxed slice keeps
-    /// the type small enough to be returned by value.
+    /// What the document has outside `error`: the `result` so far, `warnings`,
+    /// and `if_lost`. Boxed, so that the type stays small enough to be returned
+    /// by value.
     #[serde(skip)]
-    warnings: Box<[Warning]>,
+    output: Box<CommandOutput>,
 }
 
 impl CommandError {
@@ -490,7 +491,7 @@ impl CommandError {
             state,
             recovery: Vec::new(),
             rollback: None,
-            warnings: Box::default(),
+            output: Box::default(),
         }
     }
 
@@ -524,6 +525,40 @@ impl CommandError {
         }
     }
 
+    /// The same error with what the document has outside `error`, for a run
+    /// that got past its checks: `result` says what exists now.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "until J4.1 converts the toggles")
+    )]
+    pub fn with_output(mut self, output: CommandOutput) -> Self {
+        *self.output = output;
+        self
+    }
+
+    /// The same error with the shell `commands` that finish or undo what this
+    /// run touched, in order.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "until J4.1 converts the toggles")
+    )]
+    pub fn with_recovery(mut self, commands: Vec<String>) -> Self {
+        self.recovery = commands;
+        self
+    }
+
+    /// The `recovery` commands with what to do with them, for stderr; empty
+    /// without commands.
+    fn recovery_lines(&self) -> Vec<String> {
+        if self.recovery.is_empty() {
+            return Vec::new();
+        }
+        let what =
+            "  Something of this run is left. Run these commands at once, as root, in this order:";
+        let commands = self.recovery.iter().map(|command| format!("    {command}"));
+        std::iter::once(what.to_string()).chain(commands).collect()
+    }
+
     /// The stable code, for tests of the commands that choose it.
     #[cfg(test)]
     pub fn code(&self) -> ErrorCode {
@@ -547,15 +582,21 @@ pub type Outcome = Result<CommandOutput, CommandError>;
 /// * `outcome` - How the command ended.
 /// * `recorded` - From [`crate::utils::diag::take`].
 pub fn with_warnings(mut outcome: Outcome, mut recorded: Vec<Warning>) -> Outcome {
-    match &mut outcome {
-        Ok(output) => {
-            recorded.append(&mut output.warnings);
-            output.warnings = recorded;
-        }
-        // Errors have none of their own.
-        Err(error) => error.warnings = recorded.into(),
-    }
+    let output = match &mut outcome {
+        Ok(output) => output,
+        Err(error) => &mut *error.output,
+    };
+    recorded.append(&mut output.warnings);
+    output.warnings = recorded;
     outcome
+}
+
+/// What the command reports besides an error, however it ended.
+fn output_of(outcome: &Outcome) -> &CommandOutput {
+    match outcome {
+        Ok(output) => output,
+        Err(error) => &error.output,
+    }
 }
 
 /// What stderr says if the document of `outcome` cannot be written: whatever
@@ -563,21 +604,12 @@ pub fn with_warnings(mut outcome: Outcome, mut recorded: Vec<Warning>) -> Outcom
 ///
 /// # Returns
 ///
-/// [`CommandOutput::if_lost`], or the `recovery` commands of an error; empty if
-/// there is nothing to do.
+/// The `recovery` commands of an error, then [`CommandOutput::if_lost`]; empty
+/// if there is nothing to do.
 pub fn lost_document_lines(outcome: &Outcome) -> Vec<String> {
-    let error = match outcome {
-        Ok(output) => return output.if_lost.clone(),
-        Err(error) if error.recovery.is_empty() => return Vec::new(),
-        Err(error) => error,
-    };
-    let what =
-        "  Something of this run is left. Run these commands at once, as root, in this order:";
-    let commands = error
-        .recovery
-        .iter()
-        .map(|command| format!("    {command}"));
-    std::iter::once(what.to_string()).chain(commands).collect()
+    let recovery = outcome.as_ref().err().map(CommandError::recovery_lines);
+    let if_lost = output_of(outcome).if_lost.iter().cloned();
+    recovery.into_iter().flatten().chain(if_lost).collect()
 }
 
 /// The process exit code of `outcome`, unless its document is lost
@@ -603,7 +635,7 @@ struct Envelope<'a> {
     ok: bool,
     /// What the command found or made.
     result: Option<&'a Report>,
-    /// Set exactly when `ok` is false.
+    /// Set exactly when `ok` is false; `result` may be set as well.
     error: Option<&'a CommandError>,
     /// What the run went on without.
     warnings: &'a [Warning],
@@ -612,18 +644,15 @@ struct Envelope<'a> {
 impl<'a> Envelope<'a> {
     /// The envelope of `command`'s `outcome`.
     fn new(command: Option<&'a str>, outcome: &'a Outcome) -> Self {
-        let output = outcome.as_ref().ok();
+        let output = output_of(outcome);
         Self {
             schema_version: SCHEMA_VERSION,
             e2sp_version: env!("CARGO_PKG_VERSION"),
             command,
             ok: exit_code(outcome) == EXIT_OK,
-            result: output.and_then(|output| output.result.as_ref()),
+            result: output.result.as_ref(),
             error: outcome.as_ref().err(),
-            warnings: match outcome {
-                Ok(output) => &output.warnings,
-                Err(error) => &error.warnings,
-            },
+            warnings: &output.warnings,
         }
     }
 }
@@ -791,6 +820,46 @@ mod tests {
         assert!(lines[0].contains("at once, as root, in this order:"));
         let commands = ["    rm -r /a", "    nginx -t && nginx -s reload"];
         assert_eq!(lines[1..], commands);
+
+        let with_output = |recovery: Vec<String>| {
+            let error = CommandError::new(ErrorCode::SslFailed, SiteState::Partial, "x");
+            let output = CommandOutput {
+                if_lost: vec!["  a".into()],
+                ..CommandOutput::default()
+            };
+            Err(error.with_recovery(recovery).with_output(output))
+        };
+        assert_eq!(lost_document_lines(&with_output(Vec::new())), ["  a"]);
+        let both = lost_document_lines(&with_output(vec!["rm -r /a".into()]));
+        assert_eq!(both[1..], ["    rm -r /a", "  a"]);
+    }
+
+    /// `result`, `error` and the error's own warnings in one document.
+    #[test]
+    fn document_of_an_error_with_a_result() {
+        let warning = |text| Warning::new(WarningCode::GrantNotRevoked, None, text);
+        let output = CommandOutput {
+            result: Some(Report::List { sites: Vec::new() }),
+            warnings: vec![warning("own")],
+            if_lost: vec!["not in the document".into()],
+        };
+        let error = CommandError::new(ErrorCode::NginxReloadFailed, SiteState::Partial, "✗ bad")
+            .with_recovery(vec!["nginx -t".into()])
+            .with_output(output);
+        let outcome = with_warnings(Err(error), vec![warning("recorded")]);
+        assert_eq!(exit_code(&outcome), 1);
+        assert_eq!(
+            rendered(Some("x"), &outcome),
+            concat!(
+                r#"{"schema_version":1,"e2sp_version":"V","command":"x","ok":false,"#,
+                r#""result":{"sites":[]},"error":{"code":"nginx_reload_failed","#,
+                r#""message":"bad","details":[],"state":"partial","#,
+                r#""recovery":["nginx -t"],"rollback":null},"#,
+                r#""warnings":[{"code":"grant_not_revoked","path":null,"message":"recorded"},"#,
+                r#"{"code":"grant_not_revoked","path":null,"message":"own"}]}"#,
+                "\n"
+            )
+        );
     }
 
     /// Passwords are exact: nothing is cleaned, trimmed or cut, and the
