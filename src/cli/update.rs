@@ -89,14 +89,13 @@ use wordpress::{WpNextSteps, refuse_existing_wordpress, update_with_wordpress};
 /// Otherwise each step reports its own errors and runs even if another failed.
 /// Afterwards, if any successful step changed the Nginx config, the combined
 /// result is validated (`nginx -t`) and Nginx is reloaded so the change takes
-/// effect — even when another step failed. If nothing had to be changed and
-/// nothing failed, Nginx is reloaded silently: an earlier run may have been
-/// killed before its reload. If that final validation fails,
+/// effect — even when another step failed. If that final validation fails,
 /// or a failed step could not restore its own change, the config is restored
 /// to the backup taken before any step ran, and Nginx is not reloaded. After
 /// `php` and `ssl` together it may then still run the new PHP version, until
 /// its next reload: acme.sh reloads Nginx when it installs the certificate.
-/// The output says so.
+/// The output says so. If no step changed the config and none failed, Nginx is
+/// reloaded silently: an earlier run may have been killed before its reload.
 ///
 /// With `ssl` (and no `setup`, which writes its own URL), an installed
 /// WordPress is then switched to `https://` URLs with WP-CLI

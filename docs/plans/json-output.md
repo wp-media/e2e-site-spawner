@@ -1,6 +1,6 @@
 # Plan: machine-readable output (`--json`)
 
-**Status (2026-12-22):** audited, approved for implementation. Shipped: J0.1-J0.6, J1.1-J1.3, J2.1, J2.2, J3, J4.1, J4.2, J5.1. Line numbers refer to commit `453328e`; other work shifts them, so search by function name.
+**Status (2026-12-22):** audited, approved for implementation. Shipped: J0.1-J0.6, J1.1-J1.3, J2.1, J2.2, J3, J4.1, J4.2, J5.1, J5.2a. Line numbers refer to commit `453328e`; other work shifts them, so search by function name.
 
 ## TLDR
 
@@ -379,7 +379,8 @@ Rust 2024, MSRV 1.100. `serde` 1.0.230, `colored` 3 (present); `nix` 0.32 (prese
 | J4.1 ✅ | `activate`/`deactivate --json` | J2.2 | J3, J4.2 | S | Easy |
 | J4.2 ✅ | `delete --json` | J2.2 | J3, J4.1 | S | Medium |
 | J5.1 ✅ | `update` returns errors | J4.x, **A** | none | M | Hard |
-| J5.2 | `update --json`: steps and final nginx result | J5.1 | none | M | Medium |
+| J5.2a ✅ | Preparation: one list of records, true states, reload without a change | J5.1 | none | M | Medium |
+| J5.2 | `update --json`: steps and final nginx result | J5.2a | none | M | Medium |
 | J5.3 | `update --setup --json`: setup outcome | J5.2 | none | S | Medium |
 | J6 | Consumer guide, final contract test | J3, J5.3 | none | S | Easy |
 
@@ -585,11 +586,24 @@ This is the worst case: a language download that hangs after the database exists
 ### J5.1: `update` returns errors ✅
 
 - **Shipped:** `cli::update` (moved out of `commands.rs`; the steps `--ssl` and `--wp` in `update/ssl.rs`, `update/wordpress.rs`): `check_update` (every check, changes nothing), `apply_update` (steps, final nginx result, URL switch, setup). `or_exit` and every `process::exit` outside tests are gone. Text, order, exit codes, restore logic and re-run hints are unchanged.
-- **Codes and states** are those of the J5.2 table, in `StepError { failure, code, state }`; `failure` alone still drives the restore and the re-run hints. `UrlSwitch::finish` returns a `UrlOutcome` (one variant per row of the URL table), `setup_after_update` a `SetupOutcome` with code and state (of J5.3). New codes: `php_undetectable`, `already_enabled`, `wordpress_urls_failed`, `update_failed`.
-- **Error text:** `diag::error_line` prints and records; `update` takes the lines after each step, the final nginx result, the URL switch and the setup. Of a failed setup only the cause is recorded: the lines after it can hold a generated password.
-- **Added to the spec:** `update/failure.rs` already combines code, `message`, `details` and `state` by the rules of J5.2, since the error would otherwise claim something untrue. `result`, step statuses, warnings and `recovery` are left to J5.2. Decided on the way, now in the tables below: an unsafe uploads path, a database that appears after the check, and the state of a failed URL switch.
+- **Codes and states** are those of the J5.2 table, in `StepError { failure, code, state }`; `failure` alone still drives the restore and the re-run hints. New codes: `php_undetectable`, `already_enabled`, `wordpress_urls_failed`, `update_failed`.
+- **Error text:** `diag::error_line` prints and records; `update` takes the lines after each part. Of a failed setup only the cause is recorded: the lines after it can hold a generated password.
+- **Added to the spec:** `update/failure.rs` already combines code, `message`, `details` and `state` by the rules of J5.2, since the error would otherwise claim something untrue. Decided on the way, now in the tables below: an unsafe uploads path, a database that appears after the check, and the state of a failed URL switch.
 - **Tests:** human golden cases `update-*`, recorded before the change; codes and states as unit tests with hosts that fail at one part (`SslHost`, `WordpressHost`), and `update_errors_have_code_and_state_as_root`.
-- **For J5.2:** a skipped `--ssl` is an outcome `Err(ConfigIntact)` without a `Failure`, and its line is not recorded. `RunningNginx` is known in `apply_update` before `finish_update` runs. The ⚠ texts of the URL switch are printed but not recorded yet; `ssl_ownership_failed` is.
+
+### J5.2a: Preparation of `update --json` ✅
+
+- **One list:** `Records` (`cli::update_steps`), one `StepRecord { part, outcome, lines }` per part in execution order. `UpdatePart` is a requested step, `NginxReload` (only if it failed), `WordpressUrls` or `Setup`; `StepOutcome` is `Changed`, `Unchanged`, `Undone`, `Skipped` or `Failed(StepError)`. The final nginx action, re-run hints, exit code and error (`failure::update_error`) come only from it.
+- `run_parts` runs the parts through the trait `UpdateParts`; the real ones are `SiteUpdate`. nginx is behind `NginxHost`. `update/php.rs` and `update/nginx.rs` are new.
+- A retried restore belongs to the step that left the config modified. A replaced `--ssl` step has a record, in front of the others: it is decided before them.
+- **Reload without a change:** see "`ok: true` needs a reload" in J5.2.
+- **Secrets:** every secret of the run is hidden in WP-CLI output, not only the step's own (`wp_setup::secrets_of`; `spawn` too).
+- **Tests:** each of the 13 mutations that survived J5.1's tests is now caught by a unit test; `test_repeat_of_a_killed_*_as_root` kills e2sp at its reload and repeats the command.
+- **For J5.2:**
+  - Status and step code follow from `outcome` and `part`, `messages` from `lines` (a skipped part has its reason there; not a `--ssl` skipped after a failed reload, which is explained by the `nginx_reload` record).
+  - `recovery`: `RunningNginx::after_steps` gives the same answer before and after the restore. A record with `nginx_reload_failed` → the reload command; `NginxApply::CheckFailed` → none.
+  - `rollback` needs what each step undid: `StepError` does not have it.
+  - The ⚠ texts of the URL switch are printed but not recorded as warnings yet; `ssl_ownership_failed` is.
 
 ### J5.2: `update --json`: steps and final nginx result
 
@@ -622,9 +636,8 @@ This is the worst case: a language download that hangs after the database exists
 | `ssl` | `nginx -t` fails with the HTTPS block | `nginx_config_failed` | same |
 
 - PHP already at that version: `unchanged`, no error, but see the next point. SSL not tried because PHP failed: `skipped`, not a failure of its own.
-- **`ok: true` needs a reload in this run.** Today a failed or killed reload is forgotten: `update --php 8.5` fails its reload (exit 1), the repeat exits 0 with "nothing to change", and the old PHP goes on answering (verified). So if nothing failed and nginx was not reloaded (`NginxApply::NotNeeded`), run `cli::catch_up` as `delete` and the toggles do: silent if it works, human mode too, not for "no update requested". If it fails: step `nginx_reload`, `failed`, with its code; state `partial`; its `recovery`.
-  - **With `--ssl` on an existing HTTPS block, reload before `check_site_https`** (`UrlSwitch::prepare` asks it before any step): else the repeat of a run that ended before its reload is refused as "not live", because nginx never loaded the block (from the code, not run).
-  - Before `wordpress_urls` and `setup`, which need the site as it is on the disk.
+- **`ok: true` needs a reload in this run (shipped, J5.2a).** If nothing failed and no step changed the config, `update` runs `cli::catch_up` as `delete` and the toggles do: silent if it works, human mode too, not for "no update requested"; before `wordpress_urls` and `setup`. Else the repeat of a run that ended before its reload says "nothing to change" while nginx runs the old PHP version. If it fails: step `nginx_reload`, `failed`, with its code; state `partial`; its `recovery` (still to do).
+  - **With `--ssl` on an existing HTTPS block, the reload comes before `check_site_https`** (`UrlSwitch::prepare`), and not again at the end. If it fails, nobody can tell whether HTTPS works: `nginx_reload` is `failed` as above and `ssl` `skipped` (`UrlSwitch::NotLoaded`); the other steps still run.
 - **`StepReport`/`StepStatus` exist since J4.2:** add the statuses `changed`, `unchanged`, `undone`, `skipped` and the step codes `php`, `wordpress`, `ssl`, `wordpress_urls`, `setup`. New step codes break the exhaustive `match` in `delete::failure_code`: give `delete` a step type of its own, or move the code to the caller; no wildcard.
 - **`--ssl` on a site that already serves HTTPS is a no-op** (exit 0, `UrlSwitch::AlreadyEnabled`): `ssl` is `unchanged`, `ok: true`. Same with other flags, `--setup` included. Only the refusals in the table give `already_enabled` (exit 1).
 
@@ -633,7 +646,8 @@ This is the worst case: a language download that hangs after the database exists
 | Result | Effect on the document |
 |---|---|
 | `Reloaded` | none |
-| `NotNeeded` | none if the reload described above works, or a step failed |
+| `NotNeeded` | none: a step failed, or nginx was reloaded before the steps |
+| `CheckFailed`: nothing changed, but `nginx -t` fails | add `nginx_reload`, `failed`, `nginx_config_failed`, `partial` |
 | `ReloadFailed` | steps stay `changed` (it is on disk, not live); add `nginx_reload`, `failed`, `nginx_reload_failed`, always `partial`: also if no step changed anything (a resumed switch), as in `delete` and the toggles |
 | `Restored`, `RestoreFailed` after the combined `nginx -t` failed | add `nginx_reload`, `failed`, `nginx_config_failed` |
 | `Restored`, `RestoreFailed` because a step left the config modified | no extra entry: that step is already `failed` |
@@ -654,14 +668,14 @@ This is the worst case: a language download that hangs after the database exists
 | Postponed because the reload failed | `skipped` | |
 | HTTPS not live (expired certificate included), or any URL not switched (write failed, read-back failed, a plugin overrides it) | `failed` | `wordpress_urls_failed`, state unchanged only if HTTPS is not live, or every write failed and both database rows are what they were; else partial (also for an overridden value: the option was written) |
 
-In a **resumed** switch and in the no-op the SSL step does not run (`UrlSwitch::replaces_ssl_step`, so it is not in `steps` of `update_site`): list `ssl` as `unchanged`, then `wordpress_urls` with what was found. If `--ssl` is refused (`UrlSwitch::Refused`), `ssl` fails with `already_enabled` and `wordpress_urls` still reports what was found; when the refusal is *because* the URLs cannot be read, the human text appears once, in `ssl`, and `wordpress_urls` is `skipped` with the `wordpress_urls_unknown` warning. Each URL is written independently, so a `failed` `wordpress_urls` may have switched one of them.
+In a **resumed** switch and in the no-op the SSL step does not run (`UrlSwitch::replaces_ssl_step`): `ssl` is `unchanged` (recorded since J5.2a), then `wordpress_urls` with what was found. If `--ssl` is refused (`UrlSwitch::Refused`), `ssl` fails with `already_enabled` and `wordpress_urls` still reports what was found; when the refusal is *because* the URLs cannot be read, the human text appears once, in `ssl`, and `wordpress_urls` is `skipped` with the `wordpress_urls_unknown` warning. Each URL is written independently, so a `failed` `wordpress_urls` may have switched one of them.
 
 **Combining:**
 - `error.code`: the code of the only `failed` entry, or `update_failed` with several. `skipped` and `undone` do not count.
-- Code, `message`, `details` and `state` are done (`update/failure.rs`, J5.1).
+- Code, `message`, `details` and `state` are done (`update/failure.rs`, `Records::state`).
 - `message`: the first line of the first `failed` entry; `details`: the other error lines in order.
 - `state`: `partial` if any entry is `changed`, if a failed one is `partial`, if `ssl` was undone (its files stay), if the restore failed or with `MaybeNewPhp` after a restore; else `rolled_back` if anything was undone or rolled back; else `unchanged`.
-- `recovery`: after `ReloadFailed`, or `Restored` with `MaybeNewPhp`, `nginx -t && nginx -s reload`. After `Restored` with an undone `ssl` step, `rm -r /etc/nginx/ssl/<site>`, but only if the config no longer refers to it (`ssl_dir_referenced`). Else `[]`.
+- `recovery`: after `ReloadFailed`, a failed reload before the steps, or `Restored` with `MaybeNewPhp`, `nginx -t && nginx -s reload`. After `Restored` with an undone `ssl` step, `rm -r /etc/nginx/ssl/<site>`, but only if the config no longer refers to it (`ssl_dir_referenced`). Else `[]`.
 - `error.rollback`: what was taken back, in execution order; `null` if nothing was tried. `rolled_back` never comes with `null`, as in the other commands. The same shape and step codes as for `spawn`:
 
 | What ran | Entries |
