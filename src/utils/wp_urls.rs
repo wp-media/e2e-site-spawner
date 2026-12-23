@@ -105,6 +105,11 @@ pub struct SiteUrls {
 }
 
 impl SiteUrls {
+    /// The stored `siteurl` and `home` (untrusted).
+    pub fn rows(&self) -> [String; 2] {
+        [self.siteurl.row.clone(), self.home.row.clone()]
+    }
+
     /// The reported value of `option`.
     pub fn get(&self, option: UrlOption) -> &ReportedUrl {
         match option {
@@ -185,6 +190,9 @@ pub struct UrlPlan {
     pub changes: Vec<UrlChange>,
     /// Options left alone, to report.
     pub kept: Vec<KeptUrl>,
+    /// Both database rows as they were, to tell later whether a failed write
+    /// changed any ([`SiteUrls::rows`]).
+    pub rows: [String; 2],
 }
 
 /// Reads both site URLs with a single WordPress load.
@@ -336,7 +344,10 @@ fn is_plain_path(path: &str) -> bool {
 /// * `urls` - From [`read_site_urls`] (not a multisite).
 /// * `site` - Validated site name.
 pub fn plan_urls(urls: &SiteUrls, site: &str) -> UrlPlan {
-    let mut plan = UrlPlan::default();
+    let mut plan = UrlPlan {
+        rows: urls.rows(),
+        ..UrlPlan::default()
+    };
     for url in [&urls.siteurl, &urls.home] {
         let reason = match decide_url(&url.value, site) {
             UrlDecision::AlreadyHttps => continue,
@@ -649,7 +660,9 @@ mod tests {
         assert_eq!(partial.changes.len(), 1);
         assert_eq!(partial.changes[0].option, UrlOption::Home);
         let done = plan_urls(&urls("https://example.com", "https://example.com"), SITE);
-        assert_eq!(done, UrlPlan::default());
+        let rows = ["https://example.com"; 2].map(str::to_string);
+        let nothing = UrlPlan::default();
+        assert_eq!(done, UrlPlan { rows, ..nothing });
     }
 
     #[test]

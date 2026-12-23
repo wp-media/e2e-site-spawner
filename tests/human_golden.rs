@@ -1046,6 +1046,11 @@ fn golden_update_php_as_root() {
         std::fs::write(config_of(&site), &before).unwrap();
         golden.check("update-php", 0, &e2sp(&args));
         golden.check("update-php-unchanged", 0, &e2sp(&args));
+        // Nothing to change, but nginx cannot load what is there.
+        let reload = Stubs::nginx("-s reload", 1, NGINX_FAILS).e2sp(&args);
+        golden.check("update-php-unchanged-reload-fails", 1, &reload);
+        let invalid = Stubs::nginx("-t", 2, NGINX_FAILS).e2sp(&args);
+        golden.check("update-php-unchanged-config-invalid", 1, &invalid);
     });
 }
 
@@ -1248,6 +1253,9 @@ fn golden_update_ssl_config_fails_as_root() {
         golden.check("update-ssl-ownership-fails", 0, &e2sp_with(&ssl, &env));
         golden.check("update-ssl-enabled", 0, &e2sp(&ssl));
         golden.check("update-ssl-enabled-php", 0, &e2sp(&both));
+        // Whether HTTPS works cannot be told without the reload.
+        let reload = Stubs::nginx("-s reload", 1, NGINX_FAILS).e2sp(&ssl);
+        golden.check("update-ssl-enabled-reload-fails", 1, &reload);
     });
 }
 
@@ -1372,6 +1380,8 @@ fn golden_update_ssl_resumed_as_root() {
         pending();
         let reload = Stubs::nginx("-s reload", 1, NGINX_FAILS).e2sp(&args);
         golden.check("update-again-reload-fails", 1, &reload);
+        let invalid = Stubs::nginx("-t", 2, NGINX_FAILS).e2sp(&args);
+        golden.check("update-again-config-invalid", 1, &invalid);
 
         let _no_openssl = MovedAway::hide("/usr/bin/openssl");
         golden.check("update-again-not-live", 1, &e2sp(&args));
@@ -1436,6 +1446,8 @@ fn golden_update_setup_fails_as_root() {
         golden.check("update-setup-skipped", 1, &skipped);
         let reload = Stubs::nginx("-s reload", 1, NGINX_FAILS).e2sp(&switch("8.5"));
         golden.check("update-setup-reload-fails", 1, &reload);
+        let unchanged = Stubs::nginx("-s reload", 1, NGINX_FAILS).e2sp(&setup);
+        golden.check("update-setup-unchanged-reload-fails", 1, &unchanged);
         let wordpress = e2sp(&["update", site.0, "--wp", "--setup"]);
         golden.check("update-setup-wp-exists", 1, &wordpress);
 

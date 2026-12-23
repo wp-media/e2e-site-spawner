@@ -152,6 +152,10 @@ Not covered: public DNS, Let's Encrypt's own limits and wording, IPv6 validation
 
 `update_errors_have_code_and_state_as_root` (`cli::update`, domain `update-codes.e2sp.test`, `E2SP_E2E=1` only): code, state and text of a failed `update` that no output shows yet, with one failure, with one next to a step that worked, and with two. Offline, no certificate is requested.
 
+## Repeated update tests
+
+`test_repeat_of_a_killed_{php_switch,ssl_update}_*_as_root` (domains `killed-*.e2sp.test`; the second needs the fake acme.sh, the first PHP 8.3 and 8.5): nginx kills e2sp (`kill -9`) in place of the last reload. The repeat finds nothing to change on the disk, but succeeds only once nginx really runs the new PHP version or serves HTTPS.
+
 ## Download mirror tests
 
 `test_mirror_*_as_root` (domains `mirror-*.e2sp.test`; write `/etc/e2sp/config.toml`, so `E2SP_E2E=1` only, else `SKIPPED`): `download_url_is_used_by_spawn_and_update` (a pinned `wordpress.org/wordpress-<ver>.tar.gz` is what `spawn` and `update --wp` install; output names only the host); `refused_url_changes_nothing` (an `http://` URL stops `spawn` and `update --wp` before any change, naming the rule, never the URL; `spawn --no-wp` still works).

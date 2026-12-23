@@ -10,7 +10,7 @@ use crate::nginx::config::ConfigCheckError;
 use crate::utils::term::err;
 
 /// nginx may not run what is on the disk.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotCaughtUp {
     /// `nginx_config_failed` or `nginx_reload_failed`.
     pub code: ErrorCode,
@@ -68,7 +68,7 @@ pub fn catch_up(
 ///
 /// * `problem` - See [`catch_up`].
 /// * `cause` - Why nginx was not reloaded.
-fn text(problem: &str, cause: &str) -> String {
+pub(super) fn text(problem: &str, cause: &str) -> String {
     format!(
         "✗ {problem}\nNginx error: \n{cause}\n  \
          Fix the cause, then run: sudo nginx -t && sudo systemctl reload nginx"

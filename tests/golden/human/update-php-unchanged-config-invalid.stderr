@@ -1,0 +1,6 @@
+✗ The Nginx config of site 'golden-up-php.e2sp.test' needed no change, but Nginx could not be reloaded and may still use an older one.
+Nginx error: 
+Nginx configuration validation failed:
+    | nginx: injected
+  Fix the cause, then run: sudo nginx -t && sudo systemctl reload nginx
+✗ Update of site 'golden-up-php.e2sp.test' finished with errors.

@@ -219,8 +219,9 @@ struct WpCliCall {
 
 impl RecordingWpCli {
     /// Installs the script. A call of `fails` (e.g. `user create`; empty: none)
-    /// quotes its stdin on stderr and stdout, and fails. On stderr as WP-CLI
-    /// has the value: without the line end.
+    /// quotes its stdin on stderr and stdout, then on stderr all that was read
+    /// so far, and fails. On stderr as WP-CLI has the values: without the line
+    /// end.
     fn install(fails: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(0o755)).unwrap();
@@ -235,10 +236,13 @@ $args = array_slice($argv, 1);
 $words = array_values(array_filter($args, fn($arg) => $arg[0] !== '-'));
 $command = implode(' ', array_slice($words, 0, 2));
 $call = ['visible' => print_r([$argv, getenv()], true), 'command' => $command, 'stdin' => $stdin];
-file_put_contents('{}', json_encode($call, JSON_THROW_ON_ERROR) . "\n", FILE_APPEND);
+file_put_contents('{0}', json_encode($call, JSON_THROW_ON_ERROR) . "\n", FILE_APPEND);
 if ($command === '{fails}') {{
     echo $stdin;
     fwrite(STDERR, "Error: injected for '" . rtrim($stdin, "\n") . "'\n");
+    foreach (file('{0}') as $call) {{
+        fwrite(STDERR, "Seen: '" . rtrim(json_decode($call)->stdin, "\n") . "'\n");
+    }}
     exit(1);
 }}
 $child = proc_open([PHP_BINARY, '{REAL_WP_CLI}', ...$args], [['pipe', 'r'], STDOUT, STDERR], $pipes);
@@ -929,8 +933,8 @@ fn spawn_wordpress_steps_fail_as_root() {
     }
 }
 
-/// A setup step fails and quotes its stdin, a password, on both streams: it is
-/// neither in the document nor in the log, nor left anywhere. Downloads
+/// A setup step fails and quotes its stdin, a password, on both streams, and the
+/// password of an earlier step: they are neither in the document nor in the log, nor left anywhere. Downloads
 /// wordpress.org.
 #[test]
 #[ignore]
@@ -950,6 +954,7 @@ fn spawn_setup_steps_fail_without_showing_a_password_as_root() {
         let error = document.error.unwrap();
         let text = [&[error.message][..], &error.details].concat().join("\n");
         assert!(text.contains("injected for '***'"), "{text}");
+        assert_eq!(text.matches("Seen: '***'").count(), passwords, "{text}");
         let secrets = wp_cli.passwords();
         assert_eq!(secrets.len(), passwords);
         for secret in &secrets {

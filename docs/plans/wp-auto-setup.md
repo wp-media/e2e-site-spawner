@@ -69,7 +69,7 @@ Rust 2024 (built and tested with rustc 1.100.1), `clap` 4.x builder API, `rand`,
 | `src/utils/toml_safe.rs` | helper, pure | Type-only serde visitors (`TomlKind`, `refuse_non_tables!`): config values are never quoted in errors. |
 | `src/utils/wp_setup.rs` | helper | `setup_scheme`/`config_has_https`/`SiteUrl` (pure), `plan_setup` (pure), `run_setup`, `is_installed`. |
 | `src/cli/setup.rs`, `src/cli/setup/update.rs` | CLI boundary | Preflight (`prepare_setup`), spawn run/summary/failure output; `update --setup` context, guards, re-run plan (`AfterSteps`/`rerun_plan`), manual-finish commands. |
-| `src/cli/update_steps.rs` | CLI, pure | `UpdateStep`/`UpdateStepOutcome`/`StepFailure`/`NginxChange`/`NginxApply`, shared by `commands` and `setup::update` (one-way dependency; `UpdateStep::run` stays in `commands`). |
+| `src/cli/update_steps.rs` | CLI, pure | `UpdateStep`/`StepOutcome`/`StepFailure`/`Records`/`NginxApply`, shared by `cli::update`, `https_urls` and `setup::update` (one-way dependency; the steps run in `cli::update`). |
 | `src/constants.rs` | — | `WP_CLI_PATH`, `PHP_CLI_DIR`, `RUNUSER_BIN`, `ENV_BIN`, `WP_CLI_STATE_DIR`, `E2SP_CONFIG_PATH`, `DEFAULT_SETUP_PROFILE`, `DEFAULT_SETUP_*` (D9). |
 | `src/cli/{args,commands}.rs`, `src/main.rs` | CLI boundary | Flags; `require_wp_cli`/`require_setup_profile` after the privilege gate; integration into `spawn`/`update`. |
 
@@ -338,7 +338,7 @@ Each one gets its own worktree, implementation, fresh audit, and merge.
 ### Shipped follow-ups
 - **Real acme.sh in the Docker e2e** (item D): image variant `ACME=pebble` (acme.sh 3.1.8 + Pebble 2.10.3, pinned) and CI job `E2E (nginx-pebble)`, 13 tests; design in [docker/README.md](../../docker/README.md#real-acmesh-pebble). Findings:
   - **Fixed:** since acme.sh 3.0.8 a refused validation is reported as `Verification error`, not `Verify error`, so e2sp no longer showed its DNS/port 80 checklist (`ssl::is_validation_failure` knows both; the fake had the old wording and hid it).
-  - A killed `--issue` (time limit or Ctrl-C) leaves its HTTP-01 token in `<webroot>/.well-known/acme-challenge/`: acme.sh removes it only itself, and later issuances remove only their own. `spawn`'s rollback and `delete` remove it with the site; after `update --ssl` it stays. Not a secret (public by design), harmless.
+  - A killed `--issue` (time limit or Ctrl-C) leaves its HTTP-01 token in `<webroot>/.well-known/acme-challenge/`: acme.sh removes it only itself, and later issuances remove only their own. `spawn`'s rollback and `delete` remove it with the site; after `update --ssl` it stays. Not a secret (public by design), harmless; `error.state` ignores it ([contract](json-output.md#envelope)).
   - Ctrl-C during `update --ssl` leaves the empty `/etc/nginx/ssl/<site>`: the next `--ssl` is refused, naming the directory to remove (unchanged: no rollback on Ctrl-C).
   - Refused validation, 429 and repeated `badNonce` end with acme.sh's reason quoted, and the new registration is removed; a single `badNonce` is retried by acme.sh.
 - **Non-admin user** (was item E; D16, setup step 6). Verified on WP-CLI 3.0.1 / WordPress 7.2:

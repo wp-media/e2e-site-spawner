@@ -55,15 +55,15 @@ src/
 │   ├── delete.rs            # delete: check_delete (changes nothing) → remove_everything → final nginx -t + reload; error and recovery
 │   ├── spawn.rs             # spawn: check_spawn (changes nothing), provision (never rolls back), transact (the one rollback)
 │   ├── toggle.rs            # deactivate / activate: rename, `nginx -t` (else undo), reload, as one transaction
-│   ├── update.rs            # update: check_update (changes nothing) → apply_update: steps (--php here), final nginx result, URL switch, setup
-│   ├── update/              # ssl.rs, wordpress.rs: the steps --ssl and --wp, their undo; failure.rs: code, state and text of a failed update (pure)
-│   ├── catch_up.rs          # nothing to change on the disk: check and reload nginx before saying so (delete, toggles)
+│   ├── update.rs            # update: check_update (changes nothing) → run_parts: steps, final nginx result, URL switch, setup; a record per part
+│   ├── update/              # php.rs, ssl.rs, wordpress.rs: the steps and their undo; nginx.rs: final check, reload or restore; failure.rs: the error made from the records (pure)
+│   ├── catch_up.rs          # nothing to change on the disk: check and reload nginx before saying so (delete, toggles, update)
 │   ├── recovery.rs          # what a failed spawn leaves: `state`, `recovery` commands, rollback report (pure)
 │   ├── https_urls.rs        # update --ssl beyond the certificate: already-on-https no-op, WordPress URLs to https, resume, messages
 │   ├── spawn_checks.rs      # spawn preflight: existing SSL dir / database, DB name length (nothing changed)
 │   ├── setup.rs             # --setup preflight, spawn setup run, summary, failure hints
 │   ├── setup/update.rs      # update --setup: context, guards, re-run plan, manual-finish commands
-│   └── update_steps.rs      # update sub-steps, StepError (code, state) + outcomes (pure data shared by update, https_urls and setup/update)
+│   └── update_steps.rs      # update sub-steps and Records: outcome, code, state, lines of every part (pure data shared by update, https_urls and setup/update)
 ├── nginx/
 │   ├── command.rs           # run_nginx: every nginx command, bounded in time and output
 │   ├── config.rs            # NginxConfig, NginxProtocol, config generation & `nginx -t`
@@ -149,6 +149,9 @@ Design and decisions of `--setup`: `docs/plans/wp-auto-setup.md`.
   `is_managed_by_this_tool()` directly: classification fails closed (symlink,
   non-regular, unreadable or marker-less → `Unmanaged`), so hand-written or
   third-party configs are never touched.
+- **No success without a reload.** A command that finds nothing to change
+  reloads Nginx quietly (`cli::catch_up`) before it reports success: an earlier
+  run may have been killed before its reload.
 - **Activate/deactivate by rename.** `.conf` ⇄ `.conf.deactivated`; no file
   contents change; `list` derives the state from the extension.
 - **Template substitution.** `NginxConfig::generate_config` fills the
@@ -207,7 +210,7 @@ The codebase uses a deliberate two-layer strategy — follow it:
 - **CLI / command layer** (`main.rs`, `cli::*`): this is the process's
   error boundary. Report a clear, user-facing message using the existing
   `✓`/`✗` + `colored` style and return it (`CommandError::report`; steps of
-  `update`: `diag::error_line` and a `StepError`); only `main` ends the process
+  `update`: `diag::error_line` and a `StepError` in the step's record); only `main` ends the process
   (`clippy::exit` is denied). Panics must never reach the user.
 - **Existing `unwrap`/`panic!` are intentional invariants** — preserve their
   intent, don't cargo-cult more: clap guarantees a required positional arg is
@@ -342,8 +345,8 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 1212 unit + 67 integration + 33 golden + 142 JSON + 29 e2e-shard
-pass; 256 are `#[ignore]`d (50 unit + 116 integration + 32 golden + 58 JSON: root / Nginx / MySQL / WP-CLI /
+**zero warnings**. `cargo test --locked`: 1224 unit + 67 integration + 33 golden + 142 JSON + 29 e2e-shard
+pass; 259 are `#[ignore]`d (50 unit + 119 integration + 32 golden + 58 JSON: root / Nginx / MySQL / WP-CLI /
 network / acme.sh), all green in the Docker e2e stack on both databases (the 10
 `test_pebble_*` ones in its Pebble leg, skipped elsewhere).
 **Keep it green — do not introduce new fmt/clippy violations, test failures, or

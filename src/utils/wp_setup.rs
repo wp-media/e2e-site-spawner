@@ -18,7 +18,7 @@
 //! [`ResolvedSetup`]: crate::utils::setup_profile::ResolvedSetup
 //! [`WpCliStep`]: crate::utils::wp_cli::WpCliStep
 
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 use std::fmt;
 use std::time::Duration;
 
@@ -238,6 +238,23 @@ pub enum SetupFailure {
     },
 }
 
+impl SetupFailure {
+    /// The same failure without any of `secrets` in what the command printed
+    /// ([`WpCliError::redacted`]).
+    fn redacted(self, secrets: &[&str]) -> Self {
+        match self {
+            Self::Command(error) => Self::Command(hide_secrets(error, secrets)),
+            Self::Mismatch { expected, actual } => Self::Mismatch {
+                expected,
+                actual: secrets
+                    .iter()
+                    .fold(actual, |text, secret| text.replace(secret, "***")),
+            },
+            Self::AlreadyInstalled | Self::OutputTruncated => self,
+        }
+    }
+}
+
 impl fmt::Display for SetupFailure {
     /// One-line description; never contains stdin.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -269,9 +286,9 @@ impl std::error::Error for SetupFailure {
 /// A failed setup step.
 ///
 /// This module never puts step stdin (passwords, option values) into it, not
-/// even when the child echoes stdin on stdout. A [`SetupFailure::Command`]
-/// carries the child's own stderr, in which the step's secret is replaced
-/// ([`secret_of`]).
+/// even when the child echoes stdin on stdout. In what a [`SetupFailure`]
+/// quotes of the child's own output, every secret of the plan is replaced
+/// ([`secrets_of`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WpSetupError {
     /// Label of the failed step.
@@ -566,42 +583,79 @@ fn secret_of(step: &SetupStep) -> Option<&str> {
     (secret.len() >= SECRET_MIN_LEN).then_some(secret)
 }
 
+/// Every secret of a plan, longest first: one may be a part of another.
+///
+/// All of them are hidden in the output of every step: code of the site sees the
+/// admin password during `core install` and can print it in any later step.
+fn secrets_of(plan: &[SetupStep]) -> Vec<&str> {
+    let mut secrets: Vec<&str> = plan.iter().filter_map(secret_of).collect();
+    secrets.sort_by_key(|secret| Reverse(secret.len()));
+    secrets
+}
+
+/// `error` without any of `secrets` in what the command printed.
+fn hide_secrets(error: WpCliError, secrets: &[&str]) -> WpCliError {
+    secrets
+        .iter()
+        .fold(error, |error, secret| error.redacted(secret))
+}
+
 /// Runs one step and checks its output.
+///
+/// # Arguments
+///
+/// * `runner` - Executes the step.
+/// * `step` - The step.
+/// * `secrets` - Of the whole plan ([`secrets_of`]).
 ///
 /// # Errors
 ///
 /// [`WpSetupError`] naming the step.
-fn run_step(runner: &impl RunStep, step: &SetupStep) -> Result<(), WpSetupError> {
+fn run_step(runner: &impl RunStep, step: &SetupStep, secrets: &[&str]) -> Result<(), WpSetupError> {
     runner
         .run(&step.cli)
-        .map_err(|e| match secret_of(step) {
-            Some(secret) => e.redacted(secret),
-            None => e,
-        })
         .map_err(SetupFailure::Command)
         .and_then(|out| check_output(&step.expect, &out))
         .map_err(|source| WpSetupError {
             step: step.cli.label.clone(),
-            source,
+            source: source.redacted(secrets),
         })
 }
 
-/// Runs `steps` in order, printing `✓ <label>` after each; stops at the
-/// first failure (later steps are not run).
+/// [`run_plan_tracking`] without the place of the failure.
 ///
 /// # Arguments
 ///
-/// * `runner` - Executes the steps (a [`crate::utils::wp_cli::WpCli`] in
-///   production, a mock in tests).
-/// * `steps` - From [`plan_setup`].
+/// See [`run_plan_tracking`].
 ///
 /// # Errors
 ///
 /// [`WpSetupError`] for the first step that failed to run, exited non-zero
 /// or did not meet its [`Expectation`].
-pub fn run_setup(runner: &impl RunStep, steps: &[SetupStep]) -> Result<(), WpSetupError> {
-    for step in steps {
-        run_step(runner, step)?;
+pub fn run_setup(runner: &impl RunStep, plan: &[SetupStep]) -> Result<(), WpSetupError> {
+    run_plan_tracking(runner, plan).map_err(|(_, error)| error)
+}
+
+/// Runs `plan` in order, printing `✓ <label>` after each step; stops at the
+/// first failure (later steps are not run) and reports where that was.
+///
+/// # Arguments
+///
+/// * `runner` - Executes the steps (a [`crate::utils::wp_cli::WpCli`] in
+///   production, a mock in tests).
+/// * `plan` - The whole plan, from [`plan_setup`]: secrets of steps that are
+///   not in it would not be hidden.
+///
+/// # Errors
+///
+/// The index of the failed step in `plan` and its error.
+pub fn run_plan_tracking(
+    runner: &impl RunStep,
+    plan: &[SetupStep],
+) -> Result<(), (usize, WpSetupError)> {
+    let secrets = secrets_of(plan);
+    for (index, step) in plan.iter().enumerate() {
+        run_step(runner, step, &secrets).map_err(|error| (index, error))?;
         out!("{} {}", "✓".green(), step.cli.label);
     }
     Ok(())
@@ -663,6 +717,21 @@ pub fn is_installed(runner: &impl RunStep) -> Result<bool, WpCliError> {
         timeout: WP_CLI_LOCAL_TIMEOUT,
     };
     interpret_is_installed(runner.run(&check))
+}
+
+/// [`is_installed`] before `plan` runs. Code of the site may know a password of
+/// the profile already, so all secrets of the plan are hidden in the error.
+///
+/// # Arguments
+///
+/// * `runner` - See [`is_installed`].
+/// * `plan` - The whole plan, from [`plan_setup`].
+///
+/// # Errors
+///
+/// See [`is_installed`].
+pub fn is_installed_before(runner: &impl RunStep, plan: &[SetupStep]) -> Result<bool, WpCliError> {
+    is_installed(runner).map_err(|error| hide_secrets(error, &secrets_of(plan)))
 }
 
 #[cfg(test)]
@@ -813,7 +882,9 @@ mod tests {
         });
         let error = |label: &str| {
             let step = steps.iter().find(|s| s.cli.label == label).unwrap();
-            run_step(&quotes_stdin, step).unwrap_err().to_string()
+            run_step(&quotes_stdin, step, &secrets_of(&steps))
+                .unwrap_err()
+                .to_string()
         };
         let install = error(CORE_INSTALL_LABEL);
         assert!(install.contains("Error on \"***\""), "{install}");
@@ -831,6 +902,64 @@ mod tests {
         };
         let text = timed_out.redacted("PASS").to_string();
         assert!(text.contains("a *** *** b"), "{text}");
+    }
+
+    /// Code of the site keeps the passwords it saw and prints them in a later
+    /// step, on whatever stream ends up in the error.
+    #[test]
+    fn no_step_shows_a_secret_of_another_one() {
+        // One is a part of the other: the longer one must go first.
+        let (admin, user) = (PASSWORD, format!("{PASSWORD}-2"));
+        let steps = plan(&SetupProfile {
+            non_admin: None,
+            non_admin_password: Some(Secret::new(user.clone())),
+            options: [("key".to_string(), OptionValue::Str("licence-1234".into()))].into(),
+            ..profile()
+        });
+        let leak = format!("Error: {user} {admin} licence-1234 seven-7");
+        let shown = "Error: *** *** *** seven-7";
+        for (index, step) in steps.iter().enumerate() {
+            let runner = Mock::new(|s: &WpCliStep| {
+                if s.label != step.cli.label {
+                    return healthy("UTC")(s);
+                }
+                // The value that is read back comes from stdout.
+                if matches!(step.expect, Expectation::Equals(_)) {
+                    return Ok(leak.clone());
+                }
+                Err(failed(&leak))
+            });
+            let (failed_at, error) = run_plan_tracking(&runner, &steps).unwrap_err();
+            assert_eq!(failed_at, index);
+            let text = error.to_string();
+            assert!(text.contains(shown), "{text}");
+            assert!(!format!("{error:?}").contains("s3cr3t"), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn every_captured_output_is_redacted() {
+        let label = || "x".to_string();
+        let after = WP_CLI_LOCAL_TIMEOUT;
+        let text = || "a PASS b".to_string();
+        for error in [
+            failed(&text()),
+            WpCliError::TimedOut {
+                label: label(),
+                after,
+                stderr: text(),
+            },
+            WpCliError::Unexpected {
+                label: label(),
+                output: text(),
+            },
+        ] {
+            let shown = error.redacted("PASS").to_string();
+            assert!(shown.contains("a *** b"), "{shown}");
+        }
+        // Its own words stay as they are.
+        let own = WpCliError::Spawn(text());
+        assert_eq!(own.clone().redacted("PASS"), own);
     }
 
     // --- scheme / URL ---------------------------------------------------------

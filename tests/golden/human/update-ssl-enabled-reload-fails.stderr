@@ -1,0 +1,6 @@
+nginx: injected
+✗ Site 'golden-up-https.e2sp.test' has an HTTPS block, but Nginx could not be reloaded and may not use it.
+Nginx error: 
+Nginx reload failed with status: exit status: 1
+  Fix the cause, then run: sudo nginx -t && sudo systemctl reload nginx
+✗ Update of site 'golden-up-https.e2sp.test' finished with errors.

@@ -1,0 +1,10 @@
+nginx: injected
+✗ The Nginx config of site 'golden-up-setup.e2sp.test' needed no change, but Nginx could not be reloaded and may still use an older one.
+Nginx error: 
+Nginx reload failed with status: exit status: 1
+  Fix the cause, then run: sudo nginx -t && sudo systemctl reload nginx
+✗ setup skipped: the Nginx changes of this update could not be applied
+  Fix the cause, then:
+    1. Reload Nginx: sudo nginx -t && sudo systemctl reload nginx
+    2. Run: sudo e2sp update golden-up-setup.e2sp.test --setup
+✗ Update of site 'golden-up-setup.e2sp.test' finished with errors.
