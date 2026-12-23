@@ -391,11 +391,13 @@ switch ("$words[0] $words[1]") {
     case 'core is-installed':
         exit(is_file('installed') ? 0 : 1);
     case 'core install':
+        // Because of `--prompt`; the real one also repeats the password.
+        echo 'wp ' . implode(' ', array_slice($argv, 1)) . "\n";
         if (is_file('installed') || is_file('installed-late')) {
             exit("WordPress is already installed.\n");
         }
         touch('installed');
-        break;
+        exit("Success: WordPress installed successfully.\n");
     case 'option get':
         exit($read($option) . "\n");
     case 'option update':

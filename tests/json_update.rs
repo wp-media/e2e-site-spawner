@@ -997,6 +997,31 @@ fn update_setup_ends_as_root() {
     });
 }
 
+/// The title is WP-CLI's answer for an installed WordPress, and WP-CLI repeats
+/// it: only the answer itself counts.
+#[test]
+#[ignore]
+fn update_setup_with_a_misleading_title_as_root() {
+    let _root = root_test_lock();
+    if !may_run("update_setup_with_a_misleading_title_as_root") {
+        return;
+    }
+    let title = "[profiles.default]\ntitle = \"WordPress is already installed.\"\n";
+    let _config = TestFile::create(CONFIG, title);
+    let site = Site::fresh("json-up-title.e2sp.test");
+    respawn_wordpress(&site);
+    let wp_cli = SimulatedWpCli::install();
+    let result = updated(&update(&site, &["--setup"]));
+    let yes = Some(true);
+    assert_eq!(logins(wordpress(&result)), both(yes, yes));
+
+    wp_cli.not_installed();
+    wp_cli.set("installed-late", "");
+    let out = update(&site, &["--setup"]);
+    let (_, result) = failed(&out, "wordpress_already_installed", "unchanged");
+    assert_eq!(wordpress(&result).users, []);
+}
+
 /// `--setup` next to other flags: with all of them, skipped because one or nginx
 /// failed, and on a site that serves HTTPS or has its HTTPS block disabled.
 #[test]

@@ -7,8 +7,8 @@
 //! stdout, so checks that WP-CLI does not enforce through its exit code are
 //! explicit data, not string matching on labels:
 //!
-//! - `core install` exits 0 with `WordPress is already installed.` on an
-//!   installed site, which must never be treated as success (D11).
+//! - `core install` exits 0 with the line `WordPress is already installed.` on
+//!   an installed site, which must never be treated as success (D11).
 //! - `option update timezone_string` is a silent no-op for names WordPress'
 //!   `sanitize_option` rejects, so the value is read back and compared.
 //!
@@ -33,9 +33,12 @@ use crate::utils::term::out;
 use crate::utils::untrusted::inline;
 use crate::utils::wp_cli::{RunStep, WpCliError, WpCliStep};
 
-/// stdout `wp core install` prints (with exit 0) when WordPress is already
-/// installed (WP-CLI `Core_Command::install`).
+/// Line `wp core install` prints on stdout (with exit 0) when WordPress is
+/// already installed (WP-CLI `Core_Command::install`).
 pub const ALREADY_INSTALLED_MESSAGE: &str = "WordPress is already installed.";
+
+/// Line it prints on stdout after it installed WordPress.
+const INSTALLED_MESSAGE: &str = "Success: WordPress installed successfully.";
 
 /// Why a result cannot be trusted when its output was cut.
 const OUTPUT_TRUNCATED: &str =
@@ -151,7 +154,8 @@ pub fn setup_scheme(had_https_before: bool, ssl: SslOutcome) -> Scheme {
 pub enum Expectation {
     /// Exit 0 is enough.
     Success,
-    /// stdout must not contain [`ALREADY_INSTALLED_MESSAGE`] (`core install`).
+    /// stdout must not say that WordPress was installed before (`core install`,
+    /// see [`check_fresh_install`]).
     FreshInstall,
     /// Trimmed stdout must equal this value (read-back of a non-secret option).
     Equals(String),
@@ -548,21 +552,44 @@ pub fn plan_setup(setup: &ResolvedSetup, url: &SiteUrl) -> Vec<SetupStep> {
     steps
 }
 
+/// Whether the stdout of `core install` says that it installed WordPress (pure).
+///
+/// Only a whole line counts: `--prompt` makes WP-CLI repeat the command first,
+/// and the title in it can be any text.
+///
+/// # Errors
+///
+/// * [`SetupFailure::AlreadyInstalled`] if a line is [`ALREADY_INSTALLED_MESSAGE`]
+///   and none [`INSTALLED_MESSAGE`]: it did nothing.
+/// * [`WpCliError::Unexpected`] if the message is only a part of a line, e.g.
+///   because code of the site printed something before it: both are possible.
+fn check_fresh_install(stdout: &str) -> Result<(), SetupFailure> {
+    let has_line = |message| stdout.lines().any(|line| line == message);
+    if has_line(INSTALLED_MESSAGE) || !stdout.contains(ALREADY_INSTALLED_MESSAGE) {
+        return Ok(());
+    }
+    if has_line(ALREADY_INSTALLED_MESSAGE) {
+        return Err(SetupFailure::AlreadyInstalled);
+    }
+    // Not the output itself: it has the password, maybe quoted for a shell.
+    Err(SetupFailure::Command(WpCliError::Unexpected {
+        label: CORE_INSTALL_LABEL.to_string(),
+        output: ALREADY_INSTALLED_MESSAGE.to_string(),
+    }))
+}
+
 /// Checks a step's stdout against its expectation (pure).
 ///
 /// # Errors
 ///
-/// [`SetupFailure::AlreadyInstalled`], [`SetupFailure::Mismatch`], or
+/// See [`check_fresh_install`]; [`SetupFailure::Mismatch`], or
 /// [`SetupFailure::OutputTruncated`] when stdout is needed but incomplete.
 fn check_output(expect: &Expectation, stdout: &str) -> Result<(), SetupFailure> {
     match expect {
         Expectation::Success => Ok(()),
         // What the check looks for may be in the part that was dropped.
         _ if is_truncated(stdout) => Err(SetupFailure::OutputTruncated),
-        Expectation::FreshInstall if stdout.contains(ALREADY_INSTALLED_MESSAGE) => {
-            Err(SetupFailure::AlreadyInstalled)
-        }
-        Expectation::FreshInstall => Ok(()),
+        Expectation::FreshInstall => check_fresh_install(stdout),
         Expectation::Equals(expected) if stdout.trim() == expected => Ok(()),
         Expectation::Equals(expected) => Err(SetupFailure::Mismatch {
             expected: expected.clone(),
@@ -857,6 +884,49 @@ mod tests {
         // stderr is complete.
         assert_eq!(interpret_is_installed(Err(failed("notice"))), Ok(false));
         assert!(interpret_is_installed(Err(failed(&truncated("notice")))).is_err());
+    }
+
+    // --- `core install` on an installed site --------------------------------------
+
+    /// What WP-CLI 3.0.1 prints first because of `--prompt`, for `title`.
+    fn repeated_command(title: &str) -> String {
+        format!("wp core install --title='{title}' --skip-email --admin_password='secret'\n")
+    }
+
+    #[test]
+    fn only_a_line_of_its_own_says_already_installed() {
+        let check = |stdout: &str| check_output(&Expectation::FreshInstall, stdout);
+        let message = ALREADY_INSTALLED_MESSAGE;
+        for title in ["My site", message] {
+            let command = repeated_command(title);
+            let installed = format!("{command}{INSTALLED_MESSAGE}\n");
+            assert_eq!(check(&installed), Ok(()), "{title}");
+            let before = format!("notice\n{command}{message}\n");
+            assert_eq!(check(&before), Err(SetupFailure::AlreadyInstalled));
+            // Code of the site prints the line, but WordPress was installed.
+            let printed = format!("{message}\n{installed}");
+            assert_eq!(check(&printed), Ok(()), "{title}");
+        }
+        assert_eq!(check(""), Ok(()));
+    }
+
+    /// Success would report logins that do not exist, "already installed" would
+    /// withhold ones that do.
+    #[test]
+    fn an_unclear_answer_of_core_install_is_neither() {
+        for glued in [
+            format!("printed{ALREADY_INSTALLED_MESSAGE}\n"),
+            // The title, and a success that is no line of its own.
+            repeated_command(ALREADY_INSTALLED_MESSAGE) + "printed" + INSTALLED_MESSAGE,
+        ] {
+            let failure = check_output(&Expectation::FreshInstall, &glued).unwrap_err();
+            let is_unexpected = matches!(
+                failure,
+                SetupFailure::Command(WpCliError::Unexpected { .. })
+            );
+            assert!(is_unexpected, "{failure:?}");
+            assert!(!failure.to_string().contains("secret"), "{failure}");
+        }
     }
 
     // --- secrets in a child's stderr ----------------------------------------------

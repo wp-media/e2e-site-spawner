@@ -542,7 +542,8 @@ fn spawn_setup_returns_working_logins_as_root() {
 }
 
 /// Passwords of a profile come back unchanged, whatever is in them, and work.
-/// A profile can also leave one to e2sp, or the second user out. Downloads
+/// A profile can also leave one to e2sp, or the second user out. A title that is
+/// WP-CLI's answer for an installed WordPress is only a title. Downloads
 /// wordpress.org.
 #[test]
 #[ignore]
@@ -561,6 +562,7 @@ fn spawn_setup_returns_profile_passwords_as_root() {
          non_admin_role = \"editor\"\n\
          non_admin_password = \"x\\\"}]},\\\"ok\\\":false,<b>&%s</b>\\u0085\\u202E\\u007F!\"\n\
          [profiles.alone]\n\
+         title = \"WordPress is already installed.\"\n\
          non_admin = false\n",
     );
     let odd = Site::fresh("json-odd.e2sp.test");
