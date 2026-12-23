@@ -538,7 +538,7 @@ jq -er '.error.recovery[]' result.json | while IFS= read -r command; do
 done || { echo "not cleaned up, a person must look" >&2; exit 1; }
 ```
 
-- **`recovery` is for now only: never run it later from a stored document.** By then the same path or database can belong to a new site, or hold data. It finishes or undoes only what this run touched (after `wordpress_incomplete`: what an interrupted run before it left). After a `spawn` it removes what that run created, e.g. `rm -r /var/www/html/shop.example.com`: if all commands work, nothing is left and you can `spawn` again. If one fails (e.g. MySQL is down), fix the cause and go on with that command, but only while nobody has used the name again. `nginx -t && nginx -s reload` fails while nginx is stopped: starting nginx is enough then.
+- **`recovery` is for now only: never run it later from a stored document.** By then the same path or database can belong to a new site, or hold data. It finishes or undoes only what this run touched (after `wordpress_incomplete`: what an interrupted run before it left). After a `spawn` it removes what that run created, e.g. `rm -r /etc/nginx/ssl/shop.example.com` (never a site directory that others than root can replace, as in an open `/var/www/html`: a person must look): if all commands work, nothing is left and you can `spawn` again. If one fails (e.g. MySQL is down), fix the cause and go on with that command, but only while nobody has used the name again. `nginx -t && nginx -s reload` fails while nginx is stopped: starting nginx is enough then.
 - **`rollback`** lists what was taken back, in order; `null` if nothing was. `step` is `nginx_config`, `site_directory`, `ssl_directory`, `acme_registration`, `database` or `nginx_reload`.
 - **A `message` that ends with a colon** goes on in `details`.
 - **Retry automatically** only after `busy`, `wordpress_download_failed` and `database_failed`, a few times with a pause, and never while the state is `partial` (except [an `update`](#repeating-an-update)); and once after `wordpress_incomplete`, if its `recovery` worked. Do not loop on `ssl_failed`: Let's Encrypt limits failed attempts.
@@ -587,7 +587,7 @@ done || { echo "not cleaned up, a person must look" >&2; exit 1; }
 | `config_name_invalid` | `list` | Its name is not a valid site name (e.g. `default.conf`), but it has a `server` block, or is a symlink: nginx may serve a site that `sites` lacks |
 | `config_not_a_site` | `list` | It has no `server` block, e.g. global settings. Harmless |
 | `conf_dir_missing` | `list` | `/etc/nginx/conf.d` does not exist; `sites` is empty |
-| `files_not_handed_over` | `spawn`, `update --wp` | Files in the site belong to root and are closed to others, e.g. a dump with mode `0600`. They stay so: somebody may have moved them there. `message` names them |
+| `files_not_handed_over` | `spawn`, `update --wp` | Files in the site belong to root or another user than `www-data` and are closed to others, e.g. a dump or an upload with mode `0600`. They stay so: somebody may have moved them there. `message` names them and says what to do |
 | `index_not_created` | `spawn` | The static site works but has no page yet |
 | `php_cli_fallback` | `spawn`, `update` | WP-CLI runs with another PHP version than the site |
 | `ssl_ownership_failed` | `spawn`, `update` | The certificate directory belongs to root alone. Harmless |
@@ -738,7 +738,7 @@ sudo -n e2sp list --json >list.json 2>e2sp.log && jq -r '.result.sites[] | selec
 
 | `error.code` | What happened | `recovery` |
 | --- | --- | --- |
-| `delete_incomplete` | At least one part is left | The command that removes the rest. `[]` if nginx rejects its configuration or another site's name differs only in letter case: a person must look first |
+| `delete_incomplete` | At least one part is left | The command that removes the rest. `[]` if a repeat would be refused: nginx rejects its configuration, another site's name differs only in letter case, or the site directory may be [somebody else's](#what-gets-provisioned) (`details` say so). A person must look first |
 | `nginx_config_failed` | Everything is removed (or was not there: `existed: false`), but nginx was not reloaded | `[]`: a person must repair its configuration |
 | `nginx_reload_failed` | The same; nginx may still serve the site | The reload |
 
@@ -899,14 +899,18 @@ anybody can replace or rename what is in them:
   `update` and `delete` before they change anything; at the site root, `update --wp`
   refuses it and `delete` removes only the link. Use a real directory there; a bind
   mount works too.
-- What belongs to root and is closed to others (a file they cannot read, a directory
-  they cannot read or enter) is not handed over to the web server, as somebody may have
-  moved it into the site: a warning names it. As a site root, `delete` refuses it.
-- Do not keep files of root there that others may read but must not change or lose:
-  a readable directory of root that is renamed to the name of a site counts as that site.
-- A command that e2sp prints for you to run (`rm -r`, `chown -R`) goes by path and has no
-  such protection: check first that `/var/www/html` and the site root are real
-  directories (`ls -ld`).
+- What is closed to others (a file they cannot read, a directory they cannot read or
+  enter) and belongs to root or another user than `www-data` is not handed over to the
+  web server, as somebody may have moved it into the site: a warning names it. That
+  includes your own uploads with mode `0600`: `chmod o+r` them, without `sudo`.
+- As a site root in a directory that others can write to, `update --wp` refuses it
+  before it installs anything, and `delete` leaves it alone but removes the rest of
+  the site.
+- Do not keep a directory there that others may read but must not change or lose:
+  renamed to the name of a site it counts as that site, and `delete` removes it with
+  everything in it, private files too.
+- e2sp prints no command for root that changes such an open path (`rm -r`, `chown -R`): it
+  would act on whatever somebody has put there. Be as careful with your own.
 
 Each provisioning phase validates nginx syntax via `nginx -t`; failures trigger an automatic rollback using the tracked step list defined in `SpawnSteps` (with `--ssl`, this includes unregistering the domain from acme.sh if the spawn registered it). If the spawn had already reloaded nginx, the rollback ends with `nginx -t` and a reload to stop serving the name; if one of the two fails (e.g. another config is broken), it says so and prints the command to run. Like after every reload, a problem the running nginx only finds while applying the config (e.g. a port already in use) shows up only in nginx's error log.
 
@@ -1027,7 +1031,7 @@ Because the release is assembled as a draft, any failure before the final step l
 - **`WordPress setup step '…' failed: … timed out after N s and was killed`** – a WP-CLI setup step outlived its limit (900 s for the language-pack download from wordpress.org, 300 s for local steps such as `core install` or `option update`), so e2sp killed it and everything it started. `spawn` is reverted; `update --setup` prints how to re-run or finish by hand. Check the server reaches wordpress.org and the database is not stuck on a lock, then re-run. Without `php<X.Y>-curl`, WordPress's own 600 s download limit applies per read only, so a trickling connection runs until e2sp's limit.
 - **`Failed to install WordPress …: Command failed with status exit status: N: curl: (N) …`** – the WordPress download from wordpress.org failed after up to 3 retries (curl aborts an attempt that cannot connect within 30 s, stalls under 1 KiB/s for 60 s or exceeds 5 min, and starts no retry after 5 min, so it gives up within ~10 min). The archive is downloaded by root to a private `0700` directory `/tmp/e2sp-wp-download-*` (never the web root; `/tmp` must be root-owned and sticky or not world-writable), extracted as `www-data` and removed afterwards; an interrupted run (Ctrl-C) can leave that directory behind, safe to delete. The `spawn` is reverted; check the server can reach `https://wordpress.org/latest.tar.gz` (or your [mirror](#wordpress-download-mirror)) and re-run. `curl: (1) Protocol "http" disabled` / `curl: (47) Maximum (5) redirects followed`: the mirror redirects to plain http or too often; point `download_url` at the final `https` URL. `curl: (23)`: the archive could not be written, usually because `/tmp` is full.
 - **`Extracting the WordPress archive timed out after 300 s and was killed`** / **`Downloading WordPress (curl) timed out after 665 s …`** – the extraction (or a curl that ignored its own limits) hung, so e2sp killed it with everything it started; the `spawn` is reverted (`update --wp` too). Check the site's filesystem is healthy and re-run.
-- **`update --wp` fails extracting WordPress (`Permission denied`)** – WordPress is extracted as `www-data`, so a root-owned subdirectory added by hand to a static site blocks it (fail closed: the update is reverted). `chown -R www-data:www-data` that directory, then re-run.
+- **`update --wp` fails extracting WordPress (`Permission denied`)** – WordPress is extracted as `www-data`, so a root-owned subdirectory added by hand to a static site blocks it (fail closed: the update is reverted). Move it aside as that user, who owns the site (`sudo -u www-data mv <directory> <directory>.old`), re-run, then copy what you need back as `www-data`. Not `sudo chown -R`: it goes by path, and others may replace the directory.
 - **`nginx -t` / `nginx -T` / `nginx -s reload` `timed out after 60 s and was killed`** – nginx loads its whole configuration for each of these, resolving every upstream name in it: check the server's DNS (`/etc/resolv.conf`) and that its disks respond, then re-run. The running Nginx is not affected. A `spawn` is reverted (if nginx also hangs then, `✗ Nginx may still serve site …` tells what to run); `update` restores the config if `nginx -t` times out; `delete` changes nothing if one of its first checks does. After a timed-out reload (or the last `nginx -t` of `delete`), `update`, `activate`, `deactivate` and `delete` keep their change: run `sudo nginx -t && sudo systemctl reload nginx`.
 - **`cannot load certificate key … bad password read`** – e2sp runs nginx without a terminal, so nginx cannot ask for the passphrase of a password-protected certificate key: set `ssl_password_file` for it.
 - **Nginx validation failures** – inspect `nginx -t` output. The tool cancels the operation if validation fails before or after file changes.

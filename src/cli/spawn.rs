@@ -473,8 +473,8 @@ impl ProvisionError {
     /// * `config` - The spawn's config.
     fn after(self, rollback: Option<Rollback>, config: &NginxConfig) -> CommandError {
         let acme = acme_path(acme_binary());
-        let may_remove = safe_dir::may_remove(Path::new(&config.root));
-        let checked = |left: Left| left.or_foreign(may_remove);
+        let out_of_reach = safe_dir::is_out_of_reach(Path::new(&config.root));
+        let checked = |left: Left| left.or_exposed(out_of_reach);
         let rollback = rollback.map(|done| Rollback {
             left: done.left.into_iter().map(checked).collect(),
             ..done

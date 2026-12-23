@@ -39,7 +39,7 @@ use crate::utils::db::{self, DropOutcome};
 use crate::utils::diag;
 use crate::utils::download_url::DownloadUrl;
 use crate::utils::fs_new;
-use crate::utils::safe_dir::{SafeDir, chown_tree, hand_over_tree, remove_tree};
+use crate::utils::safe_dir::{self, SafeDir, chown_tree, hand_over_tree, remove_site, remove_tree};
 use crate::utils::ssl;
 use crate::utils::term::{err, out};
 use crate::utils::untrusted::{inline, quoted};
@@ -243,13 +243,15 @@ pub fn revert_site_spawn(
                 }
             }
             SpawnSteps::CreateSiteDirectory | SpawnSteps::CreateWPConfigFile => {
-                match revert_directory(site_name, "site", Some(&nginx_config.root)) {
+                let remove = |dir: &str| remove_site_directory(dir).map(|_| ());
+                match revert_directory(site_name, "site", Some(&nginx_config.root), remove) {
                     Ok(()) => rollback.done(StepCode::SiteDirectory),
                     Err(e) => rollback.failed(StepCode::SiteDirectory, Left::SiteDirectory, &e),
                 }
             }
             SpawnSteps::CreateSSLDirectory | SpawnSteps::CreateSSL => {
-                match revert_directory(site_name, "SSL", nginx_config.ssl_root.as_deref()) {
+                let ssl_root = nginx_config.ssl_root.as_deref();
+                match revert_directory(site_name, "SSL", ssl_root, remove_directory) {
                     Ok(()) => rollback.done(StepCode::SslDirectory),
                     Err(e) => rollback.failed(StepCode::SslDirectory, Left::SslDirectory, &e),
                 }
@@ -426,14 +428,20 @@ fn still_served_message(site_name: &str, cause: &str) -> String {
 /// * `kind` - `site` or `SSL`, for the messages
 /// * `dir` - The directory; `None` (an SSL step without an SSL directory, a
 ///   programming error) is reported instead of panicking
+/// * `remove` - Removes it
 ///
 /// # Errors
 ///
 /// Why the directory stays, already printed.
-fn revert_directory(site_name: &str, kind: &str, dir: Option<&str>) -> Result<(), String> {
+fn revert_directory(
+    site_name: &str,
+    kind: &str,
+    dir: Option<&str>,
+    remove: impl Fn(&str) -> Result<(), FileCreationError>,
+) -> Result<(), String> {
     out!("Reverting: Deleting {kind} directory for site: {site_name}");
     dir.ok_or_else(|| format!("no {kind} directory is configured"))
-        .and_then(|dir| remove_directory(dir).map_err(|e| e.to_string()))
+        .and_then(|dir| remove(dir).map_err(|e| e.to_string()))
         .inspect_err(|e| err!("✗ Failed to delete {kind} directory for site: {site_name}: {e}"))
 }
 
@@ -1103,7 +1111,8 @@ pub fn create_wp_config_file(
 ) -> Result<(), FileCreationError> {
     let wp_config_sample_content = SafeDir::open(Path::new(site_path))
         .and_then(|site| {
-            site.read_shared_text_file("wp-config-sample.php", MAX_WP_CONFIG_SAMPLE_BYTES)
+            let (name, max) = ("wp-config-sample.php", MAX_WP_CONFIG_SAMPLE_BYTES);
+            site.read_shared_text_file(name, max, web_server_uid())
         })
         .map_err(|e| {
             FileCreationError::FileWriteFailed(format!("Cannot read wp-config-sample.php: {}", e))
@@ -1535,8 +1544,8 @@ pub fn create_file_with_content_if_not_exists(
 
 /// Creates a file of a site and gives it to the web server at once.
 ///
-/// [`set_web_server_ownership`] leaves out what is root's and closed to others,
-/// which this file is too if root's umask is e.g. `077`. A failure is ignored
+/// [`set_web_server_ownership`] leaves out what is closed to others and not the web
+/// server's, which this file is too if root's umask is e.g. `077`. A failure is ignored
 /// here: the hand-over tries again, and reports it.
 ///
 /// # Arguments
@@ -1759,6 +1768,11 @@ fn resolve_uid(user_name: Option<&str>) -> Result<Option<Uid>, FileCreationError
     }
 }
 
+/// The web server user; `None` if there is no such user.
+fn web_server_uid() -> Option<Uid> {
+    resolve_uid(Some(WEB_SERVER_USER)).ok().flatten()
+}
+
 /// Resolves a group name to its GID.
 ///
 /// # Arguments
@@ -1894,9 +1908,10 @@ fn ownership_error(path: &str, error: &io::Error) -> FileCreationError {
 ///
 /// # Files closed to others
 ///
-/// What is root's and closed to others (e.g. a dump with mode `0600`) stays as it
-/// is, with a warning: in a directory open to all, others may have moved it into
-/// the site to get at it.
+/// What is closed to others and belongs to root or another user (e.g. a dump with
+/// mode `0600`) stays as it is, with a warning: in a directory open to all, somebody
+/// may have moved it into the site to get at it. A site root like that is refused
+/// ([`check_site_root`]).
 ///
 /// # Examples
 ///
@@ -1919,13 +1934,36 @@ pub fn set_web_server_ownership(path: &str) -> Result<(), FileCreationError> {
     Ok(())
 }
 
+/// Checks, before anything is installed, that [`set_web_server_ownership`] would
+/// not refuse the site root: somebody's private directory that others may have
+/// moved there.
+///
+/// # Arguments
+///
+/// * `site_path` - Root directory of the site; if it is missing, that is no error
+///
+/// # Errors
+///
+/// [`FileCreationError::InvalidPath`], or [`FileCreationError::PermissionSetFailed`]
+/// if there is no web server user.
+pub fn check_site_root(site_path: &str) -> Result<(), FileCreationError> {
+    let uid = resolve_uid(Some(WEB_SERVER_USER))?;
+    match safe_dir::check_hand_over(Path::new(site_path), uid) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            Err(FileCreationError::InvalidPath(e.to_string()))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Most paths [`not_handed_over_message`] names.
 const MAX_KEPT_SHOWN: usize = 5;
 
-/// The warning for files that stay root's (pure).
+/// The warning for files that keep their owner (pure).
 ///
-/// It gives no `chown` command: whoever can write to the site can put another
-/// file at that path before somebody runs it.
+/// It gives no command for root: whoever can write to the site can put another
+/// file at that path before somebody runs it. The `chmod` is for the owner, who
+/// can only open what is theirs.
 ///
 /// # Arguments
 ///
@@ -1938,8 +1976,9 @@ fn not_handed_over_message(kept: &[PathBuf]) -> String {
     let more = kept.len().saturating_sub(MAX_KEPT_SHOWN);
     let more = (more > 0).then(|| format!("\n    and {more} more"));
     format!(
-        "⚠️  Warning: these belong to root and are closed to others, so they were not given to {WEB_SERVER_USER}:{}\n  \
-         If the site needs one, look at what it is, then change its owner.",
+        "⚠️  Warning: these are closed to others and belong to root or another user, so they were not given to {WEB_SERVER_USER}:{}\n  \
+         If the site needs one, look at what it is, then let its owner open it without sudo (`chmod o+r`, a directory `o+rx`), or put a copy that belongs to {WEB_SERVER_USER} in its place.\n  \
+         If it is not the site's, somebody may have moved it there: move it back.",
         shown.chain(more).collect::<String>()
     )
 }
@@ -2013,11 +2052,38 @@ pub fn remove_directory(dir_path: &str) -> Result<(), FileCreationError> {
 /// [`FileCreationError::DirectoryCreationFailed`] when the path cannot be
 /// inspected or removed.
 pub fn remove_directory_if_present(dir_path: &str) -> Result<bool, FileCreationError> {
-    remove_tree(Path::new(dir_path)).map_err(|e| {
-        FileCreationError::DirectoryCreationFailed(format!(
-            "Cannot remove directory '{dir_path}': {e}"
-        ))
-    })
+    remove_tree(Path::new(dir_path)).map_err(|e| not_removed(dir_path, &e))
+}
+
+/// The error for the directory `dir_path` that could not be removed.
+fn not_removed(dir_path: &str, error: &io::Error) -> FileCreationError {
+    FileCreationError::DirectoryCreationFailed(format!(
+        "Cannot remove directory '{dir_path}': {error}"
+    ))
+}
+
+/// [`remove_directory_if_present`] for a site root: refuses somebody's private
+/// directory that others may have moved there (see [`crate::utils::safe_dir`]).
+///
+/// # Arguments
+///
+/// * `site_path` - Root directory of the site
+///
+/// # Errors
+///
+/// As [`remove_directory_if_present`], or the refusal.
+pub fn remove_site_directory(site_path: &str) -> Result<bool, FileCreationError> {
+    remove_site(Path::new(site_path), web_server_uid()).map_err(|e| not_removed(site_path, &e))
+}
+
+/// Whether [`remove_site_directory`] would not refuse the site root. Also `true` if
+/// nothing is there.
+///
+/// # Arguments
+///
+/// * `site_path` - Root directory of the site
+pub fn may_remove_site(site_path: &str) -> bool {
+    safe_dir::may_remove_site(Path::new(site_path), web_server_uid())
 }
 
 /// Checks, before a command changes anything, that the directory holding the

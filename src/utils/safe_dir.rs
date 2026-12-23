@@ -12,12 +12,14 @@
 //! but root can have made them or moved them there (see `lookup`); real
 //! directories are fine whoever can write to them. Inside a site none is followed.
 //!
-//! **Moved files.** Whoever can write to a directory can also rename what root
-//! keeps in it: a dump into a site, or a directory to the name of a site (only
-//! within the same directory: moving it elsewhere needs write access to it). So
-//! what is root's and closed to others (`is_private`) is neither handed over
-//! by `hand_over_tree`, nor read as a site's file, nor removed as a site root.
-//! A root directory that others may read is not told apart from a site.
+//! **Moved files.** Whoever can write to a directory can also rename what root or
+//! another user keeps in it: a dump into a site, or a directory to the name of a
+//! site (only within the same directory: moving it elsewhere needs write access to
+//! it). So what is closed to others and not the web server user's (`is_private`)
+//! is neither handed over by `hand_over_tree`, nor read as a site's file, nor, where
+//! others could have moved it there, used or removed as a site root. A directory
+//! that others may read is not told apart from a site: `remove_site` then removes
+//! everything in it, private files too.
 //!
 //! **Hard links** cannot be told apart from the original by opening them, so
 //! files with more than one link are neither read nor handed over. A user who
@@ -34,7 +36,7 @@ mod lookup;
 mod remove;
 
 pub(crate) use lookup::{MAX_LINKS, names_reversed};
-pub(crate) use remove::{may_remove, remove_tree};
+pub(crate) use remove::{is_out_of_reach, may_remove_site, remove_site, remove_tree};
 
 use lookup::{Missing, Walk};
 
@@ -51,7 +53,8 @@ use walkdir::OpenOptions;
 use walkdir::cursor::{Cursor, Dir, ReadDirBuffer};
 use walkdir::os::unix::{MetadataExt as _, OpenOptionsExt as _};
 
-use crate::utils::trust::{FileFacts, FileKind, ROOT_UID, check_dir_trust};
+use crate::constants::WEB_SERVER_USER;
+use crate::utils::trust::{FileFacts, FileKind, check_dir_trust};
 use crate::utils::untrusted::inline;
 
 /// Mode of the directories created inside a site, whatever root's umask is: the
@@ -286,14 +289,24 @@ impl SafeDir {
         self.read_text(name, max_bytes, |_| false)
     }
 
-    /// [`Self::read_text_file`] for a content that others will get to read:
-    /// refuses a private file of root ([`is_private`]).
+    /// [`Self::read_text_file`] for a content that the web server user will get
+    /// to read: refuses somebody else's private file ([`is_private`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `name`, `max_bytes` - See [`Self::read_text_file`].
+    /// * `web_user` - See [`is_private`].
     ///
     /// # Errors
     ///
     /// As [`Self::read_text_file`], or the file is private.
-    pub(crate) fn read_shared_text_file(&self, name: &str, max_bytes: u64) -> io::Result<String> {
-        self.read_text(name, max_bytes, is_private)
+    pub(crate) fn read_shared_text_file(
+        &self,
+        name: &str,
+        max_bytes: u64,
+        web_user: Option<Uid>,
+    ) -> io::Result<String> {
+        self.read_text(name, max_bytes, |facts| is_private(facts, web_user))
     }
 
     /// [`Self::read_text_file`], unless `refused` is true for the file.
@@ -314,7 +327,7 @@ impl SafeDir {
             return refuse("has more than one hard link");
         }
         if refused(&FileFacts::from_metadata(&meta)) {
-            return refuse("belongs to root and is closed to others");
+            return refuse(&not_the_sites());
         }
         let mut text = String::new();
         // One byte more than allowed tells "too large" from "exactly at the limit".
@@ -469,18 +482,53 @@ fn file_name(path: &Path) -> io::Result<&OsStr> {
         .ok_or_else(|| name_path(path, io::Error::from(io::ErrorKind::InvalidInput)))
 }
 
-/// Whether something belongs to root and others may not read it (a directory:
-/// or not enter it), so that giving it away would tell them a secret (pure).
+/// Whether others may not read something (a directory: or not enter it) and it is
+/// not the web server user's, so that giving it away would tell a secret (pure).
 ///
 /// # Arguments
 ///
 /// * `facts` - From its own handle.
-fn is_private(facts: &FileFacts) -> bool {
+/// * `web_user` - The web server user, who gets the sites. `None` if there is no
+///   such user: then everything is somebody else's.
+fn is_private(facts: &FileFacts, web_user: Option<Uid>) -> bool {
     let needed = match facts.kind {
         FileKind::Directory => 0o005,
         _ => 0o004,
     };
-    facts.uid == ROOT_UID && facts.mode & needed != needed
+    web_user.map(Uid::as_raw) != Some(facts.uid) && facts.mode & needed != needed
+}
+
+/// Why something private ([`is_private`]) is refused, to follow its path (pure).
+fn not_the_sites() -> String {
+    format!("is closed to others and does not belong to {WEB_SERVER_USER}")
+}
+
+/// Refuses the directory `dir` as a site root if it is private and others than
+/// root could have moved it there.
+///
+/// # Arguments
+///
+/// * `holder` - The directory it is in.
+/// * `dir` - The directory.
+/// * `private` - Whether it is private, by its facts.
+///
+/// # Errors
+///
+/// The refusal, or the `fstat(2)` error.
+fn check_not_moved(
+    holder: &SafeDir,
+    dir: &SafeDir,
+    private: impl Fn(&FileFacts) -> bool,
+) -> io::Result<()> {
+    if holder.exposed.is_none() || !private(&dir.facts()?) {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "'{}' {}, so somebody may have moved it there. Look at what it is: if it is not the \
+         site's, move it away; if it is, make it readable for others",
+        dir.path.display(),
+        not_the_sites()
+    )))
 }
 
 /// Opens the directory `name` in `dir`, never a symlink to one.
@@ -545,7 +593,12 @@ pub(crate) fn chown_tree(path: &Path, uid: Option<Uid>, gid: Option<Gid>) -> io:
 }
 
 /// [`chown_tree`] for a site, where others can put things: leaves out what is
-/// private to root ([`is_private`]), a directory with everything in it.
+/// private ([`is_private`]), a directory with everything in it.
+///
+/// # Arguments
+///
+/// * `path`, `gid` - See [`chown_tree`].
+/// * `uid` - The web server user, the new owner.
 ///
 /// # Returns
 ///
@@ -553,13 +606,32 @@ pub(crate) fn chown_tree(path: &Path, uid: Option<Uid>, gid: Option<Gid>) -> io:
 ///
 /// # Errors
 ///
-/// As [`chown_tree`], or `path` itself is private to root.
+/// As [`chown_tree`], or see [`check_hand_over`].
 pub(crate) fn hand_over_tree(
     path: &Path,
     uid: Option<Uid>,
     gid: Option<Gid>,
 ) -> io::Result<Vec<PathBuf>> {
-    change_owner(path, uid, gid, is_private)
+    change_owner(path, uid, gid, |facts| is_private(facts, uid))
+}
+
+/// Checks that [`hand_over_tree`] would not refuse the site root `path`. It checks
+/// again itself: the directory can be replaced in between.
+///
+/// # Arguments
+///
+/// * `path`, `uid` - See [`hand_over_tree`].
+///
+/// # Errors
+///
+/// It cannot be opened (see [`SafeDir::open`]), or is private and may have been
+/// moved there ([`check_not_moved`]).
+pub(crate) fn check_hand_over(path: &Path, uid: Option<Uid>) -> io::Result<()> {
+    let walk = Walk::to(path, Missing::Fail)?;
+    match walk.above.last() {
+        Some(holder) => check_not_moved(holder, &walk.at, |facts| is_private(facts, uid)),
+        None => Ok(()),
+    }
 }
 
 /// See [`chown_tree`] and [`hand_over_tree`].
@@ -576,7 +648,7 @@ fn change_owner(
     path: &Path,
     uid: Option<Uid>,
     gid: Option<Gid>,
-    keep: fn(&FileFacts) -> bool,
+    keep: impl Fn(&FileFacts) -> bool,
 ) -> io::Result<Vec<PathBuf>> {
     file_name(path)?;
     let Walk {
@@ -590,10 +662,7 @@ fn change_owner(
             io::Error::from(io::ErrorKind::InvalidInput),
         ));
     };
-    if keep(&root.facts()?) {
-        let why = "belongs to root and is closed to others, so it may have been moved here";
-        return Err(io::Error::other(format!("'{}' {why}", root.path.display())));
-    }
+    check_not_moved(&parent, &root, &keep)?;
     fchown(&root.dir, uid, gid).map_err(|e| name_path(&root.path, e))?;
 
     let base = parent.path;
@@ -620,7 +689,7 @@ fn change_owner(
             let error = format!("'{}' was replaced meanwhile", root.path.display());
             return Err(io::Error::other(error));
         }
-        if chown_entry(parent, name, uid, gid, keep).map_err(|e| name_path(&path, e))? {
+        if chown_entry(parent, name, uid, gid, &keep).map_err(|e| name_path(&path, e))? {
             continue;
         }
         let is_dir = entry.dir_entry().file_type().is_dir();
@@ -695,7 +764,7 @@ fn chown_entry(
     name: &OsStr,
     uid: Option<Uid>,
     gid: Option<Gid>,
-    keep: fn(&FileFacts) -> bool,
+    keep: impl Fn(&FileFacts) -> bool,
 ) -> io::Result<bool> {
     let entry = match open_entry(parent, name, libc::O_PATH) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
@@ -742,6 +811,7 @@ pub(crate) fn open_dir_nofollow(path: &Path) -> io::Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::trust::ROOT_UID;
     use std::fs::{self, Permissions};
     use std::os::unix::fs::{PermissionsExt, symlink};
     use tempfile::TempDir;
@@ -958,9 +1028,13 @@ mod tests {
         assert_eq!(mode_of(&new), 0o777);
     }
 
+    /// Root's and any other user's, but not the web server user's.
     #[test]
-    fn private_is_what_root_closed_to_others() {
-        let private = |kind, uid, mode| is_private(&FileFacts { kind, uid, mode });
+    fn private_is_what_somebody_else_closed_to_others() {
+        const WEB: u32 = 33;
+        let is_private_to =
+            |web_user, kind, uid, mode| is_private(&FileFacts { kind, uid, mode }, web_user);
+        let private = |kind, uid, mode| is_private_to(Some(Uid::from_raw(WEB)), kind, uid, mode);
         use FileKind::{Directory, Regular};
         for (kind, mode, expected) in [
             (Regular, 0o600, true),
@@ -975,9 +1049,75 @@ mod tests {
             (Directory, 0o755, false),
             (Directory, 0o777, false),
         ] {
-            assert_eq!(private(kind, ROOT_UID, mode), expected, "{kind:?} {mode:o}");
-            assert!(!private(kind, 33, mode), "{kind:?} {mode:o}");
+            for owner in [ROOT_UID, 1000] {
+                assert_eq!(private(kind, owner, mode), expected, "{kind:?} {mode:o}");
+            }
+            assert!(!private(kind, WEB, mode), "{kind:?} {mode:o}");
+            // Without a web server user nothing is its own.
+            assert_eq!(is_private_to(None, kind, WEB, mode), expected);
         }
+    }
+
+    /// The fixture stands for `/var/www/html`: a private site root is refused only
+    /// where others than its owner can write to that.
+    #[test]
+    fn a_private_site_root_is_refused_only_where_others_could_have_moved_it() {
+        let fixture = Fixture::new();
+        set_mode(&fixture.site(), 0o2770);
+        for (mode, refused) in [(0o755, false), (0o777, true)] {
+            set_mode(fixture.tmp.path(), mode);
+            let holder = fixture.walk(".", own_uid()).unwrap();
+            let site = holder.subdir("site").unwrap();
+            let check = |web_user| check_not_moved(&holder, &site, |f| is_private(f, web_user));
+            assert_eq!(check(None).is_err(), refused, "{mode:o}");
+            check(Some(Uid::from_raw(own_uid()))).unwrap();
+        }
+    }
+
+    /// `/tmp` is open to all, so what is in it can have been moved there.
+    #[test]
+    fn a_private_directory_is_neither_handed_over_nor_removed() {
+        let fixture = Fixture::new();
+        let site = fixture.site();
+        set_mode(&site, 0o700);
+        let refusals = [
+            check_hand_over(&site, None).unwrap_err(),
+            hand_over_tree(&site, None, None).unwrap_err(),
+            remove_site(&site, None).unwrap_err(),
+        ];
+        for error in refusals {
+            let error = error.to_string();
+            assert!(error.contains("/site' is closed to others"), "{error}");
+        }
+        assert!(!may_remove_site(&site, None) && site.is_dir());
+        let owner = Some(Uid::from_raw(own_uid()));
+        check_hand_over(&site, owner).unwrap();
+        assert!(may_remove_site(&site, owner) && remove_site(&site, owner).unwrap());
+    }
+
+    /// Commands run by path are for places that only root can change.
+    #[test]
+    fn only_what_root_alone_can_replace_is_out_of_reach() {
+        assert!(is_out_of_reach(Path::new("/etc")));
+        assert!(!is_out_of_reach(Path::new("/nonexistent-e2sp/a.test")));
+        let fixture = Fixture::new();
+        assert!(!is_out_of_reach(&fixture.site()));
+    }
+
+    /// A file that would become readable in `wp-config.php`.
+    #[test]
+    fn a_shared_text_file_must_not_be_private() {
+        let fixture = Fixture::new();
+        fs::write(fixture.site().join("sample"), "text").unwrap();
+        set_mode(&fixture.site().join("sample"), 0o600);
+        let site = fixture.open_site();
+        let error = site.read_shared_text_file("sample", 9, None).unwrap_err();
+        assert!(error.to_string().contains("closed to others"), "{error}");
+        let owner = Some(Uid::from_raw(own_uid()));
+        assert_eq!(
+            site.read_shared_text_file("sample", 9, owner).unwrap(),
+            "text"
+        );
     }
 
     /// What is kept is named; a kept directory is not entered.
@@ -997,7 +1137,7 @@ mod tests {
         assert_eq!(kept, expected);
         set_mode(&fixture.site(), 0o700);
         let error = change_owner(&fixture.site(), None, None, closed).unwrap_err();
-        assert!(error.to_string().contains("belongs to root"), "{error}");
+        assert!(error.to_string().contains("closed to others"), "{error}");
     }
 
     #[test]
@@ -1009,16 +1149,16 @@ mod tests {
         nix::unistd::mkfifo(&site.join("fifo"), Mode::S_IRWXU).unwrap();
         symlink(fixture.outside(), site.join("d/link")).unwrap();
         symlink("/nonexistent", site.join("dangling")).unwrap();
-        assert!(may_remove(&site) && remove_tree(&site).unwrap());
+        assert!(may_remove_site(&site, None) && remove_tree(&site).unwrap());
         assert!(fs::symlink_metadata(&site).is_err());
-        assert!(may_remove(&site) && !remove_tree(&site).unwrap());
+        assert!(may_remove_site(&site, None) && !remove_tree(&site).unwrap());
         assert!(!remove_tree(&site.join("below")).unwrap());
 
         symlink(fixture.outside(), &site).unwrap();
         let behind = site.join("private");
         assert_link_refused(remove_tree(&behind), &site);
-        assert!(!may_remove(&behind));
-        assert!(may_remove(&site) && remove_tree(&site).unwrap());
+        assert!(!may_remove_site(&behind, None));
+        assert!(may_remove_site(&site, None) && remove_tree(&site).unwrap());
         assert!(fs::symlink_metadata(&site).is_err());
         fixture.assert_outside_untouched();
     }

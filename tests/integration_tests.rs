@@ -7801,15 +7801,41 @@ exit $code"#
         }
     }
 
-    /// Creates the directory `path` of root with mode 0700 and the file `key`
-    /// (0600) in it.
-    fn make_private_dir(path: &std::path::Path) {
+    /// A user who is neither root nor the web server's; needs no account.
+    const ALICE: u32 = 4242;
+
+    /// Gives `path` to `owner`, closed to others with the permission bits `mode`.
+    fn close(path: &std::path::Path, owner: u32, mode: u32) {
         use std::os::unix::fs::PermissionsExt;
+        std::os::unix::fs::chown(path, Some(owner), Some(owner)).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// Creates the directory `path` of `owner` with mode 0700 and the file `key`
+    /// (0600) in it.
+    fn make_private_dir(path: &std::path::Path, owner: u32) {
         std::fs::create_dir(path).unwrap();
-        std::fs::write(path.join("key"), "root secret").unwrap();
-        for (path, mode) in [(path.to_path_buf(), 0o700), (path.join("key"), 0o600)] {
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
-        }
+        std::fs::write(path.join("key"), "secret").unwrap();
+        close(&path.join("key"), owner, 0o600);
+        close(path, owner, 0o700);
+    }
+
+    /// Creates the file `name` of `owner` (0600) in the sites directory.
+    fn make_private_file(name: &str, owner: u32) -> std::path::PathBuf {
+        let path = std::path::Path::new(SITES_DIR).join(name);
+        std::fs::write(&path, "<?php // secret").unwrap();
+        close(&path, owner, 0o600);
+        path
+    }
+
+    /// Runs a shell command as the web server user, who may move everything in
+    /// the open sites directory.
+    fn as_web_user(command: &str) {
+        let out = std::process::Command::new("runuser")
+            .args(["-u", "www-data", "--", "sh", "-c", command])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{command}: {out:?}");
     }
 
     /// `(uid, mode)` of `path`; `None` if nothing is there.
@@ -7820,11 +7846,11 @@ exit $code"#
     }
 
     /// Asserts that a directory from [`make_private_dir`] is as it was.
-    fn assert_private_dir_untouched(path: &std::path::Path) {
-        assert_eq!(owner_and_mode(path), Some((0, 0o700)), "{path:?}");
-        assert_eq!(owner_and_mode(path.join("key")), Some((0, 0o600)));
+    fn assert_private_dir_untouched(path: &std::path::Path, owner: u32) {
+        assert_eq!(owner_and_mode(path), Some((owner, 0o700)), "{path:?}");
+        assert_eq!(owner_and_mode(path.join("key")), Some((owner, 0o600)));
         let key = std::fs::read_to_string(path.join("key")).unwrap();
-        assert_eq!(key, "root secret");
+        assert_eq!(key, "secret");
     }
 
     /// Runs `e2sp <args>` with `script` as the program `name`, which gets
@@ -7917,7 +7943,7 @@ exit $code"#
         life.spawn(&["--no-wp"]);
         let outside = Outside::new();
         let private = outside.0.path().join(life.site.0);
-        make_private_dir(&private);
+        make_private_dir(&private, 0);
         sites.swap(outside.0.path());
 
         for args in [
@@ -7925,7 +7951,7 @@ exit $code"#
             vec!["update", life.site.0, "--wp"],
         ] {
             let stderr = e2sp_refused(&args);
-            assert_private_dir_untouched(&private);
+            assert_private_dir_untouched(&private, 0);
             for part in ["'/var/www/html' is a symbolic link", "Nothing was changed."] {
                 assert!(stderr.contains(part), "{stderr}");
             }
@@ -7973,7 +7999,7 @@ exit $code"#
         let mut life = LifecycleCleanup::fresh("open-rollback.e2sp.test");
         let outside = Outside::new();
         let private = outside.0.path().join(life.site.0);
-        make_private_dir(&private);
+        make_private_dir(&private, 0);
         let script = format!(
             "if [ -d /var/www/html/{} ] && [ ! -L /var/www/html ]; then {SWAP_SITES_DIR}; exit 1; fi",
             life.site.0
@@ -7990,7 +8016,7 @@ exit $code"#
             std::path::Path::new(SITES_DIR_MOVED).exists(),
             "no attack: {out:?}"
         );
-        assert_private_dir_untouched(&private);
+        assert_private_dir_untouched(&private, 0);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "{stderr}");
         assert!(
@@ -8058,7 +8084,7 @@ exit $code"#
         };
         let mut life = LifecycleCleanup::fresh("open-dir.e2sp.test");
         let private = std::path::PathBuf::from(format!("{SITES_DIR}/open-private"));
-        make_private_dir(&private);
+        make_private_dir(&private, 0);
         let root = life.site.root();
         let script = format!(
             "[ ! -d {root} ] || [ ! -e \"$TARGET\" ] || \
@@ -8068,20 +8094,299 @@ exit $code"#
         let out = e2sp_with_attack(&args, ("nginx", "/usr/sbin/nginx"), &script, &private);
         let renamed = std::path::Path::new(&root);
         assert!(!private.exists(), "no attack: {out:?}");
-        assert_private_dir_untouched(renamed);
+        assert_private_dir_untouched(renamed, 0);
         assert_eq!(out.status.code(), Some(1), "{out:?}");
         assert_no_recovery(&out);
         let stderr = e2sp_refused(&["delete", life.site.0, "--force"]);
         assert!(
-            stderr.contains("belongs to root and is closed to others"),
+            stderr.contains("is closed to others and does not belong to www-data"),
             "{stderr}"
         );
-        assert_private_dir_untouched(renamed);
+        assert_private_dir_untouched(renamed, 0);
         for left in [root.clone(), format!("{root}.old")] {
             std::fs::remove_dir_all(left).unwrap();
         }
         life.delete_site = false;
         assert_eq!(life.site.site_leftovers(), Vec::<String>::new());
+    }
+
+    /// The script of a `curl` for [`e2sp_with_attack`] that runs `before` and then
+    /// delivers a tiny "WordPress" of `wp-content` and `files`.
+    fn offline_wordpress(before: &str, files: &str) -> String {
+        format!(
+            "case \" $* \" in *' --output '*) ;; *) exec /usr/bin/curl \"$@\" ;; esac\n\
+             {before}\n\
+             while [ \"$1\" != --output ]; do shift; done\n\
+             mkdir -p \"$0.d/wordpress/wp-content\"\n\
+             for file in {files}; do echo '<?php' >\"$0.d/wordpress/$file\"; done\n\
+             exec tar -czf \"$2\" --mode=0777 -C \"$0.d\" wordpress"
+        )
+    }
+
+    /// Files of a "WordPress" that e2sp accepts.
+    const WP_FILES: &str = "index.php wp-config-sample.php";
+
+    /// Runs `e2sp <args>` with [`offline_wordpress`] of `before` and `files`.
+    fn e2sp_offline(args: &[&str], before: &str, files: &str) -> std::process::Output {
+        let script = offline_wordpress(before, files);
+        e2sp_with_attack(args, ("curl", "false"), &script, std::path::Path::new(""))
+    }
+
+    /// A private file planted as `wp-config-sample.php` during a spawn: its content
+    /// never gets into `wp-config.php`, which the web server user reads.
+    #[test]
+    #[ignore]
+    fn test_open_private_sample_never_gets_into_wp_config_as_root() {
+        let _root = root_test_lock();
+        const TEST: &str = "test_open_private_sample_never_gets_into_wp_config_as_root";
+        let Some(_sites) = OpenSites::new(TEST) else {
+            return;
+        };
+        for owner in [ALICE, 0] {
+            let mut life = LifecycleCleanup::fresh("open-sample.e2sp.test");
+            let secret = make_private_file("open-secret", owner);
+            let root = life.site.root();
+            // The archive has no sample, so the planted one stays.
+            let plant = format!(
+                "runuser -u www-data -- mv {} {root}/wp-config-sample.php",
+                secret.display()
+            );
+            let out = e2sp_offline(&["spawn", life.site.0], &plant, "index.php");
+            life.delete_site = out.status.success();
+            assert!(!secret.exists(), "no attack: {out:?}");
+            let config = std::fs::read_to_string(format!("{root}/wp-config.php"));
+            assert!(
+                !config.is_ok_and(|text| text.contains("secret")),
+                "the secret of {owner} was copied"
+            );
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let refusal = "wp-config-sample.php' is closed to others and does not belong to";
+            assert!(stderr.contains(refusal), "{stderr}");
+            assert_eq!(life.site.site_leftovers(), Vec::<String>::new());
+        }
+    }
+
+    /// Alice's private file, moved into a site before `update --wp`, stays hers;
+    /// the warning names it, and no command for root that goes by path.
+    #[test]
+    #[ignore]
+    fn test_open_file_of_another_user_is_not_handed_over_as_root() {
+        let _root = root_test_lock();
+        const TEST: &str = "test_open_file_of_another_user_is_not_handed_over_as_root";
+        let Some(_sites) = OpenSites::new(TEST) else {
+            return;
+        };
+        let mut life = LifecycleCleanup::fresh("open-alice.e2sp.test");
+        life.spawn(&["--no-wp"]);
+        let file = make_private_file("open-alice.txt", ALICE);
+        let moved = format!("{}/open-alice.txt", life.site.root());
+        as_web_user(&format!("mv {} {moved}", file.display()));
+
+        let out = e2sp_offline(&["update", life.site.0, "--wp", "--json"], "", WP_FILES);
+        assert_eq!(owner_and_mode(&moved), Some((ALICE, 0o600)), "{out:?}");
+        assert!(out.status.success(), "{out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let code = r#""code":"files_not_handed_over""#;
+        assert!(stdout.contains(code), "{stdout}");
+        assert!(stderr.contains(&moved), "{stderr}");
+        assert!(!stderr.contains("chown"), "{stderr}");
+        life.delete();
+    }
+
+    /// A static site whose root an admin has closed: the web server gets in through
+    /// the group.
+    fn spawn_with_closed_root(site: &'static str) -> LifecycleCleanup {
+        let mut life = LifecycleCleanup::fresh(site);
+        life.spawn(&["--no-wp"]);
+        OpenSites::set(&life.site.root(), 0, 33, 0o2770);
+        life
+    }
+
+    /// A private site root is refused before anything is installed where others can
+    /// have moved it there.
+    #[test]
+    #[ignore]
+    fn test_open_private_site_root_is_refused_before_the_install_as_root() {
+        let _root = root_test_lock();
+        const TEST: &str = "test_open_private_site_root_is_refused_before_the_install_as_root";
+        let Some(_sites) = OpenSites::new(TEST) else {
+            return;
+        };
+        let mut life = spawn_with_closed_root("open-closed.e2sp.test");
+        let root = life.site.root();
+        let out = e2sp_offline(&["update", life.site.0, "--wp"], "", WP_FILES);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(!std::path::Path::new(&root).join("index.php").exists());
+        assert!(!database_exists(&life.site.db_name()));
+        for part in ["is closed to others", "WordPress was not installed"] {
+            assert!(stderr.contains(part), "{stderr}");
+        }
+        // It is the site's own after all.
+        OpenSites::set(&root, 33, 33, 0o777);
+        life.delete();
+    }
+
+    /// The same site root is accepted where only root could have put it there.
+    #[test]
+    #[ignore]
+    fn test_open_private_site_root_works_in_a_closed_sites_dir_as_root() {
+        let _root = root_test_lock();
+        const TEST: &str = "test_open_private_site_root_works_in_a_closed_sites_dir_as_root";
+        let Some(_sites) = OpenSites::new(TEST) else {
+            return;
+        };
+        for dir in [WWW_DIR, SITES_DIR] {
+            OpenSites::set(dir, 0, 0, 0o755);
+        }
+        let mut life = spawn_with_closed_root("open-group.e2sp.test");
+        let out = e2sp_offline(&["update", life.site.0, "--wp"], "", WP_FILES);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(owner_and_mode(life.site.root()), Some((33, 0o2770)));
+        life.delete();
+    }
+
+    /// The site root becomes private during the download, as if another directory
+    /// had been moved there: the hand-over refuses it, and the text has no command
+    /// that would give it away by path.
+    #[test]
+    #[ignore]
+    fn test_open_refused_hand_over_suggests_no_chown_as_root() {
+        let _root = root_test_lock();
+        const TEST: &str = "test_open_refused_hand_over_suggests_no_chown_as_root";
+        let Some(_sites) = OpenSites::new(TEST) else {
+            return;
+        };
+        let mut life = LifecycleCleanup::fresh("open-refused.e2sp.test");
+        life.spawn(&["--no-wp"]);
+        let root = life.site.root();
+        // The group lets the extraction, which runs as www-data, work.
+        let before = format!("chown root:www-data {root}; chmod 2770 {root}");
+        let args = ["update", life.site.0, "--wp", "--json"];
+        let out = e2sp_offline(&args, &before, WP_FILES);
+        assert_eq!(owner_and_mode(&root), Some((0, 0o2770)), "{out:?}");
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert_no_recovery(&out);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("Failed to set site directory ownership"));
+        for text in [stdout, stderr] {
+            assert!(text.contains("is closed to others"), "{text}");
+            assert!(!text.contains("chown"), "{text}");
+        }
+        // It is the site's own after all.
+        OpenSites::set(&root, 33, 33, 0o777);
+        life.delete();
+    }
+
+    /// `delete` of a complete site whose root was replaced by a private directory of
+    /// `owner`: that stays, everything else goes, and `recovery` is empty, as a
+    /// repeat is refused.
+    fn delete_with_private_root(test: &str, site: &'static str, owner: u32) {
+        if !fake_acme_or_skip(test) {
+            return;
+        }
+        let Some(_sites) = OpenSites::new(test) else {
+            return;
+        };
+        let mut life = LifecycleCleanup::fresh(site);
+        let out = e2sp_offline(&["spawn", site, "--ssl"], "", WP_FILES);
+        life.delete_site = out.status.success();
+        assert!(out.status.success(), "{out:?}");
+        let private = std::path::Path::new(SITES_DIR).join("open-private");
+        make_private_dir(&private, owner);
+        let root = life.site.root();
+        as_web_user(&format!(
+            "mv {root} {root}.old && mv -T {} {root}",
+            private.display()
+        ));
+
+        let out = e2sp(&["delete", site, "--json"]);
+        let root_dir = std::path::Path::new(&root);
+        assert_private_dir_untouched(root_dir, owner);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert_eq!(life.site.site_leftovers(), std::slice::from_ref(&root));
+        assert!(!std::path::Path::new(&life.site.acme_conf()).exists());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for step in [
+            "nginx_config",
+            "acme_registration",
+            "ssl_directory",
+            "database",
+        ] {
+            let removed = format!(r#""step":"{step}","status":"removed""#);
+            assert!(stdout.contains(&removed), "{stdout}");
+        }
+        assert_no_recovery(&out);
+        // The command that is not suggested.
+        let stderr = e2sp_refused(&["delete", site, "--force"]);
+        assert!(stderr.contains("is closed to others"), "{stderr}");
+        assert_private_dir_untouched(root_dir, owner);
+
+        // Once a person has taken the directory away, nothing is left to do.
+        for left in [root.clone(), format!("{root}.old")] {
+            std::fs::remove_dir_all(left).unwrap();
+        }
+        life.delete();
+        remove_test_path(&life.site.acme_dir());
+    }
+
+    /// See [`delete_with_private_root`].
+    #[test]
+    #[ignore]
+    fn test_open_delete_keeps_only_a_private_dir_of_root_as_root() {
+        let _root = root_test_lock();
+        let test = "test_open_delete_keeps_only_a_private_dir_of_root_as_root";
+        delete_with_private_root(test, "open-delroot.e2sp.test", 0);
+    }
+
+    /// See [`delete_with_private_root`].
+    #[test]
+    #[ignore]
+    fn test_open_delete_keeps_only_a_private_dir_of_another_user_as_root() {
+        let _root = root_test_lock();
+        let test = "test_open_delete_keeps_only_a_private_dir_of_another_user_as_root";
+        delete_with_private_root(test, "open-delalice.e2sp.test", ALICE);
+    }
+
+    /// A site directory that the rollback cannot remove, as www-data has filled it
+    /// with more levels than e2sp may open: `recovery` has no `rm -r`, which would
+    /// follow a link planted after the run.
+    #[test]
+    #[ignore]
+    fn test_open_recovery_has_no_rm_for_the_site_directory_as_root() {
+        let _root = root_test_lock();
+        const TEST: &str = "test_open_recovery_has_no_rm_for_the_site_directory_as_root";
+        let Some(_sites) = OpenSites::new(TEST) else {
+            return;
+        };
+        let mut life = LifecycleCleanup::fresh("open-deep.e2sp.test");
+        let root = life.site.root();
+        let levels = "d/".repeat(200);
+        let (_dir, path) = urls_path_shim(
+            "nginx",
+            &format!(
+                "[ ! -d {root} ] || {{ runuser -u www-data -- mkdir -p {root}/{levels}; exit 1; }}\n\
+                 exec /usr/sbin/nginx \"$@\""
+            ),
+        );
+        let out = std::process::Command::new("sh")
+            .args(["-c", "ulimit -n 100 && exec \"$@\"", "sh"])
+            .arg(env!("CARGO_BIN_EXE_e2sp"))
+            .args(["spawn", life.site.0, "--no-wp", "--json"])
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        life.delete_site = true;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("Too many open files"), "{stderr}");
+        assert!(std::path::Path::new(&root).exists());
+        assert_no_recovery(&out);
+        // With the usual limit it can be removed.
+        e2sp_ok(&["delete", life.site.0, "--force"]);
+        life.delete_site = false;
     }
 
     /// The whole life of a WordPress site with the modes of e2eQA. The umask makes

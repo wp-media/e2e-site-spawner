@@ -165,7 +165,7 @@ Not covered: public DNS, Let's Encrypt's own limits and wording, IPv6 validation
 
 `test_tree_*_as_root` (domains `tree-*.e2sp.test`): links into a throwaway root-owned directory. `update --wp` refuses a symlinked `wp-content`/`uploads` before installing; one planted during a `spawn`'s download fails and reverts it; symlinked and hard-linked files keep their owner; a site root symlinked by the admin still works, and `delete` removes only the link; with `/var/www/html` writable by others that link is refused, naming the directory (`E2SP_E2E=1` only).
 
-`test_open_*_as_root` (domains `open-*.e2sp.test`, `E2SP_E2E=1` only): `/var/www` and `/var/www/html` get the open modes of the QA server, restored on drop. As `www-data`, the tests replace `/var/www/html` by a link before or during a run (stubs of `nginx` and `acme.sh` choose the moment), or move private files of root into a site: nothing behind the link changes, nothing private is handed over or removed. Normal life with these modes and umask `077` works, as does a link that root made.
+`test_open_*_as_root` (domains `open-*.e2sp.test`, `E2SP_E2E=1` only): `/var/www` and `/var/www/html` get the open modes of the QA server, restored on drop. As `www-data`, the tests replace `/var/www/html` by a link before or during a run (stubs of `nginx` and `acme.sh` choose the moment), or move private files of root or another user into a site, as `wp-config-sample.php` or as the site root: nothing behind the link changes, nothing private is handed over, copied or removed, `delete` still removes everything else, and no printed command for root goes by path. Normal life with these modes and umask `077` works, as does a link that root made.
 
 ## Early refusal tests
 

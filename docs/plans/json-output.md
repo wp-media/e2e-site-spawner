@@ -61,7 +61,7 @@ Every field listed in this contract is always present; "no value" is `null` or `
 3. the settings of an acme.sh registration from before the run (install paths, reload command), which a failed `--ssl` has updated;
 4. what acme.sh keeps under `/root/.acme.sh` once a failed `--ssl` (`spawn` or `update`) has unregistered the domain: `<site>_ecc/` (key, certificates, `<site>.conf.removed`; no renewals), which a later `--ssl` reuses or replaces, and its account at the CA, made on first use. Same with the real acme.sh 3.1.8.
 
-**Invariant: e2sp's rollback and `recovery` never destroy anything this run did not create.** So a failed spawn names its exact leftovers, e.g. `rm -r /var/www/html/<site>`, and never `e2sp delete --force`: that removes everything carrying the name, including an acme.sh registration that existed before. (`delete` itself removes what the user asked for; its recovery may repeat that command.) If the site directory is behind a symlink that others may have made, or a private directory of root is in its place, there is no command for it: a person must look.
+**Invariant: e2sp's rollback and `recovery` never destroy anything this run did not create.** So a failed spawn names its exact leftovers, e.g. `rm -r /var/www/html/<site>`, and never `e2sp delete --force`: that removes everything carrying the name, including an acme.sh registration that existed before. (`delete` itself removes what the user asked for; its recovery may repeat that command.) If others than root can replace the site directory or one above it (open modes of `/var/www/html`), there is no command for it: `rm -r` goes by path, so root would remove whatever they have put there since. A person must look.
 
 **One exception (decided): `wordpress_incomplete`**, the only `unchanged` with `recovery`. The command deletes the tables that an earlier, interrupted `core install` left, as `--setup` can never work before that. It is only given if the database has nothing but tables of WordPress itself, all empty (no routine, event or trigger either), the site's account may see all of it, and no other site may use it ([J5.3](#j53-update---setup---json)). Not noticed, accepted: rows that another session has not committed yet, and rows of a MyISAM table whose index file is damaged. e2sp never runs it itself.
 
@@ -342,7 +342,7 @@ The numbers are those of the phases; code and tests refer to them.
 | Grant of a dropped database | `mysql -e '…'`: revokes only if there is a grant. A plain `REVOKE` fails without one, which would stop a script before the reload |
 | Database after an unanswered `CREATE` | none: nothing proves that it is this run's (invariant above); `message` names the way out, after a timeout and a lost connection |
 | `acme_registration` | `<resolved acme.sh path> --remove -d <site>` |
-| `site_directory`, `ssl_directory`, download directory | `rm -r <path>` |
+| `site_directory`, `ssl_directory`, download directory | `rm -r <path>`; none for a site directory that others can replace (`safe_dir::is_out_of_reach`) |
 | `nginx_config` | `rm /etc/nginx/conf.d/<site>.conf` |
 | `nginx_config` or `nginx_reload` | `nginx -t && nginx -s reload`, always last. Also after a failed config removal: the rollback does not reload then |
 
@@ -426,9 +426,10 @@ This is the worst case: a language download that hangs after the database exists
 | all fine | reload fails | `nginx_reload_failed` | `nginx -t && nginx -s reload` |
 | one failed | fine | `delete_incomplete` | `e2sp delete <site> --force` |
 | one failed | `nginx -t` fails | `delete_incomplete` | `[]`, as above |
+| one failed, and the site directory is refused | fine; reload fails | `delete_incomplete` | `[]`; only the reload: a person must look at the directory |
 | one failed | reload fails | `delete_incomplete` | `e2sp delete <site> --force`, then `nginx -t && nginx -s reload` |
 
-- **`recovery` works as pasted:** it names the full path of the program unless `e2sp` on the `PATH` is the same file. It is left out if `delete --force` would be refused: the site's config is gone and another site's name differs only in letter case.
+- **`recovery` works as pasted:** it names the full path of the program unless `e2sp` on the `PATH` is the same file. It is left out if `delete --force` would be refused: the site's config is gone and another site's name differs only in letter case, or the site directory is somebody's private one or behind a planted symlink (`sites::may_remove_site`). The other parts are removed all the same.
 - **Repeating `delete --force` goes by the name:** it would also delete a site created in the meantime. Help and README say so, and that `recovery` expires at once.
 - `message` of `delete_incomplete` is its own line (`Site '…' was only partially deleted`), and `details` has the errors of all failed steps: the first printed line would be about nginx, and after a failed reload the text never says that the delete is incomplete (unchanged).
 - Refused leftovers → one per entry in `details`, `recovery: []`: they may belong to someone else.
