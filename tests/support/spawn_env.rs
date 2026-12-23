@@ -412,6 +412,16 @@ impl Stubs {
         )
     }
 
+    /// nginx whose reload hangs without reaching the running nginx, as if it was
+    /// about to; the file `$dir/hangs` tells ([`interrupt_when`]).
+    pub fn hanging_reload() -> Self {
+        Self::new().with(
+            "nginx",
+            "[ \"$1\" != -s ] || { : > \"$dir/hangs\"; exec sleep 600; }\n\
+             exec /usr/sbin/nginx \"$@\"",
+        )
+    }
+
     /// curl that runs the shell command `before` and then delivers a tiny
     /// "WordPress": `files` (paths; a trailing `/` makes a directory). The fake
     /// acme.sh, which never uses `--output`, gets the real curl. Everybody may

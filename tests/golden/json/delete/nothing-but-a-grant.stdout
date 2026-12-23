@@ -1,0 +1,1 @@
+{"schema_version":1,"e2sp_version":"<VERSION>","command":"delete","ok":true,"result":{"site":"json-orphan.e2sp.test","existed":false,"steps":[{"step":"database","status":"absent","code":null,"messages":["Database 'wp_json_orphan_e2sp_test' was gone already; the grant left on its name was revoked."]}]},"error":null,"warnings":[]}

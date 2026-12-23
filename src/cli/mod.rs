@@ -45,6 +45,9 @@ mod spawn_checks;
 /// `deactivate` and `activate`.
 pub mod toggle;
 
+/// Reloads nginx when nothing had to be changed on the disk.
+mod catch_up;
+
 /// `update` sub-steps and their outcomes, shared by [`commands`] and
 /// [`setup::update`].
 mod update_steps;
