@@ -12,15 +12,16 @@ use crate::cli::commands::{
     check_case_variant, check_name_and_paths, check_nginx_configuration, unmanaged_refusal,
 };
 use crate::cli::outcome::{
-    CommandError, CommandOutput, ErrorCode, Outcome, Report, SiteState, ToggleReport,
+    CommandError, CommandOutput, ErrorCode, Outcome, Report, RollbackStep, SiteState, StepCode,
+    ToggleReport,
 };
-use crate::cli::recovery::RELOAD_NGINX;
+use crate::cli::recovery::{Aftermath, RELOAD_NGINX};
 use crate::cli::setup::update::shell_quote;
 use crate::constants::{NGINX_CONF_D_PATH, SITES_PATH};
 use crate::nginx::conf_scan::config_site_names;
 use crate::nginx::config::{ConfigCheckError, NginxConfig, validate_nginx_configuration};
 use crate::nginx::managed::{
-    ConfigFileState, ConfigRole, RenameDecision, SiteConfigs, config_file_state, rename_decision,
+    ConfigFileState, ConfigRole, RenameDecision, SiteConfigs, rename_decision,
 };
 use crate::nginx::{ReloadError, reload_nginx};
 use crate::utils::fs_atomic::rename_noreplace;
@@ -86,8 +87,7 @@ impl SiteToggle {
 ///
 /// Printed. Before any change: the nginx configuration is invalid already, the
 /// name is not valid or differs from a configured site only in letter case, the
-/// config is not e2sp's, or both configs exist. Later: the rename failed, or
-/// nginx did not take it over ([`load_config`]; the rename stays).
+/// config is not e2sp's, or both configs exist. Later: see [`Rename::run`].
 pub fn deactivate_site(site_name: &str) -> Outcome {
     toggle_site(site_name, SiteToggle::Deactivate)
 }
@@ -112,7 +112,7 @@ pub fn activate_site(site_name: &str) -> Outcome {
     toggle_site(site_name, SiteToggle::Activate)
 }
 
-/// Checks, renames, reloads nginx.
+/// Checks, then renames ([`toggle_site_config`]) with the real nginx.
 ///
 /// # Arguments
 ///
@@ -133,14 +133,8 @@ fn toggle_site(site_name: &str, toggle: SiteToggle) -> Outcome {
     );
     check_name_and_paths(&nginx_config)?;
     let configs = SiteConfigs::inspect(&nginx_config.nginx_config_file_path);
-    let report = toggle_site_config(site_name, &configs, toggle)?;
-    if report.changed
-        && let Err(e) = load_config(reload_nginx(), validate_nginx_configuration)
-    {
-        err!("{}", e.printed);
-        return Err(e.into_error(&configs, toggle).with_output(output(report)));
-    }
-    Ok(output(report))
+    let nginx = (validate_nginx_configuration, reload_nginx);
+    toggle_site_config(site_name, &configs, toggle, nginx).map(output)
 }
 
 /// The command's output around its `report`.
@@ -162,6 +156,23 @@ fn has_no_config(configs: &SiteConfigs) -> bool {
     configs.active == ConfigFileState::Absent && configs.deactivated == ConfigFileState::Absent
 }
 
+/// What exists of a site now.
+///
+/// # Arguments
+///
+/// * `site_name` - The site.
+/// * `configs` - Its configs, inspected after the last change.
+/// * `changed` - This run renamed the config, and that was not undone.
+fn report(site_name: &str, configs: &SiteConfigs, changed: bool) -> ToggleReport {
+    let exists = !has_no_config(configs);
+    ToggleReport {
+        site: site_name.to_string(),
+        exists,
+        active: exists.then_some(configs.active != ConfigFileState::Absent),
+        changed,
+    }
+}
+
 /// Renames a site's config for `toggle` if [`rename_decision`] allows it.
 ///
 /// # Arguments
@@ -169,6 +180,7 @@ fn has_no_config(configs: &SiteConfigs) -> bool {
 /// * `site_name` - The site.
 /// * `configs` - The site's inspected configs.
 /// * `toggle` - Which rename.
+/// * `nginx` - Runs `nginx -t` and `nginx -s reload`.
 ///
 /// # Returns
 ///
@@ -178,42 +190,33 @@ fn has_no_config(configs: &SiteConfigs) -> bool {
 ///
 /// `site_not_managed`, `target_exists` (the rename would overwrite it),
 /// `name_conflict` (no config, but one of a legacy site whose name differs only
-/// in letter case), or see [`rename_failed`]; printed.
+/// in letter case), or see [`Rename::run`]; printed.
 fn toggle_site_config(
     site_name: &str,
     configs: &SiteConfigs,
     toggle: SiteToggle,
+    nginx: (
+        impl FnOnce() -> Result<(), ConfigCheckError>,
+        impl FnOnce() -> Result<(), ReloadError>,
+    ),
 ) -> Result<ToggleReport, CommandError> {
-    let (verb, source, target) = (
-        toggle.verb(),
-        configs.path(toggle.source()),
-        configs.path(toggle.target()),
-    );
+    let rename = Rename {
+        site_name,
+        configs,
+        toggle,
+    };
     match rename_decision(
         configs.state(toggle.source()),
         configs.state(toggle.target()),
     ) {
-        RenameDecision::Rename => {}
-        RenameDecision::NothingToDo => return nothing_to_do(site_name, configs, toggle),
+        RenameDecision::Rename => rename.run(nginx),
+        RenameDecision::NothingToDo => nothing_to_do(site_name, configs, toggle),
         RenameDecision::RefuseUnmanaged => {
-            let lines = unmanaged_refusal(site_name, verb, source);
-            return Err(CommandError::refusal(ErrorCode::SiteNotManaged, &lines));
+            let lines = unmanaged_refusal(site_name, toggle.verb(), rename.source());
+            Err(CommandError::refusal(ErrorCode::SiteNotManaged, &lines))
         }
-        RenameDecision::RefuseTargetExists => {
-            let lines = target_exists_refusal(site_name, verb, source, target);
-            return Err(CommandError::refusal(ErrorCode::TargetExists, &lines));
-        }
+        RenameDecision::RefuseTargetExists => Err(rename.target_exists()),
     }
-    // No-overwrite rename: a target created since the check is never clobbered.
-    rename_noreplace(Path::new(source), Path::new(target))
-        .map_err(|e| rename_failed(site_name, &e, target, toggle))?;
-    out!("✓ Site '{site_name}' {verb}d successfully.");
-    Ok(ToggleReport {
-        site: site_name.to_string(),
-        exists: true,
-        active: Some(toggle.target() == ConfigRole::Active),
-        changed: true,
-    })
 }
 
 /// Reports a site that is in the wanted state already, or does not exist.
@@ -230,17 +233,11 @@ fn nothing_to_do(
     configs: &SiteConfigs,
     toggle: SiteToggle,
 ) -> Result<ToggleReport, CommandError> {
-    let exists = !has_no_config(configs);
-    if !exists {
+    if has_no_config(configs) {
         check_case_variant(site_name, &config_site_names(NGINX_CONF_D_PATH))?;
     }
     out!("Nothing to {} for site '{site_name}'.", toggle.verb());
-    Ok(ToggleReport {
-        site: site_name.to_string(),
-        exists,
-        active: exists.then_some(toggle.target() == ConfigRole::Active),
-        changed: false,
-    })
+    Ok(report(site_name, configs, false))
 }
 
 /// Message for a rename refused because its target already exists.
@@ -260,127 +257,200 @@ fn target_exists_refusal(site_name: &str, verb: &str, source: &str, target: &str
     ]
 }
 
-/// The error of a failed rename; printed.
-///
-/// `unchanged`, unless the target exists now: where the filesystem has no
-/// atomic no-overwrite rename, [`rename_noreplace`] links and unlinks, and
-/// undoes the link only as far as it can. A target of someone else
-/// (`AlreadyExists`) is no change of this run.
-///
-/// # Arguments
-///
-/// * `site_name` - The site.
-/// * `error` - Why the rename failed.
-/// * `target` - The path it was to be renamed to.
-/// * `toggle` - Which rename.
-fn rename_failed(
-    site_name: &str,
-    error: &io::Error,
-    target: &str,
+/// A rename that is allowed, as one transaction: it lasts only if nginx accepts
+/// the configuration.
+struct Rename<'a> {
+    /// The site.
+    site_name: &'a str,
+    /// Its configs, inspected before the rename.
+    configs: &'a SiteConfigs,
+    /// Which rename.
     toggle: SiteToggle,
-) -> CommandError {
-    let line = format!("✗ Failed to {} site '{site_name}': {error}", toggle.verb());
-    let left = error.kind() != io::ErrorKind::AlreadyExists
-        && config_file_state(target) != ConfigFileState::Absent;
-    err!("{line}");
-    let (state, text) = if left {
-        let text = format!("{line}\n'{target}' may be left; remove or merge it by hand.");
-        (SiteState::Partial, text)
-    } else {
-        (SiteState::Unchanged, line)
-    };
-    let report = ToggleReport {
-        site: site_name.to_string(),
-        exists: true,
-        active: Some(left || toggle.source() == ConfigRole::Active),
-        changed: left,
-    };
-    CommandError::new(ErrorCode::FilesystemFailed, state, &text).with_output(output(report))
 }
 
-/// Why the running nginx did not take over a rename.
-#[derive(Debug, PartialEq, Eq)]
-struct NotLoaded {
-    /// nginx refuses the configuration, i.e. the rename broke it.
-    broken: bool,
-    /// What stderr gets.
-    printed: String,
-    /// The same for the document, with nginx's words if they are printed
-    /// already.
-    text: String,
-}
+impl Rename<'_> {
+    /// Path of the config renamed away from.
+    fn source(&self) -> &str {
+        self.configs.path(self.toggle.source())
+    }
 
-impl NotLoaded {
-    /// The error. The rename stays, so the state is `partial`.
+    /// Path of the config renamed to.
+    fn target(&self) -> &str {
+        self.configs.path(self.toggle.target())
+    }
+
+    /// Both configs as they are now.
+    fn look_again(&self) -> SiteConfigs {
+        SiteConfigs::inspect(self.configs.path(ConfigRole::Active))
+    }
+
+    /// Whether `configs` has the file renamed away from, and the one renamed to.
+    fn present(&self, configs: &SiteConfigs) -> (bool, bool) {
+        let exists = |role| configs.state(role) != ConfigFileState::Absent;
+        (exists(self.toggle.source()), exists(self.toggle.target()))
+    }
+
+    /// Renames, has nginx check the result, and reloads it.
     ///
-    /// If the configuration is broken, no command can finish the job, and every
-    /// e2sp command but `list` would refuse to work: `recovery` then undoes the
-    /// rename, as the configuration was valid before it. Else it reloads nginx.
+    /// The check comes before the reload, because `nginx -s reload` is no proof:
+    /// it exits 0 for faults that only the running nginx finds, e.g. an
+    /// undefined shared memory zone. After it, the same check would find nothing
+    /// new. (A port held by another program is found by neither.)
     ///
     /// # Arguments
     ///
-    /// * `configs` - The site's config paths.
-    /// * `toggle` - The rename.
-    fn into_error(self, configs: &SiteConfigs, toggle: SiteToggle) -> CommandError {
-        let reload = RELOAD_NGINX.to_string();
-        let (code, recovery) = if self.broken {
-            let undo = undo_command(configs, toggle);
-            (ErrorCode::NginxConfigFailed, vec![undo, reload])
-        } else {
-            (ErrorCode::NginxReloadFailed, vec![reload])
-        };
-        CommandError::new(code, SiteState::Partial, &self.text).with_recovery(recovery)
+    /// * `check`, `reload` - See [`toggle_site_config`].
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::not_renamed`], [`Self::undo`], [`Self::not_reloaded`].
+    fn run(
+        &self,
+        (check, reload): (
+            impl FnOnce() -> Result<(), ConfigCheckError>,
+            impl FnOnce() -> Result<(), ReloadError>,
+        ),
+    ) -> Result<ToggleReport, CommandError> {
+        // No-overwrite rename: a target created since the check is never clobbered.
+        rename_noreplace(Path::new(self.source()), Path::new(self.target()))
+            .map_err(|e| self.not_renamed(&e))?;
+        check().map_err(|e| self.undo(&e))?;
+        reload().map_err(|e| self.not_reloaded(&e))?;
+        let (site_name, verb) = (self.site_name, self.toggle.verb());
+        out!("✓ Site '{site_name}' {verb}d successfully.");
+        Ok(report(site_name, &self.look_again(), true))
     }
-}
 
-/// Judges the reload after a rename (pure, apart from `check`).
-///
-/// A successful `nginx -s reload` is no proof: it parses the configuration and
-/// signals the running nginx, which refuses e.g. an undefined shared memory
-/// zone or a log file it cannot open only then, and goes on with the old one.
-/// `nginx -t` finds those too.
-///
-/// # Arguments
-///
-/// * `reload` - How the reload ended.
-/// * `check` - Runs `nginx -t`. Not called if nginx did not answer the reload:
-///   it would hang or fail as well.
-///
-/// # Errors
-///
-/// See [`NotLoaded`].
-fn load_config(
-    reload: Result<(), ReloadError>,
-    check: impl FnOnce() -> Result<(), ConfigCheckError>,
-) -> Result<(), NotLoaded> {
-    match reload {
-        Ok(()) => check().map_err(|e| {
-            let text = format!("✗ Nginx may not have loaded the change: {e}");
-            NotLoaded {
-                broken: matches!(e, ConfigCheckError::Invalid(_)),
-                printed: text.clone(),
-                text,
+    /// The refusal to overwrite the target; printed.
+    fn target_exists(&self) -> CommandError {
+        let verb = self.toggle.verb();
+        let lines = target_exists_refusal(self.site_name, verb, self.source(), self.target());
+        CommandError::refusal(ErrorCode::TargetExists, &lines)
+    }
+
+    /// The error of a failed rename, by what exists now: something else may have
+    /// changed the files since they were inspected. Printed.
+    ///
+    /// `target_exists` if the target appeared in between. Else
+    /// `filesystem_failed`: `partial` if both files exist, as
+    /// [`rename_noreplace`] links and unlinks where the filesystem has no atomic
+    /// no-overwrite rename, and undoes the link only as far as it can; with one
+    /// file or none, nothing of this run is left.
+    fn not_renamed(&self, error: &io::Error) -> CommandError {
+        let now = self.look_again();
+        let both = self.present(&now) == (true, true);
+        if both && error.kind() == io::ErrorKind::AlreadyExists {
+            return self.target_exists();
+        }
+        let (site_name, verb) = (self.site_name, self.toggle.verb());
+        let mut text = format!("✗ Failed to {verb} site '{site_name}': {error}");
+        let mut state = SiteState::Unchanged;
+        if both {
+            text = format!("{text}\n{}", self.both_exist_hint());
+            state = SiteState::Partial;
+        }
+        CommandError::report(ErrorCode::FilesystemFailed, state, &text)
+            .with_output(output(report(site_name, &now, both)))
+    }
+
+    /// What a person must do with two configs of one site.
+    fn both_exist_hint(&self) -> String {
+        format!(
+            "  Both '{}' and '{}' exist now: compare them, then remove one by hand.",
+            self.source(),
+            self.target()
+        )
+    }
+
+    /// Undoes the rename because nginx does not accept its result, or could not
+    /// say so: the running nginx has not loaded it, so the way back is safe,
+    /// while an unchecked configuration may keep nginx from starting again.
+    /// No reload is needed. Returns the error, `nginx_config_failed`; printed.
+    ///
+    /// # Arguments
+    ///
+    /// * `cause` - Why `nginx -t` did not pass.
+    fn undo(&self, cause: &ConfigCheckError) -> CommandError {
+        let (site_name, verb) = (self.site_name, self.toggle.verb());
+        let text = format!("✗ Cannot {verb} site '{site_name}': {cause}");
+        let undone = rename_noreplace(Path::new(self.target()), Path::new(self.source()));
+        let now = self.look_again();
+        let (text, after, changed) = match undone {
+            Ok(()) => {
+                let after = Aftermath {
+                    state: SiteState::RolledBack,
+                    recovery: Vec::new(),
+                    rollback: Some(vec![RollbackStep::done(StepCode::NginxConfig)]),
+                };
+                let undone = "  The change was undone: the site is as it was before.";
+                (format!("{text}\n{undone}"), after, false)
             }
-        }),
-        Err(e) => Err(NotLoaded {
-            broken: matches!(e, ReloadError::Refused { .. })
-                && matches!(check(), Err(ConfigCheckError::Invalid(_))),
-            printed: format!("✗ Failed to reload Nginx: {e}"),
-            text: format!("✗ Failed to reload Nginx: {}", e.with_output()),
-        }),
+            Err(e) => {
+                let (hint, recovery) = self.still_renamed(&now);
+                let cause = format!("The change could not be undone: {e}");
+                let after = Aftermath {
+                    state: SiteState::Partial,
+                    recovery,
+                    rollback: Some(vec![RollbackStep::failed(StepCode::NginxConfig, &cause)]),
+                };
+                let changed = self.present(&now).1;
+                (format!("{text}\n✗ {cause}\n{hint}"), after, changed)
+            }
+        };
+        err!("{text}");
+        CommandError::after_rollback(ErrorCode::NginxConfigFailed, &text, after)
+            .with_output(output(report(site_name, &now, changed)))
     }
-}
 
-/// The shell command that undoes the rename (pure). `-n`: like the rename, it
-/// never overwrites.
-///
-/// # Arguments
-///
-/// * `configs` - The site's config paths.
-/// * `toggle` - The rename to undo.
-fn undo_command(configs: &SiteConfigs, toggle: SiteToggle) -> String {
-    let path = |role| shell_quote(configs.path(role));
-    format!("mv -n {} {}", path(toggle.target()), path(toggle.source()))
+    /// What to do after a failed undo: a hint, and `recovery`. There are
+    /// commands only if the renamed file is the one that exists; else something
+    /// else changed the files too, and a person must look.
+    ///
+    /// # Arguments
+    ///
+    /// * `now` - The configs after the attempt.
+    fn still_renamed(&self, now: &SiteConfigs) -> (String, Vec<String>) {
+        match self.present(now) {
+            (false, true) => {
+                let commands = vec![self.undo_command(), RELOAD_NGINX.to_string()];
+                let hint = "  Nginx may not start again until the config has its old name. Run as root, in this order:";
+                (format!("{hint}\n    {}", commands.join("\n    ")), commands)
+            }
+            (true, true) => (self.both_exist_hint(), Vec::new()),
+            (true, false) => {
+                let hint = format!("  '{}' exists again: check it.", self.source());
+                (hint, Vec::new())
+            }
+            (false, false) => {
+                let hint = "  The site has no config any more: something else removed it.";
+                (hint.to_string(), Vec::new())
+            }
+        }
+    }
+
+    /// The shell command that undoes the rename. It fails if the old name is
+    /// taken; `mv -n` alone would skip and report success.
+    fn undo_command(&self) -> String {
+        let (from, to) = (shell_quote(self.target()), shell_quote(self.source()));
+        format!("[ ! -e {to} ] && [ ! -L {to} ] && mv -nT {from} {to}")
+    }
+
+    /// The error of a failed reload, `nginx_reload_failed`; printed. The rename
+    /// stays: nginx accepts the configuration and will use it when it is started
+    /// or reloaded, which is all that is missing.
+    fn not_reloaded(&self, error: &ReloadError) -> CommandError {
+        let text = |cause: &str| {
+            format!(
+                "✗ Failed to reload Nginx: {cause}\n  The config is renamed, but Nginx may still run without this change. Start Nginx if it is stopped, else run as root:\n    {RELOAD_NGINX}"
+            )
+        };
+        // nginx's own words are printed already; the document needs them too.
+        err!("{}", text(&error.to_string()));
+        let text = text(&error.with_output());
+        CommandError::new(ErrorCode::NginxReloadFailed, SiteState::Partial, &text)
+            .with_recovery(vec![RELOAD_NGINX.to_string()])
+            .with_output(output(report(self.site_name, &self.look_again(), true)))
+    }
 }
 
 #[cfg(test)]
@@ -388,8 +458,10 @@ mod tests {
     use super::*;
     use crate::constants::NGINX_HTTP_CONFIG_MARKER;
     use crate::nginx::managed::ConfigRole::{Active, Deactivated};
+    use std::cell::Cell;
     use std::fs;
     use std::path::PathBuf;
+    use std::process::Command;
     use tempfile::TempDir;
 
     const BOTH: [SiteToggle; 2] = [SiteToggle::Deactivate, SiteToggle::Activate];
@@ -409,8 +481,41 @@ mod tests {
 
     /// Runs `toggle` on the configs of `x.com` next to `active`.
     fn run(active: &Path, toggle: SiteToggle) -> Result<ToggleReport, CommandError> {
-        let configs = SiteConfigs::inspect(active.to_str().unwrap());
-        toggle_site_config("x.com", &configs, toggle)
+        run_on(&inspect(active), toggle, || Ok(()))
+    }
+
+    /// The configs of `x.com` as they are now.
+    fn inspect(active: &Path) -> SiteConfigs {
+        SiteConfigs::inspect(active.to_str().unwrap())
+    }
+
+    /// Runs `toggle` on `configs`, maybe outdated ones, with an nginx that
+    /// answers `nginx -t` as `check` does and is reloaded only after success.
+    fn run_on(
+        configs: &SiteConfigs,
+        toggle: SiteToggle,
+        check: impl FnOnce() -> Result<(), ConfigCheckError>,
+    ) -> Result<ToggleReport, CommandError> {
+        let passed = Cell::new(false);
+        let check = || check().inspect(|()| passed.set(true));
+        let reload = || {
+            assert!(passed.get(), "reloaded an unchecked configuration");
+            Ok(())
+        };
+        toggle_site_config("x.com", configs, toggle, (check, reload))
+    }
+
+    /// Source and target of `toggle`.
+    fn ends<'a>(toggle: SiteToggle, active: &'a Path, off: &'a Path) -> (&'a Path, &'a Path) {
+        match toggle {
+            SiteToggle::Deactivate => (active, off),
+            SiteToggle::Activate => (off, active),
+        }
+    }
+
+    /// `result` as the document has it.
+    fn result(active: Option<bool>, changed: bool) -> serde_json::Value {
+        serde_json::to_value(report(active, changed)).unwrap()
     }
 
     /// The report of `x.com`.
@@ -513,7 +618,7 @@ mod tests {
     #[test]
     fn test_has_no_config_only_when_both_configs_are_absent() {
         let (_tmp, active, deactivated) = config_paths();
-        let inspect = || SiteConfigs::inspect(active.to_str().unwrap());
+        let inspect = || inspect(&active);
         assert!(has_no_config(&inspect()));
         write_managed(&deactivated);
         assert!(!has_no_config(&inspect()));
@@ -522,112 +627,188 @@ mod tests {
         assert!(!has_no_config(&inspect()));
     }
 
-    /// The target counts as this run's unless the error says otherwise.
+    /// Something else changes the files between the inspection and the rename:
+    /// the error tells what exists then, and nothing is overwritten.
     #[test]
-    fn a_failed_rename_is_partial_only_if_its_link_may_be_left() {
-        use io::ErrorKind::{AlreadyExists, Other};
-        let (_tmp, target, _) = config_paths();
-        let failed = |kind: io::ErrorKind, toggle| {
-            let error = rename_failed("x.com", &kind.into(), target.to_str().unwrap(), toggle);
-            assert_eq!(error.code(), ErrorCode::FilesystemFailed);
-            let state = error.state();
-            (state, shown(error, "/result"))
-        };
-        let result = |active: bool, changed: bool| {
-            serde_json::json!({
-                "site": "x.com", "exists": true, "active": active, "changed": changed,
-            })
-        };
-        let (unchanged, partial) = (SiteState::Unchanged, SiteState::Partial);
-        let (off, on) = (SiteToggle::Deactivate, SiteToggle::Activate);
-        assert_eq!(failed(Other, off), (unchanged, result(true, false)));
-        assert_eq!(failed(Other, on), (unchanged, result(false, false)));
-        write_managed(&target);
-        assert_eq!(failed(AlreadyExists, on), (unchanged, result(false, false)));
-        // Both names exist: nginx reads the active one.
-        assert_eq!(failed(Other, off), (partial, result(true, true)));
-        assert_eq!(failed(Other, on), (partial, result(true, true)));
-    }
-
-    /// nginx is asked again only if it answered, and only its refusal makes the
-    /// configuration broken.
-    #[test]
-    fn a_reload_counts_only_with_a_valid_configuration() {
-        let valid = || Ok(());
-        let invalid = || Err(ConfigCheckError::Invalid("bad".into()));
-        let unknown = || Err(ConfigCheckError::NotChecked("late".into()));
-        let not_asked = || -> Result<(), ConfigCheckError> { panic!("nginx -t would hang") };
-        let refused = || {
-            Err(ReloadError::Refused {
-                message: "status 1".into(),
-                output: "\n    | nginx: why".into(),
-            })
-        };
-        let not_loaded = |broken, printed: &str, text: &str| {
-            Err(NotLoaded {
-                broken,
-                printed: printed.into(),
-                text: text.into(),
-            })
-        };
-        assert_eq!(load_config(Ok(()), valid), Ok(()));
-        for (check, broken, cause) in [
-            (load_config(Ok(()), invalid), true, "bad"),
-            (load_config(Ok(()), unknown), false, "late"),
-        ] {
-            let text = format!("✗ Nginx may not have loaded the change: {cause}");
-            assert_eq!(check, not_loaded(broken, &text, &text));
-        }
-        let printed = "✗ Failed to reload Nginx: status 1";
-        let text = format!("{printed}\n    | nginx: why");
-        for (reload, broken) in [
-            (load_config(refused(), invalid), true),
-            (load_config(refused(), unknown), false),
-            (load_config(refused(), valid), false),
-        ] {
-            assert_eq!(reload, not_loaded(broken, printed, &text));
-        }
-        for error in [ReloadError::TimedOut, ReloadError::Failed] {
-            let reload = load_config(Err(error("x".into())), not_asked);
-            let text = "✗ Failed to reload Nginx: x";
-            assert_eq!(reload, not_loaded(false, text, text));
-        }
-    }
-
-    #[test]
-    fn recovery_undoes_the_rename_only_if_the_configuration_is_broken() {
-        let configs = SiteConfigs::inspect("/nonexistent/x.com.conf");
-        let error = |broken, toggle| {
-            let not_loaded = NotLoaded {
-                broken,
-                printed: "not in the document".into(),
-                text: "✗ a\n    | nginx: why".into(),
-            };
-            let error = not_loaded.into_error(&configs, toggle);
-            assert_eq!(error.state(), SiteState::Partial);
-            error
-        };
-        let undo = |toggle| match toggle {
-            SiteToggle::Deactivate => {
-                "mv -n /nonexistent/x.com.conf.deactivated /nonexistent/x.com.conf"
-            }
-            SiteToggle::Activate => {
-                "mv -n /nonexistent/x.com.conf /nonexistent/x.com.conf.deactivated"
-            }
-        };
+    fn a_lost_race_is_reported_as_it_is() {
         for toggle in BOTH {
-            let broken = error(true, toggle);
-            assert_eq!(broken.code(), ErrorCode::NginxConfigFailed);
-            let broken = shown(broken, "/error");
-            assert_eq!(broken["message"], "a");
-            assert_eq!(broken["details"], serde_json::json!(["| nginx: why"]));
-            let commands = serde_json::json!([undo(toggle), RELOAD_NGINX]);
-            assert_eq!(broken["recovery"], commands);
+            let (_tmp, active, off) = config_paths();
+            let (source, target) = ends(toggle, &active, &off);
+            let lost = |configs: &SiteConfigs| {
+                let error = run_on(configs, toggle, || panic!("nothing to check")).unwrap_err();
+                assert_eq!(error.state(), SiteState::Unchanged);
+                (error.code(), shown(error, "/result"))
+            };
+            write_managed(source);
+            let before = inspect(&active);
+            fs::write(target, "other").unwrap();
+            let refused = (ErrorCode::TargetExists, serde_json::Value::Null);
+            assert_eq!(lost(&before), refused);
+            assert_eq!(fs::read_to_string(target).unwrap(), "other");
+            assert!(source.exists());
 
-            let not_reloaded = error(false, toggle);
-            assert_eq!(not_reloaded.code(), ErrorCode::NginxReloadFailed);
-            let commands = shown(not_reloaded, "/error/recovery");
-            assert_eq!(commands, serde_json::json!([RELOAD_NGINX]));
+            // The other one did the same rename, then removed the site.
+            fs::rename(source, target).unwrap();
+            let now = Some(toggle == SiteToggle::Activate);
+            let failed = |active| (ErrorCode::FilesystemFailed, result(active, false));
+            assert_eq!(lost(&before), failed(now));
+            fs::remove_file(target).unwrap();
+            assert_eq!(lost(&before), failed(None));
+        }
+    }
+
+    /// Without `renameat2`, a link may be left; only then a person must remove
+    /// one of two files.
+    #[test]
+    fn a_failed_rename_is_partial_only_if_both_files_exist() {
+        for toggle in BOTH {
+            let (_tmp, active, off) = config_paths();
+            let (source, target) = ends(toggle, &active, &off);
+            write_managed(source);
+            let configs = inspect(&active);
+            let rename = Rename {
+                site_name: "x.com",
+                configs: &configs,
+                toggle,
+            };
+            let failed = || rename.not_renamed(&io::ErrorKind::Other.into());
+            assert_eq!(failed().state(), SiteState::Unchanged);
+            let was_active = Some(toggle == SiteToggle::Deactivate);
+            assert_eq!(shown(failed(), "/result"), result(was_active, false));
+            assert_eq!(shown(failed(), "/error/details"), serde_json::json!([]));
+
+            fs::hard_link(source, target).unwrap();
+            assert_eq!(failed().code(), ErrorCode::FilesystemFailed);
+            assert_eq!(failed().state(), SiteState::Partial);
+            assert_eq!(shown(failed(), "/result"), result(Some(true), true));
+            let hint = shown(failed(), "/error/details/0");
+            assert!(hint.as_str().unwrap().contains("compare them"), "{hint}");
+            assert_eq!(shown(failed(), "/error/recovery"), serde_json::json!([]));
+        }
+    }
+
+    /// Refused, or not checked at all: the config has its old name again, and
+    /// nginx is not reloaded.
+    #[test]
+    fn a_rename_that_nginx_does_not_accept_is_undone() {
+        for toggle in BOTH {
+            for cause in [ConfigCheckError::Invalid, ConfigCheckError::NotChecked] {
+                let (_tmp, active, off) = config_paths();
+                let (source, target) = ends(toggle, &active, &off);
+                write_managed(source);
+                let error = run_on(&inspect(&active), toggle, || {
+                    assert!(target.exists() && !source.exists());
+                    Err(cause("bad:\n    | nginx: why".into()))
+                })
+                .unwrap_err();
+                assert!(source.exists() && !target.exists());
+                assert_eq!(error.code(), ErrorCode::NginxConfigFailed);
+                assert_eq!(error.state(), SiteState::RolledBack);
+                let document = shown(error, "");
+                let was_active = Some(toggle == SiteToggle::Deactivate);
+                assert_eq!(document["result"], result(was_active, false));
+                let error = &document["error"];
+                let message = format!("Cannot {} site 'x.com': bad:", toggle.verb());
+                assert_eq!(error["message"], message);
+                assert_eq!(error["details"][0], "| nginx: why");
+                assert_eq!(error["recovery"], serde_json::json!([]));
+                let done =
+                    serde_json::json!([{"step": "nginx_config", "ok": true, "message": null}]);
+                assert_eq!(error["rollback"], done);
+            }
+        }
+    }
+
+    /// Something else touches the files during the check. No command is given
+    /// for what a person must decide.
+    #[test]
+    fn a_failed_undo_is_partial_and_overwrites_nothing() {
+        for toggle in BOTH {
+            let (_tmp, active, off) = config_paths();
+            let (source, target) = ends(toggle, &active, &off);
+            let spoiled = |spoil: &dyn Fn()| {
+                let _ = fs::remove_file(target);
+                write_managed(source);
+                let error = run_on(&inspect(&active), toggle, || {
+                    spoil();
+                    Err(ConfigCheckError::Invalid("bad".into()))
+                })
+                .unwrap_err();
+                assert_eq!(error.code(), ErrorCode::NginxConfigFailed);
+                assert_eq!(error.state(), SiteState::Partial);
+                let document = shown(error, "");
+                assert_eq!(document["error"]["recovery"], serde_json::json!([]));
+                assert_eq!(document["error"]["rollback"][0]["ok"], false);
+                document["result"].clone()
+            };
+            let taken = spoiled(&|| fs::write(source, "other").unwrap());
+            assert_eq!(taken, result(Some(true), true));
+            assert_eq!(fs::read_to_string(source).unwrap(), "other");
+            fs::remove_file(source).unwrap();
+            let gone = spoiled(&|| fs::remove_file(target).unwrap());
+            assert_eq!(gone, result(None, false));
+            let was_active = Some(toggle == SiteToggle::Deactivate);
+            let back = spoiled(&|| fs::rename(target, source).unwrap());
+            assert_eq!(back, result(was_active, false));
+        }
+    }
+
+    /// The command, run by a shell: renames back, and fails without touching
+    /// anything if the old name is taken, also by a directory or dangling link.
+    #[test]
+    fn recovery_undoes_the_rename_or_fails() {
+        for toggle in BOTH {
+            let (_tmp, active, off) = config_paths();
+            let (source, target) = ends(toggle, &active, &off);
+            write_managed(target);
+            let configs = inspect(&active);
+            let rename = Rename {
+                site_name: "x.com",
+                configs: &configs,
+                toggle,
+            };
+            let (hint, recovery) = rename.still_renamed(&configs);
+            assert_eq!(recovery[1..], [RELOAD_NGINX]);
+            assert!(hint.contains(&recovery[0]), "{hint}");
+            let undo = || {
+                let shell = Command::new("sh").args(["-c", &recovery[0]]).status();
+                shell.unwrap().success()
+            };
+            fs::create_dir(source).unwrap();
+            assert!(!undo() && target.exists());
+            fs::remove_dir(source).unwrap();
+            std::os::unix::fs::symlink("/nonexistent", source).unwrap();
+            assert!(!undo() && target.exists());
+            fs::remove_file(source).unwrap();
+            assert!(undo() && source.exists() && !target.exists());
+        }
+    }
+
+    /// The rename stays, however the reload failed.
+    #[test]
+    fn a_failed_reload_is_partial_and_can_be_repeated() {
+        let refused = ReloadError::Refused {
+            message: "status 1".into(),
+            output: "\n    | nginx: why".into(),
+        };
+        let late = ReloadError::TimedOut("late".into());
+        let missing = ReloadError::Failed("missing".into());
+        for (reload, cause) in [(refused, "status 1"), (late, "late"), (missing, "missing")] {
+            let (_tmp, active, off) = config_paths();
+            write_managed(&active);
+            let nginx = (|| Ok(()), || Err(reload));
+            let toggle = SiteToggle::Deactivate;
+            let error = toggle_site_config("x.com", &inspect(&active), toggle, nginx).unwrap_err();
+            assert!(off.exists() && !active.exists());
+            assert_eq!(error.code(), ErrorCode::NginxReloadFailed);
+            assert_eq!(error.state(), SiteState::Partial);
+            let document = shown(error, "");
+            assert_eq!(document["result"], result(Some(false), true));
+            let error = &document["error"];
+            assert_eq!(error["message"], format!("Failed to reload Nginx: {cause}"));
+            assert_eq!(error["recovery"], serde_json::json!([RELOAD_NGINX]));
+            let quoted = error["details"][0] == "| nginx: why";
+            assert_eq!(quoted, cause == "status 1");
         }
     }
 }

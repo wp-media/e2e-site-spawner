@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use nix::sys::signal::Signal;
 
 use golden::{directory_problems, golden_test};
-use json::{Document, ErrorObject, ListResult, ToggleResult};
+use json::{Document, ErrorObject, ListResult, RollbackStep, ToggleResult};
 use spawn_env::*;
 use support::{e2e_image_or_skip, root_test_lock};
 
@@ -80,7 +80,6 @@ fn failed(
     let document = document(command, out);
     let error = document.error.expect("error");
     assert_eq!((&*error.code, &*error.state), (code, state), "{error:?}");
-    assert_eq!(error.rollback, None);
     let log = String::from_utf8_lossy(&out.stderr);
     assert!(log.contains(&error.message), "{log}");
     (error, document.result)
@@ -90,6 +89,7 @@ fn failed(
 fn assert_refused(command: &str, out: &Output, code: &str) {
     let (error, result) = failed(command, out, code, "unchanged");
     assert_eq!((error.recovery.len(), result), (0, None));
+    assert_eq!(error.rollback, None);
 }
 
 // ===== Without root =====
@@ -224,6 +224,15 @@ fn assert_config(site: &str, active: bool, content: &str) {
     };
     assert_eq!(std::fs::read_to_string(present).unwrap(), content);
     assert!(!Path::new(&absent).exists(), "{absent}");
+}
+
+/// The rollback step of the config.
+fn config_step(ok: bool, message: Option<&str>) -> RollbackStep {
+    RollbackStep {
+        step: "nginx_config".to_string(),
+        ok,
+        message: message.map(str::to_string),
+    }
 }
 
 /// What `list --json` says about `site`: `active`, or `None` if it is not
@@ -374,8 +383,10 @@ fn toggle_reload_fails_as_root() {
     let finish = |command, out: &Output, active| {
         let (error, found) = failed(command, out, "nginx_reload_failed", "partial");
         assert_eq!(found, Some(result(site.0, Some(active), true)));
-        assert_eq!(error.details, ["| nginx: injected"]);
+        assert_eq!(error.details[0], "| nginx: injected");
+        assert_eq!(error.rollback, None);
         assert_eq!(error.recovery, [RELOAD]);
+        assert!(!String::from_utf8_lossy(&out.stderr).contains('✓'));
         assert_eq!(listed(site.0), Some(active));
         assert_served(site.0, !active);
         recover(&error);
@@ -399,13 +410,13 @@ fn toggle_reload_fails_as_root() {
     assert_eq!(listed(site.0), Some(false));
 }
 
-/// The rename breaks nginx's configuration, for real: other e2sp commands
-/// refuse to run then, so `recovery` undoes it.
+/// The rename breaks nginx's configuration, for real: it is undone, nginx goes
+/// on as before, could start again, and e2sp still works.
 #[test]
 #[ignore]
-fn toggle_that_breaks_nginx_can_be_undone_as_root() {
+fn toggle_that_breaks_nginx_is_undone_as_root() {
     let _root = root_test_lock();
-    let test = "toggle_that_breaks_nginx_can_be_undone_as_root";
+    let test = "toggle_that_breaks_nginx_is_undone_as_root";
     if !image_or_skip(test) {
         return;
     }
@@ -418,18 +429,13 @@ fn toggle_that_breaks_nginx_can_be_undone_as_root() {
     };
     let undone = |command, was_active: bool, content: &str, cause: &str| {
         let out = toggle(command, site.0);
-        let (error, found) = failed(command, &out, "nginx_config_failed", "partial");
-        assert_eq!(found, Some(result(site.0, Some(!was_active), true)));
+        let (error, found) = failed(command, &out, "nginx_config_failed", "rolled_back");
+        assert_eq!(found, Some(result(site.0, Some(was_active), false)));
         let details = error.details.join("\n");
         assert!(details.contains(cause), "{details}");
-        assert!(!nginx_is_valid());
-        assert_served(site.0, was_active); // Still the old configuration.
-        // No way back with e2sp itself.
-        for command in COMMANDS {
-            assert_refused(command, &toggle(command, site.0), "nginx_invalid");
-        }
-        assert_eq!(error.recovery.len(), 2);
-        recover(&error);
+        assert!(error.recovery.is_empty());
+        assert_eq!(error.rollback, Some(vec![config_step(true, None)]));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains('✓'));
         assert!(nginx_is_valid());
         assert_config(site.0, was_active, content);
         assert_served(site.0, was_active);
@@ -470,12 +476,56 @@ fn toggle_that_breaks_nginx_can_be_undone_as_root() {
     )
     .unwrap();
     let breaks = |command| {
-        let nginx = Stubs::nginx("-s reload", 1, NGINX_BREAKS);
+        let nginx = Stubs::nginx("-t", 2, NGINX_FAILS);
         nginx.e2sp(&[command, site.0, "--json"])
     };
     golden_test(&golden_dir(), E2SP, |golden| {
         golden.check("activate-breaks-nginx", 1, &breaks("activate"));
+        assert!(toggle("activate", site.0).status.success());
         golden.check("deactivate-breaks-nginx", 1, &breaks("deactivate"));
+    });
+}
+
+/// The rename breaks nginx and cannot be undone: `partial`, and `recovery`, run
+/// as given, brings the old name back.
+#[test]
+#[ignore]
+fn toggle_whose_undo_fails_as_root() {
+    let _root = root_test_lock();
+    if !image_or_skip("toggle_whose_undo_fails_as_root") {
+        return;
+    }
+    let site = spawn_static("toggle-undo.e2sp.test");
+    let config = std::fs::read_to_string(active_config(site.0)).unwrap();
+    let stuck = |command| {
+        // Restores the mode the script changes.
+        let _conf_d = TestMode::set(CONF_D, 0o755);
+        let _logs = NGINX_LOGS.map(|path| TestMode::set(path, 0o666));
+        let fail = format!("{{ chmod 0555 {CONF_D}; echo 'nginx: injected' >&2; false; }}");
+        let nginx = Stubs::nginx("-t", 2, &fail);
+        let args = [command, site.0, "--json"];
+        e2sp_limited(&WITHOUT_DAC, &args, &[("PATH", &nginx.path())])
+    };
+    let recovered = |command, out: &Output, was_active: bool| {
+        let (error, found) = failed(command, out, "nginx_config_failed", "partial");
+        assert_eq!(found, Some(result(site.0, Some(!was_active), true)));
+        let cause = "The change could not be undone: Permission denied (os error 13)";
+        assert_eq!(error.rollback, Some(vec![config_step(false, Some(cause))]));
+        assert_config(site.0, !was_active, &config);
+        assert_eq!(error.recovery.len(), 2);
+        recover(&error);
+        assert_config(site.0, was_active, &config);
+        assert_served(site.0, was_active);
+    };
+    golden_test(&golden_dir(), E2SP, |golden| {
+        let out = stuck("deactivate");
+        golden.check("deactivate-undo-fails", 1, &out);
+        recovered("deactivate", &out, true);
+        assert!(toggle("deactivate", site.0).status.success());
+        assert_served(site.0, false);
+        let out = stuck("activate");
+        golden.check("activate-undo-fails", 1, &out);
+        recovered("activate", &out, false);
     });
 }
 

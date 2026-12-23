@@ -1,3 +1,3 @@
-<DATE> [notice] <PID>: signal process started
-✗ Nginx may not have loaded the change: Nginx configuration validation failed:
+✗ Cannot activate site 'golden-toggle-fails.e2sp.test': Nginx configuration validation failed:
     | nginx: injected
+  The change was undone: the site is as it was before.

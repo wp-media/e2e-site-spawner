@@ -642,8 +642,9 @@ fn golden_toggle_refusals_as_root() {
     assert_eq!(deactivated.unwrap(), content);
 }
 
-/// The rename fails, or nginx does not take over its result: refused once, or
-/// for good because the configuration is broken now.
+/// Each step fails: the rename; the reload, once or for good
+/// (`*-config-invalid`); the check of the result (`*-not-loaded`), which undoes
+/// the rename; and that undo.
 #[test]
 #[ignore]
 fn golden_toggle_steps_fail_as_root() {
@@ -669,10 +670,18 @@ fn golden_toggle_steps_fail_as_root() {
         golden.check("deactivate-config-invalid", 1, &broken);
         let broken = reload("activate", NGINX_BREAKS);
         golden.check("activate-config-invalid", 1, &broken);
-        // `nginx -s reload` worked, but nginx refuses the configuration.
         let not_valid = |command| Stubs::nginx("-t", 2, NGINX_FAILS).e2sp(&[command, site.0]);
         let deactivate = not_valid("deactivate");
         golden.check("deactivate-not-loaded", 1, &deactivate);
+        let undo_fails = {
+            let _conf_d = TestMode::set(CONF_D, 0o755); // The script changes it.
+            let _logs = NGINX_LOGS.map(|path| TestMode::set(path, 0o666));
+            let fail = format!("{{ chmod 0555 {CONF_D}; echo 'nginx: injected' >&2; false; }}");
+            let nginx = Stubs::nginx("-t", 2, &fail);
+            let args = ["deactivate", site.0];
+            e2sp_limited(&WITHOUT_DAC, &args, &[("PATH", &nginx.path())])
+        };
+        golden.check("deactivate-undo-fails", 1, &undo_fails);
         golden.check("activate-not-loaded", 1, &not_valid("activate"));
     });
 }

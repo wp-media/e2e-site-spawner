@@ -186,7 +186,7 @@ Not covered: public DNS, Let's Encrypt's own limits and wording, IPv6 validation
 
 `*_as_root` in `tests/json_spawn.rs` (domains `json-*.e2sp.test`, `E2SP_E2E=1` only, those with SSL need the fake acme.sh): how each `spawn --json` ends. Failures are made as in the golden tests below (`tests/support/spawn_env.rs`). Some documents and logs are golden files too, in `tests/golden/json/spawn/`. A script in place of the phar records what WP-CLI gets, so the tests know the passwords and look for them in the log, in every process of the container and in its files. The `--setup` tests download wordpress.org; `first_reload_killed_at_its_limit` waits 60 s.
 
-`*_as_root` in `tests/json_toggle.rs` (domains `toggle*.e2sp.test`, `E2SP_E2E=1` only): how each `activate --json` and `deactivate --json` ends, offline; golden files in `tests/golden/json/toggle/`. A rename that breaks the configuration is made with the real nginx, also in the way only `nginx -t` notices; `recovery` is run as given, and nginx must then serve the site or not.
+`*_as_root` in `tests/json_toggle.rs` (domains `toggle*.e2sp.test`, `E2SP_E2E=1` only): how each `activate --json` and `deactivate --json` ends, offline; golden files in `tests/golden/json/toggle/`. A rename that breaks the configuration is made with the real nginx, also in the way only `nginx -t` notices, and must be undone; `recovery` is run as given, and nginx must then serve the site or not.
 
 ## Golden output tests
 

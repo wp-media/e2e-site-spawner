@@ -527,7 +527,7 @@ impl CommandError {
         Self::report(code, SiteState::Unchanged, &lines.join("\n"))
     }
 
-    /// The error of a failed `spawn`.
+    /// The error of a run that was rolled back, or tried to.
     ///
     /// # Arguments
     ///

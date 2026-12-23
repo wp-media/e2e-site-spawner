@@ -52,7 +52,7 @@ src/
 │   ├── panic_guard.rs       # panic hook (hides run-time text) and guarded(): a panic becomes `internal_error`, exit 1
 │   ├── commands.rs          # delete / update / list, SpawnSteps, checks shared with spawn
 │   ├── spawn.rs             # spawn: check_spawn (changes nothing), provision (never rolls back), transact (the one rollback)
-│   ├── toggle.rs            # deactivate / activate: rename, reload, `nginx -t` after it; what a failed one leaves
+│   ├── toggle.rs            # deactivate / activate: rename, `nginx -t` (else undo), reload, as one transaction
 │   ├── recovery.rs          # what a failed spawn leaves: `state`, `recovery` commands, rollback report (pure)
 │   ├── https_urls.rs        # update --ssl beyond the certificate: already-on-https no-op, WordPress URLs to https, resume, messages
 │   ├── spawn_checks.rs      # spawn preflight: existing SSL dir / database, DB name length (nothing changed)

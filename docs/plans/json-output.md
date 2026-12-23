@@ -270,10 +270,10 @@ Error codes and where they come from. "Rollback" = `rolled_back` or `partial`, b
 | `leftovers_found` | :876; `spawn --ssl` with an existing SSL directory (J0.4) | unchanged |
 | `database_exists` | `spawn` with an existing database (J0.4); :520 on `DbError::DatabaseExists`; `update --wp` | unchanged / rollback / unchanged |
 | `files_in_use` | :1193 | unchanged |
-| `target_exists` | :1381 | unchanged |
+| `target_exists` | :1381, also if the target appears just before the rename | unchanged |
 | `php_unavailable`, `php_undetectable` | :2207 / :2068 | unchanged |
 | `filesystem_failed` | SSL path cannot be checked (J0.4); :399, :786, :1387 (failed rename, see J4.1), :1881, :2928; rollback: :411, :418, :448, :476, :539, :551, :565 | unchanged / rollback |
-| `nginx_config_failed` | rollback: :428, :490; `delete` :1555 if every removal worked; `activate`/`deactivate` if the rename broke the configuration | rollback / partial / partial |
+| `nginx_config_failed` | rollback: :428, :490; `delete` :1555 if every removal worked; `activate`/`deactivate`: `nginx -t` after the rename | rollback / partial / rollback |
 | `nginx_reload_failed` | rollback: :434, :577; `delete` :1565 if every removal worked; `activate`/`deactivate` :1667, :1766 | rollback / partial |
 | `ssl_failed` | rollback: :457, :482 | rollback |
 | `wordpress_download_failed` | rollback: :506 (download or extraction) | rollback |
@@ -530,19 +530,22 @@ A reader of stdout or stderr that stays open but stops reading blocks e2sp while
 
 - **Shipped:** `cli::toggle` (moved out of `commands.rs`), `ToggleReport`, README "Toggle JSON output". No new code.
 - **An error with a result:** `CommandError` holds a boxed `CommandOutput` (`result`, `warnings`, `if_lost`) that is not serialized as part of `error`. `with_output` sets it, `with_recovery` sets `recovery` without a rollback. A lost document prints `recovery`, then `if_lost`. J4.2 and J5 use the same.
-- **After the rename** (it is never undone by e2sp itself; state always `partial`, `changed: true`):
+- **One transaction:** rename → `nginx -t` → reload. `✓ … successfully` is printed only after the last step.
 
-| `nginx -s reload` | `nginx -t` after it | `error.code` | `recovery` |
-|---|---|---|---|
-| works | passes | none | |
-| works or fails | refuses the configuration | `nginx_config_failed` | `mv -n <new name> <old name>`, `nginx -t && nginx -s reload` |
-| fails | passes | `nginx_reload_failed` | `nginx -t && nginx -s reload` |
-| works or fails | could not run or hung | `nginx_reload_failed` | same |
-| hung or could not run | not run | `nginx_reload_failed` | same |
+| Step that fails | `error.code` | State, `changed` | `rollback` | `recovery` |
+|---|---|---|---|---|
+| Rename, target appeared meanwhile | `target_exists` | `unchanged`, `result: null` | `null` | |
+| Rename, otherwise | `filesystem_failed` | `unchanged`, `false`; `partial`, `true` if both files exist | `null` | |
+| `nginx -t`: refused, hung or could not run | `nginx_config_failed` | `rolled_back`, `false` | `nginx_config`, ok | |
+| The undo as well | `nginx_config_failed` | `partial`, `true` if the new name exists | `nginx_config`, failed | rename back, `nginx -t && nginx -s reload`; none if something else changed the files |
+| Reload | `nginx_reload_failed` | `partial`, `true` | `null` | `nginx -t && nginx -s reload` |
 
-- **Why undo:** with a broken configuration every e2sp command but `list` refuses to run, the opposite toggle included. The configuration was valid before the rename.
-- **Fixed on the way, human mode too:** `nginx -s reload` exits 0 although the running nginx then refuses the configuration, if the fault is not found by parsing (seen: `limit_req` with a zone that the deactivated config defined). Both commands said "successfully", exit 0, and e2sp was blocked from then on. Now `nginx -t` runs after each rename: exit 1 and `✗ Nginx may not have loaded the change: …`. All other human output is as before.
-- **Failed rename:** `filesystem_failed`, `unchanged`, with a `result` (`changed: false`). `partial` with `recovery: []` only if the target exists afterwards and the error is not "exists": without `renameat2` the rename is a link and an unlink.
+- **An unfinished check undoes too:** the running nginx has not loaded the change, so going back is safe, while an unchecked configuration could keep nginx from starting. For the same reason no reload follows an undo.
+- **No check after the reload:** the one before it sees the same files. It is needed because `nginx -s reload` exits 0 for faults that only the running nginx finds (seen: `limit_req` with a zone that the deactivated config defined). A `listen` port held by another program escapes both; the README says so.
+- **A failed reload is not undone:** the configuration is valid and what the user asked for; only the reload, or a start of nginx, is missing.
+- **`result` is read from the disk** after a success and after every failure from the rename on, never derived from what should be there.
+- **Recovery** checks that the old name is free: `mv -n` alone skips an existing one and exits 0.
+- **Human output changed on purpose:** the undo; a hint after a failed reload; no `✓` before a failure.
 - **Tests:** `tests/json_toggle.rs`, golden files in `tests/golden/json/toggle/`; human golden cases `activate-*` and `deactivate-*`, recorded before the change.
 
 ### J4.2: `delete --json`
