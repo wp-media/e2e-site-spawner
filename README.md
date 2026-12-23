@@ -295,7 +295,7 @@ nginx must accept the configuration after the rename (`nginx -t`): if not, e.g. 
 }
 ```
 
-- `exists`: the site has an nginx config, active or not. `deactivate` of an unknown site is no error: `ok: true`, `exists: false`, `active: null`.
+- `exists`: `<site>.conf` or `<site>.conf.deactivated` exists, whatever it is; `list` leaves out what is no site config, e.g. a directory of that name. `deactivate` of an unknown site is no error: `ok: true`, `exists: false`, `active: null`.
 - `active`: the `.conf` name exists now. nginx follows a moment after e2sp has ended. `ok: true` means that `nginx -t` and the reload command worked, not that the running nginx took it over: what neither can see, e.g. a `listen` port held by another program, is only in nginx's error log.
 - `changed`: this run renamed the config, and that was not undone. `false` with `ok: true`: it was in that state already.
 
