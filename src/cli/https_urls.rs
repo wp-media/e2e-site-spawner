@@ -111,7 +111,7 @@ impl UpdateRun {
     ///
     /// * `steps` - The steps that ran.
     /// * `outcomes` - Their outcomes, in the same order.
-    /// * `apply` - Result of `cli::commands::finish_update`.
+    /// * `apply` - Result of `cli::update::finish_update`.
     pub(super) fn collect(
         steps: &[UpdateStep],
         outcomes: &[UpdateStepOutcome],

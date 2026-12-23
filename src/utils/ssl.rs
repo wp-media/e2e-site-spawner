@@ -1478,7 +1478,7 @@ pub fn print_acme_tracking_note(site_name: &str, command: &str) {
 ///
 /// Works in conjunction with:
 /// - [`generate_ssl`] - Creates the certificates this function checks for
-/// - [`crate::cli::commands::update_site`] - Its `update_with_ssl` step uses this to
+/// - [`crate::cli::update::update_site`] - Its `update_with_ssl` step uses this to
 ///   prevent duplicate SSL setup
 /// - [`crate::cli::delete::delete_site`] - Should remove files this function checks
 ///

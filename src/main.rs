@@ -41,7 +41,7 @@ use crate::utils::setup_profile::NamedProfile;
 use crate::utils::term::{err, out};
 use crate::utils::wp_cli::{ParentFault, WpCliError, check_phar};
 use cli::args::site_name;
-use cli::commands::{list_sites, update_site};
+use cli::commands::list_sites;
 use cli::delete::delete_site;
 use cli::json_output::{StdoutGuard, asks_for_json};
 use cli::locking::with_host_lock;
@@ -51,6 +51,7 @@ use cli::outcome::{
 use cli::panic_guard::{guarded, install_hook};
 use cli::spawn::spawn_site;
 use cli::toggle::{activate_site, deactivate_site};
+use cli::update::update_site;
 use std::path::Path;
 use std::process::ExitCode;
 

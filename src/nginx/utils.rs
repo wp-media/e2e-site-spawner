@@ -875,7 +875,7 @@ pub fn list_site_config_entries(dir: &str) -> Result<Vec<SiteConfigEntry>, Strin
 ///   `.conf.deactivated` with it, so [`crate::cli::delete::delete_site`],
 ///   [`crate::cli::toggle::deactivate_site`],
 ///   [`crate::cli::toggle::activate_site`] and
-///   [`crate::cli::commands::update_site`] refuse unmanaged configs
+///   [`crate::cli::update::update_site`] refuse unmanaged configs
 /// - [`crate::cli::commands::list_sites`]: Shows management status for all sites
 ///
 /// # Related Functions

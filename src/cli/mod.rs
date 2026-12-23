@@ -45,6 +45,9 @@ mod spawn_checks;
 /// `deactivate` and `activate`.
 pub mod toggle;
 
+/// `update`: checks, steps, final nginx result, switch to https URLs, setup.
+pub mod update;
+
 /// `update` sub-steps and their outcomes, shared by [`commands`] and
 /// [`setup::update`].
 mod update_steps;

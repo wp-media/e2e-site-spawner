@@ -566,9 +566,9 @@ impl AfterSteps {
     ///
     /// * `steps` - The requested steps.
     /// * `outcomes` - Their outcomes, in the same order.
-    /// * `apply` - Result of `cli::commands::finish_update`.
+    /// * `apply` - Result of `cli::update::finish_update`.
     /// * `https_before` - e2sp's HTTPS block before any step ran.
-    /// * `ssl_dir_referenced` - From `cli::commands::ssl_dir_referenced`.
+    /// * `ssl_dir_referenced` - From `cli::update::ssl_dir_referenced`.
     pub(in crate::cli) fn collect(
         steps: &[UpdateStep],
         outcomes: &[UpdateStepOutcome],
@@ -661,9 +661,9 @@ struct Rerun {
 ///
 /// * `steps` - The requested steps.
 /// * `outcomes` - Their outcomes, in the same order.
-/// * `apply` - Result of `cli::commands::finish_update`.
+/// * `apply` - Result of `cli::update::finish_update`.
 /// * `ssl_dir_referenced` - The config on disk references the site's SSL
-///   directory (see `cli::commands::ssl_dir_referenced`).
+///   directory (see `cli::update::ssl_dir_referenced`).
 fn rerun_plan(
     steps: &[UpdateStep],
     outcomes: &[UpdateStepOutcome],
@@ -778,7 +778,7 @@ fn skipped_setup_lines(site_name: &str, rerun: &Rerun, profile_name: &str) -> Ve
 /// # Arguments
 ///
 /// * `nginx_config` - The updated site.
-/// * `prepared` - From `cli::commands::prepare_update_setup_for`.
+/// * `prepared` - From `cli::update::prepare_update_setup_for`.
 /// * `after` - State left by the update steps.
 ///
 /// # Returns

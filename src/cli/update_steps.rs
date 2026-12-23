@@ -1,6 +1,6 @@
 //! The sub-steps `update` can run and how they left Nginx (pure data).
 //!
-//! Shared by [`crate::cli::commands::update_site`], which runs the steps
+//! Shared by [`crate::cli::update::update_site`], which runs the steps
 //! (`UpdateStep::run` lives there, next to the I/O it calls), and
 //! [`crate::cli::setup::update`], which plans an `update --setup` re-run
 //! from their outcomes. Keeping them here makes that dependency one-way.
@@ -10,7 +10,7 @@ use crate::utils::php::PhpVersion;
 
 /// Whether a successful `update` sub-step modified the site's Nginx config.
 ///
-/// Lets [`crate::cli::commands::update_site`] decide if Nginx must be
+/// Lets [`crate::cli::update::update_site`] decide if Nginx must be
 /// validated and reloaded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum NginxChange {
@@ -23,7 +23,7 @@ pub(super) enum NginxChange {
 /// One sub-step `update` can run, with what it needs to run.
 ///
 /// Adding a step means adding a variant, its [`UpdateStep::nginx_change`] arm,
-/// its `UpdateStep::run` arm (in `cli::commands`), and its place in
+/// its `UpdateStep::run` arm (in `cli::update`), and its place in
 /// [`UpdateStep::requested`]; the compiler flags every match to update.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum UpdateStep {
@@ -92,7 +92,7 @@ impl UpdateStep {
     ///
     /// [`NginxChange::Changed`] for steps that rewrite the site's config (a
     /// PHP switch to the version already in use is reported as unchanged by
-    /// `UpdateStep::run` in `cli::commands`).
+    /// `UpdateStep::run` in `cli::update`).
     pub(super) fn nginx_change(&self) -> NginxChange {
         match self {
             Self::Php(_) | Self::Ssl => NginxChange::Changed,
@@ -108,7 +108,7 @@ pub(super) enum StepFailure {
     /// restored), or the step was skipped.
     ConfigIntact,
     /// The step wrote the config and could not restore it;
-    /// `cli::commands::finish_update` must retry restoring the pre-update
+    /// `cli::update::finish_update` must retry restoring the pre-update
     /// config.
     ConfigLeftModified,
     /// The step's feature already exists (refused before any change, so the
@@ -121,7 +121,7 @@ impl StepFailure {
     ///
     /// # Arguments
     ///
-    /// * `restored` - Result of `cli::commands::restore_nginx_config` (or a
+    /// * `restored` - Result of `cli::update::restore_nginx_config` (or a
     ///   rollback built on it).
     ///
     /// # Returns
@@ -140,7 +140,7 @@ impl StepFailure {
 /// step failed (already reported).
 pub(super) type UpdateStepOutcome = Result<NginxChange, StepFailure>;
 
-/// Where `cli::commands::finish_update` left Nginx.
+/// Where `cli::update::finish_update` left Nginx.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum NginxApply {
     /// No step changed the config; Nginx was left alone.
@@ -153,7 +153,7 @@ pub(super) enum NginxApply {
     /// The pre-update config was written back (not reloaded): every change of
     /// this update to the config file is undone; files the successful steps
     /// created are kept. After `--php` with `--ssl` Nginx may still run the
-    /// new PHP version (`cli::commands::RunningNginx`).
+    /// new PHP version (`cli::update::RunningNginx`).
     Restored,
     /// Writing the pre-update config back failed (reported as CRITICAL).
     RestoreFailed,
@@ -169,7 +169,7 @@ impl NginxApply {
     ///
     /// # Arguments
     ///
-    /// * `restored` - Result of `cli::commands::restore_pre_update_config`.
+    /// * `restored` - Result of `cli::update::restore_pre_update_config`.
     pub(super) fn after_restore(restored: Result<(), ()>) -> Self {
         match restored {
             Ok(()) => Self::Restored,
