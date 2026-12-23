@@ -8,7 +8,7 @@ use std::path::Path;
 use crate::cli::commands::{
     NewSiteAction, SpawnSteps, build_spawn_config, check_fpm_available, check_name_and_paths,
     check_name_conflict, check_nginx_configuration, check_site_name, check_spawn_obstacle,
-    database_report, deactivated_spawn_refusal, leftover_hint,
+    database_report, deactivated_spawn_refusal, install_failure_code, leftover_hint,
 };
 use crate::cli::outcome::{
     CommandError, CommandOutput, ErrorCode, Outcome, Report, SiteState, SpawnReport, WarningCode,
@@ -331,15 +331,20 @@ fn check_spawn(
 ///
 /// # Errors
 ///
-/// `site_deactivated`; `site_exists` for an active config; `leftovers_found` for
-/// a directory without any config: no other command takes that for a site
-/// either. Printed.
+/// `site_deactivated`, or `site_not_managed` if the deactivated config is not
+/// e2sp's, which `activate` refuses; `site_exists` for an active config;
+/// `leftovers_found` for a directory without any config: no other command takes
+/// that for a site either. Printed.
 fn check_name_unused(config: &NginxConfig) -> Result<(), CommandError> {
     let site_name = &config.site_name;
     let configs = SiteConfigs::inspect(&config.nginx_config_file_path);
     let has_active = configs.active != ConfigFileState::Absent;
     if !has_active && let Some(lines) = deactivated_spawn_refusal(site_name, &configs) {
-        return Err(CommandError::refusal(ErrorCode::SiteDeactivated, &lines));
+        let code = match configs.deactivated {
+            ConfigFileState::Managed => ErrorCode::SiteDeactivated,
+            _ => ErrorCode::SiteNotManaged,
+        };
+        return Err(CommandError::refusal(code, &lines));
     }
     // An active config that cannot be looked up counts as one.
     if has_active {
@@ -767,7 +772,7 @@ fn add_https_block(
 ///
 /// # Errors
 ///
-/// `wordpress_download_failed`, `database_exists`, `database_failed` or
+/// See [`install_failure_code`]; `database_exists`, `database_failed` or
 /// `filesystem_failed`.
 fn install_wordpress(
     config: &NginxConfig,
@@ -801,19 +806,19 @@ fn create_uploads_directory(config: &NginxConfig) -> Result<(), ProvisionError> 
 ///
 /// # Errors
 ///
-/// `wordpress_download_failed`.
+/// See [`install_failure_code`].
 fn download_wordpress(config: &NginxConfig, url: &DownloadUrl) -> Result<(), ProvisionError> {
     sites::put_wordpress_in_site_directory(&config.root, url)
-        .map_err(|e| download_failed(&e, config))?;
+        .map_err(|e| files_not_installed(&e, config))?;
     out!("✓ WordPress installed successfully in site directory");
     Ok(())
 }
 
-/// The error for WordPress files that were not installed:
-/// `wordpress_download_failed`, with the download directory if that is left.
-fn download_failed(error: &FileCreationError, config: &NginxConfig) -> ProvisionError {
+/// The error for WordPress files that were not installed, with the download
+/// directory if that is left.
+fn files_not_installed(error: &FileCreationError, config: &NginxConfig) -> ProvisionError {
     let text = format!("✗ Failed to install WordPress: {error}");
-    ProvisionError::report(ErrorCode::WordpressDownloadFailed, text)
+    ProvisionError::report(install_failure_code(error), text)
         .leaving(Left::by_creation(error, config))
 }
 
@@ -957,6 +962,7 @@ fn setup_failed(text: String) -> ProvisionError {
 mod tests {
     use super::*;
     use crate::cli::outcome::StepCode;
+    use crate::constants::NGINX_HTTP_CONFIG_MARKER;
     use std::cell::{Cell, RefCell};
     use std::path::PathBuf;
 
@@ -1246,8 +1252,9 @@ mod tests {
     fn steps_whose_program_fails_have_their_own_code() {
         let why = || "x".to_string();
         let plain = || FileCreationError::FileWriteFailed(why());
-        let left = FileCreationError::DownloadLeft {
-            cause: Box::new(plain()),
+        let download = || FileCreationError::DownloadFailed(why());
+        let left = |cause| FileCreationError::DownloadLeft {
+            cause: Box::new(cause),
             path: "/tmp/e2sp-wp-download-1-2".into(),
         };
         let config = config();
@@ -1266,13 +1273,23 @@ mod tests {
             ),
             (ssl_failed("x"), ErrorCode::SslFailed, clean),
             (
-                download_failed(&plain(), &config),
+                files_not_installed(&download(), &config),
                 ErrorCode::WordpressDownloadFailed,
                 clean,
             ),
             (
-                download_failed(&left, &config),
+                files_not_installed(&left(download()), &config),
                 ErrorCode::WordpressDownloadFailed,
+                partial,
+            ),
+            (
+                files_not_installed(&plain(), &config),
+                ErrorCode::FilesystemFailed,
+                clean,
+            ),
+            (
+                files_not_installed(&left(plain()), &config),
+                ErrorCode::FilesystemFailed,
                 partial,
             ),
             (setup_failed(why()), ErrorCode::WordpressSetupFailed, clean),
@@ -1392,7 +1409,7 @@ mod tests {
         assert_eq!(check_name_unused(&config), Ok(()));
 
         let deactivated = format!("{}.deactivated", config.nginx_config_file_path);
-        std::fs::write(&deactivated, "").unwrap();
+        std::fs::write(&deactivated, NGINX_HTTP_CONFIG_MARKER).unwrap();
         let refused = check_name_unused(&config).unwrap_err();
         assert_eq!(refused.code(), ErrorCode::SiteDeactivated);
 
@@ -1413,6 +1430,24 @@ mod tests {
         std::fs::remove_file(&config.nginx_config_file_path).unwrap();
         std::fs::create_dir(&config.root).unwrap();
         assert_eq!(code(&config), ErrorCode::LeftoversFound);
+    }
+
+    /// `activate` would refuse it as well, so the code must not promise that.
+    #[test]
+    fn a_deactivated_config_of_somebody_else_is_not_managed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap().to_string();
+        let config = NginxConfig::new("a.test".into(), root.clone(), root, false);
+        let deactivated = format!("{}.deactivated", config.nginx_config_file_path);
+        let code = || check_name_unused(&config).unwrap_err().code();
+        std::fs::write(&deactivated, "server {}").unwrap();
+        assert_eq!(code(), ErrorCode::SiteNotManaged);
+        std::fs::remove_file(&deactivated).unwrap();
+        std::fs::create_dir(&deactivated).unwrap();
+        assert_eq!(code(), ErrorCode::SiteNotManaged);
+        // Its directory changes nothing.
+        std::fs::create_dir(&config.root).unwrap();
+        assert_eq!(code(), ErrorCode::SiteNotManaged);
     }
 
     #[test]

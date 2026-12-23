@@ -24,10 +24,30 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(60);
 /// than PHP.
 const HOST_CLIENT_OPTIONS: &str = "--defaults";
 
-/// First the database that is in use, then its tables and views, one per line:
-/// kind, tab, name.
-const LIST_SQL: &str = "SELECT DATABASE(); SELECT table_type, table_name \
-     FROM information_schema.tables WHERE table_schema = DATABASE()";
+/// First the database that is in use, then its tables and views and its programs,
+/// one per line: kind ([`PROGRAM`] for a routine, event or trigger), tab, name.
+/// Only what the site's account may see: see [`SEES_ALL_SQL`].
+const LIST_SQL: &str = "SELECT DATABASE(); \
+     SELECT table_type, table_name FROM information_schema.tables WHERE table_schema = DATABASE(); \
+     SELECT 'PROGRAM', routine_name FROM information_schema.routines WHERE routine_schema = DATABASE(); \
+     SELECT 'PROGRAM', event_name FROM information_schema.events WHERE event_schema = DATABASE(); \
+     SELECT 'PROGRAM', trigger_name FROM information_schema.triggers WHERE trigger_schema = DATABASE()";
+
+/// Answers `1` if the site's account has the three rights on the whole database
+/// with which the server shows it all routines, events and triggers, and all
+/// tables too. A reset also deletes what is hidden from the account (both
+/// measured on MariaDB 11.8 and MySQL 8.4).
+///
+/// Every grant whose name (a pattern) matches the database must have all three, as
+/// the server goes by the most specific one. The grant e2sp makes has them. Rights
+/// from elsewhere (global, a role) do not count: then a person looks.
+const SEES_ALL_SQL: &str = "SELECT SUM(privilege_type IN ('EXECUTE', 'EVENT', 'TRIGGER')) \
+     = 3 * COUNT(DISTINCT table_schema) FROM information_schema.schema_privileges \
+     WHERE grantee = CONCAT('''', REPLACE(CURRENT_USER(), '@', '''@'''), '''') \
+     AND DATABASE() LIKE table_schema";
+
+/// Kind of a routine, an event or a trigger in the answer to [`LIST_SQL`].
+const PROGRAM: &str = "PROGRAM";
 
 /// `table_type` of a real table, in contrast to a view or a sequence.
 const BASE_TABLE: &str = "BASE TABLE";
@@ -58,8 +78,9 @@ pub struct Unfinished {
     pub database: String,
     /// Name of the site's options table.
     pub options_table: String,
-    /// Why a reset may lose something; `None` if it is proven that it cannot:
-    /// there are only tables of this WordPress, all empty.
+    /// Why a reset may lose something; `None` if there are only tables of this
+    /// WordPress, all empty as far as the server can tell: it shows neither rows
+    /// of an open transaction nor those of a table with a damaged index.
     pub doubt: Option<Doubt>,
 }
 
@@ -68,19 +89,25 @@ pub struct Unfinished {
 pub enum Doubt {
     /// There are tables or views that no `core install` with this prefix makes.
     OtherTables,
+    /// There are routines, events or triggers: WordPress makes none.
+    Programs,
     /// A table has rows.
     Rows,
     /// Nobody can tell whether the tables have rows.
     Unknown,
+    /// There may be more than the site's account can see.
+    Hidden,
 }
 
-/// The tables of a database, from [`LIST_SQL`].
+/// What is in a database, from [`LIST_SQL`].
 #[derive(Debug, PartialEq, Eq)]
 struct Listing {
     /// Name of the database.
     database: String,
     /// Kind and name of each table and view.
     tables: Vec<(String, String)>,
+    /// Whether there is any routine, event or trigger.
+    has_programs: bool,
 }
 
 impl Listing {
@@ -93,8 +120,14 @@ impl Listing {
             let (kind, name) = line.split_once('\t')?;
             Some((kind.to_string(), name.to_string()))
         };
-        let tables = lines.map(table).collect::<Option<_>>()?;
-        Some(Self { database, tables })
+        let found: Vec<(String, String)> = lines.map(table).collect::<Option<_>>()?;
+        let (programs, tables): (Vec<_>, _) =
+            found.into_iter().partition(|(kind, _)| kind == PROGRAM);
+        Some(Self {
+            database,
+            tables,
+            has_programs: !programs.is_empty(),
+        })
     }
 
     /// Whether there is a table or view `name`. In any letter case, as some
@@ -170,8 +203,12 @@ fn doubt_about(runner: &impl RunStep, listing: &Listing, prefix: &str) -> Option
     if !listing.is_core_only(prefix) {
         return Some(Doubt::OtherTables);
     }
+    if listing.has_programs {
+        return Some(Doubt::Programs);
+    }
     match query_flag(runner, &listing.any_row_sql()) {
-        Some(false) => None,
+        Some(false) if query_flag(runner, SEES_ALL_SQL) == Some(true) => None,
+        Some(false) => Some(Doubt::Hidden),
         Some(true) => Some(Doubt::Rows),
         None => Some(Doubt::Unknown),
     }
@@ -246,7 +283,10 @@ mod tests {
         address: Option<&'static str>,
         /// To the query for rows.
         flag: Option<&'static str>,
-        /// The queries it was asked, apart from [`LIST_SQL`].
+        /// To [`SEES_ALL_SQL`].
+        sees_all: Option<&'static str>,
+        /// The queries it was asked, apart from [`LIST_SQL`] and
+        /// [`SEES_ALL_SQL`].
         asked: RefCell<Vec<String>>,
     }
 
@@ -262,6 +302,13 @@ mod tests {
                 ["db", "query", sql, "--skip-column-names", "--defaults"] if sql == LIST_SQL => {
                     self.list.clone()
                 }
+                [
+                    "db",
+                    "query",
+                    SEES_ALL_SQL,
+                    "--skip-column-names",
+                    "--defaults",
+                ] => self.sees_all.map(String::from),
                 ["db", "query", sql, "--skip-column-names", "--defaults"] => {
                     self.asked.borrow_mut().push(sql.to_string());
                     let is_address = sql.contains("siteurl");
@@ -287,6 +334,7 @@ mod tests {
             list: Some(format!("wp_a_test\n{}", lines.collect::<String>())),
             address: Some("0\n"),
             flag,
+            sees_all: Some("1\n"),
             asked: RefCell::default(),
         }
     }
@@ -345,6 +393,36 @@ mod tests {
             let mut site = site(&[], Some("0"));
             site.list = Some(format!("wp_a_test\n{kind}\twp_users\n"));
             assert_eq!(find_unfinished(&site), unfinished(Some(Doubt::OtherTables)));
+        }
+    }
+
+    /// Whatever the tables are; without a table it is none of our business.
+    #[test]
+    fn a_routine_event_or_trigger_is_a_doubt() {
+        let mut found = site(&["wp_users"], Some("0"));
+        found
+            .list
+            .as_mut()
+            .unwrap()
+            .push_str("PROGRAM\twp_options\n");
+        // Its name is not taken for that of a table.
+        found.address = None;
+        assert_eq!(find_unfinished(&found), unfinished(Some(Doubt::Programs)));
+        assert!(found.asked.borrow().is_empty());
+        let mut alone = site(&[], Some("0"));
+        alone.list = Some("wp_a_test\nPROGRAM\tp\n".into());
+        assert_eq!(find_unfinished(&alone), None);
+    }
+
+    #[test]
+    fn what_the_account_may_not_see_is_a_doubt() {
+        for sees_all in [Some("0\n"), Some("NULL\n"), Some(""), None] {
+            let mut site = site(&["wp_users"], Some("0"));
+            site.sees_all = sees_all;
+            assert_eq!(find_unfinished(&site), unfinished(Some(Doubt::Hidden)));
+            // Data that is seen says more.
+            site.flag = Some("1");
+            assert_eq!(find_unfinished(&site), unfinished(Some(Doubt::Rows)));
         }
     }
 

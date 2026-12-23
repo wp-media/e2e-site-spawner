@@ -202,6 +202,21 @@ pub(super) fn leftover_hint(error: &FileCreationError) -> Option<String> {
     }
 }
 
+/// The stable code for WordPress files that were not installed (pure):
+/// `wordpress_download_failed` if another download may help, i.e. it failed or
+/// brought no intact archive, else `filesystem_failed`.
+///
+/// # Arguments
+///
+/// * `error` - From [`crate::utils::sites::put_wordpress_in_site_directory`].
+pub(super) fn install_failure_code(error: &FileCreationError) -> ErrorCode {
+    if error.is_download_failure() {
+        ErrorCode::WordpressDownloadFailed
+    } else {
+        ErrorCode::FilesystemFailed
+    }
+}
+
 /// Message for `spawn` refusing a name whose `<site>.conf.deactivated`
 /// exists (pure): a new `<site>.conf` would leave two configs, so the site
 /// could never be activated again (`activate` refuses to overwrite).

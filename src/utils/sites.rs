@@ -62,6 +62,8 @@ pub enum FileCreationError {
     DirectoryCreationFailed(String),
     /// File write operation failed
     FileWriteFailed(String),
+    /// The WordPress archive could not be downloaded, or is not proven intact
+    DownloadFailed(String),
     /// Failed to set file or directory permissions
     PermissionSetFailed(String),
     /// Detected attempt at path traversal attack
@@ -95,7 +97,9 @@ impl std::fmt::Display for FileCreationError {
             FileCreationError::DirectoryCreationFailed(msg) => {
                 write!(f, "Failed to create directory: {}", msg)
             }
-            FileCreationError::FileWriteFailed(msg) => write!(f, "Failed to write file: {}", msg),
+            FileCreationError::FileWriteFailed(msg) | FileCreationError::DownloadFailed(msg) => {
+                write!(f, "Failed to write file: {}", msg)
+            }
             FileCreationError::PermissionSetFailed(msg) => {
                 write!(f, "Failed to set permissions: {}", msg)
             }
@@ -112,6 +116,19 @@ impl std::fmt::Display for FileCreationError {
 }
 
 impl std::error::Error for FileCreationError {}
+
+impl FileCreationError {
+    /// Whether the cause is [`Self::DownloadFailed`], whatever was left.
+    pub fn is_download_failure(&self) -> bool {
+        match self {
+            Self::DownloadFailed(_) => true,
+            Self::Leftover { cause, .. } | Self::DownloadLeft { cause, .. } => {
+                cause.is_download_failure()
+            }
+            _ => false,
+        }
+    }
+}
 
 /// Groups of related steps for coordinated rollback.
 ///
@@ -751,6 +768,28 @@ fn curl_download_args(url: &str, dest: &Path, limits: &DownloadLimits) -> Vec<Os
     args
 }
 
+/// `tar` with what runs it unprivileged (`tools.tar_prefix`), without arguments.
+fn tar_argv(tools: DownloadTools) -> Vec<OsString> {
+    let mut argv: Vec<OsString> = tools.tar_prefix.iter().map(OsString::from).collect();
+    argv.push(tools.tar.into());
+    argv
+}
+
+/// Whether `archive` is proven intact: the same tar reads all of it, without
+/// writing anything. Needed only after a failed extraction, to tell a damaged
+/// archive from a site directory (or disk) that cannot be written: tar's exit
+/// code is the same for both. Seconds, at most `tools.extract_timeout`.
+///
+/// # Returns
+///
+/// `false` also if tar cannot be run.
+fn archive_is_intact(archive: &Path, tools: DownloadTools) -> bool {
+    let mut argv = tar_argv(tools);
+    argv.extend(["-tzf", "-"].map(OsString::from));
+    fs::File::open(archive)
+        .is_ok_and(|file| run_tool(&argv, Some(file), tools.extract_timeout).is_ok())
+}
+
 /// Builds the full argv (`tools.tar_prefix`, then `tar`) that extracts the
 /// gzip archive read from stdin into `dest`, dropping the archive's top-level
 /// `wordpress/` directory. Stdin, because the unprivileged tar cannot read
@@ -759,8 +798,7 @@ fn curl_download_args(url: &str, dest: &Path, limits: &DownloadLimits) -> Vec<Os
 /// so the archive's modes (0644/0755) apply whatever umask root runs with
 /// (an unprivileged tar would otherwise mask them, e.g. 0600/0700 under 077).
 fn tar_extract_argv(tools: DownloadTools, dest: &Path) -> Vec<OsString> {
-    let mut argv: Vec<OsString> = tools.tar_prefix.iter().map(OsString::from).collect();
-    argv.push(tools.tar.into());
+    let mut argv = tar_argv(tools);
     argv.extend(["-xzf", "-", "-C"].map(OsString::from));
     argv.push(dest.into());
     argv.extend(
@@ -814,7 +852,7 @@ fn run_tool(
 /// ([`DownloadLimits::backstop`]) deliberately does not match it: curl
 /// ignoring its own limits is no network blip.
 fn download_error(error: ToolError) -> FileCreationError {
-    FileCreationError::FileWriteFailed(match error {
+    FileCreationError::DownloadFailed(match error {
         ToolError::Spawn(e) => format!("Failed to execute curl: {e}"),
         ToolError::Exit { status, stderr } => {
             format!("Command failed with status {status}:{}", quoted(&stderr))
@@ -825,9 +863,20 @@ fn download_error(error: ToolError) -> FileCreationError {
     })
 }
 
-/// Maps a failed `tar` run to the user-facing error.
-fn extract_error(error: ToolError) -> FileCreationError {
-    FileCreationError::FileWriteFailed(match error {
+/// Maps a failed `tar` run to the user-facing error, whose text is the same
+/// for both causes.
+///
+/// # Arguments
+///
+/// * `error` - How tar failed.
+/// * `intact` - From [`archive_is_intact`]: then the archive is not the cause.
+fn extract_error(error: ToolError, intact: bool) -> FileCreationError {
+    let failure = if intact {
+        FileCreationError::FileWriteFailed
+    } else {
+        FileCreationError::DownloadFailed
+    };
+    failure(match error {
         ToolError::Spawn(e) => format!("Failed to execute tar: {e}"),
         ToolError::Exit { status, stderr } => {
             format!(
@@ -868,7 +917,7 @@ fn fetch_and_unpack(
         Some(file),
         tools.extract_timeout,
     )
-    .map_err(extract_error)
+    .map_err(|e| extract_error(e, archive_is_intact(archive, tools)))
 }
 
 /// Combines the install result with the download directory's removal: the
@@ -900,9 +949,12 @@ fn with_cleanup(
 /// # Errors
 ///
 /// [`FileCreationError::InvalidPath`] if `site_root` is relative (the tools
-/// run from `/`); [`FileCreationError::FileWriteFailed`] if the private
-/// directory cannot be created, curl or tar cannot run or fail, or the
-/// directory cannot be removed after a successful install.
+/// run from `/`); [`FileCreationError::DownloadFailed`] if curl cannot run or
+/// fails, or the archive cannot be extracted and is not proven intact;
+/// [`FileCreationError::FileWriteFailed`] if an intact one cannot be extracted,
+/// or the private directory cannot be created or, after a successful install,
+/// removed. The last two in [`FileCreationError::DownloadLeft`] if the directory
+/// stays.
 fn download_and_extract(
     site_root: &Path,
     url: &str,
@@ -959,11 +1011,11 @@ fn download_and_extract(
 ///
 /// # Errors
 ///
-/// [`FileCreationError::FileWriteFailed`] if the download fails after all
-/// retries (network, HTTP error, timeout), the directory is not writable, the
-/// archive cannot be extracted (including where the web server user cannot
-/// write) or the extraction outlives [`WORDPRESS_EXTRACT_TIMEOUT`] (killed),
-/// or `curl`/`tar`/`runuser` are missing;
+/// [`FileCreationError::DownloadFailed`] if the download fails after all
+/// retries (network, HTTP error, timeout), the archive is damaged, or
+/// `curl`/`tar`/`runuser` are missing; [`FileCreationError::FileWriteFailed`] if
+/// an intact archive cannot be extracted (including where the web server user
+/// cannot write) or that outlives [`WORDPRESS_EXTRACT_TIMEOUT`] (killed);
 /// [`FileCreationError::InsufficientPermissions`] if `/tmp` is not a
 /// root-owned, sticky (or not world-writable) directory.
 pub fn put_wordpress_in_site_directory(
@@ -3825,7 +3877,7 @@ require_once ABSPATH . 'wp-settings.php';
             "{download}"
         );
         assert!(!ci_would_retry(&download), "{download}");
-        let extract = extract_error(timed_out()).to_string();
+        let extract = extract_error(timed_out(), true).to_string();
         assert!(
             extract
                 .contains("Extracting the WordPress archive timed out after 665 s and was killed"),
@@ -4007,6 +4059,86 @@ require_once ABSPATH . 'wp-settings.php';
         );
         assert!(!ci_would_retry(&msg), "{msg}");
         f.assert_temp_clean();
+    }
+
+    /// Only another download helps against a damaged archive, and only then the
+    /// failure counts as one of the download.
+    #[test]
+    fn a_damaged_archive_is_a_failed_download_but_an_unusable_site_directory_is_not() {
+        let f = DownloadFixture::new();
+        let tarball = fake_wordpress_tarball(f.src.path());
+        let url = file_url(&tarball);
+        let is_download_failure = |site: &Path| {
+            let error = f.run(site, &url).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Extracting the WordPress archive failed")
+            );
+            f.assert_temp_clean();
+            error.is_download_failure()
+        };
+        let absent = f.site.path().join("absent");
+        assert!(!is_download_failure(&absent), "intact");
+        // A file of the archive cannot be written: a directory has its name.
+        let taken = f.site.path().join("index.php/x");
+        fs::create_dir_all(taken).unwrap();
+        assert!(!is_download_failure(f.site.path()), "intact");
+
+        let whole = fs::read(&tarball).unwrap();
+        let cut = &whole[..whole.len() - 9];
+        for damaged in [cut, b"<html>not an archive</html>", b""] {
+            fs::write(&tarball, damaged).unwrap();
+            assert!(is_download_failure(&absent), "{} bytes", damaged.len());
+        }
+    }
+
+    #[test]
+    fn an_intact_archive_that_hangs_is_no_failed_download() {
+        let f = DownloadFixture::new();
+        let url = file_url(&fake_wordpress_tarball(f.src.path()));
+        let tools = |script| DownloadTools {
+            tar_prefix: script,
+            extract_timeout: std::time::Duration::from_secs(1),
+            ..TEST_TOOLS
+        };
+        // `$1` is the first option of tar: this one hangs only while it writes.
+        let writes = tools(&["sh", "-c", "[ $1 = -tzf ] || sleep 30; exec \"$0\" \"$@\""]);
+        let error = f.run_with(f.site.path(), &url, writes).unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error}");
+        assert!(!error.is_download_failure());
+        // Nobody can tell what is wrong.
+        let always = tools(&["sh", "-c", "sleep 30"]);
+        let error = f.run_with(f.site.path(), &url, always).unwrap_err();
+        assert!(error.is_download_failure());
+    }
+
+    #[test]
+    fn only_the_download_itself_counts_as_one_whatever_was_left() {
+        let download = || FileCreationError::DownloadFailed("x".into());
+        let write = || FileCreationError::FileWriteFailed("x".into());
+        assert_eq!(download().to_string(), write().to_string());
+        for (cause, expected) in [(download as fn() -> _, true), (write, false)] {
+            assert_eq!(cause().is_download_failure(), expected);
+            let left = FileCreationError::DownloadLeft {
+                cause: Box::new(cause()),
+                path: "/tmp/x".into(),
+            };
+            assert_eq!(left.is_download_failure(), expected);
+            let leftover = FileCreationError::Leftover {
+                cause: Box::new(cause()),
+                path: "/tmp/x".into(),
+                reason: "busy".into(),
+            };
+            assert_eq!(leftover.is_download_failure(), expected);
+        }
+        let f = DownloadFixture::new();
+        let error = f.run(f.site.path(), "file:///nonexistent").unwrap_err();
+        assert!(error.is_download_failure(), "{error}");
+        let nowhere = f.tmp.path().join("absent");
+        let url = "file:///nonexistent";
+        let error = download_and_extract(f.site.path(), url, &TEST_LIMITS, &nowhere, TEST_TOOLS);
+        assert!(!error.unwrap_err().is_download_failure());
     }
 
     #[test]

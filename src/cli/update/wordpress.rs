@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use super::Host;
-use crate::cli::commands::leftover_hint;
+use crate::cli::commands::{install_failure_code, leftover_hint};
 use crate::cli::outcome::{ErrorCode, RollbackStep, StepCode};
 use crate::cli::update_steps::StepError;
 use crate::constants::{
@@ -165,7 +165,7 @@ fn database_check_code(error: &DbError) -> ErrorCode {
 ///
 /// # Errors
 ///
-/// `wordpress_download_failed`; some files may be there.
+/// See [`install_failure_code`]; some files may be there.
 fn install_files(
     host: &impl WordpressHost,
     root: &str,
@@ -174,7 +174,7 @@ fn install_files(
     host.install_files(root, url).map_err(|e| {
         error_line(&format!("✗ Failed to install WordPress files: {e}"));
         error_line("  Ensure the site directory exists and is writable.");
-        StepError::partial(ErrorCode::WordpressDownloadFailed)
+        StepError::partial(install_failure_code(&e))
     })?;
     out!("✓ WordPress files installed successfully in site directory");
     Ok(())
@@ -423,8 +423,10 @@ mod tests {
         DatabaseTaken,
         /// `database_exists` fails.
         DatabaseCheck,
-        /// `install_files` fails.
+        /// `install_files` fails at the download.
         Files,
+        /// `install_files` cannot write to the site directory.
+        Unpack,
         /// `create_database` finds it taken.
         DatabaseTakenMeanwhile,
         /// `create_database` fails.
@@ -477,7 +479,11 @@ mod tests {
         }
 
         fn install_files(&self, _: &str, _: &DownloadUrl) -> Result<(), FileCreationError> {
-            self.part("files", Part::Files)
+            if self.fails == Part::Files {
+                self.calls.borrow_mut().push("files");
+                return Err(FileCreationError::DownloadFailed("injected".into()));
+            }
+            self.part("files", Part::Unpack)
         }
 
         fn create_database(&self, db_name: &str) -> Result<String, DbError> {
@@ -534,6 +540,7 @@ mod tests {
             (Part::DatabaseTaken, DatabaseExists, Unchanged, 1),
             (Part::DatabaseCheck, DatabaseFailed, Unchanged, 1),
             (Part::Files, WordpressDownloadFailed, Partial, 2),
+            (Part::Unpack, FilesystemFailed, Partial, 2),
             (Part::DatabaseTakenMeanwhile, DatabaseExists, Partial, 3),
             (Part::Database, DatabaseFailed, Partial, 3),
             (Part::Uploads, FilesystemFailed, Partial, 5),

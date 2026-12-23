@@ -9,15 +9,18 @@
 //! deactivated one) can use a site's directories.
 //! [`crate::nginx::conf_scan::config_site_names`],
 //! [`crate::nginx::conf_scan::configs_referencing`] and
-//! [`crate::nginx::conf_scan::is_static_managed_site`] read the disk; the
-//! other functions are pure.
+//! [`crate::nginx::conf_scan::is_static_managed_site`] read the disk, and
+//! [`crate::nginx::conf_scan::config_uses_dir`] (so also `dump_files_referencing`)
+//! looks up symlinks; the other functions are pure.
 
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
 use crate::constants::{NGINX_CONF_D_PATH, SITES_PATH};
+use crate::nginx::https_block::words;
 use crate::nginx::managed::{DeleteDecision, SiteConfigs, delete_decision};
+use crate::nginx::path_entry::{entry_of, passes};
 use crate::utils::db::create_db_name;
 
 /// Config file suffixes, longest first so `.conf.deactivated` wins.
@@ -193,7 +196,8 @@ pub fn config_references_path(config: &str, path: &str) -> bool {
 /// that names it once normalized ([`normalize_config_path`]): relative to
 /// `conf_prefix` (`ssl/x`, `./ssl/x`), with repeated `/` or `.` segments
 /// (`/etc/nginx//ssl/x`, `/etc/nginx/./ssl/x`), or with `..` resolved
-/// lexically. Paths built from variables (`$var`) cannot be detected.
+/// lexically. Paths built from variables (`$var`) cannot be detected, nor those
+/// through symlinks: see [`config_uses_dir`].
 ///
 /// # Arguments
 ///
@@ -209,6 +213,24 @@ pub fn config_uses_path(config: &str, path: &str, conf_prefix: &str) -> bool {
                     .strip_prefix(path)
                     .is_some_and(|rest| !path.is_empty() && ends_path(rest))
             })
+}
+
+/// Whether `config` uses the directory `dir`, so that it must not be removed: by
+/// name ([`config_uses_path`]), or through symlinks, whether they are in the
+/// config's path or above `dir`. If `dir` is a symlink itself, its target is
+/// something else. What cannot be looked up counts as written.
+///
+/// # Arguments
+///
+/// See [`config_uses_path`].
+pub fn config_uses_dir(config: &str, dir: &str, conf_prefix: &str) -> bool {
+    if config_uses_path(config, dir, conf_prefix) {
+        return true;
+    }
+    let entry = entry_of(Path::new(dir));
+    let goes_there = |token: &str| passes(&Path::new(conf_prefix).join(token), &entry);
+    // `words` knows quotes and escapes, the other one also reads comments.
+    config_tokens(config).any(goes_there) || words(config).any(|word| goes_there(&word))
 }
 
 /// The path-like tokens of `config` (pure): pieces between whitespace,
@@ -305,8 +327,8 @@ pub fn dump_sections(dump: &str) -> Vec<(&str, &str)> {
         .collect()
 }
 
-/// Files in an `nginx -T` dump that use `path` ([`config_uses_path`]),
-/// sorted and deduplicated (pure).
+/// Files in an `nginx -T` dump that use `path` ([`config_uses_dir`]),
+/// sorted and deduplicated.
 ///
 /// The site's own active config is skipped only when its section is
 /// byte-identical to `own` (path and content read from disk), so a header
@@ -328,7 +350,7 @@ pub fn dump_files_referencing(
     let mut found: Vec<String> = dump_sections(dump)
         .into_iter()
         .filter(|&(file, body)| own != Some((file, body)))
-        .filter(|&(_, body)| config_uses_path(body, path, conf_prefix))
+        .filter(|&(_, body)| config_uses_dir(body, path, conf_prefix))
         .map(|(file, _)| file.to_string())
         .collect();
     found.sort();
@@ -337,7 +359,7 @@ pub fn dump_files_referencing(
 }
 
 /// Config files in `conf_dir` (active or deactivated, symlinks followed)
-/// of sites other than `own_site` that use `path` ([`config_uses_path`]),
+/// of sites other than `own_site` that use `path` ([`config_uses_dir`]),
 /// sorted. Covers the deactivated configs `nginx -T` does not load.
 ///
 /// A dangling symlink references nothing and is skipped; invalid UTF-8 is
@@ -377,7 +399,7 @@ pub fn configs_referencing(
         match fs::read(&config_path) {
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
             Err(e) => return Err(format!("cannot read '{shown}': {e}")),
-            Ok(bytes) if config_uses_path(&String::from_utf8_lossy(&bytes), path, conf_prefix) => {
+            Ok(bytes) if config_uses_dir(&String::from_utf8_lossy(&bytes), path, conf_prefix) => {
                 found.push(shown)
             }
             Ok(_) => {}
@@ -643,6 +665,73 @@ mod tests {
             prefix
         ));
         assert!(!config_uses_path("x", "", prefix));
+    }
+
+    #[test]
+    fn config_uses_dir_follows_symlinks() {
+        let tmp = TempDir::new().unwrap();
+        let prefix = tmp.path().to_str().unwrap();
+        let link = |target: &str, name: &str| {
+            std::os::unix::fs::symlink(target, tmp.path().join(name)).unwrap();
+        };
+        fs::create_dir_all(tmp.path().join("ssl/x.com")).unwrap();
+        link("ssl", "certs");
+        link("ssl", "my links");
+        link("ssl/x.com/k", "pem");
+        link("x.com", "ssl/o.com");
+        link("/nowhere/x.com", "ssl/gone.com");
+        let dir = format!("{prefix}/ssl/x.com");
+        let absolute = format!("ssl_certificate {prefix}/certs/x.com/k;");
+        for config in [
+            &*absolute,
+            "ssl_certificate certs/x.com/k;",
+            "ssl_certificate \"certs/x.com/k\";",
+            "ssl_certificate \"my links/x.com/k\";",
+            "ssl_certificate pem;",
+            "ssl_certificate ssl/o.com/k;",
+            "#ssl_certificate ssl/o.com/k;",
+            "include certs/x.com/*.conf;",
+            // As before, without a symlink.
+            "ssl_certificate ssl/x.com/k;",
+        ] {
+            assert!(config_uses_dir(config, &dir, prefix), "{config}");
+        }
+        for config in [
+            "ssl_certificate certs/y.com/k;",
+            "ssl_certificate certs/$host/k;",
+            "ssl_certificate ssl/gone.com/k;",
+            "location / { root /; }",
+            "",
+        ] {
+            assert!(!config_uses_dir(config, &dir, prefix), "{config}");
+        }
+        assert!(!config_uses_dir("a/b", "", prefix));
+        // The directory is named through the symlink, its user is not.
+        let named = format!("{prefix}/certs/x.com");
+        assert!(config_uses_dir("a ssl/x.com/k;", &named, prefix));
+    }
+
+    /// In the dump and in `conf.d`; the site's own config still does not count.
+    #[test]
+    fn both_searches_follow_symlinks() {
+        let tmp = TempDir::new().unwrap();
+        let prefix = tmp.path().to_str().unwrap();
+        fs::create_dir_all(tmp.path().join("ssl/a.x")).unwrap();
+        fs::create_dir(tmp.path().join("conf.d")).unwrap();
+        std::os::unix::fs::symlink("ssl", tmp.path().join("certs")).unwrap();
+        let dir = format!("{prefix}/ssl/a.x");
+        let uses = "ssl_certificate certs/a.x/k;";
+        let conf_d = format!("{prefix}/conf.d");
+        let other = format!("{conf_d}/b.x.conf.deactivated");
+        for path in [&other, &format!("{conf_d}/a.x.conf")] {
+            fs::write(path, uses).unwrap();
+        }
+        let found = configs_referencing(&conf_d, "a.x", &dir, prefix);
+        assert_eq!(found, Ok(vec![other]));
+        let dump =
+            format!("# configuration file /c/a:\n{uses}\n# configuration file /c/b:\n{uses}\n");
+        let own = Some(("/c/a", uses));
+        assert_eq!(dump_files_referencing(&dump, own, &dir, prefix), ["/c/b"]);
     }
 
     #[test]

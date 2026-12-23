@@ -433,6 +433,43 @@ fn delete_refusals_as_root() {
     assert!(steps.iter().all(|step| step.status == "removed"));
 }
 
+/// Another site has the certificates through a symlink: nothing is removed, with
+/// `--force` neither, or nginx would reject the configuration of the whole host.
+/// The site's own config never counts, whichever way it uses them.
+#[test]
+#[ignore]
+fn delete_keeps_certificates_used_through_a_symlink_as_root() {
+    let _root = root_test_lock();
+    let test = "delete_keeps_certificates_used_through_a_symlink_as_root";
+    if !image_or_skip(test) {
+        return;
+    }
+    let site = Site::fresh("json-del-linked.e2sp.test");
+    let ssl = e2sp(&["spawn", site.0, "--no-wp", "--ssl"]);
+    assert!(ssl.status.success(), "{ssl:?}");
+    let ssl_dir = format!("/etc/nginx/ssl/{}", site.0);
+    let other = format!("{CONF_D}/json-del-linked-other.e2sp.test.conf");
+    with_linked_certificates(&ssl_dir, &other, || {
+        for flags in [&[][..], &["--force"]] {
+            let error = refused(&delete(&site, flags), "files_in_use");
+            assert!(error.details[0].contains(&other), "{error:?}");
+        }
+        assert!(Path::new(&ssl_dir).join("fullchain.pem").exists());
+    });
+
+    let _link = TestLink::create("/etc/nginx/ssl", "/etc/nginx/e2sp-test-link");
+    let config = std::fs::read_to_string(config_of(&site)).unwrap();
+    let own = config.replace("/etc/nginx/ssl/", "/etc/nginx/e2sp-test-link/");
+    assert_ne!(own, config);
+    std::fs::write(config_of(&site), own).unwrap();
+    let steps = deleted(&delete(&site, &[])).steps;
+    assert!(
+        steps
+            .iter()
+            .any(|s| s.step == "ssl_directory" && s.status == "removed")
+    );
+}
+
 /// Without a config nobody knows whose the rest is: one entry of `details` per
 /// leftover, and no command. `--force` removes them.
 #[test]

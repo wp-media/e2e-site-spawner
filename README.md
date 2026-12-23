@@ -110,7 +110,7 @@ Sites made by 0.1.2 work on without a change, unless their name has uppercase le
 | Situation | 0.1.2 | Now |
 | --- | --- | --- |
 | `activate` of a site that does not exist | exit 0 | exit 1 |
-| `activate`, `deactivate` or `update` with nothing to change while nginx is stopped | exit 0 | exit 1: they reload nginx too |
+| `activate`, `deactivate` or `update` that leaves the nginx config as it is (nothing to change, or only `--wp`) while nginx is stopped | exit 0 | exit 1: they reload nginx too. `--wp` has added WordPress all the same |
 | `delete` that could not remove a part (e.g. MySQL is down) | exit 0 | exit 1 |
 | `update` without any flag, but nginx rejects its configuration, or the site does not exist, is deactivated or not e2sp's | exit 0 | exit 1 |
 | `update --ssl` of a site that serves HTTPS | exit 1 | exit 0, nothing to do |
@@ -123,6 +123,7 @@ Sites made by 0.1.2 work on without a change, unless their name has uppercase le
 | `delete` of a WordPress site | leaves the MySQL grant | revokes it |
 | `activate`, `deactivate` that nginx rejects, or whose new config name exists | stays renamed; the other file is overwritten | undone; refused. Exit 1 |
 | `spawn` with an existing database or SSL directory, or without MySQL | fails on the way, rolled back | refused before any change |
+| `spawn` of a WordPress site, or `update --wp`, if another site has the same database name (`a.b.com`, `a-b.com`), even one without a database or not e2sp's | done | refused, exit 1 |
 | `spawn` of a name that has only a `.conf.deactivated` | created | refused, exit 1 |
 | Name with uppercase letters | kept | lowercased; a site that has such a name is refused by every command: rename or remove it by hand |
 | Two runs at once | overlap | the second [waits](#several-runs-at-once), up to 2400 s |
@@ -309,7 +310,7 @@ Like `deactivate`, `activate` and `update`, it only acts on sites managed by e2s
 
 When neither config exists, e2sp cannot tell whose the name's remaining resources are (e.g. a site served by a differently named config). If nothing exists (site dir, SSL dir, database `wp_<site>`, acme.sh registration) it reloads nginx, which may still serve the site from memory after an interrupted `delete`, prints `✓ Site '<site>' does not exist; nothing to delete.` and exits 0 (1 if nginx cannot be reloaded, e.g. because it is stopped); a database that belongs to another site is only noted (`Note: database … is used by site …`), and a grant that an interrupted `delete` left on the name of the missing database is revoked, unless another site may use that name. On a host without acme.sh (it is only needed for `--ssl`), nothing counts as registered with it, unless `/root/.acme.sh/<site>[_ecc]/<site>.conf` exists (see below). Otherwise it exits 1 with `✗ Site '<site>' does not exist (no e2sp Nginx config), but leftovers were found:`, one line per leftover (a check that could not run, e.g. MySQL down, is listed as `(could not check: …)`), and changes nothing. `e2sp delete <site> --force` removes those leftovers anyway; it never removes or overrides a config not managed by e2sp, nor a database used by another site, nor a config differing only in letter case.
 
-Before removing anything, `delete` (with or without `--force`) refuses when another config uses the site directory or `/etc/nginx/ssl/<site>`: anything nginx loads (`nginx -T`: `conf.d`, `sites-enabled`, `include`d files; paths relative to `/etc/nginx` such as `ssl/<site>/…` and spellings like `./ssl/<site>` or `/etc/nginx//ssl/<site>` count; paths built from variables cannot be detected) plus deactivated `conf.d` configs. Removing them would break that config. It exits 1 with `✗ Cannot delete site '<site>': another Nginx config uses its files:` plus one `- <dir> is used by <file>` line each and changes nothing. If `nginx -T` fails or a config cannot be read, it refuses too (`… cannot check whether another Nginx config uses its files:`). A symlink at either path is removed as a link, never followed.
+Before removing anything, `delete` (with or without `--force`) refuses when another config uses the site directory or `/etc/nginx/ssl/<site>`: anything nginx loads (`nginx -T`: `conf.d`, `sites-enabled`, `include`d files; paths relative to `/etc/nginx` such as `ssl/<site>/…`, spellings like `./ssl/<site>` or `/etc/nginx//ssl/<site>` and paths through symlinks count) plus deactivated `conf.d` configs. Removing them would break that config. Not detected: paths built from variables, and a file that only a deactivated config `include`s. It exits 1 with `✗ Cannot delete site '<site>': another Nginx config uses its files:` plus one `- <dir> is used by <file>` line each and changes nothing. If `nginx -T` fails or a config cannot be read, it refuses too (`… cannot check whether another Nginx config uses its files:`). A symlink at either path is removed as a link, never followed.
 
 It also refuses up front, `--force` included, when the site's acme.sh registration (`/root/.acme.sh/<site>[_ecc]/<site>.conf`) exists but acme.sh is missing, untrusted (only an unsafe `/root/.acme.sh/acme.sh`), cannot be started (e.g. `Exec format error`) or does not answer within 300 s: removing the site would leave a renewal behind that e2sp cannot stop. It exits 1 with `✗ Cannot delete site '<site>': …` naming the cause and the conf, and changes nothing; install or fix acme.sh for root, or run `acme.sh --remove -d <site>`, then re-run `delete`. Without that conf, an untrusted, unstartable or hung acme.sh only prints a `⚠ … treating it as not registered` warning naming the cause, so sites without SSL can still be deleted. This refusal comes after the unmanaged-config, letter-case and files-in-use refusals, and before `--force` announces any removal; on the no-config path acme.sh is queried earlier (the leftovers list needs the answer), so its `⚠` warning may print before those refusals.
 
@@ -549,7 +550,7 @@ done || { echo "not cleaned up, a person must look" >&2; exit 1; }
 | --- | --- | --- |
 | `usage`, `not_root` | all | Wrong command line; not started as root |
 | `internal_error` | all | A bug in e2sp. `partial`, except for `list` |
-| `filesystem_failed` | all | A file or directory is missing, or cannot be read, created or changed |
+| `filesystem_failed` | all | A file or directory is missing, or cannot be read, created or changed; also if WordPress cannot be unpacked into the site directory (no permission, disk full) |
 | `busy` | all but `list` | Another e2sp run was active for all of `--wait`; `message` names it |
 | `lock_failed` | all but `list` | `/run/e2sp.lock` cannot be used, e.g. it is a symlink or belongs to another user, or `/run` is missing |
 | `nginx_invalid` | all but `list` | nginx rejected its configuration before any change |
@@ -558,9 +559,9 @@ done || { echo "not cleaned up, a person must look" >&2; exit 1; }
 | `invalid_site_name` | all but `list` | No valid domain name, or too long for a database name |
 | `name_conflict` | all but `list` | Another site's name differs only in letter case, or (`spawn`, `update --wp`) has the same database name |
 | `site_exists` | `spawn` | The name has an active config |
-| `site_deactivated` | `spawn`, `update` | The site is deactivated: `activate` serves it again |
+| `site_deactivated` | `spawn`, `update` | The site is deactivated, by e2sp: `activate` serves it again |
 | `site_not_found` | `activate`, `update` | The name has no config, even if its site directory exists |
-| `site_not_managed` | `activate`, `deactivate`, `delete`, `update` | The config is not e2sp's, or a symlink |
+| `site_not_managed` | all but `list` | The config is not e2sp's, or a symlink. `spawn`: that is so for a `.conf.deactivated` (an active config is `site_exists`) |
 | `target_exists` | `activate`, `deactivate` | Both config names exist |
 | `leftovers_found` | `spawn`, `update --ssl`, `delete` | Something of the name is there already. `spawn`: the site directory, without a config. `--ssl`: the SSL directory, which no nginx config uses. `delete`: the things that `details` lists, without an e2sp config |
 | `database_exists` | `spawn`, `update --wp` | The database of that name exists already |
@@ -570,8 +571,10 @@ done || { echo "not cleaned up, a person must look" >&2; exit 1; }
 | `php_unavailable`, `php_undetectable` | `spawn`, `update`; `update` | That PHP-FPM version does not run; the config has no `fastcgi_pass` e2sp can rewrite, or `--ssl` or `--setup` cannot tell the PHP version (`details` or `message` say what helps) |
 | `wp_cli_unavailable`, `setup_preflight_failed` | `--setup` | WP-CLI is missing or unsafe; it, or PHP for it, does not work, or `update` cannot tell whether WordPress is installed |
 | `not_wordpress`, `wordpress_already_installed` | `update --setup` | There is no `wp-config.php` (add `--wp`); WordPress is installed already |
-| `already_enabled`, `https_not_working`, `wordpress_incomplete`, `wordpress_urls_failed`, `update_failed` | `update` | See [`update`](#update---json) |
-| `ssl_failed`, `wordpress_download_failed`, `wordpress_setup_failed`, `database_failed` | `spawn`, `update` | That step failed |
+| `already_enabled`, `https_not_working`, `wordpress_incomplete`, `wordpress_urls_failed` | `update` | See [`update`](#update---json) |
+| `update_failed` | `update` | Several parts failed, each with its code in `steps` |
+| `ssl_failed`, `wordpress_setup_failed`, `database_failed` | `spawn`, `update` | That step failed |
+| `wordpress_download_failed` | `spawn`, `update --wp` | WordPress could not be downloaded, or the archive is damaged |
 | `delete_incomplete` | `delete` | At least one part is left |
 
 ### Warnings
@@ -783,7 +786,7 @@ sudo -n e2sp list --json >list.json 2>e2sp.log && jq -r '.result.sites[] | selec
 | `already_enabled` | `--wp`: there is a `wp-config.php`. `--ssl`: the config has TLS that e2sp did not write or does not recognise any more (e.g. another port or certificate), or only a mention of the SSL directory. Whether HTTPS works was not checked |
 | `https_not_working` | HTTPS is set up, but its block (or only its `listen`) is commented out, or nginx does not serve the site with a valid certificate (an expired one included), or openssl cannot tell. **Never take it for done**; `details` say what to do. It is on `ssl`, or, if WordPress was to be switched to `https`, on `wordpress_urls`: `ssl` is then `changed` or `unchanged` all the same |
 | `wordpress_urls_failed` | HTTPS works, but a WordPress URL was not switched to it (one of the two can be), or the URLs cannot be read: `details` say what to do |
-| `wordpress_incomplete` | `--setup`: WordPress refuses its own installer, because an installation was interrupted before the site had its address, or the database is damaged. With `recovery`: all tables are WordPress's own and empty, and no other site may use the database. The commands delete them, then the same update works. `recovery: []`: there is data, or that cannot be ruled out. A person must look (`details` say why); never reset it automatically |
+| `wordpress_incomplete` | `--setup`: WordPress refuses its own installer, because an installation was interrupted before the site had its address, or the database is damaged. With `recovery`: the database holds only tables of WordPress itself, all empty, and no other site may use it. The commands delete them, then the same update works. `recovery: []`: there is data, or something else (another table, a view, routine, event or trigger), or that cannot be ruled out. A person must look (`details` say why); never reset it automatically |
 | `nginx_config_failed` | nginx rejects the result, which was taken back (`rollback`), or, with `rollback: null`, a configuration that this run did not change |
 
 - **`rollback`** has `nginx_config` (twice if a second try was needed), `ssl_directory` and `acme_registration` of a failed `ssl`, and `database` of a failed `wordpress`.

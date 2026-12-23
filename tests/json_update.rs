@@ -488,6 +488,17 @@ fn update_wordpress_as_root() {
         "partial",
     );
     assert_eq!((error.rollback, result.wordpress), (None, None));
+    let damaged = Stubs::new().damaged_wordpress().e2sp(&args);
+    failed(&damaged, "wordpress_download_failed", "partial");
+    // The archive is fine, but the web server user cannot write to the site.
+    let root = format!("/var/www/html/{}", site.0);
+    let locked = with(
+        &WORDPRESS_FILES,
+        &format!("chown root {root}; chmod 755 {root}"),
+    );
+    let (error, result) = failed(&locked, "filesystem_failed", "partial");
+    assert_eq!((error.rollback, result.wordpress), (None, None));
+    respawn_static(&site);
     let (error, _) = failed(
         &with(&WORDPRESS_FILES, BREAK_DB),
         "database_failed",
@@ -838,6 +849,10 @@ fn update_ssl_never_advises_to_remove_used_certificates_as_root() {
         let _other = TestFile::create(&other, &format!("server {{ {tls} }}\n"));
         assert_in_use(&e2sp(&args), &format!("- {other}"));
     }
+    let linked = format!("{CONF_D}/json-up-linked.e2sp.test.conf");
+    with_linked_certificates(&ssl_dir, &linked, || {
+        assert_in_use(&e2sp(&args), &format!("- {linked}"));
+    });
     // Nobody can tell.
     let blind = Stubs::nginx("-T", 1, NGINX_FAILS);
     assert_in_use(&blind.e2sp(&args), "nginx: injected");
@@ -1951,6 +1966,56 @@ fn update_setup_after_an_interrupted_install_as_root() {
     );
     a_person_must_look("tables or views");
     sql_in(&site, "DROP VIEW wp_links");
+    // The reset would delete these too.
+    for (create, drop) in [
+        ("PROCEDURE keep() SELECT 1", "PROCEDURE keep"),
+        (
+            "FUNCTION keep() RETURNS INT DETERMINISTIC RETURN 1",
+            "FUNCTION keep",
+        ),
+        (
+            "EVENT keep ON SCHEDULE EVERY 1 YEAR DO SELECT 1",
+            "EVENT keep",
+        ),
+        (
+            "TRIGGER keep BEFORE INSERT ON wp_users FOR EACH ROW SET NEW.user_login = ''",
+            "TRIGGER keep",
+        ),
+    ] {
+        sql_in(&site, &format!("CREATE {create}"));
+        a_person_must_look("routines, events or triggers");
+        sql_in(&site, &format!("DROP {drop}"));
+    }
+    // Nor can anybody tell if the account of the site may not see them.
+    let on_database = format!("ON `{}`.*", database_of(&site));
+    for right in ["EXECUTE", "EVENT", "TRIGGER"] {
+        sql_in(
+            &site,
+            &format!("REVOKE {right} {on_database} FROM wordpress@localhost"),
+        );
+        a_person_must_look("than its user can see");
+        sql_in(
+            &site,
+            &format!("GRANT {right} {on_database} TO wordpress@localhost"),
+        );
+    }
+    // With rights on some tables only, the others are hidden too.
+    sql_in(
+        &site,
+        &format!(
+            "CREATE TABLE shop (id INT); REVOKE ALL PRIVILEGES {on_database} FROM wordpress@localhost; \
+             GRANT ALL ON wp_users TO wordpress@localhost; GRANT ALL ON wp_usermeta TO wordpress@localhost"
+        ),
+    );
+    a_person_must_look("than its user can see");
+    sql_in(
+        &site,
+        &format!(
+            "DROP TABLE shop; REVOKE ALL ON wp_users FROM wordpress@localhost; \
+             REVOKE ALL ON wp_usermeta FROM wordpress@localhost; \
+             GRANT ALL PRIVILEGES {on_database} TO wordpress@localhost"
+        ),
+    );
     let root = format!("/var/www/html/{}", other.0);
     std::fs::create_dir(&root).unwrap();
     let names_it = format!("<?php define('DB_NAME', '{}');", database_of(&site));

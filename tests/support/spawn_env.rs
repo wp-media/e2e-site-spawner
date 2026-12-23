@@ -192,6 +192,40 @@ impl Drop for TestFile {
     }
 }
 
+/// A symlink one test creates; removed on drop.
+pub struct TestLink(TestFile);
+
+impl TestLink {
+    /// Creates the symlink `path` to `target`. Panics if `path` exists.
+    pub fn create(target: &str, path: &str) -> Self {
+        std::os::unix::fs::symlink(target, path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        Self(TestFile(path.into()))
+    }
+}
+
+/// Runs `check` once per way in which the certificates in `ssl_dir` can be used
+/// through a symlink, while `config` is an nginx config that does so. nginx must
+/// accept its whole configuration before and after `check`.
+pub fn with_linked_certificates(ssl_dir: &str, config: &str, check: impl Fn()) {
+    let (parent, site) = ssl_dir.rsplit_once('/').unwrap();
+    let link = "/etc/nginx/e2sp-test-link";
+    let accepted = || {
+        let nginx = Command::new("nginx").arg("-t").output().unwrap();
+        assert!(nginx.status.success(), "{nginx:?}");
+    };
+    for (target, used) in [(parent, format!("{link}/{site}")), (ssl_dir, link.into())] {
+        let _link = TestLink::create(target, link);
+        let server = format!(
+            "server {{ listen 8443 ssl; server_name linked.e2sp.test; \
+             ssl_certificate {used}/fullchain.pem; ssl_certificate_key {used}/privkey.pem; }}\n"
+        );
+        let _config = TestFile::create(config, &server);
+        accepted();
+        check();
+        accepted();
+    }
+}
+
 /// Drops its database when it goes out of scope. Build it directly for one that
 /// e2sp created.
 pub struct Database(pub &'static str);
@@ -652,6 +686,12 @@ impl Stubs {
                  exec tar -czf \"$2\" --mode=0777 -C \"$dir/tree\" wordpress"
             ),
         )
+    }
+
+    /// The archive `wordpress.org` answers with is damaged.
+    pub fn damaged_wordpress(self) -> Self {
+        let script = "while [ \"$1\" != --output ]; do shift; done\necho '<html>' >\"$2\"";
+        self.with("curl", script)
     }
 
     /// `PATH` that finds the scripts first.

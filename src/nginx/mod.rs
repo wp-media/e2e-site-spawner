@@ -31,6 +31,9 @@ pub mod php_fpm;
 /// that a killed run left.
 pub mod temp_files;
 
+/// Whether a path needs a directory, also through symlinks.
+mod path_entry;
+
 mod utils;
 
 pub use command::ReloadError;

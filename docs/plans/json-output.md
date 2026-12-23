@@ -63,7 +63,7 @@ Every field listed in this contract is always present; "no value" is `null` or `
 
 **Invariant: e2sp's rollback and `recovery` never destroy anything this run did not create.** So a failed spawn names its exact leftovers, e.g. `rm -r /var/www/html/<site>`, and never `e2sp delete --force`: that removes everything carrying the name, including an acme.sh registration that existed before. (`delete` itself removes what the user asked for; its recovery may repeat that command.)
 
-**One exception (decided): `wordpress_incomplete`**, the only `unchanged` with `recovery`. The command deletes the tables that an earlier, interrupted `core install` left, as `--setup` can never work before that. Nothing can be lost: it is only given if the database has nothing but tables of WordPress itself, all proven empty, and no other site may use it ([J5.3](#j53-update---setup---json)). e2sp never runs it itself.
+**One exception (decided): `wordpress_incomplete`**, the only `unchanged` with `recovery`. The command deletes the tables that an earlier, interrupted `core install` left, as `--setup` can never work before that. It is only given if the database has nothing but tables of WordPress itself, all empty (no routine, event or trigger either), the site's account may see all of it, and no other site may use it ([J5.3](#j53-update---setup---json)). Not noticed, accepted: rows that another session has not committed yet, and rows of a MyISAM table whose index file is damaged. e2sp never runs it itself.
 
 **Run `recovery` immediately, before any other run for this name; otherwise discard it.** Later, the same path or database name can belong to a new site, and the database that `wordpress_incomplete` empties can hold a finished one.
 
@@ -356,6 +356,7 @@ The numbers are those of the phases; code and tests refer to them.
   - The document escapes control characters from U+007F on, line separators (U+0085, U+2028, U+2029) and invisible or text-reversing characters as `\uXXXX`: some readers split lines there (Python's `splitlines`), terminals obey some. Parsed values are the same.
   - A secret in the WP-CLI output of an error becomes `***`, in human mode too (`WpCliError::redacted`; `utils::redact` cleans the text first, or cleaning would put the halves of a secret together): PHP of the site can write anything there. Every secret of the run, not only the step's own. Only the exact value, from 8 bytes on; an escaped or cut form is not recognized.
   - A lost document of a success always says that the site was created and stays; with generated passwords, the reset commands follow. After a `partial` failure the `recovery` commands follow.
+  - A `.conf.deactivated` that is not e2sp's (or no regular file) is `site_not_managed`, as for the other commands: `activate` would refuse it.
   - A deactivated site is `site_deactivated` with the `activate` hint also if its directory exists, as it normally does, in human mode too. An active config is `site_exists`; a directory alone is `leftovers_found`, as for `delete`: to `update` and `activate` it is no site either (`site_not_found`).
   - What nginx says about a failed reload is printed apart, so the document adds it: to `details`, and to the `nginx_reload` step of the rollback (`ReloadError::with_output`, `sites::StillLoaded`).
   - The log says `Login: see the JSON result` where the login would be.
@@ -455,12 +456,13 @@ This is the worst case: a language download that hangs after the database exists
 | `wordpress` | the uploads directory would be created through a symlink | `filesystem_failed` | unchanged |
 | `wordpress` | database exists | `database_exists` | unchanged; partial if it appeared after the check |
 | `wordpress` | database cannot be checked; its name is too long | `database_failed`; `invalid_site_name` | unchanged |
-| `wordpress` | download or extraction | `wordpress_download_failed` | partial: files may be there |
+| `wordpress` | download, or a damaged archive | `wordpress_download_failed` | partial: files may be there |
+| `wordpress` | an intact archive cannot be extracted (`tar -t` can read all of it: `sites::archive_is_intact`), e.g. no permission or a full disk; same in `spawn` | `filesystem_failed` | partial: files may be there |
 | `wordpress` | database not created | `database_failed` | partial: files stay |
 | `wordpress` | `wp-config.php`, uploads directory or ownership | `filesystem_failed` | partial |
 | `ssl` | e2sp's HTTPS block is commented out (or only its `listen`), or not live (expired certificate included), or that cannot be checked | `https_not_working` | unchanged |
 | `ssl` | the config has TLS that e2sp does not recognise (edited, not e2sp's), or only e2sp's marker or a mention of the SSL directory (`ExistingSsl`) | `already_enabled` | unchanged |
-| `ssl` | SSL directory exists, the config does not refer to it, and no other config uses it (`nginx::dir_use`: `nginx -T`, `conf.d`) | `leftovers_found` | unchanged |
+| `ssl` | SSL directory exists, the config does not refer to it, and no other config uses it, by name or through symlinks (`nginx::dir_use`: `nginx -T`, `conf.d`) | `leftovers_found` | unchanged |
 | `ssl` | the same, but another config uses it, or that cannot be checked: no `rm` is suggested, it would break nginx for the whole host | `files_in_use` | unchanged |
 | `ssl` | registration cannot be checked | `ssl_failed` | unchanged |
 | `ssl` | SSL directory not created | `filesystem_failed` | unchanged; partial with `Leftover` |
@@ -552,7 +554,7 @@ Entry `setup`. `installed` and `users`:
 | before `siteurl` | the options have a row, e.g. only `cron` | `wordpress_incomplete`, `recovery: []` |
 | later | `siteurl` is there | `wordpress_already_installed` |
 
-  - `recovery` also needs: every table is one of WordPress's with the site's prefix (no view, no other table), the database is the one e2sp makes for this site, and no other site or `wp-config.php` may use it. On any doubt `[]`, and the text says why; if somebody else may use the database, it has no command at all.
+  - `recovery` also needs: every table is one of WordPress's with the site's prefix (no view, no other table), there is no routine, event or trigger, the site's account has the rights to see all that (`SEES_ALL_SQL`: a reset also deletes what it cannot see), the database is the one e2sp makes for this site, and no other site or `wp-config.php` may use it. On any doubt `[]`, and the text says why; if somebody else may use the database, it has no command at all.
   - Asked with `wp db query`: the account, server and client of the reset. `--defaults` in both: WP-CLI skips the host's MySQL option files otherwise, and in the MySQL image the client then looks for the wrong socket. If the database cannot be asked, `setup_preflight_failed` stays.
 - The state of a failed `setup` is `unchanged` if `core install` never started or did nothing, else `partial`.
 - Commands to finish by hand can need a secret on stdin, so they stay in `details`, not in `recovery`.

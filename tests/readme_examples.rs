@@ -2,7 +2,7 @@
 //! program: every shell example runs as written, every JSON example passes the
 //! strict reader, and every published code and command is documented.
 //!
-//! A shell example is a `bash` block with the line `<!-- example: <name> -->`
+//! A shell example is a block that is not `json`, whatever it is called, with the line `<!-- example: <name> -->`
 //! before it. Its text is taken from the README when the test runs, so a changed
 //! example is tested without a change here.
 
@@ -15,7 +15,7 @@ mod spawn_env;
 /// Root-test gates shared with `tests/integration_tests.rs`.
 mod support;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
@@ -62,6 +62,13 @@ struct Block {
     text: String,
 }
 
+impl Block {
+    /// Whether it is a shell example: all that is not JSON has to be run.
+    fn is_shell(&self) -> bool {
+        self.language != "json"
+    }
+}
+
 /// The fenced blocks of `markdown`, in order.
 fn blocks(markdown: &'static str) -> Vec<Block> {
     let mut blocks = Vec::new();
@@ -87,13 +94,131 @@ fn blocks(markdown: &'static str) -> Vec<Block> {
 
 /// The shell examples of the guide by name; one without a name is `""`.
 fn examples() -> BTreeMap<&'static str, String> {
-    let shell = blocks(guide()).into_iter().filter(|b| b.language == "bash");
+    let shell = blocks(guide()).into_iter().filter(Block::is_shell);
     let named = shell.map(|block| {
         let name = block.before.strip_prefix("<!-- example: ");
         let name = name.and_then(|name| name.strip_suffix(" -->"));
         (name.unwrap_or(""), block.text)
     });
     named.collect()
+}
+
+/// A row of a table that explains codes.
+struct CodeRow {
+    /// The kind of its codes, as in `golden/json/codes.txt`.
+    kind: &'static str,
+    /// Its codes, from the first column.
+    codes: Vec<&'static str>,
+    /// The commands they come from, if the table has a column for that.
+    from: Option<&'static str>,
+    /// The last column.
+    explanation: &'static str,
+}
+
+/// The rows of every table in `markdown` whose first column has codes of errors
+/// or warnings.
+fn code_rows(markdown: &'static str) -> Vec<CodeRow> {
+    let mut rows = Vec::new();
+    let mut header: Option<Vec<&str>> = None;
+    for line in markdown.lines() {
+        let Some(row) = line.strip_prefix('|') else {
+            header = None;
+            continue;
+        };
+        let cells: Vec<&str> = row
+            .trim_end_matches('|')
+            .split(" | ")
+            .map(str::trim)
+            .collect();
+        let Some(header) = &header else {
+            header = Some(cells);
+            continue;
+        };
+        let kind = match header[0] {
+            "`error.code`" => "error",
+            "`warnings[].code`" => "warning",
+            _ => continue,
+        };
+        // The line below the header.
+        if cells[0].starts_with("---") {
+            continue;
+        }
+        let has_from = header[1] == "From";
+        // Elsewhere other words follow, e.g. "`x`, `rollback` set".
+        let codes = quoted(cells[0]).take(if has_from { usize::MAX } else { 1 });
+        rows.push(CodeRow {
+            kind,
+            codes: codes.collect(),
+            from: has_from.then(|| cells[1]),
+            explanation: cells[cells.len() - 1],
+        });
+    }
+    rows
+}
+
+/// The words between backticks in `text`.
+fn quoted(text: &'static str) -> impl Iterator<Item = &'static str> {
+    text.split('`').skip(1).step_by(2)
+}
+
+/// The codes of `kind` in `golden/json/codes.txt`.
+fn published(kind: &str) -> BTreeSet<&'static str> {
+    let lines = include_str!("golden/json/codes.txt").lines();
+    let codes = lines.filter_map(|line| line.strip_prefix(kind)?.strip_prefix(' '));
+    codes.collect()
+}
+
+/// The commands that a cell "From" names: `all`, `all but`, commands with or
+/// without a flag, or a flag alone. Panics if it says anything else.
+fn commands_from(cell: &str) -> BTreeSet<String> {
+    let all: BTreeSet<String> = json::commands(E2SP).into_iter().collect();
+    let mut named = BTreeSet::new();
+    for word in cell.split('`').skip(1).step_by(2) {
+        match word.split(' ').next().unwrap() {
+            "--ssl" | "--setup" => named.extend(["spawn", "update"].map(String::from)),
+            command if all.contains(command) => drop(named.insert(command.to_string())),
+            other => panic!("{other} in {cell}"),
+        }
+    }
+    if cell.starts_with("all but ") {
+        all.difference(&named).cloned().collect()
+    } else if cell == "all" {
+        all
+    } else {
+        assert!(!named.is_empty(), "{cell}");
+        named
+    }
+}
+
+/// Kind, code and commands of every row with a column "From". Where that has as
+/// many parts between `;` as there are codes, each part is about one of them.
+fn origins() -> BTreeMap<(&'static str, &'static str), BTreeSet<String>> {
+    let mut origins = BTreeMap::new();
+    for row in code_rows(guide()) {
+        let Some(from) = row.from else { continue };
+        let parts: Vec<&str> = from.split(';').map(str::trim).collect();
+        for (i, code) in row.codes.iter().enumerate() {
+            let of_code = if parts.len() == row.codes.len() {
+                parts[i]
+            } else {
+                from
+            };
+            let twice = origins.insert((row.kind, *code), commands_from(of_code));
+            assert_eq!(twice, None, "{code} has two rows");
+        }
+    }
+    origins
+}
+
+/// `(kind, code)` of the error and the warnings in `document`.
+fn codes_of(document: &Value) -> Vec<(&'static str, String)> {
+    let code = |kind, value: &Value| Some((kind, value["code"].as_str()?.to_string()));
+    let warnings = document["warnings"].as_array().expect("warnings");
+    let warnings = warnings.iter().filter_map(|w| code("warning", w));
+    code("error", &document["error"])
+        .into_iter()
+        .chain(warnings)
+        .collect()
 }
 
 /// `value` as a run that ended with it would print it, by this version.
@@ -113,13 +238,12 @@ fn as_output(mut value: Value) -> Output {
 /// text, where nothing would run it.
 #[test]
 fn every_shell_example_is_tested() {
-    let shell = blocks(guide())
-        .iter()
-        .filter(|b| b.language == "bash")
-        .count();
+    let shell = blocks(guide()).iter().filter(|b| b.is_shell()).count();
     assert_eq!(shell, EXAMPLES.len(), "an example without a name or a test");
     assert!(examples().into_keys().eq(EXAMPLES));
     assert!(!guide().contains("`jq -"), "move it to an example");
+    // `blocks` does not know the other kind of fence.
+    assert!(!guide().contains("~~~"), "use ``` for a block");
 }
 
 #[test]
@@ -175,6 +299,91 @@ fn every_published_code_is_in_the_guide() {
         })
         .collect();
     assert!(missing.is_empty(), "{missing:?}");
+}
+
+/// A code that is only mentioned somewhere, or whose row only leads to a section
+/// that has no row for it, is not explained. Nor does the guide have others.
+#[test]
+fn every_error_and_warning_has_its_row() {
+    for kind in ["error", "warning"] {
+        let mut explained = BTreeSet::new();
+        for row in code_rows(guide()).iter().filter(|row| row.kind == kind) {
+            assert!(!row.codes.is_empty() && !row.explanation.is_empty());
+            if !row.explanation.starts_with("See ") {
+                explained.extend(&row.codes);
+            }
+        }
+        assert_eq!(explained, published(kind), "{kind}");
+        let origins = origins().into_keys().filter(|origin| origin.0 == kind);
+        let in_overview: BTreeSet<&str> = origins.map(|origin| origin.1).collect();
+        assert_eq!(
+            in_overview,
+            published(kind),
+            "{kind}: the table with \"From\""
+        );
+    }
+}
+
+/// The column "From" has the command of every golden document. That it names no
+/// command too many is not checked.
+#[test]
+fn every_golden_document_comes_from_where_the_guide_says() {
+    let origins = origins();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/json");
+    let mut checked = 0;
+    for directory in ["spawn", "delete", "toggle", "update"] {
+        for file in std::fs::read_dir(root.join(directory)).unwrap() {
+            let path = file.unwrap().path();
+            if path
+                .extension()
+                .is_none_or(|extension| extension != "stdout")
+            {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let document: Value = serde_json::from_str(&text).unwrap();
+            let command = document["command"].as_str().unwrap();
+            for (kind, code) in codes_of(&document) {
+                let from = &origins[&(kind, &*code)];
+                assert!(from.contains(command), "{code}: {}", path.display());
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 0);
+}
+
+#[test]
+fn code_rows_reads_only_tables_of_codes() {
+    let rows = code_rows(
+        "| `error.code` | From | Cause |\n| --- | --- | --- |\n| `a`, `b` | `list`; all | x |\n\n\
+         | `state` | y |\n| --- | --- |\n| `c` | z |\ntext `d`\n\
+         | `warnings[].code` | What |\n| --- | --- |\n| `e`, `rollback` set | See x |\n",
+    );
+    let rows: Vec<_> = rows
+        .iter()
+        .map(|row| (row.kind, &*row.codes, row.from, row.explanation))
+        .collect();
+    let expected = [
+        ("error", &["a", "b"][..], Some("`list`; all"), "x"),
+        ("warning", &["e"], None, "See x"),
+    ];
+    assert_eq!(rows, expected);
+}
+
+#[test]
+fn commands_from_reads_every_way_to_name_them() {
+    let named = |cell| {
+        commands_from(cell)
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let all = named("all");
+    assert_eq!(all.split(' ').count(), 6, "{all}");
+    assert_eq!(named("all but `list`"), all.replace("list ", ""));
+    assert_eq!(named("`--ssl`, `delete`"), "delete spawn update");
+    assert_eq!(named("`update --ssl`"), "update");
 }
 
 /// Every command of `--help` has its own section.

@@ -726,7 +726,17 @@ fn spawn_refusals_as_root() {
     let long = format!("json-{}name.e2sp.test", "long-".repeat(9));
     assert_refused(&e2sp(&["spawn", &long, "--json"]), "invalid_site_name");
     {
-        let _deactivated = conf("json-no.e2sp.test.conf.deactivated");
+        let deactivated = format!("{CONF_D}/json-no.e2sp.test.conf.deactivated");
+        {
+            // Not e2sp's, so `activate` would refuse it as well.
+            let _hand_written = conf("json-no.e2sp.test.conf.deactivated");
+            assert_refused(&spawn(&[]), "site_not_managed");
+        }
+        std::fs::create_dir(&deactivated).unwrap();
+        let directory = spawn(&[]);
+        std::fs::remove_dir(&deactivated).unwrap();
+        assert_refused(&directory, "site_not_managed");
+        let _deactivated = TestFile::create(&deactivated, "######E2SP-HTTP-CONFIGURATION######\n");
         assert_refused(&spawn(&[]), "site_deactivated");
         // Normally its directory exists; next to an active config, `activate`
         // would not help.
@@ -758,6 +768,12 @@ fn spawn_refusals_as_root() {
             assert_refused(&out, "files_in_use");
             assert!(!String::from_utf8_lossy(&out.stderr).contains("rm -r"));
         }
+        drop(_user);
+        // The same through a symlink.
+        let _link = TestLink::create("/etc/nginx/ssl", "/etc/nginx/e2sp-test-link");
+        let uses = format!("# e2sp-test-link/{}/fullchain.pem\n", site.0);
+        let _user = TestFile::create(&user, &uses);
+        assert_refused(&spawn(&["--ssl"]), "files_in_use");
     }
     {
         let _database = Database::create("wp_json_no_e2sp_test");
@@ -890,6 +906,17 @@ fn spawn_wordpress_steps_fail_as_root() {
     let download = Stubs::new().with("curl", "echo 'curl: injected' >&2; exit 7");
     let out = download.e2sp(&args);
     assert_rolled_back(&out, "wordpress_download_failed", &LOADED);
+    assert_nothing_left(&site);
+    let out = Stubs::new().damaged_wordpress().e2sp(&args);
+    assert_rolled_back(&out, "wordpress_download_failed", &LOADED);
+    assert_nothing_left(&site);
+    // The archive is fine, but the web server user cannot write to the site.
+    let root = format!("/var/www/html/{}", site.0);
+    let locked = format!("chown root {root}; chmod 755 {root}");
+    let out = Stubs::new()
+        .wordpress(&WORDPRESS_FILES, &locked)
+        .e2sp(&args);
+    assert_rolled_back(&out, "filesystem_failed", &LOADED);
     assert_nothing_left(&site);
     {
         let _socket = DbSocket;

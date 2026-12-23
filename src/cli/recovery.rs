@@ -64,6 +64,7 @@ impl Left {
             | FileCreationError::InsufficientPermissions(_)
             | FileCreationError::DirectoryCreationFailed(_)
             | FileCreationError::FileWriteFailed(_)
+            | FileCreationError::DownloadFailed(_)
             | FileCreationError::PermissionSetFailed(_)
             | FileCreationError::PathTraversal(_) => None,
         }
