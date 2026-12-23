@@ -158,11 +158,12 @@ fn step_code(part: &UpdatePart) -> StepCode {
     }
 }
 
-/// The output of an `update` without any flag: nobody looked at the site.
+/// The output of an `update` without any flag: the site exists, but nobody looked
+/// at what it has.
 ///
 /// # Arguments
 ///
-/// * `site_name` - As given, maybe not a valid name.
+/// * `site_name` - The site.
 pub(super) fn nothing_requested(site_name: &str) -> CommandOutput {
     let report = UpdateReport {
         site: site_name.to_string(),

@@ -70,7 +70,7 @@ use wordpress::{WpNextSteps, refuse_existing_wordpress, update_with_wordpress};
 ///
 /// # Behavior
 ///
-/// Does nothing if nothing is requested. Otherwise it validates the
+/// Without any flag it only checks the name and the site. Otherwise it validates the
 /// site name and the current Nginx configuration, confirms the site exists,
 /// is active and is managed by e2sp and its config is a regular file (not a symlink), backs
 /// up its Nginx config, resolves the PHP version the update writes (`php`,
@@ -126,8 +126,8 @@ use wordpress::{WpNextSteps, refuse_existing_wordpress, update_with_wordpress};
 ///
 /// # Errors
 ///
-/// Already printed. The first check that failed ([`check_update`]), with
-/// nothing changed. Otherwise, after the steps: a step failed, the final Nginx
+/// Already printed. The first check that failed ([`check_site`],
+/// [`check_update`]), with nothing changed. Otherwise, after the steps: a step failed, the final Nginx
 /// validation or reload failed, a needed switch of the WordPress URLs to
 /// `https://` did not happen, or setup was skipped or failed. Such an error has
 /// the report too.
@@ -157,6 +157,7 @@ pub fn update_site(
     setup: Option<SetupRequest>,
 ) -> Outcome {
     if !update_requested(wordpress.is_some(), ssl, php, setup.is_some()) {
+        check_site(site_name, ssl)?;
         out!("No updates specified for site '{}'. Exiting.", site_name);
         return Ok(nothing_requested(site_name));
     }
@@ -212,9 +213,7 @@ fn check_update(
     php: Option<PhpVersion>,
     setup: Option<&NamedProfile>,
 ) -> Result<CheckedUpdate, CommandError> {
-    check_site_name(site_name)?;
-    let base_config = build_spawn_config(site_name, ssl, PhpVersion::default_version());
-    check_existing_managed_site(&base_config)?;
+    let base_config = check_site(site_name, ssl)?;
     if wp {
         check_name_conflict(site_name, NewSiteAction::AddWordPress)?;
     }
@@ -232,6 +231,27 @@ fn check_update(
         pre_update_config,
         setup,
     })
+}
+
+/// The checks of every `update`, whatever it is asked for: the name, the host's
+/// Nginx configuration, and that the site exists, is e2sp's and is active.
+///
+/// # Arguments
+///
+/// * `site_name`, `ssl` - See [`check_update`].
+///
+/// # Returns
+///
+/// The site's paths; its PHP version is not known yet.
+///
+/// # Errors
+///
+/// The first check that failed, printed.
+fn check_site(site_name: &str, ssl: bool) -> Result<NginxConfig, CommandError> {
+    check_site_name(site_name)?;
+    let config = build_spawn_config(site_name, ssl, PhpVersion::default_version());
+    check_existing_managed_site(&config)?;
+    Ok(config)
 }
 
 /// Runs the requested steps, applies their Nginx changes once, then switches
@@ -988,11 +1008,12 @@ mod tests {
 
     // ===== Checks =====
 
-    /// Nobody looks at the site, not even at its name.
+    /// A script whose list of flags is empty must not get a success for a site
+    /// that does not exist. The checks after the name need a host with nginx.
     #[test]
-    fn an_update_without_a_flag_reports_only_the_name() {
-        let done = update_site("not a name", None, false, None, None);
-        assert_eq!(done, Ok(nothing_requested("not a name")));
+    fn an_update_without_a_flag_checks_the_name_too() {
+        let refused = update_site("not a name", None, false, None, None).unwrap_err();
+        assert_eq!(refused.code(), ErrorCode::InvalidSiteName);
     }
 
     #[test]

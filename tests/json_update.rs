@@ -285,27 +285,42 @@ fn update_refusals_as_root() {
     if !may_run("update_refusals_as_root") {
         return;
     }
+    let site = Site::fresh("json-up-no.e2sp.test");
+    spawn_static(&site);
     golden_test(&golden_dir(), E2SP, |golden| {
-        let out = e2sp(&["update", "not a name", "--json"]);
+        let out = update(&site, &[]);
         golden.check("nothing-requested", 0, &out);
         let result = updated(&out);
-        assert_eq!((result.site.as_str(), result.url), ("not a name", None));
+        assert_eq!((result.site.as_str(), result.url), (site.0, None));
         assert_eq!((result.steps, result.ssl), (vec![], None));
         let unknown = e2sp(&["update", "json-none.e2sp.test", "--php", "8.3", "--json"]);
         golden.check("unknown-site", 1, &unknown);
         assert_refused(&unknown, "site_not_found");
     });
-    let site = Site::fresh("json-up-no.e2sp.test");
-    spawn_static(&site);
     let php = ["--php", "8.3"];
-    let nginx = Stubs::nginx("-t", 1, NGINX_FAILS);
-    assert_refused(&nginx.e2sp(&update_args(&site, &php)), "nginx_invalid");
+    // A list of flags that happens to be empty changes no refusal.
+    for flags in [&php[..], &[]] {
+        let refused = |name: &str, code| {
+            let out = e2sp(&[&["update", name, "--json"], flags].concat());
+            assert_refused(&out, code);
+        };
+        refused("not a name", "invalid_site_name");
+        refused("json-none.e2sp.test", "site_not_found");
+        {
+            let hand_written = format!("{CONF_D}/json-none.e2sp.test.conf");
+            let _config = TestFile::create(hand_written, "server {}\n");
+            refused("json-none.e2sp.test", "site_not_managed");
+        }
+        let nginx = Stubs::nginx("-t", 1, NGINX_FAILS);
+        assert_refused(&nginx.e2sp(&update_args(&site, flags)), "nginx_invalid");
+    }
     assert_refused(&update(&site, &["--php", "7.4"]), "php_unavailable");
     let no_acme = Stubs::new().with("acme.sh", "exit 1");
     let out = no_acme.e2sp(&update_args(&site, &["--ssl"]));
     assert_refused(&out, "acme_unavailable");
     assert!(e2sp(&["deactivate", site.0]).status.success());
     assert_refused(&update(&site, &php), "site_deactivated");
+    assert_refused(&update(&site, &[]), "site_deactivated");
 }
 
 /// A site directory without any config is no site for any command: `spawn` and
@@ -332,6 +347,7 @@ fn a_directory_without_config_is_no_site_as_root() {
         (&["spawn", "--no-wp", "--ssl"], "leftovers_found"),
         (&["delete"], "leftovers_found"),
         (&["activate"], "site_not_found"),
+        (&["update"], "site_not_found"),
         (&["update", "--wp"], "site_not_found"),
         (&["update", "--ssl"], "site_not_found"),
     ] {
