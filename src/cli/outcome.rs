@@ -122,10 +122,15 @@ codes! {
         WordpressSetupFailed = "wordpress_setup_failed",
         /// The database server cannot be asked, or refuses.
         DatabaseFailed = "database_failed",
-        /// `update` was asked for something the site has already, and cannot
-        /// tell that it works.
+        /// `update` was asked for something the site has already, in a form that
+        /// e2sp did not make or does not recognise.
         AlreadyEnabled = "already_enabled",
-        /// HTTPS works, but a WordPress URL was not switched to it.
+        /// The site has e2sp's HTTPS block, but it is commented out, or nginx
+        /// does not serve the site with a valid certificate, or that cannot be
+        /// checked.
+        HttpsNotWorking = "https_not_working",
+        /// HTTPS works, but a WordPress URL was not switched to it, or cannot be
+        /// read.
         WordpressUrlsFailed = "wordpress_urls_failed",
         /// `delete` could not remove everything.
         DeleteIncomplete = "delete_incomplete",

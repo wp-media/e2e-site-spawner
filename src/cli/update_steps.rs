@@ -145,6 +145,14 @@ impl StepError {
         }
     }
 
+    /// HTTPS is set up already, but does not work; refused, nothing was changed.
+    pub(super) fn https_not_working() -> Self {
+        Self {
+            code: ErrorCode::HttpsNotWorking,
+            ..Self::already_enabled()
+        }
+    }
+
     /// The step failed with `code` before it changed anything.
     pub(super) fn unchanged(code: ErrorCode) -> Self {
         Self::undone(code, SiteState::Unchanged)
@@ -653,6 +661,11 @@ mod tests {
             state: SiteState::Unchanged,
         };
         assert_eq!(StepError::already_enabled(), present);
+        let not_working = StepError {
+            code: ErrorCode::HttpsNotWorking,
+            ..present
+        };
+        assert_eq!(StepError::https_not_working(), not_working);
     }
 
     #[test]

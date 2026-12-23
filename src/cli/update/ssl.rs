@@ -13,7 +13,7 @@ use crate::constants::NGINX_CONF_PREFIX;
 use crate::nginx::conf_scan::config_uses_path;
 use crate::nginx::config::{ConfigCheckError, validate_nginx_configuration};
 use crate::nginx::dir_use::all_dir_users;
-use crate::nginx::https_block::has_tls;
+use crate::nginx::https_block::{has_tls, is_https_block_disabled};
 use crate::nginx::{self, append_to_nginx_file};
 use crate::utils::diag::{self, error_line};
 use crate::utils::sites::{self, FileCreationError, get_sudo_user};
@@ -259,9 +259,13 @@ fn undone_state(ssl_root: &str, released: bool) -> SiteState {
 /// What a site's config already has of SSL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExistingSsl {
-    /// An HTTPS block: e2sp's, in whatever state, or another one on any port.
+    /// e2sp's HTTPS block, commented out.
+    Disabled,
+    /// TLS that e2sp did not write, or does not recognise any more: edited, on
+    /// another port, with another certificate.
     Block,
-    /// Only a mention of the site's SSL directory, maybe in a comment.
+    /// No HTTPS block, but e2sp's marker of one or a mention of the site's SSL
+    /// directory, maybe in a comment.
     Mention,
 }
 
@@ -273,9 +277,13 @@ impl ExistingSsl {
     /// * `config` - The site's Nginx config.
     /// * `ssl_root` - Its SSL directory.
     fn find(config: &str, ssl_root: &str) -> Option<Self> {
-        if config_has_https(config) || has_tls(config) {
+        let mentions =
+            || config_has_https(config) || config_uses_path(config, ssl_root, NGINX_CONF_PREFIX);
+        if is_https_block_disabled(config) {
+            Some(Self::Disabled)
+        } else if has_tls(config) {
             Some(Self::Block)
-        } else if config_uses_path(config, ssl_root, NGINX_CONF_PREFIX) {
+        } else if mentions() {
             Some(Self::Mention)
         } else {
             None
@@ -291,14 +299,20 @@ impl ExistingSsl {
     /// * `ssl_root` - Its SSL directory.
     fn refusal(self, site_name: &str, ssl_root: &str) -> [String; 2] {
         let (found, remedy) = match self {
+            Self::Disabled => (
+                "has e2sp's HTTPS block, but commented out".to_string(),
+                "Enable that block again (or remove it), run".to_string(),
+            ),
             Self::Block => (
-                "has an HTTPS block".to_string(),
+                "has an HTTPS block that e2sp does not recognise".to_string(),
                 format!(
-                    "If that block is commented out, edited or uses a certificate other than {ssl_root}/fullchain.pem: restore it (or remove it), run"
+                    "If that block was edited or uses a certificate other than {ssl_root}/fullchain.pem: restore it (or remove it), run"
                 ),
             ),
             Self::Mention => (
-                format!("refers to {ssl_root}"),
+                format!(
+                    "has no HTTPS block, but e2sp's marker of one or a reference to {ssl_root}"
+                ),
                 "Take those lines out of the config (comments too), run".to_string(),
             ),
         };
@@ -308,6 +322,17 @@ impl ExistingSsl {
             ),
             format!("  {remedy} `sudo nginx -t && sudo systemctl reload nginx`, then retry."),
         ]
+    }
+
+    /// The error of the refused step (pure). Without an HTTPS block, `--ssl` is
+    /// what the site still needs: it belongs into the command that is printed for
+    /// a skipped `--setup` ([`crate::cli::update_steps::StepFailure::AlreadyPresent`] keeps it out).
+    fn error(self) -> StepError {
+        match self {
+            Self::Disabled => StepError::https_not_working(),
+            Self::Block => StepError::already_enabled(),
+            Self::Mention => StepError::unchanged(ErrorCode::AlreadyEnabled),
+        }
     }
 }
 
@@ -322,8 +347,8 @@ impl ExistingSsl {
 ///
 /// # Errors
 ///
-/// Already reported: `already_enabled` if the config has something of SSL
-/// ([`ExistingSsl`]); `filesystem_failed` if the config cannot be read; or see
+/// Already reported: `https_not_working` or `already_enabled` if the config has
+/// something of SSL ([`ExistingSsl`]); `filesystem_failed` if the config cannot be read; or see
 /// [`refuse_ssl_directory`].
 fn refuse_existing_ssl(
     host: &impl SslHost,
@@ -336,7 +361,7 @@ fn refuse_existing_ssl(
     if let Some(existing) = ExistingSsl::find(&config, ssl_root) {
         let lines = existing.refusal(site_name, ssl_root);
         lines.iter().for_each(|line| error_line(line));
-        return Err(StepError::already_enabled());
+        return Err(existing.error());
     }
     refuse_ssl_directory(host, site_name, ssl_root)
 }
@@ -652,6 +677,7 @@ fn remove_ssl_directory(ssl_root: &str) -> SslDirCleanup {
 mod tests {
     use super::super::tests::{ORIGINAL_CONFIG, config_in, nginx_writable_tmp};
     use super::*;
+    use crate::cli::update_steps::StepFailure;
     use crate::constants::NGINX_HTTPS_CONFIG_MARKER;
     use std::cell::Cell;
     use std::path::PathBuf;
@@ -781,13 +807,15 @@ mod tests {
     #[test]
     fn existing_ssl_is_a_block_or_a_mention_of_the_directory() {
         const DIR: &str = "/etc/nginx/ssl/x.com";
-        use ExistingSsl::{Block, Mention};
-        let disabled = format!("server {{}}\n{NGINX_HTTPS_CONFIG_MARKER}\n# server {{}}\n");
+        use ExistingSsl::{Block, Disabled, Mention};
+        let marker = format!("server {{}}\n{NGINX_HTTPS_CONFIG_MARKER}\n# server {{}}\n");
+        let disabled = format!("{marker}#   listen 443 ssl;\n");
         for (config, expected) in [
             ("server { listen 80; }", None),
             ("# listen 443 ssl; ssl_certificate /etc/other.pem", None),
             ("# /etc/nginx/ssl/x.com.old/fullchain.pem", None),
-            (&*disabled, Some(Block)),
+            (&*disabled, Some(Disabled)),
+            (&*marker, Some(Mention)),
             ("server { listen 8443 ssl; }", Some(Block)),
             ("server { ssl_certificate /etc/other.pem; }", Some(Block)),
             ("# /etc/nginx/ssl/x.com/fullchain.pem", Some(Mention)),
@@ -795,9 +823,31 @@ mod tests {
         ] {
             assert_eq!(ExistingSsl::find(config, DIR), expected, "{config}");
         }
-        for existing in [Block, Mention] {
+        for (existing, code, failure) in [
+            (
+                Disabled,
+                ErrorCode::HttpsNotWorking,
+                StepFailure::AlreadyPresent,
+            ),
+            (
+                Block,
+                ErrorCode::AlreadyEnabled,
+                StepFailure::AlreadyPresent,
+            ),
+            (
+                Mention,
+                ErrorCode::AlreadyEnabled,
+                StepFailure::ConfigIntact,
+            ),
+        ] {
             let text = existing.refusal("x.com", DIR).join("\n");
-            assert!(text.contains(DIR) && !text.contains("rm -r"), "{text}");
+            assert_eq!(text.contains(DIR), existing != Disabled, "{text}");
+            assert_eq!(text.contains("commented out"), existing == Disabled);
+            assert_eq!(text.contains("no HTTPS block"), existing == Mention);
+            assert!(!text.contains("emove it and"), "{text}");
+            let error = existing.error();
+            assert_eq!((error.code, error.failure), (code, failure));
+            assert_eq!(error.state, SiteState::Unchanged);
         }
     }
 
@@ -812,8 +862,8 @@ mod tests {
             format!("server {{ location /ca {{ alias {ssl_root}/; }} }}"),
         ] {
             fs::write(&config.nginx_config_file_path, text).unwrap();
-            let refused = refuse_existing_ssl(&working(), &config, &ssl_root);
-            assert_eq!(refused, Err(StepError::already_enabled()));
+            let refused = refuse_existing_ssl(&working(), &config, &ssl_root).unwrap_err();
+            assert_eq!(refused.code, ErrorCode::AlreadyEnabled);
             let lines = diag::take_error_lines().join("\n");
             assert!(!lines.contains("rm -r"), "{lines}");
         }

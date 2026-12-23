@@ -340,6 +340,7 @@ pub fn build_cli() -> Command {
                     error.code      of the failed step; update_failed if several failed\n    \
                     error.recovery  commands that finish or undo the run; run them at once, as root, in order\n    \
                     Repeating an update is safe, but --wp is refused (already_enabled) once wp-config.php exists\n    \
+                    https_not_working  --ssl: HTTPS is set up, but does not work (e.g. expired certificate): never take it for done\n    \
                     Full reference: README, \"Use from scripts and agents\"")
                 .arg(
                     site_name_arg("The name of the site to update"),

@@ -108,7 +108,7 @@ use wordpress::{WpNextSteps, refuse_existing_wordpress, update_with_wordpress};
 /// WordPress is then switched to `https://` URLs with WP-CLI
 /// (`cli::https_urls`), only once Nginx really serves HTTPS. On a site whose
 /// e2sp HTTPS block is already active, `ssl` finishes a pending switch, or is
-/// a no-op when nothing is left and HTTPS is live; else it refuses. Failing
+/// a no-op when nothing is left and HTTPS is live; else the update fails. Failing
 /// to switch never undoes SSL; a missing WP-CLI only warns.
 ///
 /// `setup` runs last, only if every requested step succeeded and the final

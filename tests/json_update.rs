@@ -799,6 +799,93 @@ fn update_ssl_never_advises_to_remove_used_certificates_as_root() {
     updated(&update(&site, &["--ssl"]));
 }
 
+/// Replaces the certificate of `site` by a self-signed one that has expired.
+fn install_expired_certificate(site: &Site) {
+    let file = |name: &str| format!("{}/{}/{name}.pem", NoSslParent::PATH, site.0);
+    let made = Command::new("openssl")
+        .args(["req", "-x509", "-newkey", "ec", "-nodes"])
+        .args(["-pkeyopt", "ec_paramgen_curve:P-256"])
+        .args(["-subj", &format!("/CN={}", site.0)])
+        .args(["-not_before", "20200101000000Z"])
+        .args(["-not_after", "20210101000000Z"])
+        .args(["-keyout", &file("privkey"), "-out", &file("fullchain")])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+}
+
+/// HTTPS that is set up, but does not work, has one code, whatever is wrong and
+/// whichever entry finds it: it must not look like something that is done.
+#[test]
+#[ignore]
+fn https_that_does_not_work_has_its_own_code_as_root() {
+    let _root = root_test_lock();
+    if !may_run("https_that_does_not_work_has_its_own_code_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-dead.e2sp.test");
+    spawn_complete(&site);
+    let (http, https) = (format!("http://{}", site.0), format!("https://{}", site.0));
+    let wp_cli = SimulatedWpCli::install();
+    let refused = |flags: &[&str]| {
+        let out = update(&site, flags);
+        let (error, result) = failed(&out, "https_not_working", "unchanged");
+        assert_eq!((error.recovery.len(), error.rollback), (0, None));
+        result
+    };
+    let enabled = std::fs::read_to_string(config_of(&site)).unwrap();
+    let disabled = enabled.replace("listen 443", "# listen 443");
+    std::fs::write(config_of(&site), disabled).unwrap();
+    let result = refused(&["--ssl"]);
+    assert_eq!(endings(&result), [("ssl", "failed")]);
+    assert_site(&result, &http, "8.5", true);
+    std::fs::write(config_of(&site), enabled).unwrap();
+
+    install_expired_certificate(&site);
+    wp_cli.installed(&https, &https);
+    let result = refused(&["--ssl"]);
+    let found = [("ssl", "failed"), ("wordpress_urls", "unchanged")];
+    assert_eq!(endings(&result), found);
+    // A switch is pending: the certificate is only looked at before it.
+    wp_cli.installed(&http, &http);
+    let result = refused(&["--ssl"]);
+    let found = [("ssl", "unchanged"), ("wordpress_urls", "failed")];
+    assert_eq!(endings(&result), found);
+    wp_cli.not_installed();
+    let found = [("ssl", "failed"), ("setup", "skipped")];
+    assert_eq!(endings(&refused(&["--ssl", "--setup"])), found);
+}
+
+/// A config that only mentions the SSL directory has no HTTPS block: the command
+/// printed for the skipped setup asks for `--ssl` again, or WordPress would get
+/// an `http` address. It works as printed once the cause is fixed.
+#[test]
+#[ignore]
+fn update_setup_repeats_ssl_without_an_https_block_as_root() {
+    let _root = root_test_lock();
+    if !may_run("update_setup_repeats_ssl_without_an_https_block_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-mention.e2sp.test");
+    let _wp_cli = SimulatedWpCli::install();
+    respawn_wordpress(&site);
+    let config = std::fs::read_to_string(config_of(&site)).unwrap();
+    let mention = format!("{config}# old: {}/{}/x\n", NoSslParent::PATH, site.0);
+    std::fs::write(config_of(&site), mention).unwrap();
+    let flags = ["--ssl", "--setup"];
+    let out = update(&site, &flags);
+    let (_, result) = failed(&out, "already_enabled", "unchanged");
+    assert_eq!(endings(&result), [("ssl", "failed"), ("setup", "skipped")]);
+    let command = format!("then run: sudo e2sp update {} --ssl --setup\n", site.0);
+    assert!(log(&out).contains(&command), "{}", log(&out));
+    assert!(!log(&out).contains("is not repeated"), "{}", log(&out));
+    std::fs::write(config_of(&site), config).unwrap();
+    let result = updated(&update(&site, &flags));
+    let https = format!("https://{}", site.0);
+    assert_site(&result, &https, "8.5", true);
+    assert_eq!(wordpress(&result).login_url, format!("{https}/wp-admin"));
+}
+
 /// `--ssl` on a site with HTTPS and an installed WordPress: a switch of its URLs
 /// is resumed, has nothing to do or fails, with the warnings of each.
 #[test]
@@ -847,16 +934,13 @@ fn update_resumes_the_url_switch_as_root() {
             entries("unchanged")
         );
 
-        // The refusal says why; the warning says it for the URLs.
+        // HTTPS works, so only the switch failed; a warning would repeat it.
         wp_cli.set("fails", "eval");
         let out = ssl();
         golden.check("urls-unknown", 1, &out);
-        let (error, result) = failed(&out, "already_enabled", "unchanged");
-        assert_eq!(
-            endings(&result),
-            [("ssl", "failed"), ("wordpress_urls", "skipped")]
-        );
-        assert_eq!(warned(&out), ["wordpress_urls_unknown"]);
+        let (error, result) = failed(&out, "wordpress_urls_failed", "unchanged");
+        assert_eq!(endings(&result), entries("failed"));
+        assert_eq!(warned(&out), [""; 0]);
         assert_eq!(log(&out).matches(&error.message).count(), 1);
 
         // One of the two is switched.
