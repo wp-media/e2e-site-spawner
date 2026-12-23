@@ -1,0 +1,4 @@
+Attempting to deactivate site: toggle-broken.e2sp.test
+✗ Cannot deactivate site 'toggle-broken.e2sp.test': Nginx configuration validation failed:
+    | nginx: injected
+  The change was undone: the site is as it was before.

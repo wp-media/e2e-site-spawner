@@ -1,0 +1,2 @@
+✗ Site 'golden-toggle.e2sp.test' has both '/etc/nginx/conf.d/golden-toggle.e2sp.test.conf.deactivated' and '/etc/nginx/conf.d/golden-toggle.e2sp.test.conf'. Cannot activate without overwriting '/etc/nginx/conf.d/golden-toggle.e2sp.test.conf'.
+  Remove or merge one of them by hand; nothing was changed.

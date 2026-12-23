@@ -118,11 +118,13 @@ const WAIT_ARG: &str = "wait";
 /// - **Required**: Site name to deactivate
 /// - **Preserves**: All data and configuration; refuses sites not managed by
 ///   e2sp
+/// - **Options**: `--json` (machine-readable)
 ///
 /// #### `activate`
 /// Re-enables deactivated sites:
 /// - **Required**: Site name to activate
 /// - **Restores**: Full site access; refuses sites not managed by e2sp
+/// - **Options**: `--json` (machine-readable)
 ///
 /// #### `update`
 /// Modifies an existing managed site:
@@ -283,21 +285,27 @@ pub fn build_cli() -> Command {
                 .about("Temporarily disables site access without data loss")
                 .long_about("Deactivates the site (making it inaccessible) while preserving all data including files, database, SSL certificates, and Nginx configuration. Refuses (exit 1, nothing changed) a site whose Nginx config is not managed by e2sp")
                 .after_help("EXAMPLES:\n    \
-                    e2sp deactivate example.e2e.rocketlabsqa.ovh  # Temporarily disable site access")
+                    e2sp deactivate example.e2e.rocketlabsqa.ovh         # Temporarily disable site access\n    \
+                    e2sp deactivate example.e2e.rocketlabsqa.ovh --json  # The same for scripts: one JSON document on stdout\n    \
+                    JSON reference: README, \"Toggle JSON output\"")
                 .arg(
                     site_name_arg("The name of the site to deactivate"),
                 )
+                .arg(json_arg())
                 .arg(wait_arg()),
         )
         .subcommand(
             Command::new("activate")
                 .about("Re-enables a previously deactivated site")
-                .long_about("Reactivates a previously deactivated site, restoring access while keeping all existing data, configuration, and SSL certificates intact. Refuses (exit 1, nothing changed) a site whose Nginx config is not managed by e2sp")
+                .long_about("Reactivates a previously deactivated site, restoring access while keeping all existing data, configuration, and SSL certificates intact. Refuses (exit 1, nothing changed) a site that does not exist or whose Nginx config is not managed by e2sp")
                 .after_help("EXAMPLES:\n    \
-                    e2sp activate example.e2e.rocketlabsqa.ovh  # Re-enable site access")
+                    e2sp activate example.e2e.rocketlabsqa.ovh         # Re-enable site access\n    \
+                    e2sp activate example.e2e.rocketlabsqa.ovh --json  # The same for scripts: one JSON document on stdout\n    \
+                    JSON reference: README, \"Toggle JSON output\"")
                 .arg(
                     site_name_arg("The name of the site to activate"),
                 )
+                .arg(json_arg())
                 .arg(wait_arg()),
         )
         .subcommand(
@@ -903,6 +911,21 @@ mod tests {
             let matches = parse(&args).expect("valid");
             let spawn = matches.subcommand_matches("spawn").expect("spawn");
             assert_eq!(json_requested(spawn), expected, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn test_toggles_accept_json() {
+        for command in ["activate", "deactivate"] {
+            for (args, expected) in [
+                (&["e2sp", command, "x.com", "--json"][..], true),
+                (&["e2sp", command, "--json", "x.com"], true),
+                (&["e2sp", command, "x.com"], false),
+            ] {
+                let matches = build_cli().try_get_matches_from(args).unwrap();
+                let (_, toggle) = matches.subcommand().unwrap();
+                assert_eq!(json_requested(toggle), expected, "{args:?}");
+            }
         }
     }
 

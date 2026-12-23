@@ -1,0 +1,3 @@
+Attempting to deactivate site: toggle-hand.e2sp.test
+✗ Site 'toggle-hand.e2sp.test' is not managed by e2sp. Cannot deactivate.
+  '/etc/nginx/conf.d/toggle-hand.e2sp.test.conf' has no e2sp marker (or is not a readable regular file); nothing was changed.

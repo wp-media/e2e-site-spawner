@@ -1,0 +1,3 @@
+Attempting to activate site: toggle-none.e2sp.test
+✗ Site 'toggle-none.e2sp.test' does not exist (no Nginx config). Cannot activate.
+  Check the name with `e2sp list`, or create the site with `e2sp spawn toggle-none.e2sp.test`.

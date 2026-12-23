@@ -587,3 +587,101 @@ fn golden_spawn_rollback_fails_as_root() {
         std::fs::remove_file(format!("{CONF_D}/{}.conf", site.0)).unwrap();
     });
 }
+
+// ===== `deactivate` and `activate` besides the normal case =====
+
+/// Every way both commands end without renaming anything.
+#[test]
+#[ignore]
+fn golden_toggle_refusals_as_root() {
+    let _root = root_test_lock();
+    if !image_or_skip("golden_toggle_refusals_as_root") {
+        return;
+    }
+    let site = Site::fresh("golden-toggle.e2sp.test");
+    assert!(e2sp(&["spawn", site.0, "--no-wp"]).status.success());
+    let config = format!("{CONF_D}/{}.conf", site.0);
+    let content = std::fs::read_to_string(&config).unwrap();
+    let conf = |name: &str| TestFile::create(format!("{CONF_D}/{name}"), "server {}\n");
+    let deactivate = |name: &str| e2sp(&["deactivate", name]);
+    let activate = |name: &str| e2sp(&["activate", name]);
+
+    golden_test(&golden_dir(), E2SP, |golden| {
+        let broken = |command| Stubs::nginx("-t", 1, NGINX_FAILS).e2sp(&[command, site.0]);
+        golden.check("deactivate-nginx-invalid", 1, &broken("deactivate"));
+        golden.check("activate-nginx-invalid", 1, &broken("activate"));
+        let bad_name = "golden_no.e2sp.test";
+        golden.check("deactivate-invalid-name", 1, &deactivate(bad_name));
+        golden.check("activate-invalid-name", 1, &activate(bad_name));
+        let unknown = "golden-none.e2sp.test";
+        golden.check("deactivate-unknown-site", 0, &deactivate(unknown));
+        golden.check("activate-unknown-site", 1, &activate(unknown));
+        {
+            let _other_case = conf("Golden-None.e2sp.test.conf");
+            golden.check("deactivate-letter-case", 1, &deactivate(unknown));
+            golden.check("activate-letter-case", 1, &activate(unknown));
+        }
+        {
+            let _active = conf("golden-none.e2sp.test.conf");
+            golden.check("deactivate-unmanaged", 1, &deactivate(unknown));
+        }
+        {
+            let _deactivated = conf("golden-none.e2sp.test.conf.deactivated");
+            golden.check("activate-unmanaged", 1, &activate(unknown));
+        }
+        {
+            let _twin = TestFile::create(format!("{config}.deactivated"), &content);
+            golden.check("deactivate-target-exists", 1, &deactivate(site.0));
+            golden.check("activate-target-exists", 1, &activate(site.0));
+        }
+        golden.check("activate-active-site", 0, &activate(site.0));
+        assert!(deactivate(site.0).status.success());
+        golden.check("deactivate-deactivated-site", 0, &deactivate(site.0));
+    });
+    let deactivated = std::fs::read_to_string(format!("{config}.deactivated"));
+    assert_eq!(deactivated.unwrap(), content);
+}
+
+/// Each step fails: the rename; the reload, once or for good
+/// (`*-config-invalid`); the check of the result (`*-not-loaded`), which undoes
+/// the rename; and that undo.
+#[test]
+#[ignore]
+fn golden_toggle_steps_fail_as_root() {
+    let _root = root_test_lock();
+    if !image_or_skip("golden_toggle_steps_fail_as_root") {
+        return;
+    }
+    let site = Site::fresh("golden-toggle-fails.e2sp.test");
+    assert!(e2sp(&["spawn", site.0, "--no-wp"]).status.success());
+    let read_only = |command| {
+        let _logs = NGINX_LOGS.map(|path| TestMode::set(path, 0o666));
+        let _read_only = TestMode::set(CONF_D, 0o555);
+        e2sp_limited(&WITHOUT_DAC, &[command, site.0], &[])
+    };
+    let reload = |command, action| Stubs::nginx("-s reload", 1, action).e2sp(&[command, site.0]);
+    golden_test(&golden_dir(), E2SP, |golden| {
+        golden.check("deactivate-rename-fails", 1, &read_only("deactivate"));
+        let refused = reload("deactivate", NGINX_FAILS);
+        golden.check("deactivate-reload-fails", 1, &refused);
+        golden.check("activate-rename-fails", 1, &read_only("activate"));
+        golden.check("activate-reload-fails", 1, &reload("activate", NGINX_FAILS));
+        let broken = reload("deactivate", NGINX_BREAKS);
+        golden.check("deactivate-config-invalid", 1, &broken);
+        let broken = reload("activate", NGINX_BREAKS);
+        golden.check("activate-config-invalid", 1, &broken);
+        let not_valid = |command| Stubs::nginx("-t", 2, NGINX_FAILS).e2sp(&[command, site.0]);
+        let deactivate = not_valid("deactivate");
+        golden.check("deactivate-not-loaded", 1, &deactivate);
+        let undo_fails = {
+            let _conf_d = TestMode::set(CONF_D, 0o755); // The script changes it.
+            let _logs = NGINX_LOGS.map(|path| TestMode::set(path, 0o666));
+            let fail = format!("{{ chmod 0555 {CONF_D}; echo 'nginx: injected' >&2; false; }}");
+            let nginx = Stubs::nginx("-t", 2, &fail);
+            let args = ["deactivate", site.0];
+            e2sp_limited(&WITHOUT_DAC, &args, &[("PATH", &nginx.path())])
+        };
+        golden.check("deactivate-undo-fails", 1, &undo_fails);
+        golden.check("activate-not-loaded", 1, &not_valid("activate"));
+    });
+}

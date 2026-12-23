@@ -39,6 +39,9 @@ pub mod spawn;
 /// `spawn` preflight for an SSL directory or database that already exists.
 mod spawn_checks;
 
+/// `deactivate` and `activate`.
+pub mod toggle;
+
 /// `update` sub-steps and their outcomes, shared by [`commands`] and
 /// [`setup::update`].
 mod update_steps;

@@ -1,0 +1,2 @@
+✗ Site 'golden-none.e2sp.test' does not exist (no Nginx config). Cannot activate.
+  Check the name with `e2sp list`, or create the site with `e2sp spawn golden-none.e2sp.test`.
