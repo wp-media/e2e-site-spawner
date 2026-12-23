@@ -239,7 +239,7 @@ In the examples `e2sp_version` is illustrative and `details` is shortened.
 
 | Command | Fields |
 |---|---|
-| `activate`, `deactivate` | `site`, `exists`, `active` (null if no such site), `changed`. An unknown site exits 0, as today, with `exists: false`. |
+| `activate`, `deactivate` | `site`, `exists`, `active` (null if no such site), `changed`. `deactivate` of an unknown site exits 0, as before, with `exists: false`; `activate` of one is `site_not_found`. |
 | `delete` | `site`, `existed`, `steps`; `status`: `removed`, `skipped`, `failed` |
 | `update` | `site`, `url`, `php_version`, `ssl`, `steps`, `wordpress`; `status`: `changed`, `unchanged`, `undone`, `failed`, `skipped`. Details in J5.2 and J5.3 |
 
@@ -543,6 +543,7 @@ A reader of stdout or stderr that stays open but stops reading blocks e2sp while
 - **An unfinished check undoes too:** the running nginx has not loaded the change, so going back is safe, while an unchecked configuration could keep nginx from starting. For the same reason no reload follows an undo.
 - **No check after the reload:** the one before it sees the same files. It is needed because `nginx -s reload` exits 0 for faults that only the running nginx finds (seen: `limit_req` with a zone that the deactivated config defined). A `listen` port held by another program escapes both; the README says so.
 - **A failed reload is not undone:** the configuration is valid and what the user asked for; only the reload, or a start of nginx, is missing.
+- **Unknown site (decided):** `activate` fails with `site_not_found`, as `update` does, also in human mode (was exit 0, "Nothing to activate"): the caller wants an active site and there is none. `deactivate` stays exit 0: the site is not active.
 - **`result` is read from the disk** after a success and after every failure from the rename on, never derived from what should be there.
 - **Recovery** checks that the old name is free: `mv -n` alone skips an existing one and exits 0.
 - **Human output changed on purpose:** the undo; a hint after a failed reload; no `✓` before a failure.

@@ -615,7 +615,7 @@ fn golden_toggle_refusals_as_root() {
         golden.check("activate-invalid-name", 1, &activate(bad_name));
         let unknown = "golden-none.e2sp.test";
         golden.check("deactivate-unknown-site", 0, &deactivate(unknown));
-        golden.check("activate-unknown-site", 0, &activate(unknown));
+        golden.check("activate-unknown-site", 1, &activate(unknown));
         {
             let _other_case = conf("Golden-None.e2sp.test.conf");
             golden.check("deactivate-letter-case", 1, &deactivate(unknown));

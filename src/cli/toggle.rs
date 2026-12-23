@@ -94,8 +94,7 @@ pub fn deactivate_site(site_name: &str) -> Outcome {
 
 /// Puts a deactivated site back online.
 ///
-/// Nothing to do, and no error, if it has no deactivated config: it is active
-/// already, or does not exist.
+/// Nothing to do, and no error, if it is active already.
 ///
 /// # Arguments
 ///
@@ -107,7 +106,7 @@ pub fn deactivate_site(site_name: &str) -> Outcome {
 ///
 /// # Errors
 ///
-/// See [`deactivate_site`].
+/// See [`deactivate_site`]; also `site_not_found`.
 pub fn activate_site(site_name: &str) -> Outcome {
     toggle_site(site_name, SiteToggle::Activate)
 }
@@ -188,9 +187,8 @@ fn report(site_name: &str, configs: &SiteConfigs, changed: bool) -> ToggleReport
 ///
 /// # Errors
 ///
-/// `site_not_managed`, `target_exists` (the rename would overwrite it),
-/// `name_conflict` (no config, but one of a legacy site whose name differs only
-/// in letter case), or see [`Rename::run`]; printed.
+/// `site_not_managed`, `target_exists` (the rename would overwrite it), or see
+/// [`nothing_to_do`] and [`Rename::run`]; printed.
 fn toggle_site_config(
     site_name: &str,
     configs: &SiteConfigs,
@@ -219,7 +217,8 @@ fn toggle_site_config(
     }
 }
 
-/// Reports a site that is in the wanted state already, or does not exist.
+/// Reports a site that is in the wanted state already. A site that does not
+/// exist is not active, so only `activate` refuses it.
 ///
 /// # Arguments
 ///
@@ -227,7 +226,8 @@ fn toggle_site_config(
 ///
 /// # Errors
 ///
-/// `name_conflict`, see [`toggle_site_config`].
+/// Printed: `name_conflict` (no config, but one of a legacy site whose name
+/// differs only in letter case), `site_not_found`.
 fn nothing_to_do(
     site_name: &str,
     configs: &SiteConfigs,
@@ -235,9 +235,27 @@ fn nothing_to_do(
 ) -> Result<ToggleReport, CommandError> {
     if has_no_config(configs) {
         check_case_variant(site_name, &config_site_names(NGINX_CONF_D_PATH))?;
+        if toggle == SiteToggle::Activate {
+            let lines = unknown_site_refusal(site_name);
+            return Err(CommandError::refusal(ErrorCode::SiteNotFound, &lines));
+        }
     }
     out!("Nothing to {} for site '{site_name}'.", toggle.verb());
     Ok(report(site_name, configs, false))
+}
+
+/// Message for `activate` of a site without a config.
+///
+/// # Arguments
+///
+/// * `site_name` - The site.
+fn unknown_site_refusal(site_name: &str) -> Vec<String> {
+    vec![
+        format!("✗ Site '{site_name}' does not exist (no Nginx config). Cannot activate."),
+        format!(
+            "  Check the name with `e2sp list`, or create the site with `e2sp spawn {site_name}`."
+        ),
+    ]
 }
 
 /// Message for a rename refused because its target already exists.
@@ -579,9 +597,13 @@ mod tests {
     #[test]
     fn nothing_to_do_tells_an_unknown_site_from_one_in_that_state() {
         let (_tmp, active, deactivated) = config_paths();
-        for toggle in BOTH {
-            assert_eq!(run(&active, toggle), Ok(report(None, false)));
-        }
+        let unknown = run(&active, SiteToggle::Deactivate);
+        assert_eq!(unknown, Ok(report(None, false)));
+        let unknown = run(&active, SiteToggle::Activate).unwrap_err();
+        assert_eq!(unknown.code(), ErrorCode::SiteNotFound);
+        assert_eq!(unknown.state(), SiteState::Unchanged);
+        let hint = shown(unknown, "/error/details/0");
+        assert!(hint.as_str().unwrap().contains("`e2sp spawn x.com`"));
         write_managed(&active);
         let unchanged = run(&active, SiteToggle::Activate);
         assert_eq!(unchanged, Ok(report(Some(true), false)));

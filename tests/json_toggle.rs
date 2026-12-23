@@ -286,8 +286,8 @@ fn toggle_reports_every_state_as_root() {
         golden.check("deactivate-unknown", 0, &out);
         assert_done(off, &out, result(unknown, None, false));
         let out = toggle(on, unknown);
-        golden.check("activate-unknown", 0, &out);
-        assert_done(on, &out, result(unknown, None, false));
+        golden.check("activate-unknown", 1, &out);
+        assert_refused(on, &out, "site_not_found");
     });
 }
 

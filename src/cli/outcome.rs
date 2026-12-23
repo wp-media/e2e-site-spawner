@@ -85,7 +85,7 @@ codes! {
         SiteExists = "site_exists",
         /// The site is deactivated.
         SiteDeactivated = "site_deactivated",
-        /// `update` of a site that does not exist.
+        /// `update` or `activate` of a site that does not exist.
         SiteNotFound = "site_not_found",
         /// The site's config is not e2sp's, or a symlink.
         SiteNotManaged = "site_not_managed",

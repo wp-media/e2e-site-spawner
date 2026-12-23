@@ -275,7 +275,7 @@ It also refuses up front, `--force` included, when the site's acme.sh registrati
 
 #### `deactivate` / `activate`
 
-Toggle site availability by renaming the nginx configuration (`example.conf` ↔ `example.conf.deactivated`). Site files, SSL assets, and databases remain untouched. Nothing to rename (already in that state, or no such site) prints `Nothing to deactivate/activate …` and exits 0. Both exit 1 without renaming when the config is not managed by e2sp (a symlink included), or when the other name already exists (the rename is atomic and never overwrites it).
+Toggle site availability by renaming the nginx configuration (`example.conf` ↔ `example.conf.deactivated`). Site files, SSL assets, and databases remain untouched. A site already in that state prints `Nothing to deactivate/activate …` and exits 0. So does `deactivate` of a site that does not exist; `activate` of one exits 1. Both exit 1 without renaming when the config is not managed by e2sp (a symlink included), or when the other name already exists (the rename is atomic and never overwrites it).
 
 nginx must accept the configuration after the rename (`nginx -t`): if not, e.g. because another config uses a zone that this one defines, the rename is undone and the exit code is 1. If only the reload fails, the rename stays (exit 1): start nginx if it is stopped, else reload it.
 
@@ -295,13 +295,14 @@ nginx must accept the configuration after the rename (`nginx -t`): if not, e.g. 
 }
 ```
 
-- `exists`: the site has an nginx config, active or not. **An unknown site is no error**: `ok: true`, `exists: false`, `active: null`.
+- `exists`: the site has an nginx config, active or not. `deactivate` of an unknown site is no error: `ok: true`, `exists: false`, `active: null`.
 - `active`: the `.conf` name exists now. nginx follows a moment after e2sp has ended. `ok: true` means that `nginx -t` and the reload command worked, not that the running nginx took it over: what neither can see, e.g. a `listen` port held by another program, is only in nginx's error log.
 - `changed`: this run renamed the config, and that was not undone. `false` with `ok: true`: it was in that state already.
 
 | `error.code` | `state` | `result` | Meaning |
 | --- | --- | --- | --- |
 | `usage`, `not_root`, `invalid_site_name`, `nginx_invalid` | `unchanged` | `null` | As for `spawn` |
+| `site_not_found` | `unchanged` | `null` | `activate` only: there is no such site |
 | `site_not_managed`, `target_exists`, `name_conflict` | `unchanged` | `null` | The config is not e2sp's; both config names exist; only a site whose name differs in letter case exists |
 | `filesystem_failed` | `unchanged`, `partial` | set, or `null` if a directory e2sp needs is missing | The rename failed; `result` says what exists now. `partial`, `recovery: []`: both names exist, a person must compare them |
 | `nginx_reload_failed` | `partial` | `changed: true` | Renamed and valid, but maybe not loaded. `recovery` reloads nginx, which finishes the job. It fails while nginx is stopped: starting nginx is enough then |

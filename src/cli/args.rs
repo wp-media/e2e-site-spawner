@@ -283,7 +283,7 @@ pub fn build_cli() -> Command {
         .subcommand(
             Command::new("activate")
                 .about("Re-enables a previously deactivated site")
-                .long_about("Reactivates a previously deactivated site, restoring access while keeping all existing data, configuration, and SSL certificates intact. Refuses (exit 1, nothing changed) a site whose Nginx config is not managed by e2sp")
+                .long_about("Reactivates a previously deactivated site, restoring access while keeping all existing data, configuration, and SSL certificates intact. Refuses (exit 1, nothing changed) a site that does not exist or whose Nginx config is not managed by e2sp")
                 .after_help("EXAMPLES:\n    \
                     e2sp activate example.e2e.rocketlabsqa.ovh         # Re-enable site access\n    \
                     e2sp activate example.e2e.rocketlabsqa.ovh --json  # The same for scripts: one JSON document on stdout\n    \
