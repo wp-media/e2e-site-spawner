@@ -393,6 +393,57 @@ pub fn challenge_tokens(webroot: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Removes the file or directory tree at `path` if it exists; reports
+/// (never panics on) other errors, as it runs from `Drop`.
+pub fn remove_test_path(path: &str) {
+    let p = Path::new(path);
+    let removed = match std::fs::symlink_metadata(p) {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(p),
+        Ok(_) => std::fs::remove_file(p),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = removed {
+        eprintln!("cleanup failed: remove {path} manually: {e}");
+    }
+}
+
+/// Holds nothing but the directory outside the sites for HTTP-01 tokens.
+pub const CHALLENGE_PARENT: &str = "/var/lib/e2sp";
+
+/// Takes [`CHALLENGE_PARENT`] away for a test, which may then create its own.
+/// On drop that one is removed and the one from before is put back.
+pub struct WithoutChallengeDir {
+    /// Where the one from before is meanwhile, if there was one.
+    aside: Option<String>,
+}
+
+impl WithoutChallengeDir {
+    /// Moves the directory aside.
+    pub fn new() -> Self {
+        let aside = format!("{CHALLENGE_PARENT}.e2sp-test-aside");
+        assert!(!Path::new(&aside).exists(), "{aside} exists");
+        let aside = match std::fs::rename(CHALLENGE_PARENT, &aside) {
+            Ok(()) => Some(aside),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => panic!("{CHALLENGE_PARENT}: {e}"),
+        };
+        Self { aside }
+    }
+}
+
+impl Drop for WithoutChallengeDir {
+    /// Removes the test's directory and puts the other one back.
+    fn drop(&mut self) {
+        remove_test_path(CHALLENGE_PARENT);
+        if let Some(aside) = &self.aside
+            && let Err(e) = std::fs::rename(aside, CHALLENGE_PARENT)
+        {
+            eprintln!("cleanup failed: move {aside} to {CHALLENGE_PARENT} manually: {e}");
+        }
+    }
+}
+
 /// Prints `SKIPPED (<test>): <reason>` straight to the stderr handle:
 /// libtest has no runtime skip and captures `eprintln!` of passing tests,
 /// so this keeps the skip visible. Best effort: a closed stderr must not

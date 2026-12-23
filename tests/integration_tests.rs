@@ -6,9 +6,10 @@ mod support;
 #[cfg(test)]
 mod tests {
     use super::support::{
-        AcmeFault, INSTALLED_ACME, LETS_ENCRYPT_HOST, StalledCa, addresses_of, challenge_tokens,
-        db_client, e2e_image_or_skip, fake_acme_or_skip, fake_or_pebble_acme_or_skip, in_e2e_image,
-        only_loopback, pebble_acme_or_skip, print_skip, reload_completely, root_test_lock,
+        AcmeFault, CHALLENGE_PARENT, INSTALLED_ACME, LETS_ENCRYPT_HOST, StalledCa,
+        WithoutChallengeDir, addresses_of, challenge_tokens, db_client, e2e_image_or_skip,
+        fake_acme_or_skip, fake_or_pebble_acme_or_skip, in_e2e_image, only_loopback,
+        pebble_acme_or_skip, print_skip, reload_completely, remove_test_path, root_test_lock,
         wait_for_pending_reloads, write_executable,
     };
     use predicates::prelude::*;
@@ -1849,21 +1850,6 @@ sh -c 'echo $$ > "$1/tmp" && mv "$1/tmp" "$1/hang.pid" && exec sleep 600' sh "$d
                 eprintln!("cleanup failed: run `e2sp delete {}` manually", self.site.0);
             }
             remove_test_path(&self.deactivated_conf());
-        }
-    }
-
-    /// Removes the file or directory tree at `path` if it exists; reports
-    /// (never panics on) other errors, as it runs from `Drop`.
-    fn remove_test_path(path: &str) {
-        let p = std::path::Path::new(path);
-        let removed = match std::fs::symlink_metadata(p) {
-            Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(p),
-            Ok(_) => std::fs::remove_file(p),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e),
-        };
-        if let Err(e) = removed {
-            eprintln!("cleanup failed: remove {path} manually: {e}");
         }
     }
 
@@ -6691,9 +6677,6 @@ admin_user = "Non-Admin"
     // ===== BEGIN ACME challenge directory (docs/plans/acme-challenge-dir.md) =====
     // Root-only `#[ignore]` tests on dedicated `challenge-*.e2sp.test` names.
 
-    /// Holds nothing but the directory outside the sites for HTTP-01 tokens.
-    const CHALLENGE_PARENT: &str = "/var/lib/e2sp";
-
     /// e2sp's `ACME_CHALLENGE_ROOT`: where nginx looks for tokens first.
     const CHALLENGE_ROOT: &str = "/var/lib/e2sp/acme";
 
@@ -6707,39 +6690,6 @@ admin_user = "Non-Admin"
 
     /// A PHP file that shows whether it was run or sent as text.
     const PRINTS_IF_RUN: &str = "<?php echo 'PHP-RAN', '-THIS';";
-
-    /// Takes [`CHALLENGE_PARENT`] away for a test, which may then create its own.
-    /// On drop that one is removed and the one from before is put back.
-    struct WithoutChallengeDir {
-        /// Where the one from before is meanwhile, if there was one.
-        aside: Option<String>,
-    }
-
-    impl WithoutChallengeDir {
-        /// Moves the directory aside.
-        fn new() -> Self {
-            let aside = format!("{CHALLENGE_PARENT}.e2sp-test-aside");
-            assert!(!std::path::Path::new(&aside).exists(), "{aside} exists");
-            let aside = match std::fs::rename(CHALLENGE_PARENT, &aside) {
-                Ok(()) => Some(aside),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => panic!("{CHALLENGE_PARENT}: {e}"),
-            };
-            Self { aside }
-        }
-    }
-
-    impl Drop for WithoutChallengeDir {
-        /// Removes the test's directory and puts the other one back.
-        fn drop(&mut self) {
-            remove_test_path(CHALLENGE_PARENT);
-            if let Some(aside) = &self.aside
-                && let Err(e) = std::fs::rename(aside, CHALLENGE_PARENT)
-            {
-                eprintln!("cleanup failed: move {aside} to {CHALLENGE_PARENT} manually: {e}");
-            }
-        }
-    }
 
     /// Writes `files` (name, content) into the challenge directory of `webroot`.
     fn write_challenges(webroot: &str, files: &[(&str, &str)]) {
