@@ -7,9 +7,7 @@ use super::Host;
 use crate::cli::commands::{install_failure_code, leftover_hint};
 use crate::cli::outcome::{ErrorCode, RollbackStep, StepCode};
 use crate::cli::update_steps::StepError;
-use crate::constants::{
-    DB_CHARSET, DB_HOST, DB_PASSWORD, DB_USER, WEB_SERVER_GROUP, WEB_SERVER_USER,
-};
+use crate::constants::{DB_CHARSET, DB_HOST, DB_PASSWORD, DB_USER, WEB_SERVER_USER};
 use crate::nginx::config::NginxConfig;
 use crate::utils::db::{self, DbError, DropOutcome};
 use crate::utils::diag::{error_line, record_undone};
@@ -20,6 +18,8 @@ use crate::utils::term::out;
 /// What the step does to the host. A trait, so that the tests can make each
 /// part fail.
 pub(super) trait WordpressHost {
+    /// See [`sites::check_site_root`].
+    fn check_root(&self, root: &str) -> Result<(), FileCreationError>;
     /// See [`db::database_exists`].
     fn database_exists(&self, db_name: &str) -> Result<bool, DbError>;
     /// See [`sites::put_wordpress_in_site_directory`].
@@ -37,6 +37,10 @@ pub(super) trait WordpressHost {
 }
 
 impl WordpressHost for Host {
+    fn check_root(&self, root: &str) -> Result<(), FileCreationError> {
+        sites::check_site_root(root)
+    }
+
     fn database_exists(&self, db_name: &str) -> Result<bool, DbError> {
         db::database_exists(db_name, None)
     }
@@ -120,13 +124,16 @@ pub(super) fn update_with_wordpress(
 ///
 /// # Errors
 ///
-/// `filesystem_failed` if the uploads directory would be created through a
-/// symlink, `database_exists`, or see [`database_check_code`].
+/// `filesystem_failed` if the site root could not be handed over at the end, or the
+/// uploads directory would be created through a symlink; `database_exists`, or see
+/// [`database_check_code`].
 fn check_wordpress_fits(
     host: &impl WordpressHost,
     nginx_config: &NginxConfig,
 ) -> Result<String, StepError> {
-    if let Err(e) = sites::check_wp_uploads_path(&nginx_config.root) {
+    let root = &nginx_config.root;
+    let checked = host.check_root(root);
+    if let Err(e) = checked.and_then(|()| sites::check_wp_uploads_path(root)) {
         error_line(&format!("✗ Cannot install WordPress: {e}"));
         error_line("  WordPress was not installed. Correct the path named above, then retry.");
         return Err(StepError::unchanged(ErrorCode::FilesystemFailed));
@@ -262,7 +269,10 @@ fn create_uploads_directory(host: &impl WordpressHost, root: &str) -> Result<(),
     Ok(())
 }
 
-/// Hands the tree to the web server, which wrote none of these files.
+/// Hands the tree to the web server, which did not write all of these files.
+///
+/// If that fails, no command to do it by hand is given: it would go by path, so root
+/// would give away whatever somebody has put in the place of the site.
 ///
 /// # Errors
 ///
@@ -270,10 +280,12 @@ fn create_uploads_directory(host: &impl WordpressHost, root: &str) -> Result<(),
 fn hand_over_files(host: &impl WordpressHost, root: &str) -> Result<(), StepError> {
     host.hand_over_files(root).map_err(|e| {
         error_line(&format!("✗ Failed to set site directory ownership: {e}"));
-        error_line("  WordPress is installed but its files still belong to root, so uploads,");
-        error_line("  plugin installs, and debug logging will fail. Fix it with:");
         error_line(&format!(
-            "    sudo chown -R {WEB_SERVER_USER}:{WEB_SERVER_GROUP} {root}"
+            "  WordPress is installed, but some files may not belong to {WEB_SERVER_USER}, so it may be unable to change them."
+        ));
+        error_line("  Look at the path named above first: somebody may have replaced it, e.g. by a symbolic link.");
+        error_line(&format!(
+            "  Once the real site is there, this lists those files: sudo find {root} ! -user {WEB_SERVER_USER}"
         ));
         StepError::partial(ErrorCode::FilesystemFailed)
     })?;
@@ -419,6 +431,8 @@ mod tests {
     /// Where [`FakeHost`] fails. The parts run in this order.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
     enum Part {
+        /// `check_root` refuses the site root.
+        Root,
         /// `database_exists` says yes.
         DatabaseTaken,
         /// `database_exists` fails.
@@ -472,6 +486,10 @@ mod tests {
     }
 
     impl WordpressHost for FakeHost {
+        fn check_root(&self, _: &str) -> Result<(), FileCreationError> {
+            self.part("root", Part::Root)
+        }
+
         fn database_exists(&self, _: &str) -> Result<bool, DbError> {
             self.part("check", Part::DatabaseCheck)
                 .map_err(|_| no_server())?;
@@ -535,16 +553,19 @@ mod tests {
     #[test]
     fn each_part_fails_with_its_code_and_state() {
         use ErrorCode::*;
-        let calls = ["check", "files", "create", "config", "uploads", "owner"];
+        let calls = [
+            "root", "check", "files", "create", "config", "uploads", "owner",
+        ];
         for (part, code, state, ran) in [
-            (Part::DatabaseTaken, DatabaseExists, Unchanged, 1),
-            (Part::DatabaseCheck, DatabaseFailed, Unchanged, 1),
-            (Part::Files, WordpressDownloadFailed, Partial, 2),
-            (Part::Unpack, FilesystemFailed, Partial, 2),
-            (Part::DatabaseTakenMeanwhile, DatabaseExists, Partial, 3),
-            (Part::Database, DatabaseFailed, Partial, 3),
-            (Part::Uploads, FilesystemFailed, Partial, 5),
-            (Part::Owner, FilesystemFailed, Partial, 6),
+            (Part::Root, FilesystemFailed, Unchanged, 1),
+            (Part::DatabaseTaken, DatabaseExists, Unchanged, 2),
+            (Part::DatabaseCheck, DatabaseFailed, Unchanged, 2),
+            (Part::Files, WordpressDownloadFailed, Partial, 3),
+            (Part::Unpack, FilesystemFailed, Partial, 3),
+            (Part::DatabaseTakenMeanwhile, DatabaseExists, Partial, 4),
+            (Part::Database, DatabaseFailed, Partial, 4),
+            (Part::Uploads, FilesystemFailed, Partial, 6),
+            (Part::Owner, FilesystemFailed, Partial, 7),
         ] {
             let (result, called, lines) = run_failing(part);
             let expected = StepError {
@@ -568,7 +589,10 @@ mod tests {
     fn a_failed_wp_config_drops_the_database() {
         let (result, called, lines) = run_failing(Part::WpConfig);
         assert_eq!(result, Err(StepError::partial(ErrorCode::FilesystemFailed)));
-        assert_eq!(called, ["check", "files", "create", "config", "drop"]);
+        assert_eq!(
+            called,
+            ["root", "check", "files", "create", "config", "drop"]
+        );
         assert!(
             lines.contains("WARNING: Failed to remove database 'wp_x_com': "),
             "{lines}"
@@ -612,7 +636,7 @@ mod tests {
             check_wordpress_fits(&host, &config),
             Err(StepError::unchanged(ErrorCode::FilesystemFailed))
         );
-        assert!(host.calls.borrow().is_empty());
+        assert_eq!(*host.calls.borrow(), ["root"]);
     }
 
     #[test]

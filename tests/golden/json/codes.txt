@@ -65,3 +65,4 @@ step setup
 warning https_block_inactive
 error https_not_working
 error wordpress_incomplete
+warning files_not_handed_over

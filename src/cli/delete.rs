@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 use colored::*;
 
 use crate::cli::catch_up::catch_up;
-use crate::cli::commands::{check_case_variant, check_name_and_paths, unmanaged_refusal};
+use crate::cli::commands::{
+    check_case_variant, check_name_and_paths, check_way_to_site, unmanaged_refusal,
+};
 use crate::cli::outcome::{
     CommandError, CommandOutput, DeleteReport, ErrorCode, KeepReason, Outcome, Report, SiteState,
     StepCode, StepReport, StepStatus,
@@ -69,6 +71,7 @@ pub fn delete_site(site_name: &str, force: bool) -> Outcome {
     );
     check_nginx_before_delete()?;
     check_name_and_paths(&nginx_config)?;
+    check_way_to_site(&nginx_config)?;
     let site = Site::inspect(nginx_config);
     let (existed, steps, lost) = match check_delete(&site, force)? {
         Checked::Remove(approved) => {
@@ -492,9 +495,12 @@ fn recovery(nginx: Option<ErrorCode>, rerun: Option<String>) -> Vec<String> {
     rerun.into_iter().chain(reload).collect()
 }
 
-/// Whether `delete --force` will act on what is left: without a config of its
-/// own, a name that differs from a configured one only in letter case is always
-/// refused ([`check_leftovers_forced`]), so a person must look.
+/// Whether `delete --force` will act on what is left. If not, a person must look:
+///
+/// - the site directory cannot be reached or is refused, as it may be somebody
+///   else's ([`sites::may_remove_site`]);
+/// - without a config of its own, a name that differs from a configured one only in
+///   letter case is always refused ([`check_leftovers_forced`]).
 ///
 /// # Arguments
 ///
@@ -505,7 +511,8 @@ fn rerun_is_accepted(site: &Site, steps: &[StepReport]) -> bool {
         .iter()
         .any(|step| step.step() == StepCode::NginxConfig && step.status() == StepStatus::Failed);
     let configured = site.configured.as_deref().unwrap_or_default();
-    has_config || case_variants(site.name(), configured).is_empty()
+    sites::may_remove_site(&site.nginx.root)
+        && (has_config || case_variants(site.name(), configured).is_empty())
 }
 
 /// The shell command that removes what is left of the site. `--force` is only
@@ -855,7 +862,7 @@ fn report_delete_step(
 ///
 /// * `root` - The site directory.
 fn remove_site_dir_step(root: &str) -> Result<StepDone, String> {
-    sites::remove_directory_if_present(root)
+    sites::remove_site_directory(root)
         .map(StepDone::by_presence)
         .map_err(|e| format!("Failed to remove site directory: {e}"))
 }
@@ -1584,6 +1591,26 @@ mod tests {
             (&site(Err("denied".into())), Removal::Database),
         ] {
             assert_eq!(recovery(site, step).as_array().unwrap().len(), 1);
+        }
+    }
+
+    /// Nor if the site directory would be refused again, whatever else failed: here
+    /// it is behind a symlink that others could have made.
+    #[test]
+    fn no_rerun_is_suggested_for_a_directory_that_is_refused() {
+        let tmp = TempDir::new().unwrap();
+        let link = tmp.path().join("html");
+        std::os::unix::fs::symlink("/var", &link).unwrap();
+        let mut site = site(Ok(vec!["a.test".into()]));
+        site.nginx.root = link.join("a.test").to_string_lossy().into_owned();
+        for removal in [
+            Removal::SiteDirectory,
+            Removal::Database,
+            Removal::NginxConfig,
+        ] {
+            let failed = StepReport::failed(removal.step(), removal.failure_code(), "x");
+            let error = error_of(&site, &[failed]);
+            assert_eq!(error["recovery"], serde_json::json!([]), "{removal:?}");
         }
     }
 

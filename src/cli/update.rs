@@ -21,7 +21,7 @@ use std::path::Path;
 
 use crate::cli::commands::{
     NewSiteAction, build_spawn_config, check_case_variant, check_name_and_paths,
-    check_name_conflict, check_nginx_configuration, check_site_name,
+    check_name_conflict, check_nginx_configuration, check_site_name, check_way_to_site,
 };
 use crate::cli::https_urls::{UpdateRun, UrlSwitch};
 use crate::cli::outcome::{CommandError, CommandOutput, ErrorCode, Outcome, SiteState};
@@ -584,6 +584,7 @@ fn removable(nginx_config: &NginxConfig, new_registration: bool) -> Vec<Left> {
 fn check_existing_managed_site(nginx_config: &NginxConfig) -> Result<(), CommandError> {
     let site_name = &nginx_config.site_name;
     check_name_and_paths(nginx_config)?;
+    check_way_to_site(nginx_config)?;
     check_nginx_configuration("updating")?;
     let configs = SiteConfigs::inspect(&nginx_config.nginx_config_file_path);
     if let Some(refusal) = update_refusal(&configs) {

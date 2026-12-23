@@ -6,12 +6,12 @@
 //! the reason. The filesystem calls that may fail are closures, so tests can make each one
 //! fail, also as root.
 
-use std::fs::{self, File, Permissions};
+use std::fs::{File, Permissions};
 use std::io::{self, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use crate::utils::safe_dir::open_dir_nofollow;
+use crate::utils::safe_dir::SafeDir;
 use crate::utils::sites::FileCreationError;
 
 /// Fills a file this process just created, removing it again on failure.
@@ -48,12 +48,8 @@ pub(crate) fn fill_new_file(
     )
 }
 
-/// Removes `path` only if it is still the file behind `file` (same device and
-/// inode), without following symlinks.
-///
-/// Anything else at `path` was put there by someone else (a site root is
-/// writable by every local user) and is left alone. The check and the removal
-/// are two calls, so this narrows that race but cannot close it.
+/// Removes `path` only if it is still the file behind `file`; see
+/// [`SafeDir::remove_own_file`].
 ///
 /// # Arguments
 ///
@@ -62,14 +58,11 @@ pub(crate) fn fill_new_file(
 ///
 /// # Errors
 ///
-/// The `stat` or unlink error (`NotFound` if the path is gone).
+/// The directory cannot be reached, or the `stat` or unlink error (`NotFound`
+/// if the path is gone).
 fn remove_own_file(file: &File, path: &str) -> io::Result<()> {
-    let own = file.metadata()?;
-    let current = fs::symlink_metadata(path)?;
-    if (own.dev(), own.ino()) != (current.dev(), current.ino()) {
-        return Ok(());
-    }
-    fs::remove_file(path)
+    let (dir, name) = SafeDir::holder_of(Path::new(path))?;
+    dir.remove_own_file(&name, file)
 }
 
 /// Runs the steps of [`fill_new_file`]: `write`, then `set_mode`; `remove` if
@@ -125,8 +118,9 @@ pub(crate) fn create_new_dir(path: &str, mode: Option<u32>) -> Result<(), FileCr
     })
 }
 
-/// Sets the mode of the directory just created at `path`, through a handle:
-/// in a world-writable parent the path may be a planted symlink by now.
+/// Sets the mode of the directory just created at `path`, through a handle: in a
+/// world-writable parent the path may be a symlink or somebody else's directory
+/// by now.
 ///
 /// # Arguments
 ///
@@ -135,9 +129,10 @@ pub(crate) fn create_new_dir(path: &str, mode: Option<u32>) -> Result<(), FileCr
 ///
 /// # Errors
 ///
-/// The open (a symlink is refused) or `fchmod` error.
+/// The open (a symlink is refused) or `fchmod` error, or it is not empty.
 fn set_new_dir_mode(path: &str, mode: u32) -> io::Result<()> {
-    open_dir_nofollow(Path::new(path))?.set_permissions(Permissions::from_mode(mode))
+    let (parent, name) = SafeDir::holder_of(Path::new(path))?;
+    parent.subdir(name)?.set_new_mode(mode)
 }
 
 /// [`create_new_dir`] with an injectable `set_mode`.
@@ -157,17 +152,19 @@ fn create_new_dir_with(
     let cannot_create = |e: io::Error| {
         FileCreationError::DirectoryCreationFailed(format!("Cannot create directory '{path}': {e}"))
     };
-    if let Some(parent) = Path::new(path).parent() {
-        fs::create_dir_all(parent).map_err(cannot_create)?;
-    }
-    fs::create_dir(path).map_err(|e| match e.kind() {
+    let (parent, name) = SafeDir::holder_or_create(Path::new(path)).map_err(cannot_create)?;
+    parent.create_dir(&name).map_err(|e| match e.kind() {
         io::ErrorKind::AlreadyExists => {
             FileCreationError::DirectoryCreationFailed(format!("Directory already exists: {path}"))
         }
         _ => cannot_create(e),
     })?;
-    // `remove_dir`, not `remove_dir_all`: whatever appeared inside is not ours.
-    set_mode().map_err(|e| undo_creation(mode_error(path, &e), path, || fs::remove_dir(path)))
+    // Only an empty one: whatever appeared inside is not ours.
+    set_mode().map_err(|e| {
+        undo_creation(mode_error(path, &e), path, || {
+            parent.remove_empty_dir(&name)
+        })
+    })
 }
 
 /// The error for a mode that could not be set on `path`.
@@ -264,6 +261,7 @@ fn truncate_to(file: &File, len: u64) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use tempfile::TempDir;
 
     /// An injected OS error ("No space left on device").
