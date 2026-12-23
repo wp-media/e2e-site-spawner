@@ -134,8 +134,8 @@ Database names fold `.` and `-` to `_` (`wp_<site>`), so `a-b.example.com` and `
 | --- | --- |
 | `spawn <site> [--ssl] [--no-wp] [--php X.Y] [--setup [--profile NAME]] [--json]` | Creates a new site, sets up nginx, filesystem, default WordPress install, optional SSL. `--php` picks the PHP-FPM version (default `8.5`). `--setup` finishes the WordPress install (no wizard), with values from a [setup profile](#setup-profiles). `--json` prints the result, passwords included, as [one JSON document](#use-from-scripts-and-agents). |
 | `delete <site> [--force]` | Removes nginx configs (`.conf` and/or `.conf.deactivated`), site files, SSL certificates, and the MySQL database. Refuses sites not managed by e2sp; `--force` only cleans leftovers of a site with no e2sp config. |
-| `deactivate <site>` | Renames the nginx config to `.conf.deactivated` to take the site offline without deleting assets. Refuses sites not managed by e2sp. |
-| `activate <site>` | Reverts the `.deactivated` config back to `.conf` and reloads nginx. Refuses sites not managed by e2sp. |
+| `deactivate <site> [--json]` | Renames the nginx config to `.conf.deactivated` to take the site offline without deleting assets. Refuses sites not managed by e2sp. `--json`: [one JSON document](#toggle-json-output). |
+| `activate <site> [--json]` | Reverts the `.deactivated` config back to `.conf` and reloads nginx. Refuses sites not managed by e2sp. `--json`: [one JSON document](#toggle-json-output). |
 | `update <site> [--wp] [--ssl] [--php X.Y] [--setup [--profile NAME]]` | Switches an existing site's PHP-FPM version, adds WordPress to a static site and/or enables SSL on an HTTP-only deployment (an installed WordPress is switched to `https` URLs). `--php` has no default (omitted = keep the current version). `--setup` then finishes a not-yet-installed WordPress (no wizard), with values from a [setup profile](#setup-profiles). |
 | `list [--json]` | Displays all configured sites with their status, features, and management information. `--json` prints them as [one JSON document](#json-output). |
 
@@ -277,6 +277,37 @@ It also refuses up front, `--force` included, when the site's acme.sh registrati
 
 Toggle site availability by renaming the nginx configuration (`example.conf` ↔ `example.conf.deactivated`). Site files, SSL assets, and databases remain untouched. Nothing to rename (already in that state, or no such site) prints `Nothing to deactivate/activate …` and exits 0. Both exit 1 without renaming when the config is not managed by e2sp (a symlink included), or when the other name already exists (the rename is atomic and never overwrites it).
 
+If nginx does not load the result, the rename stays and the exit code is 1. `nginx -t` tells which case it is: if it passes, reload nginx; if it fails, every e2sp command but `list` refuses to run, so rename the file back by hand, then reload.
+
+##### Toggle JSON output
+
+`deactivate shop.example.com --json` ([one document](#use-from-scripts-and-agents) on one line, wrapped here):
+
+```json
+{
+  "schema_version": 1,
+  "e2sp_version": "0.2.0",
+  "command": "deactivate",
+  "ok": true,
+  "result": {"site": "shop.example.com", "exists": true, "active": false, "changed": true},
+  "error": null,
+  "warnings": []
+}
+```
+
+- `exists`: the site has an nginx config, active or not. **An unknown site is no error**: `ok: true`, `exists: false`, `active: null`.
+- `active`: which of the two config names exists now, as in `list`. nginx serves it accordingly only if `ok` is `true`, and a moment after e2sp has ended.
+- `changed`: this run renamed the config. `false`: it was in that state already.
+
+| `error.code` | `state` | `result` | Meaning |
+| --- | --- | --- | --- |
+| `usage`, `not_root`, `invalid_site_name`, `nginx_invalid` | `unchanged` | `null` | As for `spawn` |
+| `site_not_managed`, `target_exists`, `name_conflict` | `unchanged` | `null` | The config is not e2sp's; both config names exist; only a site whose name differs in letter case exists |
+| `filesystem_failed` | `unchanged`, `partial` | set, or `null` if a directory e2sp needs is missing | The rename failed. `partial`, `recovery: []`: the filesystem may have left the config under both names |
+| `nginx_reload_failed` | `partial` | `changed: true` | Renamed, but maybe not loaded. `recovery` reloads nginx, which **finishes** the job |
+| `nginx_config_failed` | `partial` | `changed: true` | Renamed, and nginx refuses the configuration now. It goes on with the old one, but e2sp refuses every command except `list` until this is fixed. `recovery` **undoes** the rename; fix the cause (`details`), then run the command again |
+| `internal_error` | `partial` | `null` | A bug in e2sp |
+
 #### `update`
 
 Extends an existing site in-place. Only active sites managed by e2sp: a hand-written config exits 1 (`not managed by e2sp`), a deactivated site exits 1 asking to `e2sp activate <site>` first. Options:
@@ -398,7 +429,7 @@ Directories and special files named `*.conf` are left out without a warning.
 
 ## Use from scripts and agents
 
-`spawn` and `list` accept `--json`; the other commands answer it with a usage error (exit 2) and do nothing.
+`spawn`, `activate`, `deactivate` and `list` accept `--json`; the other commands answer it with a usage error (exit 2) and do nothing.
 
 ### Calling it
 
@@ -513,7 +544,7 @@ jq -er '.error.recovery[]' result.json | while IFS= read -r command; do
 done || { echo "not cleaned up, a person must look" >&2; exit 1; }
 ```
 
-If all of them work, nothing of the run is left and you can `spawn` again. If one fails (e.g. MySQL is down), fix the cause and go on with that command, but only while nobody has used the name again: `recovery` removes only what this run created, e.g. `rm -r /var/www/html/shop.example.com`, but later the same path or database can belong to a new site.
+If all of them work after a `spawn`, nothing of the run is left and you can `spawn` again. If one fails (e.g. MySQL is down), fix the cause and go on with that command, but only while nobody has used the name again: `recovery` removes only what this run created, e.g. `rm -r /var/www/html/shop.example.com`, but later the same path or database can belong to a new site.
 
 Retry automatically only after `wordpress_download_failed` and `database_failed`, a few times with a pause, and never while the state is `partial`. Do not loop on `ssl_failed`: Let's Encrypt limits failed attempts.
 
@@ -557,7 +588,7 @@ Retry automatically only after `wordpress_download_failed` and `database_failed`
 - Every field shown here is always present; "none" or "not known" is `null` or `[]`.
 - New fields, codes and values can appear at any time. Ignore unknown fields; treat an unknown error code as a failure, an unknown `state` as `partial`, and an unknown warning as information.
 - A situation keeps its `error.code`: finer detail comes in new fields, new codes are for new situations.
-- Read `result` even when `ok` is `false`: with later commands it can hold the only copy of a password.
+- Read `result` even when `ok` is `false`: `activate` and `deactivate` then say what exists now, and with later commands it can hold the only copy of a password.
 - A removal, a new meaning, or another code or exit code for the same situation raises `schema_version`. It is one number for all commands: stop on a higher one.
 - `path` and `password` are exact and can hold any character, except that a `password` has no line feed, carriage return or NUL. Bytes of a `path` that are not UTF-8 appear as `U+FFFD`, so do not open such a path.
 
