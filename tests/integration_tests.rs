@@ -7217,6 +7217,82 @@ exit $code"#
 
     // ===== END restored PHP switch =====
 
+    // ===== BEGIN repeated update: nginx must follow, also after `kill -9` =====
+
+    /// nginx that kills its caller, e2sp, instead of the reload once the config
+    /// `conf` contains `change`; like a run that ended right before its reload.
+    fn killed_before_reload(conf: &str, change: &str, args: &[&str]) {
+        use std::os::unix::process::ExitStatusExt;
+        let script = format!(
+            "if [ \"$1\" = -s ] && grep -q '{change}' '{conf}'; then\n\
+             kill -9 \"$PPID\"; exit 1\nfi\n\
+             exec /usr/sbin/nginx \"$@\""
+        );
+        let (_dir, path) = urls_path_shim("nginx", &script);
+        let out = cmd!().args(args).env("PATH", path).output().unwrap();
+        assert_eq!(out.status.signal(), Some(libc::SIGKILL), "{out:?}");
+        let config = std::fs::read_to_string(conf).unwrap();
+        assert!(config.contains(change), "{config}");
+    }
+
+    /// `update --php` killed before its reload: the config names the new version
+    /// and nginx runs the old one. The repeat has nothing to change, but says so
+    /// only once nginx has loaded the config.
+    #[test]
+    #[ignore]
+    fn test_repeat_of_a_killed_php_switch_reaches_nginx_as_root() {
+        let _root = root_test_lock();
+        const TEST: &str = "test_repeat_of_a_killed_php_switch_reaches_nginx_as_root";
+        if !e2e_image_or_skip(TEST, "it needs PHP 8.3 and 8.5") {
+            return;
+        }
+        let mut cleanup = x67_guard("killed-php.e2sp.test");
+        let site = cleanup.site.0;
+        x67_ok(&mut cleanup, &["spawn", site, "--no-wp", "--php", "8.3"]);
+        let page = format!("{}/version.php", cleanup.site.root());
+        std::fs::write(page, "<?php echo 'php=', PHP_VERSION;").unwrap();
+        let assert_runs = |version: &str| {
+            let failure = format!("{site} never ran PHP {version}");
+            retry_until(&failure, || match http_get(site, "/version.php") {
+                (200, body) if body.contains(&format!("php={version}.")) => Ok(()),
+                (_, body) => Err(body),
+            });
+        };
+        assert_runs("8.3");
+        let update = ["update", site, "--php", "8.5"];
+        killed_before_reload(&cleanup.site.conf(), "php8.5-fpm", &update);
+        assert_runs("8.3");
+
+        let stdout = x67_ok(&mut cleanup, &update);
+        assert!(stdout.contains("nothing to change"), "{stdout}");
+        assert!(!stdout.contains("reloaded"), "{stdout}");
+        assert_runs("8.5");
+    }
+
+    /// `update --ssl` killed before its last reload: nginx has never seen the
+    /// HTTPS block. The repeat is not refused as "not live", with and without a
+    /// WordPress whose URLs are still to be switched.
+    #[test]
+    #[ignore]
+    fn test_repeat_of_a_killed_ssl_update_serves_https_as_root() {
+        let _root = root_test_lock();
+        const TEST: &str = "test_repeat_of_a_killed_ssl_update_serves_https_as_root";
+        if !x67_may_run(TEST, false) {
+            return;
+        }
+        let mut cleanup = x67_guard("killed-ssl.e2sp.test");
+        let site = cleanup.site.0;
+        x67_ok(&mut cleanup, &["spawn", site, "--no-wp"]);
+        let update = ["update", site, "--ssl"];
+        killed_before_reload(&cleanup.site.conf(), "listen 443", &update);
+
+        let stdout = x67_ok(&mut cleanup, &update);
+        assert!(stdout.contains("nothing to change"), "{stdout}");
+        https_get(&cleanup.site, 200);
+    }
+
+    // ===== END repeated update =====
+
     // ===== BEGIN WordPress download mirror (follow-up): [wordpress] download_url =====
     // Container only (they write /etc/e2sp/config.toml, see
     // `support::e2e_image_or_skip`). Domains `mirror-*.e2sp.test`. Reuses the

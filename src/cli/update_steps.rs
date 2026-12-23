@@ -366,15 +366,34 @@ impl Records {
     }
 }
 
+/// Whether Nginx must load the config at the end of an `update` although no step
+/// changed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reload {
+    /// Yes, unless a step failed, and without a word if it works: an earlier run
+    /// may have ended between its change and its reload.
+    Quietly,
+    /// No: it was reloaded before the steps.
+    Done,
+    /// Yes, whatever failed: WordPress is about to rely on the HTTPS block that
+    /// is on the disk.
+    Always,
+}
+
 /// Where `cli::update::nginx::finish_update` left Nginx.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum NginxApply {
-    /// No step changed the config; Nginx was left alone.
+    /// Nginx was left alone at the end: no step changed the config, and one
+    /// failed or Nginx had been reloaded before the steps ([`Reload::Done`]).
     NotNeeded,
-    /// The combined config passed `nginx -t` and Nginx was reloaded.
+    /// The config passed `nginx -t` and Nginx was reloaded, whether or not a
+    /// step changed anything.
     Reloaded,
-    /// The combined config is valid and on disk, but the reload failed: this
-    /// update's Nginx changes are not live yet.
+    /// No step changed the config, but Nginx cannot load it again: `nginx -t`
+    /// fails. It may still run an older one.
+    CheckFailed,
+    /// The config is valid and on disk, but the reload failed: this update's
+    /// Nginx changes, or those of an earlier run, may not be live.
     ReloadFailed,
     /// The pre-update config was written back (not reloaded): every change of
     /// this update to the config file is undone; files the successful steps
@@ -661,6 +680,7 @@ mod tests {
     fn test_nginx_apply_success_and_restore_mapping() {
         assert!(NginxApply::NotNeeded.succeeded() && NginxApply::Reloaded.succeeded());
         for apply in [
+            NginxApply::CheckFailed,
             NginxApply::ReloadFailed,
             NginxApply::Restored,
             NginxApply::RestoreFailed,

@@ -40,7 +40,7 @@ use crate::utils::php::PhpVersion;
 use crate::utils::setup_profile::NamedProfile;
 use crate::utils::term::{err, out};
 use failure::update_error;
-use nginx::{finish_update, read_nginx_config_backup};
+use nginx::{finish_update, load_config, read_nginx_config_backup};
 use php::{resolve_update_php, update_with_php};
 use ssl::update_with_ssl;
 use wordpress::{WpNextSteps, refuse_existing_wordpress, update_with_wordpress};
@@ -89,7 +89,9 @@ use wordpress::{WpNextSteps, refuse_existing_wordpress, update_with_wordpress};
 /// Otherwise each step reports its own errors and runs even if another failed.
 /// Afterwards, if any successful step changed the Nginx config, the combined
 /// result is validated (`nginx -t`) and Nginx is reloaded so the change takes
-/// effect — even when another step failed. If that final validation fails,
+/// effect — even when another step failed. If nothing had to be changed and
+/// nothing failed, Nginx is reloaded silently: an earlier run may have been
+/// killed before its reload. If that final validation fails,
 /// or a failed step could not restore its own change, the config is restored
 /// to the backup taken before any step ran, and Nginx is not reloaded. After
 /// `php` and `ssl` together it may then still run the new PHP version, until
@@ -232,15 +234,13 @@ fn apply_update(
         pre_update_config,
         setup,
     } = checked;
-    let url_switch = UrlSwitch::prepare(ssl, setup.is_some(), &pre_update_config, &config);
+    let load = |problem: &str| load_config(&Host, problem);
+    let url_switch = UrlSwitch::prepare(ssl, setup.is_some(), &pre_update_config, &config, load);
     let mut records = Records::default();
+    url_switch.record_replaced_step(&mut records);
     // On a site that already serves HTTPS the SSL step would only refuse
-    let ssl_replaced = url_switch.replaces_ssl_step();
-    if ssl_replaced {
-        let ssl = UpdatePart::Step(UpdateStep::Ssl);
-        records.push(ssl, StepOutcome::Unchanged, vec![]);
-    }
-    let steps = UpdateStep::requested(wordpress, ssl && !ssl_replaced, php);
+    let run_ssl = ssl && !url_switch.replaces_ssl_step();
+    let steps = UpdateStep::requested(wordpress, run_ssl, php);
     let mut parts = SiteUpdate {
         config: &config,
         pre_update_config: &pre_update_config,
@@ -357,7 +357,7 @@ impl UpdateParts for SiteUpdate<'_> {
     }
 
     fn finish_nginx(&mut self, records: &mut Records) -> NginxApply {
-        let reload = self.url_switch.needs_reload();
+        let reload = self.url_switch.reload();
         finish_update(&Host, self.config, self.pre_update_config, reload, records)
     }
 

@@ -700,8 +700,8 @@ struct Rerun {
 /// [`RerunPrerequisite::RemoveSslDirectory`], or
 /// [`RerunPrerequisite::RemoveSslDirectoryOnceUnreferenced`] while the
 /// config still references them. [`NginxApply::ReloadFailed`]
-/// adds [`RerunPrerequisite::ReloadNginx`] (its changes stay on disk, so
-/// nothing is repeated for them); [`NginxApply::RestoreFailed`] adds
+/// and [`NginxApply::CheckFailed`] add [`RerunPrerequisite::ReloadNginx`] (what
+/// is on disk stays, so nothing is repeated for it); [`NginxApply::RestoreFailed`] adds
 /// [`RerunPrerequisite::RepairNginxConfig`].
 ///
 /// # Arguments
@@ -735,7 +735,9 @@ fn rerun_plan(records: &Records, apply: NginxApply, ssl_dir_referenced: bool) ->
         }
     }
     match apply {
-        NginxApply::ReloadFailed => rerun.prerequisites.push(RerunPrerequisite::ReloadNginx),
+        NginxApply::ReloadFailed | NginxApply::CheckFailed => {
+            rerun.prerequisites.push(RerunPrerequisite::ReloadNginx)
+        }
         NginxApply::RestoreFailed => rerun
             .prerequisites
             .push(RerunPrerequisite::RepairNginxConfig),
@@ -879,7 +881,7 @@ pub(in crate::cli) fn update_ssl_outcome(records: &Records) -> SslOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::update_steps::{FAILED, LEFT_MODIFIED, PRESENT, ver, wp_step};
+    use crate::cli::update_steps::{FAILED, LEFT_MODIFIED, PRESENT, UpdatePart, ver, wp_step};
     use crate::constants::SITES_PATH;
     use crate::utils::setup_profile::{OptionValue, ResolvedSetup, Secret, resolve};
     use crate::utils::wp_cli::{PhpCliChoice, WpCliError, WpCliStep};
@@ -1730,6 +1732,16 @@ mod tests {
             false,
         );
         assert!(!none.any_step_failed && none.nginx_applied);
+        // A failed reload is no failed step: the text names the real reason.
+        let mut reload = Records::of(&[UpdateStep::Ssl], &[RAN_CHANGED]);
+        reload.push(UpdatePart::NginxReload, FAILED, vec![]);
+        let after = AfterSteps::collect(
+            &reload,
+            NginxApply::ReloadFailed,
+            HttpsBlock::Missing,
+            false,
+        );
+        assert!(!after.any_step_failed && !after.nginx_applied);
     }
 
     #[test]
@@ -1844,6 +1856,31 @@ mod tests {
                 flags: vec![],
                 already_present: vec![],
             }
+        );
+    }
+
+    #[test]
+    fn a_config_that_nginx_did_not_load_only_needs_the_reload() {
+        for apply in [NginxApply::ReloadFailed, NginxApply::CheckFailed] {
+            let plan = plan_after(&[], &[], apply, false);
+            assert_eq!(plan.prerequisites, [RerunPrerequisite::ReloadNginx]);
+            assert_eq!(plan.flags, [""; 0]);
+        }
+    }
+
+    /// The changed config could not be taken back: it is still on the disk, but
+    /// has to go.
+    #[test]
+    fn test_rerun_plan_repeats_everything_after_a_failed_restore() {
+        let changed = [RAN_CHANGED; 3];
+        let plan = plan_after(&all_steps(), &changed, NginxApply::RestoreFailed, true);
+        assert_eq!(plan.flags, ["--php 8.5", "--ssl"]);
+        assert_eq!(
+            plan.prerequisites,
+            [
+                RerunPrerequisite::RepairNginxConfig,
+                RerunPrerequisite::RemoveSslDirectoryOnceUnreferenced
+            ]
         );
     }
 

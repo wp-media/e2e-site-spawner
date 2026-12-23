@@ -10,7 +10,7 @@ use crate::nginx::config::ConfigCheckError;
 use crate::utils::term::err;
 
 /// nginx may not run what is on the disk.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotCaughtUp {
     /// `nginx_config_failed` or `nginx_reload_failed`.
     pub code: ErrorCode,

@@ -20,6 +20,10 @@
 //! - nothing is left to do and HTTPS is live: no-op, exit 0
 //!   (`UrlSwitch::AlreadyEnabled`).
 //!
+//! Before the second is decided Nginx is reloaded, as an earlier run may have
+//! ended before its reload; if that fails, so does the update
+//! (`UrlSwitch::NotLoaded`).
+//!
 //! Otherwise the step refuses (exit 1) with the actual cause
 //! (`UrlSwitch::Refused`): HTTPS is not live, or the URLs cannot be read.
 //!
@@ -34,10 +38,13 @@ use std::path::{Path, PathBuf};
 
 use colored::Colorize;
 
+use crate::cli::catch_up::NotCaughtUp;
 use crate::cli::outcome::{ErrorCode, SiteState};
 use crate::cli::setup::php_fallback_warning;
 use crate::cli::setup::update::{has_wp_config, manual_step_lines, update_ssl_outcome};
-use crate::cli::update_steps::{NginxApply, Records, StepError, StepOutcome};
+use crate::cli::update_steps::{
+    NginxApply, Records, Reload, StepError, StepOutcome, UpdatePart, UpdateStep,
+};
 use crate::constants::{HTTPS_LIVE_TIMEOUT, WP_CLI_PATH};
 use crate::nginx::config::NginxConfig;
 use crate::nginx::https_block::HttpsBlock;
@@ -82,6 +89,10 @@ pub(super) enum UrlSwitch {
     AlreadyEnabled(Option<WpUrlState>),
     /// The `--ssl` step must refuse for this reason.
     Refused(SslRefusal),
+    /// Nginx cannot load the config with the HTTPS block (reported), so nobody
+    /// can tell whether HTTPS works: replaces the `--ssl` step, which is skipped.
+    /// The state of WordPress is reported separately (`None` with `--setup`).
+    NotLoaded(NotCaughtUp, Option<WpUrlState>),
 }
 
 /// Why `--ssl` is refused on a site with e2sp's active HTTPS block.
@@ -164,9 +175,9 @@ impl UrlSwitch {
     /// Decides what `--ssl` does before any update step runs, announcing a
     /// replaced `--ssl` step.
     ///
-    /// Only a site with e2sp's active HTTPS block is inspected here (reads
-    /// and a local TLS handshake, no change); otherwise the `--ssl` step
-    /// decides.
+    /// Only a site with e2sp's active HTTPS block is inspected here (reads,
+    /// a reload of Nginx and a local TLS handshake, no change); otherwise the
+    /// `--ssl` step decides.
     ///
     /// # Arguments
     ///
@@ -174,11 +185,14 @@ impl UrlSwitch {
     /// * `setup` - `--setup` was passed.
     /// * `current_config` - The site's nginx config text.
     /// * `nginx_config` - The site (built with SSL; resolved PHP version).
+    /// * `load` - Has Nginx load the config as it is; gets the text for a
+    ///   failure ([`crate::cli::catch_up::catch_up`]).
     pub(super) fn prepare(
         ssl: bool,
         setup: bool,
         current_config: &str,
         nginx_config: &NginxConfig,
+        load: impl FnOnce(&str) -> Result<(), NotCaughtUp>,
     ) -> Self {
         if !ssl {
             return Self::NotRequested;
@@ -191,8 +205,15 @@ impl UrlSwitch {
             };
         };
         let state = (!setup).then(|| inspect_site(nginx_config));
-        let switch = Self::for_https_site(state, || check_site_https(&listens, nginx_config));
-        if let Some(line) = switch.announcement(&nginx_config.site_name) {
+        let site_name = &nginx_config.site_name;
+        let load = || {
+            load(&format!(
+                "Site '{site_name}' has an HTTPS block, but Nginx could not be reloaded and may not use it."
+            ))
+        };
+        let check = || check_site_https(&listens, nginx_config);
+        let switch = Self::for_https_site(state, load, check);
+        if let Some(line) = switch.announcement(site_name) {
             out!("{line}");
         }
         switch
@@ -203,21 +224,37 @@ impl UrlSwitch {
     /// # Arguments
     ///
     /// * `state` - From [`inspect_site`]; `None` with `--setup`.
+    /// * `load` - Has Nginx load the config; `check` asks what it then serves.
     /// * `check` - Whether HTTPS is live; asked only when it decides (a
-    ///   resumed switch checks after its reload).
+    ///   resumed switch reloads and checks after the steps).
     fn for_https_site(
         state: Option<WpUrlState>,
+        load: impl FnOnce() -> Result<(), NotCaughtUp>,
         check: impl FnOnce() -> Result<(), HttpsProblem>,
     ) -> Self {
         match state {
             Some(WpUrlState::Installed(plan)) if !plan.changes.is_empty() => Self::Resume(plan),
-            state => match (check(), state) {
-                (Err(problem), state) => Self::Refused(SslRefusal::NotLive(problem, state)),
-                (Ok(()), Some(WpUrlState::Unknown(cause))) => {
-                    Self::Refused(SslRefusal::UrlsUnknown(cause))
-                }
-                (Ok(()), state) => Self::AlreadyEnabled(state),
+            state => match load() {
+                Ok(()) => Self::for_loaded_site(state, check()),
+                Err(failed) => Self::NotLoaded(failed, state),
             },
+        }
+    }
+
+    /// [`UrlSwitch::for_https_site`] without a pending change, once Nginx has
+    /// loaded the config (pure).
+    ///
+    /// # Arguments
+    ///
+    /// * `state` - See there.
+    /// * `live` - Whether HTTPS is live.
+    fn for_loaded_site(state: Option<WpUrlState>, live: Result<(), HttpsProblem>) -> Self {
+        match (live, state) {
+            (Err(problem), state) => Self::Refused(SslRefusal::NotLive(problem, state)),
+            (Ok(()), Some(WpUrlState::Unknown(cause))) => {
+                Self::Refused(SslRefusal::UrlsUnknown(cause))
+            }
+            (Ok(()), state) => Self::AlreadyEnabled(state),
         }
     }
 
@@ -235,7 +272,27 @@ impl UrlSwitch {
 
     /// Whether the `--ssl` step must not run: this replaces it.
     pub(super) fn replaces_ssl_step(&self) -> bool {
-        matches!(self, Self::Resume(_) | Self::AlreadyEnabled(_))
+        matches!(
+            self,
+            Self::Resume(_) | Self::AlreadyEnabled(_) | Self::NotLoaded(..)
+        )
+    }
+
+    /// Records what became of a replaced `--ssl` step: nothing to do, or
+    /// skipped because Nginx did not load the config, which is a record too.
+    pub(super) fn record_replaced_step(&self, records: &mut Records) {
+        let ssl = UpdatePart::Step(UpdateStep::Ssl);
+        match self {
+            Self::Resume(_) | Self::AlreadyEnabled(_) => {
+                records.push(ssl, StepOutcome::Unchanged, vec![]);
+            }
+            Self::NotLoaded(failed, _) => {
+                let error = StepOutcome::Failed(StepError::partial(failed.code));
+                records.push(UpdatePart::NginxReload, error, vec![failed.text.clone()]);
+                records.push(ssl, StepOutcome::Skipped, vec![]);
+            }
+            Self::NotRequested | Self::AfterSsl | Self::Refused(_) => {}
+        }
     }
 
     /// Lets the `--ssl` step run, or refuses it with the actual cause.
@@ -256,18 +313,25 @@ impl UrlSwitch {
         Err(StepError::already_enabled())
     }
 
-    /// Whether Nginx must be reloaded even if no step changed its config: an
+    /// Whether Nginx must be reloaded even if no step changes its config: an
     /// earlier reload may have failed, leaving the HTTPS block on disk only.
-    pub(super) fn needs_reload(&self) -> bool {
-        matches!(self, Self::Resume(_))
+    pub(super) fn reload(&self) -> Reload {
+        match self {
+            Self::Resume(_) => Reload::Always,
+            Self::AlreadyEnabled(_) => Reload::Done,
+            Self::NotRequested | Self::AfterSsl | Self::Refused(_) | Self::NotLoaded(..) => {
+                Reload::Quietly
+            }
+        }
     }
 
     /// The outcome when [`UrlSwitch::action`] has nothing to do or say (pure):
-    /// a refused `--ssl` still knows what it found, although its own text says
+    /// a refused or skipped `--ssl` still knows what it found, although its own text says
     /// enough.
     fn unsaid_outcome(&self) -> Option<StepOutcome> {
         match self {
-            Self::Refused(SslRefusal::NotLive(_, Some(state))) => outcome_of_state(state),
+            Self::Refused(SslRefusal::NotLive(_, Some(state)))
+            | Self::NotLoaded(_, Some(state)) => outcome_of_state(state),
             Self::Refused(SslRefusal::UrlsUnknown(_)) => Some(StepOutcome::Skipped),
             _ => None,
         }
@@ -278,12 +342,14 @@ impl UrlSwitch {
         match self {
             Self::NotRequested => UrlAction::Nothing,
             // "Finish the installation at https://…" would be wrong now.
-            Self::Refused(SslRefusal::NotLive(_, Some(WpUrlState::NotInstalled))) => {
+            Self::Refused(SslRefusal::NotLive(_, Some(WpUrlState::NotInstalled)))
+            | Self::NotLoaded(_, Some(WpUrlState::NotInstalled)) => UrlAction::Nothing,
+            Self::Refused(SslRefusal::NotLive(_, Some(state)))
+            | Self::NotLoaded(_, Some(state))
+            | Self::AlreadyEnabled(Some(state)) => UrlAction::Report(state),
+            Self::Refused(_) | Self::NotLoaded(_, None) | Self::AlreadyEnabled(None) => {
                 UrlAction::Nothing
             }
-            Self::Refused(SslRefusal::NotLive(_, Some(state)))
-            | Self::AlreadyEnabled(Some(state)) => UrlAction::Report(state),
-            Self::Refused(_) | Self::AlreadyEnabled(None) => UrlAction::Nothing,
             Self::Resume(plan) if run.apply == NginxApply::Reloaded => UrlAction::Switch(plan),
             Self::Resume(_) => UrlAction::Postpone,
             Self::AfterSsl if run.ssl != SslOutcome::Succeeded || run.wordpress_added => {
@@ -825,7 +891,7 @@ fn error_lines(lines: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::update_steps::{FAILED, PRESENT, UpdateStep, ver, wp_step};
+    use crate::cli::update_steps::{FAILED, PRESENT, ver, wp_step};
     use crate::constants::NGINX_HTTPS_CONFIG_MARKER;
     use crate::nginx::config::NginxProtocol;
     use crate::utils::wp_cli::{PhpCliChoice, WpCliStep};
@@ -953,7 +1019,9 @@ mod tests {
         );
         assert_eq!(inspect_site(&config), WpUrlState::NotWordPress);
         let https = config.generate_config(NginxProtocol::Https);
-        let prepare = |ssl, setup, text: &str| UrlSwitch::prepare(ssl, setup, text, &config);
+        let prepare = |ssl, setup, text: &str| {
+            UrlSwitch::prepare(ssl, setup, text, &config, |_: &str| Ok(()))
+        };
         // An active block that is not live (no such certificate): refused.
         let refused = |state| {
             UrlSwitch::Refused(SslRefusal::NotLive(
@@ -986,19 +1054,38 @@ mod tests {
             UrlSwitch::Refused(SslRefusal::NotLive(HttpsProblem::CertificateExpired, state))
         };
         // Pending changes: liveness is checked after the reload, not here.
-        let resume =
-            UrlSwitch::for_https_site(Some(WpUrlState::Installed(pending())), || panic!("asked"));
+        let resume = UrlSwitch::for_https_site(
+            Some(WpUrlState::Installed(pending())),
+            || panic!("loaded"),
+            || panic!("asked"),
+        );
         assert_eq!(resume, UrlSwitch::Resume(pending()));
-        assert!(resume.replaces_ssl_step() && resume.needs_reload());
+        assert!(resume.replaces_ssl_step());
+        assert_eq!(resume.reload(), Reload::Always);
+        // Nginx has loaded the config for every other answer.
+        let after_load = |state, check: &dyn Fn() -> Result<(), HttpsProblem>| {
+            let loaded = std::cell::Cell::new(false);
+            UrlSwitch::for_https_site(
+                state,
+                || {
+                    loaded.set(true);
+                    Ok(())
+                },
+                || {
+                    assert!(loaded.get(), "asked before the reload");
+                    check()
+                },
+            )
+        };
 
         // Unknown may hide something pending: refused even if live.
         let unknown = WpUrlState::Unknown("x".to_string());
         assert_eq!(
-            UrlSwitch::for_https_site(Some(unknown.clone()), || Ok(())),
+            after_load(Some(unknown.clone()), &|| Ok(())),
             UrlSwitch::Refused(SslRefusal::UrlsUnknown("x".to_string()))
         );
         assert_eq!(
-            UrlSwitch::for_https_site(Some(unknown.clone()), expired),
+            after_load(Some(unknown.clone()), &expired),
             not_live(Some(unknown))
         );
 
@@ -1009,12 +1096,72 @@ mod tests {
             Some(WpUrlState::Multisite),
             None,
         ] {
-            let no_op = UrlSwitch::for_https_site(state.clone(), || Ok(()));
+            let no_op = after_load(state.clone(), &|| Ok(()));
             assert_eq!(no_op, UrlSwitch::AlreadyEnabled(state.clone()));
-            assert!(no_op.replaces_ssl_step() && !no_op.needs_reload());
-            let refused = UrlSwitch::for_https_site(state.clone(), expired);
+            assert!(no_op.replaces_ssl_step());
+            assert_eq!(no_op.reload(), Reload::Done);
+            let refused = after_load(state.clone(), &expired);
             assert_eq!(refused, not_live(state));
-            assert!(!refused.replaces_ssl_step() && !refused.needs_reload());
+            assert!(!refused.replaces_ssl_step());
+            assert_eq!(refused.reload(), Reload::Quietly);
+        }
+    }
+
+    /// Nginx that could not load the config.
+    fn not_loaded() -> NotCaughtUp {
+        NotCaughtUp {
+            code: ErrorCode::NginxReloadFailed,
+            text: "✗ why".to_string(),
+            recovery: vec![],
+        }
+    }
+
+    /// What Nginx serves says nothing about the config on the disk then.
+    #[test]
+    fn without_a_reload_https_is_not_judged() {
+        let state = Some(WpUrlState::Multisite);
+        let switch =
+            UrlSwitch::for_https_site(state.clone(), || Err(not_loaded()), || panic!("asked"));
+        assert_eq!(switch, UrlSwitch::NotLoaded(not_loaded(), state));
+        assert!(switch.replaces_ssl_step());
+        assert_eq!(switch.announcement(SITE), None);
+        let action = |state| {
+            let switch = UrlSwitch::NotLoaded(not_loaded(), state);
+            switch.action(run(NginxApply::NotNeeded))
+        };
+        let multisite = action(Some(WpUrlState::Multisite));
+        assert_eq!(multisite, UrlAction::Report(WpUrlState::Multisite));
+        assert_eq!(action(Some(WpUrlState::NotInstalled)), UrlAction::Nothing);
+        assert_eq!(action(None), UrlAction::Nothing);
+    }
+
+    #[test]
+    fn a_replaced_ssl_step_has_a_record() {
+        let recorded = |switch: UrlSwitch| {
+            let mut records = Records::default();
+            switch.record_replaced_step(&mut records);
+            records
+        };
+        for nothing_to_do in [
+            UrlSwitch::Resume(pending()),
+            UrlSwitch::AlreadyEnabled(None),
+        ] {
+            let expected = Records::of(&[UpdateStep::Ssl], &[StepOutcome::Unchanged]);
+            assert_eq!(recorded(nothing_to_do), expected);
+        }
+        let skipped = recorded(UrlSwitch::NotLoaded(not_loaded(), None));
+        assert_eq!(skipped.ssl(), Some(StepOutcome::Skipped));
+        let failures: Vec<_> = skipped.failures().collect();
+        let [(record, error)] = failures[..] else {
+            panic!("{failures:?}")
+        };
+        assert_eq!(record.part, UpdatePart::NginxReload);
+        assert_eq!(record.lines, ["✗ why"]);
+        assert_eq!(error, StepError::partial(ErrorCode::NginxReloadFailed));
+        // The step runs, or refuses, and is recorded then.
+        let refused = UrlSwitch::Refused(SslRefusal::UrlsUnknown("x".to_string()));
+        for later in [UrlSwitch::NotRequested, UrlSwitch::AfterSsl, refused] {
+            assert_eq!(recorded(later), Records::default());
         }
     }
 

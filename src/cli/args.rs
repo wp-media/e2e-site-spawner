@@ -319,7 +319,7 @@ pub fn build_cli() -> Command {
         .subcommand(
             Command::new("update")
                 .about("Modifies an existing site's configuration")
-                .long_about("Updates an existing site: switches its PHP-FPM version, adds WordPress and/or adds SSL. Steps run in that order; --ssl keeps the site's PHP version (or the --php target). --ssl also switches an already installed WordPress (siteurl/home) to https via WP-CLI once HTTPS is live. --setup then installs WordPress via WP-CLI, only if every other step and the final nginx validation and reload succeeded")
+                .long_about("Updates an existing site: switches its PHP-FPM version, adds WordPress and/or adds SSL. Steps run in that order; --ssl keeps the site's PHP version (or the --php target). --ssl also switches an already installed WordPress (siteurl/home) to https via WP-CLI once HTTPS is live. --setup then installs WordPress via WP-CLI, only if every other step and the final nginx validation and reload succeeded. Nginx is reloaded also when nothing had to be changed, so repeating an interrupted run finishes it")
                 .after_help("EXAMPLES:\n    \
                     e2sp update example.e2e.rocketlabsqa.ovh --wp       # Add WordPress to a static site\n    \
                     e2sp update example.e2e.rocketlabsqa.ovh --ssl      # Add SSL certificate to HTTP-only site\n    \

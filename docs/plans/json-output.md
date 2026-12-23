@@ -339,7 +339,7 @@ main() -> ExitCode
 | `src/cli/toggle.rs` | `activate`, `deactivate` |
 | `src/cli/update.rs`, `src/cli/update/*.rs` | `check_update`, `run_parts`; `php.rs`, `ssl.rs`, `wordpress.rs`: the steps; `nginx.rs`: the final nginx result; `failure.rs` (pure): the error of a failed run |
 | `src/cli/update_steps.rs` (pure) | `Records`: outcome, code, state and lines of every part of an `update` |
-| `src/cli/catch_up.rs` | Check and reload of nginx when nothing had to be changed on the disk |
+| `src/cli/catch_up.rs` | Check and reload of nginx when nothing had to be changed on the disk (`delete`, the toggles, `update`) |
 | `src/cli/recovery.rs` (pure) | `state`, `recovery` and rollback report of a failed `spawn` |
 | `src/utils/term.rs` (J0.6) | `out!`, `out_part!`, `err!` macros |
 | `src/utils/diag.rs` | Thread-local recorder of warnings and of error lines |

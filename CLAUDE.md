@@ -57,7 +57,7 @@ src/
 │   ├── toggle.rs            # deactivate / activate: rename, `nginx -t` (else undo), reload, as one transaction
 │   ├── update.rs            # update: check_update (changes nothing) → run_parts: steps, final nginx result, URL switch, setup; a record per part
 │   ├── update/              # php.rs, ssl.rs, wordpress.rs: the steps and their undo; nginx.rs: final check, reload or restore; failure.rs: the error made from the records (pure)
-│   ├── catch_up.rs          # nothing to change on the disk: check and reload nginx before saying so (delete, toggles)
+│   ├── catch_up.rs          # nothing to change on the disk: check and reload nginx before saying so (delete, toggles, update)
 │   ├── recovery.rs          # what a failed spawn leaves: `state`, `recovery` commands, rollback report (pure)
 │   ├── https_urls.rs        # update --ssl beyond the certificate: already-on-https no-op, WordPress URLs to https, resume, messages
 │   ├── spawn_checks.rs      # spawn preflight: existing SSL dir / database, DB name length (nothing changed)
@@ -149,6 +149,9 @@ Design and decisions of `--setup`: `docs/plans/wp-auto-setup.md`.
   `is_managed_by_this_tool()` directly: classification fails closed (symlink,
   non-regular, unreadable or marker-less → `Unmanaged`), so hand-written or
   third-party configs are never touched.
+- **No success without a reload.** A command that finds nothing to change
+  reloads Nginx quietly (`cli::catch_up`) before it reports success: an earlier
+  run may have been killed before its reload.
 - **Activate/deactivate by rename.** `.conf` ⇄ `.conf.deactivated`; no file
   contents change; `list` derives the state from the extension.
 - **Template substitution.** `NginxConfig::generate_config` fills the
