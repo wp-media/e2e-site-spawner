@@ -100,6 +100,67 @@ pub fn wait_for_pending_reloads() {
     }
 }
 
+/// Runs `reload`, which may change configs and must reload nginx, and waits until
+/// nothing but the config on the disk by then can answer a new connection.
+///
+/// One answer by the new config does not prove that: the master starts the new
+/// workers, pauses 100 ms, and only then tells the old ones to stop, so both
+/// accept connections meanwhile. Nor does [`wait_for_pending_reloads`]: an old
+/// worker that has not read that message yet still accepts (measured: after 11
+/// of 60 reloads). So this waits for each old worker, too.
+///
+/// # Panics
+/// If nginx does not run, or is not done within [`RELOADS_LIMIT`].
+pub fn reload_completely(reload: impl FnOnce()) {
+    // A reload still going on could start workers with the old config later.
+    wait_for_pending_reloads();
+    let old = nginx_workers();
+    assert!(!old.is_empty(), "nginx has no workers");
+    reload();
+    wait_for_pending_reloads();
+    let started = Instant::now();
+    while old.iter().any(|pid| accepts_connections(&cmdline(pid))) {
+        assert!(started.elapsed() < RELOADS_LIMIT, "old workers: {old:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The pids of the children of the nginx master.
+fn nginx_workers() -> Vec<String> {
+    let master = std::fs::read_to_string(NGINX_PID_FILE).expect(NGINX_PID_FILE);
+    std::fs::read_dir("/proc")
+        .expect("/proc")
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| name.bytes().all(|b| b.is_ascii_digit()))
+        .filter(|pid| {
+            // A process may end meanwhile: then it is no worker any more.
+            let status = std::fs::read_to_string(format!("/proc/{pid}/status"));
+            status.is_ok_and(|status| is_child_of(&status, master.trim()))
+        })
+        .collect()
+}
+
+/// Whether `/proc/<pid>/status` names `parent` as the parent.
+fn is_child_of(status: &str, parent: &str) -> bool {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("PPid:"))
+        .is_some_and(|ppid| ppid.trim() == parent)
+}
+
+/// The command line of `pid`, empty if it has ended.
+fn cmdline(pid: &str) -> String {
+    std::fs::read_to_string(format!("/proc/{pid}/cmdline")).unwrap_or_default()
+}
+
+/// Whether the process with this command line is an nginx worker that takes new
+/// connections. Told to stop, it renames itself to `nginx: worker process is
+/// shutting down` and then closes its listening sockets, with no `accept` in
+/// between.
+fn accepts_connections(cmdline: &str) -> bool {
+    cmdline.trim_end_matches(['\0', ' ']) == "nginx: worker process"
+}
+
 /// Whether the nginx master with this `/proc/<pid>/status` waits for signals and
 /// has none for a reload (SIGHUP). It blocks SIGHUP all the time but in that
 /// wait. A signal wakes it before the sender's `kill` returns, so it does not
@@ -527,6 +588,30 @@ mod tests {
     #[should_panic(expected = "no SigBlk:")]
     fn an_unknown_status_format_is_not_read_as_done() {
         no_reload_pending("State:\tS (sleeping)\nSigPnd:\t0\nShdPnd:\t0\n");
+    }
+
+    #[test]
+    fn only_a_worker_that_was_not_told_to_stop_takes_connections() {
+        assert!(accepts_connections("nginx: worker process\0"));
+        assert!(accepts_connections("nginx: worker process\0\0 "));
+        for other in [
+            "nginx: worker process is shutting down\0",
+            "nginx: master process nginx\0",
+            "nginx\0-t\0",
+            "", // It has ended.
+        ] {
+            assert!(!accepts_connections(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_child_is_told_by_its_exact_parent() {
+        let status = "Name:\tnginx\nPid:\t30\nPPid:\t123\nTracerPid:\t12\n";
+        assert!(is_child_of(status, "123"));
+        for other in ["12", "30", "1234", ""] {
+            assert!(!is_child_of(status, other), "{other}");
+        }
+        assert!(!is_child_of("", ""));
     }
 
     #[test]

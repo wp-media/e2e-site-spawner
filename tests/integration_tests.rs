@@ -8,8 +8,8 @@ mod tests {
     use super::support::{
         AcmeFault, INSTALLED_ACME, LETS_ENCRYPT_HOST, StalledCa, addresses_of, challenge_tokens,
         db_client, e2e_image_or_skip, fake_acme_or_skip, fake_or_pebble_acme_or_skip, in_e2e_image,
-        only_loopback, pebble_acme_or_skip, print_skip, root_test_lock, wait_for_pending_reloads,
-        write_executable,
+        only_loopback, pebble_acme_or_skip, print_skip, reload_completely, root_test_lock,
+        wait_for_pending_reloads, write_executable,
     };
     use predicates::prelude::*;
 
@@ -6819,15 +6819,17 @@ admin_user = "Non-Admin"
     }
 
     /// Inserts a redirect of everything to HTTPS into the port 80 block, as
-    /// admins do by hand, and waits until nginx answers with it.
+    /// admins do by hand; from then on nginx answers with nothing else.
     fn redirect_http_to_https(site: &SslTestSite) {
         let config = std::fs::read_to_string(site.conf()).unwrap();
         let redirect = "listen 80;\n   return 301 https://$host$request_uri;\n";
         let edited = config.replacen("listen 80;\n", redirect, 1);
         assert_ne!(edited, config);
-        std::fs::write(site.conf(), edited).unwrap();
-        reload_nginx_checked();
-        http_until(site.0, "redirected", |status, _| status == 301);
+        reload_completely(|| {
+            std::fs::write(site.conf(), edited).unwrap();
+            reload_nginx_checked();
+        });
+        assert_eq!(http_get(site.0, "/").0, 301);
     }
 
     /// Both server blocks of a new site look for tokens in the directory outside
@@ -6848,7 +6850,7 @@ admin_user = "Non-Admin"
         let mut cleanup = x67_guard("challenge-serve.e2sp.test");
         let site = SslTestSite(cleanup.site.0);
         x67_ok(&mut cleanup, &["spawn", site.0, "--ssl", "--no-wp"]);
-        https_get(&site, 200);
+        reload_completely(reload_nginx_checked);
         std::fs::write(format!("{}/index.php", site.root()), PRINTS_IF_RUN).unwrap();
         for scheme in ["http", "https"] {
             // The front controller runs, so the checks below would see it.
@@ -6907,8 +6909,13 @@ admin_user = "Non-Admin"
         spawn_static_http_site(&site, &mut cleanup);
         let config = || std::fs::read_to_string(site.conf()).unwrap();
         let http = |php| legacy_config(LEGACY_HTTP, &site, php);
-        std::fs::write(site.conf(), http("8.1")).unwrap();
-        reload_nginx_checked();
+        let load = |config: String| {
+            reload_completely(|| {
+                std::fs::write(site.conf(), config).unwrap();
+                reload_nginx_checked();
+            });
+        };
+        load(http("8.1"));
 
         // Only the new HTTPS block has the new locations.
         e2sp_ok(&["update", site.0, "--ssl"]);
@@ -6926,8 +6933,7 @@ admin_user = "Non-Admin"
             let https = legacy_config(LEGACY_HTTPS, &site, php);
             format!("{}\n{https}", http(php))
         };
-        std::fs::write(site.conf(), both("8.1")).unwrap();
-        reload_nginx_checked();
+        load(both("8.1"));
         assert_ssl_no_op(&site);
         assert_eq!(config(), both("8.1"));
         e2sp_ok(&["update", site.0, "--php", "8.3"]);
