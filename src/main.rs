@@ -33,6 +33,7 @@ pub mod nginx;
 mod test_support;
 pub mod utils;
 use crate::constants::{DEFAULT_SETUP_PROFILE, E2SP_CONFIG_PATH, WP_CLI_PATH};
+use crate::utils::diag;
 use crate::utils::download_url::DownloadUrl;
 use crate::utils::php::PhpVersion;
 use crate::utils::setup_config::{ConfigError, LoadedConfig, load_config};
@@ -41,7 +42,9 @@ use crate::utils::term::{err, out};
 use crate::utils::wp_cli::{ParentFault, WpCliError, check_phar};
 use cli::commands::{activate_site, deactivate_site, delete_site, list_sites, update_site};
 use cli::json_output::{StdoutGuard, asks_for_json};
-use cli::outcome::{CommandError, CommandOutput, ErrorCode, Outcome, SiteState, exit_code};
+use cli::outcome::{
+    CommandError, CommandOutput, ErrorCode, Outcome, SiteState, exit_code, with_warnings,
+};
 use cli::panic_guard::{guarded, install_hook};
 use cli::spawn::spawn_site;
 use std::path::Path;
@@ -80,9 +83,10 @@ use std::process::ExitCode;
 ///
 /// - `0` - Successful execution
 /// - `1` - Error during execution (missing privileges, failed operations, a
-///   panic, etc.), or the `--json` document or a generated password could not
-///   be written
+///   panic, etc.), or, without `--json`, a generated password could not be
+///   written
 /// - `2` - The command line does not parse
+/// - `3` - With `--json`: the document could not be written
 fn main() -> ExitCode {
     start(|| match cli::args::try_get_matches() {
         Ok(matches) => run(&matches),
@@ -113,7 +117,7 @@ fn start(work: impl FnOnce() -> ExitCode) -> ExitCode {
 ///
 /// # Returns
 ///
-/// clap's exit code (0 or 2), or 1 if a document cannot be written.
+/// clap's exit code (0 or 2), or see [`with_document`].
 fn finish_unparsed(error: &clap::Error) -> ExitCode {
     if error.use_stderr() && asks_for_json(std::env::args_os()) {
         return with_document(None, || {
@@ -167,10 +171,14 @@ fn finish(command: &str, json: bool, run: impl FnOnce() -> Outcome) -> ExitCode 
 ///
 /// # Returns
 ///
-/// The exit code; 1 without calling `run` if stdout cannot be reserved.
+/// The exit code (3 if the document cannot be written); 1 without calling
+/// `run` if stdout cannot be reserved.
 fn with_document(command: Option<&str>, run: impl FnOnce() -> Outcome) -> ExitCode {
     match StdoutGuard::take() {
-        Ok(stdout) => stdout.finish(command, &guarded(command, run)),
+        Ok(stdout) => {
+            let outcome = guarded(command, run);
+            stdout.finish(command, &with_warnings(outcome, diag::take()))
+        }
         Err(e) => {
             err!("✗ Cannot reserve stdout for the JSON result: {e}. Nothing was changed.");
             ExitCode::FAILURE
@@ -217,7 +225,8 @@ fn site_name(args: &clap::ArgMatches) -> &str {
 ///
 /// # Errors
 ///
-/// The first check that failed, or see [`spawn_site`].
+/// The first check that failed, or see [`spawn_site`] and
+/// [`cli::spawn::Spawned::report`].
 fn run_spawn(args: &clap::ArgMatches) -> Outcome {
     let ssl = args.get_flag("ssl");
     if ssl {
@@ -227,7 +236,8 @@ fn run_spawn(args: &clap::ArgMatches) -> Outcome {
     // Invariant: clap validated `--php` and supplies DEFAULT_PHP_VERSION when absent.
     let php = *args.get_one::<PhpVersion>("php").unwrap();
     let (wordpress, setup) = require_config_inputs(install_wp, requested_setup(args)?)?;
-    spawn_site(site_name(args), ssl, wordpress, php, setup)
+    let spawned = spawn_site(site_name(args), ssl, wordpress, php, setup)?;
+    spawned.report(cli::args::json_requested(args))
 }
 
 /// Checks what `update` needs besides root, then runs it.

@@ -28,10 +28,12 @@
 //! assert_eq!(db_name, "wp_example_com");
 //! ```
 
+use crate::cli::outcome::WarningCode;
 use crate::constants::{
     DB_CHARSET, DB_COLLATION, DB_CONNECT_TIMEOUT, DB_HOST, DB_IO_TIMEOUT,
     DB_LOCK_WAIT_TIMEOUT_SECS, DB_ROOT_USER, DB_USER,
 };
+use crate::utils::diag;
 use crate::utils::term::{err, out};
 use mysql::prelude::*;
 use mysql::*;
@@ -222,10 +224,7 @@ fn is_io_timeout(err: &mysql::Error) -> bool {
         .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
 }
 
-/// Runs `statement` on `conn`, mapping its error with `limits`
-/// ([`DbLimits::classify`]). On a client timeout the server may still be
-/// running the abandoned statement (and would apply it later), so the
-/// session is killed first ([`kill_session`]) and the error gets `hint`.
+/// [`run_statement`] whose error gets `hint` if the statement timed out.
 ///
 /// # Arguments
 ///
@@ -243,13 +242,46 @@ fn run_bounded<T>(
     hint: TimeoutHint,
     statement: impl FnOnce(&mut Conn) -> mysql::Result<T>,
 ) -> Result<T, DbError> {
+    run_statement(conn, limits, statement).map_err(|failure| with_hint(failure.cause, hint))
+}
+
+/// Why a statement failed ([`run_statement`]).
+#[derive(Debug)]
+struct StatementFailure {
+    /// The mapped error, without a hint.
+    cause: DbError,
+    /// It got no answer and its session could not be ended: it may take effect
+    /// at any time.
+    pending: bool,
+}
+
+/// Runs `statement` on `conn`, mapping its error with `limits`
+/// ([`DbLimits::classify`]). On a client timeout the server may still be
+/// running the abandoned statement (and would apply it later), so its session
+/// is killed ([`kill_session`]).
+///
+/// # Arguments
+///
+/// * `conn` - The connection.
+/// * `limits` - Its session's limits.
+/// * `statement` - The statement to run on `conn`.
+///
+/// # Errors
+///
+/// The mapped error of `statement`, and whether it may still take effect.
+fn run_statement<T>(
+    conn: &mut Conn,
+    limits: &DbLimits,
+    statement: impl FnOnce(&mut Conn) -> mysql::Result<T>,
+) -> Result<T, StatementFailure> {
     let id = conn.connection_id();
     statement(conn).map_err(|e| {
-        let err = limits.classify(e);
-        if matches!(err, DbError::IoTimeout { .. }) {
-            kill_session(id, limits);
+        let cause = limits.classify(e);
+        let abandoned = matches!(cause, DbError::IoTimeout { .. });
+        StatementFailure {
+            pending: abandoned && !kill_session(id, limits),
+            cause,
         }
-        with_hint(err, hint)
     })
 }
 
@@ -266,27 +298,52 @@ fn with_hint(err: DbError, hint: TimeoutHint) -> DbError {
     }
 }
 
-/// Ends server session `id` (`KILL CONNECTION`, which also aborts a lock
-/// wait) from a new connection, so a statement e2sp gave up on cannot take
-/// effect later. Best effort: a failure is reported on stderr.
+/// Ends server session `id` ([`end_session`]), so that a statement e2sp gave
+/// up on does not wait for its lock any longer. Best effort: a failure is only
+/// a warning. No guarantee either way: the server ends the session shortly
+/// after it has answered, and a statement whose lock is released in between is
+/// still applied (seen on MariaDB under load).
 ///
 /// # Arguments
 ///
 /// * `id` - The server's connection id of the abandoned session.
 /// * `limits` - Limits of the killing session.
-fn kill_session(id: u32, limits: &DbLimits) {
-    let killed = create_connection_with(&DbConfig::default(), limits).and_then(|mut conn| {
-        ok_if_server_error(
-            conn.query_drop(format!("KILL CONNECTION {id}")),
-            ER_NO_SUCH_THREAD,
-        )
-        .map_err(|e| limits.classify(e))
-    });
-    if let Err(e) = killed {
-        err!(
-            "✗ Could not end the timed-out MySQL session {id}: {e}. Its statement may still take effect."
-        );
-    }
+///
+/// # Returns
+///
+/// Whether the server ends the session, or had done so already.
+fn kill_session(id: u32, limits: &DbLimits) -> bool {
+    warn_unless_ended(id, end_session(id, limits))
+}
+
+/// Runs `KILL CONNECTION`, which also aborts a lock wait, from a new
+/// connection.
+///
+/// # Arguments
+///
+/// See [`kill_session`].
+///
+/// # Errors
+///
+/// No connection, or the server refused. A session that is already gone is
+/// fine.
+fn end_session(id: u32, limits: &DbLimits) -> Result<(), DbError> {
+    let mut conn = create_connection_with(&DbConfig::default(), limits)?;
+    let killed = conn.query_drop(format!("KILL CONNECTION {id}"));
+    ok_if_server_error(killed, ER_NO_SUCH_THREAD).map_err(|e| limits.classify(e))
+}
+
+/// Whether `ended` ([`end_session`] of session `id`) worked; warns if not.
+fn warn_unless_ended(id: u32, ended: Result<(), DbError>) -> bool {
+    ended.inspect_err(|e| warn_session_not_ended(id, e)).is_ok()
+}
+
+/// Warns that server session `id` could not be ended because of `error`.
+fn warn_session_not_ended(id: u32, error: &DbError) {
+    let text = format!(
+        "✗ Could not end the timed-out MySQL session {id}: {error}. Its statement may still take effect."
+    );
+    diag::warn(WarningCode::MysqlSessionNotEnded, None, &text);
 }
 
 /// `KILL` of a session that already ended.
@@ -478,7 +535,8 @@ impl From<DbError> for CreateFailure {
 pub enum LeftByCreate {
     /// e2sp created the database and could not drop it again.
     Database,
-    /// The database is dropped again; the grant on it may remain.
+    /// The database is dropped again; the grant on it may remain, or still be
+    /// applied.
     Grant,
     /// The server never answered the `CREATE DATABASE`: a database of that
     /// name may exist, and nothing proves that it is e2sp's.
@@ -798,10 +856,21 @@ fn create_database_with(
             unanswered_create(cause)
         }
     })?;
-    grant_privileges(conn, db_name, limits).map_err(|cause| CreateFailure {
-        cause,
-        left: drop_created(db_name, limits),
+    grant_privileges(conn, db_name, limits).map_err(|failure| CreateFailure {
+        cause: failure.cause,
+        left: left_after_grant(drop_created(db_name, limits), failure.pending),
     })
+}
+
+/// What a failed grant leaves (pure).
+///
+/// # Arguments
+///
+/// * `dropped` - From [`drop_created`].
+/// * `pending` - The `GRANT` may still take effect
+///   ([`StatementFailure::pending`]), even if there is none now.
+fn left_after_grant(dropped: Option<LeftByCreate>, pending: bool) -> Option<LeftByCreate> {
+    dropped.or(pending.then_some(LeftByCreate::Grant))
 }
 
 /// The failure of a `CREATE DATABASE` that got no answer: whatever `cause` is,
@@ -842,15 +911,15 @@ fn is_answer(err: &mysql::Error) -> bool {
 /// # Errors
 ///
 /// The first failed statement.
-fn grant_privileges(conn: &mut Conn, db_name: &str, limits: &DbLimits) -> Result<(), DbError> {
+fn grant_privileges(
+    conn: &mut Conn,
+    db_name: &str,
+    limits: &DbLimits,
+) -> Result<(), StatementFailure> {
     let grant_query = format!("GRANT ALL PRIVILEGES ON `{db_name}`.* TO '{DB_USER}'@'{DB_HOST}'");
     // A failure is undone by the caller ([`drop_created`]): no hint.
-    run_bounded(conn, limits, TimeoutHint::None, |c| {
-        c.exec_drop(&grant_query, ())
-    })?;
-    run_bounded(conn, limits, TimeoutHint::None, |c| {
-        c.exec_drop("FLUSH PRIVILEGES", ())
-    })
+    run_statement(conn, limits, |c| c.exec_drop(&grant_query, ()))?;
+    run_statement(conn, limits, |c| c.exec_drop("FLUSH PRIVILEGES", ()))
 }
 
 /// Drops `db_name`, just created, after setting up its privileges
@@ -1039,10 +1108,11 @@ fn drop_database_with(db_name: &str, limits: &DbLimits) -> Result<DropOutcome, D
     };
     run_bounded(&mut conn, limits, hint, |c| c.exec_drop(&drop_query, ()))?;
     if let Err(e) = revoke_wordpress_grant(&mut conn, db_name, limits) {
-        err!(
+        let text = format!(
             "⚠ Database '{db_name}' was dropped, but revoking its grant failed ({e}). As MySQL root, run: {}",
             revoke_statement(db_name)
         );
+        diag::warn(WarningCode::GrantNotRevoked, None, &text);
         return Ok(DropOutcome::GrantLeft);
     }
     Ok(DropOutcome::Clean)
@@ -1753,6 +1823,40 @@ mod tests {
     }
 
     #[test]
+    fn test_a_session_that_could_not_be_ended_is_a_warning() {
+        warn_session_not_ended(7, &DbError::ConnectionError("down".into()));
+        let warnings = serde_json::to_value(diag::take()).unwrap();
+        assert_eq!(warnings.as_array().unwrap().len(), 1);
+        assert_eq!(warnings[0]["code"], "mysql_session_not_ended");
+        let message = warnings[0]["message"].as_str().unwrap();
+        assert!(message.starts_with("Could not end the timed-out MySQL session 7: "));
+    }
+
+    /// Both ways a session can end, and what the caller learns.
+    #[test]
+    fn test_only_a_session_that_was_not_ended_is_a_warning() {
+        assert!(warn_unless_ended(7, Ok(())));
+        assert_eq!(diag::take(), []);
+        let down = DbError::ConnectionError("down".into());
+        assert!(!warn_unless_ended(7, Err(down)));
+        assert_eq!(diag::take().len(), 1);
+    }
+
+    /// Even after a clean drop a pending `GRANT` counts; a worse leftover wins.
+    #[test]
+    fn test_left_after_grant() {
+        use LeftByCreate::{Database, Grant};
+        for (dropped, pending, left) in [
+            (None, false, None),
+            (None, true, Some(Grant)),
+            (Some(Grant), false, Some(Grant)),
+            (Some(Database), true, Some(Database)),
+        ] {
+            assert_eq!(left_after_grant(dropped, pending), left);
+        }
+    }
+
+    #[test]
     fn test_revoke_statement() {
         assert_eq!(
             revoke_statement("wp_a_b"),
@@ -2220,6 +2324,51 @@ mod tests {
         );
     }
 
+    /// The server cannot be reached to end the session of an abandoned
+    /// statement: it is pending, with a warning. With the server it is not.
+    #[test]
+    #[ignore] // Requires root + the e2e image; briefly write-locks mysql.db
+    fn test_a_statement_whose_session_cannot_be_ended_is_pending() {
+        /// Moves the socket away until dropped.
+        struct NoSocket;
+        impl NoSocket {
+            const AWAY: &str = "/var/run/mysqld/mysqld.sock.db-away";
+            /// Hides it.
+            fn hide() -> Self {
+                std::fs::rename(SOCKET_PATHS[0], Self::AWAY).unwrap();
+                Self
+            }
+        }
+        impl Drop for NoSocket {
+            /// Puts it back.
+            fn drop(&mut self) {
+                std::fs::rename(Self::AWAY, SOCKET_PATHS[0]).unwrap();
+            }
+        }
+
+        let _root = root_test_lock();
+        let test = "test_a_statement_whose_session_cannot_be_ended_is_pending";
+        if !crate::test_support::e2e_image_or_skip(test, "hides the MySQL socket") {
+            return;
+        }
+        let mut holder = create_connection(&DbConfig::default()).unwrap();
+        holder.query_drop("LOCK TABLES mysql.db WRITE").unwrap();
+        for reachable in [true, false] {
+            let mut conn = create_connection_with(&DbConfig::default(), &SHORT).unwrap();
+            let hidden = (!reachable).then(NoSocket::hide);
+            // Waits longer than the client on both servers, unlike `GRANT`.
+            let flushed = run_statement(&mut conn, &SHORT, |c| c.query_drop("FLUSH PRIVILEGES"));
+            drop(hidden);
+            let failure = flushed.unwrap_err();
+            assert!(
+                matches!(failure.cause, DbError::IoTimeout { limit_secs: 5, .. }),
+                "{failure:?}"
+            );
+            assert_eq!(failure.pending, !reachable);
+            assert_eq!(diag::take().len(), usize::from(!reachable));
+        }
+    }
+
     #[test]
     #[ignore] // Requires root + MySQL server; briefly write-locks mysql.db
     fn test_io_limit_ends_a_wait_lock_wait_timeout_does_not_bound() {
@@ -2604,6 +2753,9 @@ mod tests {
         assert_later_sessions_end(&mut holder);
         holder.query_drop("UNLOCK TABLES").unwrap();
         assert_eq!(dropped, Ok(DropOutcome::GrantLeft));
+        let warnings = serde_json::to_value(diag::take()).unwrap();
+        assert_eq!(warnings.as_array().unwrap().len(), 1, "{warnings}");
+        assert_eq!(warnings[0]["code"], "grant_not_revoked");
         assert!(!database_exists(&db_name, None).unwrap());
         assert!(wordpress_grant_exists(&db_name));
         assert_eq!(drop_database(&db_name), Ok(DropOutcome::Clean));

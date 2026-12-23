@@ -71,6 +71,7 @@ src/
     ├── bounded_process.rs   # run a command under a wall-clock limit (own process group, SIGKILL on expiry, parent-death SIGTERM): WP-CLI, acme.sh, curl/tar, nginx
     ├── bounded_process/signals.rs # SIGINT/TERM/HUP to e2sp: SIGKILL the run's group, then die of the signal
     ├── db.rs                # MySQL create/drop/exists (DbError), bounded sessions (lock-wait + I/O limits), db-name derivation
+    ├── diag.rs              # warnings for the --json document, recorded per thread, drained once by main
     ├── download_url.rs      # DownloadUrl: wordpress.org or [wordpress] mirror, strict https validation
     ├── fs_atomic.rs         # rename_noreplace (atomic, never overwrites)
     ├── fs_new.rs            # create/fill files and dirs, append: a failed step is undone (else FileCreationError::Leftover)
@@ -96,11 +97,14 @@ tests/
 ├── e2e_shards.rs            # guards of docker/common/shards.sh + docker/run-shards.sh, on stubs
 ├── human_golden.rs          # full human output vs golden/human/<case>.{stdout,stderr} (+ #[ignore] root cases)
 ├── json_contract.rs         # --json contract, read by strict structs (+ #[ignore] root cases)
+├── json_spawn.rs            # spawn --json: every ending, logins, passwords nowhere else (+ #[ignore] root cases)
 ├── golden/json/codes.txt    # every published --json code, append only
+├── golden/json/spawn/       # whole documents and their logs; regenerate like golden/human
 ├── golden/human/            # golden files; regenerate, never edit by hand (docker/README.md)
 └── support/
     ├── json.rs              # strict reader of the --json document
     ├── mod.rs               # root-test safety gates, shared with unit tests (crate::test_support)
+    ├── spawn_env.rs         # root tests of spawn: runs, cleanup guards, stubs that make each step fail offline
     └── golden.rs            # golden-file compare, masks, diff, E2SP_UPDATE_GOLDEN
 docker/                      # Docker e2e stack (see docker/README.md)
 ```
@@ -271,7 +275,9 @@ All new code MUST be tested and MUST NOT break existing passing tests.
   public API: read every document in tests with `support/json.rs`, never remove
   or rename a field or code, and append new codes to
   `tests/golden/json/codes.txt` (a removed line there passes the tests: refuse it
-  in review). Free text goes in only as `SafeText`.
+  in review). Free text goes in only as `SafeText`. A password goes only into
+  `UserReport::password`, never into a log, message or warning (`Secret` has no
+  `Serialize`). Something the run goes on without is a warning: `diag::warn`.
 - Tests that require **root**, a live **Nginx**/**MySQL**, **network** (the
   WordPress download), **WP-CLI** or **acme.sh** are marked `#[ignore]`. Preserve
   this convention: pure logic must be unit-testable without root or system
@@ -323,8 +329,8 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 1114 unit + 63 integration + 32 golden + 26 JSON + 29 e2e-shard
-pass; 177 are `#[ignore]`d (43 unit + 116 integration + 15 golden + 3 JSON: root / Nginx / MySQL / WP-CLI /
+**zero warnings**. `cargo test --locked`: 1136 unit + 64 integration + 33 golden + 60 JSON + 29 e2e-shard
+pass; 194 are `#[ignore]`d (44 unit + 116 integration + 15 golden + 19 JSON: root / Nginx / MySQL / WP-CLI /
 network / acme.sh), all green in the Docker e2e stack on both databases (the 10
 `test_pebble_*` ones in its Pebble leg, skipped elsewhere).
 **Keep it green — do not introduce new fmt/clippy violations, test failures, or

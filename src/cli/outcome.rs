@@ -8,11 +8,12 @@
 
 use std::path::Path;
 
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 
 use crate::cli::recovery::Aftermath;
+use crate::utils::setup_profile::Secret;
 use crate::utils::term::err;
-use crate::utils::untrusted::clean_line;
+use crate::utils::untrusted::{clean_line, is_deceptive};
 
 /// Version of the document's format (`schema_version`).
 const SCHEMA_VERSION: u32 = 1;
@@ -21,10 +22,14 @@ const SCHEMA_VERSION: u32 = 1;
 const EXIT_OK: u8 = 0;
 
 /// Exit code of a refused or failed run.
-pub const EXIT_FAILURE: u8 = 1;
+const EXIT_FAILURE: u8 = 1;
 
 /// Exit code of a command line that does not parse (clap's own).
 const EXIT_USAGE: u8 = 2;
+
+/// Exit code of a `--json` run whose document could not be written, however
+/// the run itself ended.
+pub const EXIT_DOCUMENT_LOST: u8 = 3;
 
 /// Defines an enum of stable codes: each variant, its text in the document
 /// and, for the tests, the list of all of them. Add each new code to
@@ -145,6 +150,16 @@ codes! {
         /// A config file that may well be a site, but whose name e2sp cannot
         /// use as a site name.
         ConfigNameInvalid = "config_name_invalid",
+        /// WP-CLI runs with another PHP version than the site.
+        PhpCliFallback = "php_cli_fallback",
+        /// A dropped database left its grant behind.
+        GrantNotRevoked = "grant_not_revoked",
+        /// A MySQL statement e2sp gave up on may still take effect.
+        MysqlSessionNotEnded = "mysql_session_not_ended",
+        /// The certificate files do not belong to the user behind `sudo`.
+        SslOwnershipFailed = "ssl_ownership_failed",
+        /// A static site has no page yet.
+        IndexNotCreated = "index_not_created",
     }
 }
 
@@ -230,6 +245,26 @@ pub struct Warning {
 }
 
 impl Warning {
+    /// A warning told by `text` as it is printed; its leading mark (`⚠`, `✗`,
+    /// `Warning:`) is left out.
+    ///
+    /// # Arguments
+    ///
+    /// * `code` - Stable code.
+    /// * `path` - The file or directory it is about, if any.
+    /// * `text` - Message for people, maybe untrusted.
+    pub fn new(code: WarningCode, path: Option<&Path>, text: &str) -> Self {
+        // Before cleaning, which would escape the emoji selector U+FE0F. A
+        // `--json` run has no colour codes in front of the mark.
+        let unmarked = text.trim_start_matches(['⚠', '✗', '\u{fe0f}', ' ']);
+        let message = unmarked.strip_prefix("Warning: ").unwrap_or(unmarked);
+        Self {
+            code,
+            path: path.map(|path| path.to_string_lossy().into_owned()),
+            message: SafeText::one_line(message),
+        }
+    }
+
     /// A warning about the file or directory `path`; `message` may hold
     /// untrusted text.
     pub fn about(path: &Path, code: WarningCode, message: &str) -> Self {
@@ -261,10 +296,93 @@ pub struct SiteReport {
     pub php_version: Option<String>,
 }
 
+/// `result` of `spawn`: the site it created.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct SpawnReport {
+    /// Site name.
+    pub site: String,
+    /// Its address; `https` iff it has a certificate.
+    pub url: String,
+    /// Site directory.
+    pub docroot: String,
+    /// Nginx config file.
+    pub nginx_config: String,
+    /// PHP version `X.Y`.
+    pub php_version: String,
+    /// Whether HTTPS is configured.
+    pub ssl: bool,
+    /// `None` for a static site.
+    pub wordpress: Option<WordpressReport>,
+}
+
+/// The WordPress of a site (`result.wordpress`).
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct WordpressReport {
+    /// Whether it is installed, i.e. needs no wizard; `None` if unknown.
+    pub installed: Option<bool>,
+    /// The setup profile used; `None` without `--setup`.
+    pub profile: Option<String>,
+    /// Login page (the wizard, if not installed).
+    pub login_url: String,
+    /// Its database.
+    pub database: DatabaseReport,
+    /// The users this run was to create, the administrator first.
+    pub users: Vec<UserReport>,
+}
+
+/// A database (`result.wordpress.database`). Its password is no part of the
+/// contract: `wp-config.php` has it.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct DatabaseReport {
+    /// Database name.
+    pub name: String,
+    /// MySQL user.
+    pub user: &'static str,
+    /// MySQL host.
+    pub host: &'static str,
+}
+
+/// A WordPress user with its login (`result.wordpress.users[]`). All values are
+/// exact, i.e. not cleaned.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct UserReport {
+    /// Login.
+    pub username: String,
+    /// Email address.
+    pub email: String,
+    /// WordPress role.
+    pub role: &'static str,
+    /// Password. The one place that writes a [`Secret`] into the document.
+    #[serde(serialize_with = "plain")]
+    pub password: Secret,
+    /// Where the password comes from.
+    pub password_source: PasswordSource,
+    /// Whether the user exists; `None` if unknown.
+    pub created: Option<bool>,
+}
+
+/// Origin of a password (`password_source`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PasswordSource {
+    /// Made by this run and stored nowhere.
+    Generated,
+    /// Set in the setup profile.
+    Profile,
+}
+
+/// Serializes a password as it is. [`Secret`] itself has no `Serialize`, so no
+/// other field can show one by accident.
+fn plain<S: Serializer>(password: &Secret, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(password.expose())
+}
+
 /// `result`, by command.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum Report {
+    /// `spawn`.
+    Spawn(Box<SpawnReport>),
     /// `list`.
     List {
         /// Every listed config, sorted by name.
@@ -343,6 +461,10 @@ pub struct CommandError {
     recovery: Vec<String>,
     /// The rollback's steps, in the order they ran; `None` without a rollback.
     rollback: Option<Vec<RollbackStep>>,
+    /// The document's `warnings`, not a part of `error`. A boxed slice keeps
+    /// the type small enough to be returned by value.
+    #[serde(skip)]
+    warnings: Box<[Warning]>,
 }
 
 impl CommandError {
@@ -368,6 +490,7 @@ impl CommandError {
             state,
             recovery: Vec::new(),
             rollback: None,
+            warnings: Box::default(),
         }
     }
 
@@ -417,7 +540,48 @@ impl CommandError {
 /// How a command ended.
 pub type Outcome = Result<CommandOutput, CommandError>;
 
-/// The process exit code of `outcome`.
+/// `outcome` with the `recorded` warnings before its own, however it ended.
+///
+/// # Arguments
+///
+/// * `outcome` - How the command ended.
+/// * `recorded` - From [`crate::utils::diag::take`].
+pub fn with_warnings(mut outcome: Outcome, mut recorded: Vec<Warning>) -> Outcome {
+    match &mut outcome {
+        Ok(output) => {
+            recorded.append(&mut output.warnings);
+            output.warnings = recorded;
+        }
+        // Errors have none of their own.
+        Err(error) => error.warnings = recorded.into(),
+    }
+    outcome
+}
+
+/// What stderr says if the document of `outcome` cannot be written: whatever
+/// only the document knows and somebody must act on.
+///
+/// # Returns
+///
+/// [`CommandOutput::if_lost`], or the `recovery` commands of an error; empty if
+/// there is nothing to do.
+pub fn lost_document_lines(outcome: &Outcome) -> Vec<String> {
+    let error = match outcome {
+        Ok(output) => return output.if_lost.clone(),
+        Err(error) if error.recovery.is_empty() => return Vec::new(),
+        Err(error) => error,
+    };
+    let what =
+        "  Something of this run is left. Run these commands at once, as root, in this order:";
+    let commands = error
+        .recovery
+        .iter()
+        .map(|command| format!("    {command}"));
+    std::iter::once(what.to_string()).chain(commands).collect()
+}
+
+/// The process exit code of `outcome`, unless its document is lost
+/// ([`EXIT_DOCUMENT_LOST`]).
 pub fn exit_code(outcome: &Outcome) -> u8 {
     match outcome {
         Ok(_) => EXIT_OK,
@@ -456,7 +620,10 @@ impl<'a> Envelope<'a> {
             ok: exit_code(outcome) == EXIT_OK,
             result: output.and_then(|output| output.result.as_ref()),
             error: outcome.as_ref().err(),
-            warnings: output.map_or(&[], |output| &output.warnings),
+            warnings: match outcome {
+                Ok(output) => &output.warnings,
+                Err(error) => &error.warnings,
+            },
         }
     }
 }
@@ -472,9 +639,31 @@ impl<'a> Envelope<'a> {
 ///
 /// When a value cannot be serialized; no type here can cause that.
 pub fn document(command: Option<&str>, outcome: &Outcome) -> serde_json::Result<String> {
-    let mut document = serde_json::to_string(&Envelope::new(command, outcome))?;
-    document.push('\n');
-    Ok(document)
+    let json = serde_json::to_string(&Envelope::new(command, outcome))?;
+    Ok(escape_breaks(&json) + "\n")
+}
+
+/// Escapes what JSON allows raw in a string but others act on: U+0085, U+2028
+/// and U+2029, at which some readers split lines (Python's `splitlines`), the
+/// control characters from U+007F to U+009F, which a terminal may obey, and
+/// invisible or text-reversing characters ([`is_deceptive`]). The parsed values
+/// stay the same.
+///
+/// # Arguments
+///
+/// * `json` - A compact document: outside its strings it is ASCII without
+///   control characters.
+fn escape_breaks(json: &str) -> String {
+    let mut escaped = String::with_capacity(json.len());
+    for c in json.chars() {
+        if c.is_control() || is_deceptive(c) {
+            let units = c.encode_utf16(&mut [0; 2]).to_vec();
+            escaped.extend(units.iter().map(|unit| format!("\\u{unit:04x}")));
+        } else {
+            escaped.push(c);
+        }
+    }
+    escaped
 }
 
 #[cfg(test)]
@@ -574,6 +763,159 @@ mod tests {
         let state = |state| serde_json::to_value(state).unwrap();
         assert_eq!(state(SiteState::RolledBack), "rolled_back");
         assert_eq!(state(SiteState::Unchanged), "unchanged");
+    }
+
+    #[test]
+    fn a_lost_document_leaves_what_to_do() {
+        let output = CommandOutput {
+            if_lost: vec!["  a".into()],
+            ..CommandOutput::default()
+        };
+        assert_eq!(lost_document_lines(&Ok(output)), ["  a"]);
+        assert_eq!(lost_document_lines(&Ok(CommandOutput::default())), [""; 0]);
+
+        let error = |recovery: &[&str]| {
+            let after = Aftermath {
+                state: SiteState::Partial,
+                recovery: recovery.iter().map(ToString::to_string).collect(),
+                rollback: None,
+            };
+            Err(CommandError::after_rollback(
+                ErrorCode::SslFailed,
+                "x",
+                after,
+            ))
+        };
+        assert_eq!(lost_document_lines(&error(&[])), [""; 0]);
+        let lines = lost_document_lines(&error(&["rm -r /a", "nginx -t && nginx -s reload"]));
+        assert!(lines[0].contains("at once, as root, in this order:"));
+        let commands = ["    rm -r /a", "    nginx -t && nginx -s reload"];
+        assert_eq!(lines[1..], commands);
+    }
+
+    /// Passwords are exact: nothing is cleaned, trimmed or cut, and the
+    /// document stays one line for every reader.
+    #[test]
+    fn document_of_a_spawn_with_logins() {
+        let hostile =
+            "\t\"q\" \\ é \u{2028}\u{85}\u{9b}\u{7f}\u{202e}\u{e0001}\u{1f600}\u{1b}[31m ";
+        let long = "x".repeat(2 * LINE_LIMIT);
+        let user = |password: &str, password_source, created| UserReport {
+            username: "test".into(),
+            email: "a@b.test".into(),
+            role: "editor",
+            password: Secret::new(password.into()),
+            password_source,
+            created,
+        };
+        let report = SpawnReport {
+            site: "b.test".into(),
+            url: "http://b.test".into(),
+            docroot: "/w/b.test".into(),
+            nginx_config: "/n/b.test.conf".into(),
+            php_version: "8.5".into(),
+            ssl: false,
+            wordpress: Some(WordpressReport {
+                installed: Some(true),
+                profile: Some("qa".into()),
+                login_url: "http://b.test/wp-admin".into(),
+                database: DatabaseReport {
+                    name: "wp_b_test".into(),
+                    user: "u",
+                    host: "h",
+                },
+                users: vec![
+                    user(hostile, PasswordSource::Profile, Some(true)),
+                    user(&long, PasswordSource::Generated, None),
+                ],
+            }),
+        };
+        let output = CommandOutput {
+            result: Some(Report::Spawn(Box::new(report))),
+            ..CommandOutput::default()
+        };
+        let debug = format!("{output:?}");
+        assert!(
+            !debug.contains(&long) && !debug.contains("q\\\""),
+            "{debug}"
+        );
+        let text = rendered(Some("spawn"), &Ok(output));
+        let expected = concat!(
+            r#"{"schema_version":1,"e2sp_version":"V","command":"spawn","ok":true,"#,
+            r#""result":{"site":"b.test","url":"http://b.test","docroot":"/w/b.test","#,
+            r#""nginx_config":"/n/b.test.conf","php_version":"8.5","ssl":false,"#,
+            r#""wordpress":{"installed":true,"profile":"qa","#,
+            r#""login_url":"http://b.test/wp-admin","#,
+            r#""database":{"name":"wp_b_test","user":"u","host":"h"},"users":["#,
+            r#"{"username":"test","email":"a@b.test","role":"editor","#,
+            r#""password":"\t\"q\" \\ é \u2028\u0085\u009b\u007f"#,
+            r#"\u202e\udb40\udc01"#,
+            "\u{1f600}",
+            r#"\u001b[31m ","password_source":"profile","created":true},"#,
+        );
+        assert!(text.starts_with(expected), "{text}");
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let users = &parsed["result"]["wordpress"]["users"];
+        assert_eq!(users[0]["password"], hostile);
+        assert_eq!(users[1]["password"], *long);
+        assert_eq!(users[1]["password_source"], "generated");
+        assert!(users[1]["created"].is_null());
+    }
+
+    /// Only [`UserReport`] may write a password. The call compiles as long as
+    /// exactly one of the two impls fits [`Secret`].
+    #[test]
+    fn a_secret_cannot_be_serialized() {
+        trait NotSerialize<Marker> {
+            fn check() {}
+        }
+        impl<T> NotSerialize<()> for T {}
+        impl<T: Serialize> NotSerialize<u8> for T {}
+        <Secret as NotSerialize<_>>::check();
+    }
+
+    #[test]
+    fn warnings_are_cleaned_and_lose_their_mark() {
+        let code = WarningCode::GrantNotRevoked;
+        for (text, message) in [
+            ("⚠️  Warning: a\n  b", "a b"),
+            ("⚠ \u{1b}[31ma", "a"),
+            ("✗ a ⚠", "a ⚠"),
+            ("a", "a"),
+        ] {
+            let warning = Warning::new(code, None, text);
+            assert_eq!((warning.message.0.as_str(), warning.path), (message, None));
+        }
+        let path = "/a\u{1b}b";
+        let warning = Warning::new(code, Some(Path::new(path)), "x");
+        assert_eq!(warning.path.as_deref(), Some(path));
+    }
+
+    /// Recorded ones first, after a success and after a failure.
+    #[test]
+    fn recorded_warnings_get_into_every_document() {
+        let warning = |text| Warning::new(WarningCode::GrantNotRevoked, None, text);
+        let output = CommandOutput {
+            warnings: vec![warning("own")],
+            ..CommandOutput::default()
+        };
+        let error = CommandError::new(ErrorCode::SslFailed, SiteState::Partial, "x");
+        for (outcome, expected) in [
+            (Ok(output), &["one", "two", "own"][..]),
+            (Err(error), &["one", "two"]),
+        ] {
+            let outcome = with_warnings(outcome, vec![warning("one"), warning("two")]);
+            let text = rendered(None, &outcome);
+            let document: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let messages: Vec<&str> = document["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|warning| warning["message"].as_str().unwrap())
+                .collect();
+            assert_eq!(messages, expected);
+            assert!(document["error"].get("warnings").is_none());
+        }
     }
 
     #[test]

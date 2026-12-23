@@ -1,0 +1,1 @@
+{"schema_version":1,"e2sp_version":"<VERSION>","command":"spawn","ok":true,"result":{"site":"json-static.e2sp.test","url":"http://json-static.e2sp.test","docroot":"/var/www/html/json-static.e2sp.test","nginx_config":"/etc/nginx/conf.d/json-static.e2sp.test.conf","php_version":"8.5","ssl":false,"wordpress":null},"error":null,"warnings":[]}

@@ -23,8 +23,9 @@ use std::path::Path;
 
 use colored::Colorize;
 
-use crate::cli::outcome::{CommandError, ErrorCode};
+use crate::cli::outcome::{CommandError, ErrorCode, PasswordSource, UserReport, WarningCode};
 use crate::constants::DEFAULT_SETUP_PROFILE;
+use crate::utils::diag;
 use crate::utils::php::PhpVersion;
 use crate::utils::setup_profile::{
     NonAdminUser, ResolvedSetup, Secret, SetupError, SetupProfile, resolve,
@@ -88,6 +89,62 @@ impl PreparedSetup {
     pub fn profile_name(&self) -> &str {
         &self.profile_name
     }
+
+    /// The users of a finished setup with their passwords, for the document
+    /// only.
+    pub fn users(&self) -> Vec<UserReport> {
+        created_users(&self.resolved)
+    }
+
+    /// Lines for stderr if the document with the passwords is lost
+    /// ([`password_reset_lines`]).
+    pub fn lost_document_lines(&self) -> Vec<String> {
+        let reset = password_reset_lines(&self.cli, &self.resolved);
+        if reset.is_empty() {
+            return reset;
+        }
+        let what = "  WordPress is installed, but its generated passwords are lost.";
+        std::iter::once(what.to_string()).chain(reset).collect()
+    }
+}
+
+/// The users a finished setup created, the administrator first (pure).
+///
+/// # Arguments
+///
+/// * `setup` - Applied values.
+fn created_users(setup: &ResolvedSetup) -> Vec<UserReport> {
+    let admin = UserReport {
+        username: setup.admin_user().to_string(),
+        email: setup.admin_email().to_string(),
+        role: ADMIN_ROLE,
+        password: setup.admin_password().clone(),
+        password_source: password_source(setup.password_generated()),
+        created: Some(true),
+    };
+    let non_admin = setup.non_admin().map(|user| UserReport {
+        username: user.login().to_string(),
+        email: user.email().to_string(),
+        role: user.role().as_str(),
+        password: user.password().clone(),
+        password_source: password_source(user.password_generated()),
+        created: Some(true),
+    });
+    std::iter::once(admin).chain(non_admin).collect()
+}
+
+/// The origin of a password that was `generated` or not.
+fn password_source(generated: bool) -> PasswordSource {
+    if generated {
+        PasswordSource::Generated
+    } else {
+        PasswordSource::Profile
+    }
+}
+
+/// The login page of the site at `url`.
+pub fn login_url(url: &SiteUrl) -> String {
+    format!("{url}{ADMIN_PATH}")
 }
 
 /// The `--profile` argument that re-selects `profile_name` in a printed
@@ -284,7 +341,8 @@ pub fn prepare_setup(
 ) -> Result<PreparedSetup, CommandError> {
     let cli = WpCli::for_site(site_root, php);
     if let Some(warning) = php_fallback_warning(cli.php_choice(), php) {
-        err!("{} {warning}", "⚠".yellow());
+        let text = format!("{} {warning}", "⚠".yellow());
+        diag::warn(WarningCode::PhpCliFallback, None, &text);
     }
     let (resolved, version) =
         resolve_and_check(profile, profile_name, site_name, &cli, php, command)
@@ -616,6 +674,12 @@ pub fn print_setup_summary(setup: &PreparedSetup, url: &SiteUrl) -> Result<(), (
     if lost.is_empty() { Ok(()) } else { Err(()) }
 }
 
+/// What the log of a `--json` run says instead of [`print_setup_summary`]:
+/// logs are kept, so no password goes there.
+pub fn print_setup_done() {
+    out!("\n✓ WordPress is installed and configured:\n  Login: see the JSON result");
+}
+
 /// Report about a login summary that could not be written (pure).
 ///
 /// # Arguments
@@ -755,7 +819,7 @@ fn setup_summary_lines(url: &SiteUrl, setup: &ResolvedSetup, profile_name: &str)
     );
     vec![
         "✓ WordPress is installed and configured:".to_string(),
-        format!("  Login:    {url}{ADMIN_PATH}"),
+        format!("  Login:    {}", login_url(url)),
         format!("  User:     {}", setup.admin_user()),
         format!("  Password: {password}"),
     ]
@@ -869,6 +933,30 @@ mod tests {
             ]
         );
         assert!(lines.iter().all(|l| !l.contains("Second-Pass-123")));
+    }
+
+    /// The document's `password_source`, with one password of each kind.
+    #[test]
+    fn created_users_have_their_own_password_source() {
+        use PasswordSource::{Generated, Profile};
+        let secret = || Some(Secret::new("From-Profile-1".to_string()));
+        for (admin, second, sources) in [
+            (secret(), None, [Profile, Generated]),
+            (None, secret(), [Generated, Profile]),
+        ] {
+            let profile = SetupProfile {
+                admin_password: admin,
+                non_admin_password: second,
+                ..SetupProfile::default()
+            };
+            let users = created_users(&resolve(&profile, SITE).expect("resolves"));
+            let found: Vec<_> = users.iter().map(|user| user.password_source).collect();
+            assert_eq!(found, sources);
+            for user in users {
+                let from_profile = user.password.expose() == "From-Profile-1";
+                assert_eq!(from_profile, user.password_source == Profile);
+            }
+        }
     }
 
     #[test]

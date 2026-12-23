@@ -36,7 +36,7 @@ const ESC: char = '\u{1b}';
 /// control character: every format character ([`is_format_character`]),
 /// line/paragraph separators, and the characters of other categories that
 /// show nothing (variation selectors, joiners, blank fillers).
-fn is_deceptive(c: char) -> bool {
+pub fn is_deceptive(c: char) -> bool {
     is_format_character(c)
         || matches!(c,
             '\u{34f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'

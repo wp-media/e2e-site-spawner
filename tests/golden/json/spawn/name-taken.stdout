@@ -1,0 +1,1 @@
+{"schema_version":1,"e2sp_version":"<VERSION>","command":"spawn","ok":false,"result":null,"error":{"code":"site_exists","message":"Site 'json-static.e2sp.test' seems to already exist. Cannot continue.","details":[],"state":"unchanged","recovery":[],"rollback":null},"warnings":[]}

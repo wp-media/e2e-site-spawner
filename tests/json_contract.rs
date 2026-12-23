@@ -182,12 +182,12 @@ fn unwritable() -> [(&'static str, Stdio); 2] {
     [("full disk", full.into()), ("no reader", writer.into())]
 }
 
-/// Exit 1, also for runs that would end with 2 or 0, and stderr says why.
+/// Exit 3 whatever the run would end with, and stderr says why.
 fn assert_loss_is_reported(args: &[&str]) {
     for (name, stdout) in unwritable() {
         let out = start(args, stdout, Stdio::piped());
         let out = out.wait_with_output().unwrap();
-        assert_eq!(out.status.code(), Some(1), "{args:?}, {name}: {out:?}");
+        assert_eq!(out.status.code(), Some(3), "{args:?}, {name}: {out:?}");
         let log = stderr(&out);
         assert!(log.contains("could not be written"), "{name}: {log}");
     }
@@ -355,7 +355,7 @@ fn a_non_blocking_stdout_gets_the_whole_document() {
 fn waiting_for_room_can_be_ended() {
     let (reader, child) = waiting_for_room();
     drop(reader);
-    assert_eq!(wait_or_kill(child).status.code(), Some(1));
+    assert_eq!(wait_or_kill(child).status.code(), Some(3));
 
     let (_reader, child) = waiting_for_room();
     let pid = i32::try_from(child.id()).unwrap();

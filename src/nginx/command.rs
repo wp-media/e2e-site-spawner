@@ -21,6 +21,7 @@ use std::time::Duration;
 
 use crate::constants::{NGINX_OUTPUT_LIMIT, NGINX_TIMEOUT};
 use crate::utils::bounded_process::{self, Input, ProcError, timed_out_message};
+use crate::utils::untrusted::quoted_block;
 
 /// Runs `nginx <args>` (found on `PATH`) within [`NGINX_TIMEOUT`], keeping at
 /// most [`NGINX_OUTPUT_LIMIT`] of each output stream.
@@ -51,16 +52,49 @@ pub enum ReloadError {
     /// `nginx -s reload` was killed at its time limit: Nginx may have reloaded
     /// all the same, as the signal is sent before the command ends.
     TimedOut(String),
-    /// It failed, or could not be run (or, hardly possible, not be waited for):
-    /// Nginx counts as not reloaded.
+    /// It could not be run (or, hardly possible, not be waited for): Nginx
+    /// counts as not reloaded.
     Failed(String),
+    /// It ran and failed, so Nginx was not reloaded.
+    Refused {
+        /// The exit status in words.
+        message: String,
+        /// What nginx said, as a [`quoted_block`]; already printed.
+        output: String,
+    },
+}
+
+impl ReloadError {
+    /// The error of a run that failed.
+    ///
+    /// # Arguments
+    ///
+    /// * `message` - The exit status in words.
+    /// * `run` - The finished run.
+    pub fn refused(message: String, run: &Output) -> Self {
+        Self::Refused {
+            message,
+            output: quoted_block(&String::from_utf8_lossy(&run.stderr)),
+        }
+    }
+
+    /// The message together with nginx's output, for whoever does not see what
+    /// was printed: the `--json` document.
+    pub fn with_output(&self) -> String {
+        match self {
+            Self::Refused { message, output } => format!("{message}{output}"),
+            Self::TimedOut(_) | Self::Failed(_) => self.to_string(),
+        }
+    }
 }
 
 impl fmt::Display for ReloadError {
     /// The message alone; it says which case it is.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::TimedOut(message) | Self::Failed(message) => f.write_str(message),
+            Self::TimedOut(message) | Self::Failed(message) | Self::Refused { message, .. } => {
+                f.write_str(message)
+            }
         }
     }
 }
@@ -217,5 +251,21 @@ pub(super) mod tests {
         let missing = reload_within(missing, AMPLE).expect_err("missing");
         let cause = "cannot start /nonexistent/e2sp-nginx: not found";
         assert_eq!(missing, ReloadError::Failed(cause.into()));
+        assert_eq!(missing.with_output(), cause);
+    }
+
+    /// nginx's output is printed apart, so the message alone lacks it.
+    #[test]
+    fn a_refused_reload_keeps_what_nginx_said() {
+        let script = "echo out; printf '\\033[31m[emerg] x\\033[0m\\n[warn] y\\n' >&2; exit 1";
+        let run = reload_within(stub(script), AMPLE).expect("ran");
+        let error = ReloadError::refused("status 1".into(), &run);
+        assert_eq!(error.to_string(), "status 1");
+        let quoted = "status 1\n    | [emerg] x\n    | [warn] y";
+        assert_eq!(error.with_output(), quoted);
+
+        let silent = reload_within(stub("exit 1"), AMPLE).expect("ran");
+        let error = ReloadError::refused("status 1".into(), &silent);
+        assert_eq!(error.with_output(), "status 1");
     }
 }

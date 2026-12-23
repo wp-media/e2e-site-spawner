@@ -1,0 +1,36 @@
+Preparing to create site: json-warned.e2sp.test
+
+
+⚠️  SSL CONFIGURATION WARNING ⚠️
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+For SSL installation to succeed:
+• The domain 'json-warned.e2sp.test' MUST already be pointing to this server
+• DNS propagation must be complete
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+WordPress will not be installed on this site.
+✓ Nginx configuration file for HTTP created successfully
+✓ Site directory created successfully
+<DATE> [notice] <PID>: signal process started
+SSL will be enabled for this site.
+✓ SSL directory created successfully
+
+🔐 Generating SSL certificate for 'json-warned.e2sp.test'
+────────────────────────────────────────────────────────────
+  1. Requesting certificate from Let's Encrypt...
+  ✓ Certificate issued successfully
+  2. Installing certificate to nginx directories...
+────────────────────────────────────────────────────────────
+🎉 SSL certificate generated and installed successfully!
+
+📋 Certificate details:
+  • Domain: json-warned.e2sp.test
+  • Private key: /etc/nginx/ssl/json-warned.e2sp.test/privkey.pem
+  • Certificate: /etc/nginx/ssl/json-warned.e2sp.test/fullchain.pem
+  • Auto-renewal: Enabled via acme.sh cron
+✓ SSL certificates generated and installed successfully
+✓ Nginx configuration file updated for HTTPS successfully
+⚠️  Warning: the default page was not created: Failed to write file: File already exists: /var/www/html/json-warned.e2sp.test/index.html.
+  The site works; add your own index file to '/var/www/html/json-warned.e2sp.test'.
+✓ Site files ownership set to www-data
+<DATE> [warn] <PID>: the "listen ... http2" directive is deprecated, use the "http2" directive instead in /etc/nginx/conf.d/json-warned.e2sp.test.conf:34
+<DATE> [notice] <PID>: signal process started

@@ -1,0 +1,51 @@
+Preparing to create site: json-setup-ssl.e2sp.test
+
+✓ WordPress setup preflight passed (WP-CLI <VERSION>)
+
+⚠️  SSL CONFIGURATION WARNING ⚠️
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+For SSL installation to succeed:
+• The domain 'json-setup-ssl.e2sp.test' MUST already be pointing to this server
+• DNS propagation must be complete
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+WordPress will be installed on this site (downloaded from wordpress.org).
+✓ Nginx configuration file for HTTP created successfully
+✓ Site directory created successfully
+<DATE> [notice] <PID>: signal process started
+SSL will be enabled for this site.
+✓ SSL directory created successfully
+
+🔐 Generating SSL certificate for 'json-setup-ssl.e2sp.test'
+────────────────────────────────────────────────────────────
+  1. Requesting certificate from Let's Encrypt...
+  ✓ Certificate issued successfully
+  2. Installing certificate to nginx directories...
+────────────────────────────────────────────────────────────
+🎉 SSL certificate generated and installed successfully!
+
+📋 Certificate details:
+  • Domain: json-setup-ssl.e2sp.test
+  • Private key: /etc/nginx/ssl/json-setup-ssl.e2sp.test/privkey.pem
+  • Certificate: /etc/nginx/ssl/json-setup-ssl.e2sp.test/fullchain.pem
+  • Auto-renewal: Enabled via acme.sh cron
+✓ SSL certificates generated and installed successfully
+✓ Nginx configuration file updated for HTTPS successfully
+Installing WordPress on the site.
+✓ WordPress installed successfully in site directory
+Creating database 'wp_json_setup_ssl_e2sp_test'...
+✓ Database created successfully: wp_json_setup_ssl_e2sp_test
+✓ WordPress configuration file created successfully
+✓ WordPress uploads directory created successfully
+✓ Site files ownership set to www-data
+Setting up WordPress with WP-CLI (profile 'default')...
+✓ install WordPress
+✓ set option timezone_string
+✓ verify option timezone_string
+✓ set permalink structure
+✓ set option blog_public
+✓ create user non-admin
+<DATE> [warn] <PID>: the "listen ... http2" directive is deprecated, use the "http2" directive instead in /etc/nginx/conf.d/json-setup-ssl.e2sp.test.conf:34
+<DATE> [notice] <PID>: signal process started
+
+✓ WordPress is installed and configured:
+  Login: see the JSON result

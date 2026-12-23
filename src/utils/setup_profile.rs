@@ -87,8 +87,9 @@ const RESERVED_OPTION_NAMES: [&str; 8] = [
 /// A sensitive string (password) whose `Debug`/`Display` print `***`.
 ///
 /// The value is only reachable through the explicit [`Secret::expose`], so it
-/// cannot end up in logs or error messages by accident.
-#[derive(Clone)]
+/// cannot end up in logs or error messages by accident. It must never implement
+/// `Serialize` either (a test in `cli::outcome` checks that).
+#[derive(Clone, PartialEq, Eq)]
 pub struct Secret(String);
 
 impl Secret {
@@ -98,7 +99,7 @@ impl Secret {
     }
 
     /// Returns the plain value. Call only where the secret is really needed
-    /// (STDIN of WP-CLI, the one-time credential summary).
+    /// (STDIN of WP-CLI, the one-time credential summary, the `--json` document).
     pub fn expose(&self) -> &str {
         &self.0
     }

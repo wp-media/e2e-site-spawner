@@ -132,12 +132,12 @@ Database names fold `.` and `-` to `_` (`wp_<site>`), so `a-b.example.com` and `
 
 | Command | Description |
 | --- | --- |
-| `spawn <site> [--ssl] [--no-wp] [--php X.Y] [--setup [--profile NAME]]` | Creates a new site, sets up nginx, filesystem, default WordPress install, optional SSL. `--php` picks the PHP-FPM version (default `8.5`). `--setup` finishes the WordPress install (no wizard), with values from a [setup profile](#setup-profiles). |
+| `spawn <site> [--ssl] [--no-wp] [--php X.Y] [--setup [--profile NAME]] [--json]` | Creates a new site, sets up nginx, filesystem, default WordPress install, optional SSL. `--php` picks the PHP-FPM version (default `8.5`). `--setup` finishes the WordPress install (no wizard), with values from a [setup profile](#setup-profiles). `--json` prints the result, passwords included, as [one JSON document](#use-from-scripts-and-agents). |
 | `delete <site> [--force]` | Removes nginx configs (`.conf` and/or `.conf.deactivated`), site files, SSL certificates, and the MySQL database. Refuses sites not managed by e2sp; `--force` only cleans leftovers of a site with no e2sp config. |
 | `deactivate <site>` | Renames the nginx config to `.conf.deactivated` to take the site offline without deleting assets. Refuses sites not managed by e2sp. |
 | `activate <site>` | Reverts the `.deactivated` config back to `.conf` and reloads nginx. Refuses sites not managed by e2sp. |
 | `update <site> [--wp] [--ssl] [--php X.Y] [--setup [--profile NAME]]` | Switches an existing site's PHP-FPM version, adds WordPress to a static site and/or enables SSL on an HTTP-only deployment (an installed WordPress is switched to `https` URLs). `--php` has no default (omitted = keep the current version). `--setup` then finishes a not-yet-installed WordPress (no wizard), with values from a [setup profile](#setup-profiles). |
-| `list [--json]` | Displays all configured sites with their status, features, and management information. `--json` prints them as [one JSON document](#json-output); no other command supports it yet (usage error, exit 2). |
+| `list [--json]` | Displays all configured sites with their status, features, and management information. `--json` prints them as [one JSON document](#json-output). |
 
 Use `e2sp <command> --help` for command-specific usage text and examples.
 
@@ -191,6 +191,7 @@ Flags:
   ```
 
 - `--profile NAME` – uses profile `NAME` from [`/etc/e2sp/config.toml`](#setup-profiles) instead of `default`. Requires `--setup` (exit 2 otherwise); `NAME` must be 1–32 characters of `a-z`, `0-9`, `_`, `-`, starting with a letter or digit (exit 2 otherwise).
+- `--json` – for programs: one JSON document on stdout, everything else on stderr, see [Use from scripts and agents](#use-from-scripts-and-agents). It holds the login of both users; the summary above is not printed.
 
 #### Setup profiles
 
@@ -359,10 +360,10 @@ sudo e2sp list
 
 ##### JSON output
 
-`list --json` prints exactly one line on stdout, a JSON document; the text above goes to stderr, without colours. So keep the two apart (no `2>&1`):
+`list --json` prints the same as [one JSON document](#use-from-scripts-and-agents):
 
 ```bash
-sudo e2sp list --json 2>/dev/null | jq -r '.result.sites[] | select(.managed) | .name'
+sudo -n e2sp list --json >list.json 2>e2sp.log && jq -r '.result.sites[] | select(.managed) | .name' list.json
 ```
 
 ```json
@@ -384,27 +385,181 @@ sudo e2sp list --json 2>/dev/null | jq -r '.result.sites[] | select(.managed) | 
 }
 ```
 
-- **Every field is always there**; `null` means "none" or "not known". In a site: not inspected (unmanaged), or it cannot be determined. `false` is always a definite no.
-- **`ok`** is `true` exactly when the exit code is 0; then `error` is `null`.
-- **`result`** can be set when `ok` is `false` too, so always read it: with later commands it may hold the only copy of a password. A failed `list` has none.
-- **`error`**: `code`, `message`, `details` (more lines) and
-  - `state`: `unchanged` (this run changed nothing), `rolled_back` (it changed something and undid all of it) or `partial` (a change remains, or e2sp cannot prove otherwise). The shared WP-CLI state directory that `--setup` creates on first use never counts. `list` only knows `unchanged`.
-  - `recovery`: shell commands, to run as root in order, that finish or undo what this run touched; `[]` if there are none.
-  - `rollback`: what a rollback did, as a list of `{"step", "ok", "message"}`, or `null` if none ran (always for `list`).
-- **Error codes** so far: `not_root`, `filesystem_failed`, `internal_error` (a bug in e2sp) (exit 1); `usage` (exit 2, `command` is `null`).
-- **`warnings`**: `code`, `path` (the file it is about, else `null`) and `message`. `path` is exact and can hold any character, line breaks included; bytes that are not UTF-8 appear as `U+FFFD`, so do not open a path that contains one.
+`null` in a site: not inspected (unmanaged), or it cannot be determined. `has_wordpress`: `wp-config.php` exists; WordPress may still need its wizard. Error codes: `not_root`, `filesystem_failed`, `internal_error`. Warnings:
 
-  | Code | Meaning |
-  | --- | --- |
-  | `config_unreadable` | The file cannot be read (or is not UTF-8): `sites` may lack a site. |
-  | `config_name_invalid` | Its name is not a valid site name (e.g. `default.conf`), but it has a `server` block, or is a symlink: nginx may serve a site that `sites` lacks. |
-  | `config_not_a_site` | It has no `server` block, e.g. global settings. Harmless. |
-  | `conf_dir_missing` | `/etc/nginx/conf.d` does not exist; `sites` is empty. |
+| Code | Meaning |
+| --- | --- |
+| `config_unreadable` | The file cannot be read (or is not UTF-8): `sites` may lack a site. |
+| `config_name_invalid` | Its name is not a valid site name (e.g. `default.conf`), but it has a `server` block, or is a symlink: nginx may serve a site that `sites` lacks. |
+| `config_not_a_site` | It has no `server` block, e.g. global settings. Harmless. |
+| `conf_dir_missing` | `/etc/nginx/conf.d` does not exist; `sites` is empty. |
 
-  Directories and special files named `*.conf` are left out without a warning.
-- **Compatibility:** decide by `ok`, codes and `state`, never by `message` or `details`, whose text can change and is cut, ending with `[truncated]`, after 4 KiB per line and 64 KiB in total. New fields, codes and values can appear at any time: ignore unknown fields, treat an unknown error code as a general failure, an unknown `state` as `partial` and an unknown warning as information. A removal, a new meaning or another exit code for the same situation raises `schema_version`.
-- **Empty or incomplete stdout** means that the outcome is unknown: e2sp was killed, or stdout could not be written (exit 1, the reason is on stderr).
-- `e2sp --help`, `e2sp --version` and `e2sp list --json --help` print text and exit 0. Any other command line that e2sp does not accept is a `usage` error if it contains `--json`, e.g. `e2sp list --json --version` (`list` has no `--version`).
+Directories and special files named `*.conf` are left out without a warning.
+
+## Use from scripts and agents
+
+`spawn` and `list` accept `--json`; the other commands answer it with a usage error (exit 2) and do nothing.
+
+### Calling it
+
+```bash
+umask 077   # result.json will hold passwords
+status=0
+sudo -n e2sp spawn "$site" --setup --json >result.json 2>e2sp.log || status=$?
+if ! jq -e . result.json >/dev/null 2>&1; then
+  echo "no result (exit $status), see e2sp.log" >&2
+elif jq -e .ok result.json >/dev/null; then
+  jq -r '.result.wordpress.users[] | select(.role == "administrator") | .username, .password' result.json
+else
+  jq -r '.error | "\(.code) (\(.state)): \(.message)"' result.json >&2
+fi
+```
+
+- **stdout** gets exactly one line, a JSON document (UTF-8), when everything else is done. **stderr** gets the usual text as a live log, without colours and passwords. Keep them apart (no `2>&1`, no `ssh -t`), and read both or send stderr to a file: a full pipe that nobody reads blocks e2sp. Never close stdout (`>&-`): the document is then lost without any notice.
+- **Nothing asks for input**; `sudo -n` fails instead of asking for a password.
+- **One command per site at a time**, a run you gave up on included.
+- **Killing a `spawn` rolls nothing back.** It normally takes seconds to minutes. If you need a timeout, allow at least 40 minutes: the longest step (900 s) and then a rollback in which everything hangs (1320 s) take 37. Send SIGTERM to `sudo`, which passes it on (`timeout` or Python's `Popen.terminate()` do). SIGKILL (`timeout -s KILL`, `Popen.kill()`, Python's `subprocess.run(timeout=…)`) ends only `sudo`: **e2sp runs on**. Before you touch the site, wait until `pgrep -x e2sp` finds nothing.
+
+| Exit code | Meaning | stdout |
+| --- | --- | --- |
+| 0 | Done | document, `ok: true` |
+| 1 | Refused or failed | document, `ok: false` |
+| 1 | Nothing ran: `sudo` refused or did not find e2sp, or stdout cannot be used; stderr says which | empty |
+| 2 | The command line is wrong | document, code `usage`, `command: null`; empty from an e2sp without `--json` |
+| 3 | The document could not be written (reader gone, disk full), whatever the run did. stderr says so, and what is left to do | empty or cut |
+| other, or a signal | e2sp or `sudo` was killed | empty or cut |
+
+**No complete document, and neither exit 1 nor 2: the outcome is unknown.** The site may exist, half or complete; look at the log and `list --json`. Clean up automatically only if the name was free before the run: `list --json` had neither the site nor a warning about its config, and `/var/www/html/<site>` and `/etc/nginx/ssl/<site>` did not exist. Then, once e2sp has ended, `sudo -n e2sp delete <site>` removes what the run created (and an older acme.sh registration of the name). It never asks. Do not add `--force`: if `delete` refuses, a person must look.
+
+`--help` and `--version` print text and exit 0.
+
+### Success
+
+`spawn shop.example.com --ssl --setup --json` (always one line, wrapped here):
+
+```json
+{
+  "schema_version": 1,
+  "e2sp_version": "0.2.0",
+  "command": "spawn",
+  "ok": true,
+  "result": {
+    "site": "shop.example.com",
+    "url": "https://shop.example.com",
+    "docroot": "/var/www/html/shop.example.com",
+    "nginx_config": "/etc/nginx/conf.d/shop.example.com.conf",
+    "php_version": "8.5",
+    "ssl": true,
+    "wordpress": {
+      "installed": true,
+      "profile": "default",
+      "login_url": "https://shop.example.com/wp-admin",
+      "database": {"name": "wp_shop_example_com", "user": "wordpress", "host": "localhost"},
+      "users": [
+        {"username": "test", "email": "admin@shop.example.com", "role": "administrator", "password": "EXAMPLEexample0123456789", "password_source": "generated", "created": true},
+        {"username": "non-admin", "email": "non-admin@shop.example.com", "role": "contributor", "password": "EXAMPLEexample9876543210", "password_source": "generated", "created": true}
+      ]
+    }
+  },
+  "error": null,
+  "warnings": []
+}
+```
+
+- **nginx applies the new configuration a moment after e2sp ends**: a new site can refuse the connection or answer 404 at first. Poll `url` for a few seconds before you use it.
+- `--no-wp`: `wordpress` is `null`. Without `--setup`: `installed` is `false`, `profile` is `null`, `users` is `[]`, and `login_url` leads to the install wizard.
+- `users`: select by `role`, not by position. A [profile](#setup-profiles) can change both users, set their passwords (`password_source` is then `profile`) or leave out the second one.
+- `installed` and `created` can be `null` (unknown) in later versions.
+
+### Failure
+
+```json
+{
+  "schema_version": 1,
+  "e2sp_version": "0.2.0",
+  "command": "spawn",
+  "ok": false,
+  "result": null,
+  "error": {
+    "code": "ssl_failed",
+    "message": "SSL generation failed: Domain verification failed for 'shop.example.com'.",
+    "details": ["Please ensure:", "• The domain is pointing to this server's IP"],
+    "state": "rolled_back",
+    "recovery": [],
+    "rollback": [
+      {"step": "acme_registration", "ok": true, "message": null},
+      {"step": "ssl_directory", "ok": true, "message": null},
+      {"step": "site_directory", "ok": true, "message": null},
+      {"step": "nginx_config", "ok": true, "message": null},
+      {"step": "nginx_reload", "ok": true, "message": null}
+    ]
+  },
+  "warnings": []
+}
+```
+
+`error.state` tells what to do:
+
+| `state` | Meaning | Next |
+| --- | --- | --- |
+| `unchanged` | This run changed nothing. | Fix the cause, run again. |
+| `rolled_back` | It changed something and undid all of it. | The same. |
+| `partial` | Something remains, or e2sp cannot prove otherwise. | Run the commands in `recovery` **at once, as root, in this order**. If it is `[]`, a person must look: `message`, `details` and the log say what remains. |
+
+```bash
+set -o pipefail   # with `jq -e`: no commands is a failure too
+jq -er '.error.recovery[]' result.json | while IFS= read -r command; do
+  sudo -n sh -c "$command" </dev/null || { echo "failed: $command" >&2; exit 1; }
+done || { echo "not cleaned up, a person must look" >&2; exit 1; }
+```
+
+If all of them work, nothing of the run is left and you can `spawn` again. If one fails (e.g. MySQL is down), fix the cause and go on with that command, but only while nobody has used the name again: `recovery` removes only what this run created, e.g. `rm -r /var/www/html/shop.example.com`, but later the same path or database can belong to a new site.
+
+Retry automatically only after `wordpress_download_failed` and `database_failed`, a few times with a pause, and never while the state is `partial`. Do not loop on `ssl_failed`: Let's Encrypt limits failed attempts.
+
+`rollback` is `null` when none ran; a `step` is `nginx_config`, `site_directory`, `ssl_directory`, `acme_registration`, `database` or `nginx_reload`. A `message` that ends with a colon goes on in `details`. The shared WP-CLI state directory, which `--setup` creates on first use, never counts as a change.
+
+| `error.code` of `spawn` | Cause |
+| --- | --- |
+| `usage`, `not_root` | Wrong command line; not started as root |
+| `site_exists`, `site_deactivated`, `name_conflict` | The name is taken, belongs to a deactivated site (`activate` serves it again), or clashes with another site (letter case, database name) |
+| `leftovers_found`, `database_exists` | The SSL directory or the database of that name exists already |
+| `invalid_site_name` | No valid domain name, or too long for a database name |
+| `config_invalid`, `profile_invalid` | `/etc/e2sp/config.toml` is unusable; the requested profile is missing or one of its values is |
+| `acme_unavailable`, `wp_cli_unavailable`, `php_unavailable`, `setup_preflight_failed`, `nginx_invalid` | The host is not ready: acme.sh, WP-CLI, that PHP-FPM version, PHP for WP-CLI, or the nginx configuration before any change |
+| `ssl_failed`, `wordpress_download_failed`, `wordpress_setup_failed`, `database_failed`, `nginx_config_failed`, `nginx_reload_failed`, `filesystem_failed` | That step failed. A time limit has no code of its own: `message` says so |
+| `internal_error` | A bug in e2sp |
+
+`warnings` lists what the run went on without, also when it failed: `code`, `path` (the file or directory concerned, else `null`) and `message`.
+
+| Warning of `spawn` | Meaning |
+| --- | --- |
+| `php_cli_fallback` | WP-CLI runs with another PHP version than the site |
+| `index_not_created` | The static site works but has no page yet |
+| `ssl_ownership_failed` | The certificate directory belongs to root alone. Harmless |
+| `grant_not_revoked` | The database is gone, but the MySQL user keeps its grant on the name; `message` has the statement |
+| `mysql_session_not_ended` | A MySQL statement that e2sp gave up on may still take effect |
+
+### Passwords
+
+- **stdout holds secrets.** With `--setup` the document has the password of every user, exactly as it is, **also the ones set in `/etc/e2sp/config.toml`**: whoever may run e2sp with `sudo`, and every log that stores the document, gets them. They are only in the `password` fields, never on stderr, in messages or in process arguments.
+- **`***` in a message or on stderr** (without `--json` too) is a password or option value that WordPress or WP-CLI printed in an error. Only the exact value is hidden, from 8 characters on: an escaped or cut one stays visible.
+- **A generated password is nowhere else.** After exit 3, stderr has a command per user that sets a new one.
+- Store the document with mode 0600, and do not print it in CI. In GitHub Actions, mask the passwords before any step can show them:
+
+  ```bash
+  jq -r '.result.wordpress.users[]?.password | gsub("%"; "%25") | "::add-mask::" + .' result.json
+  ```
+
+### Compatibility
+
+- Decide by `ok`, `error.code` and `error.state`, never by `message`, `details` or stderr: their text can change, and is cut after 4 KiB per line and 64 KiB in total, ending with `[truncated]`.
+- Every field shown here is always present; "none" or "not known" is `null` or `[]`.
+- New fields, codes and values can appear at any time. Ignore unknown fields; treat an unknown error code as a failure, an unknown `state` as `partial`, and an unknown warning as information.
+- A situation keeps its `error.code`: finer detail comes in new fields, new codes are for new situations.
+- Read `result` even when `ok` is `false`: with later commands it can hold the only copy of a password.
+- A removal, a new meaning, or another code or exit code for the same situation raises `schema_version`. It is one number for all commands: stop on a higher one.
+- `path` and `password` are exact and can hold any character, except that a `password` has no line feed, carriage return or NUL. Bytes of a `path` that are not UTF-8 appear as `U+FFFD`, so do not open such a path.
 
 ## What gets provisioned?
 

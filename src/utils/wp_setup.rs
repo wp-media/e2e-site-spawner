@@ -270,8 +270,8 @@ impl std::error::Error for SetupFailure {
 ///
 /// This module never puts step stdin (passwords, option values) into it, not
 /// even when the child echoes stdin on stdout. A [`SetupFailure::Command`]
-/// carries the child's own stderr, which this module cannot filter for secrets
-/// (its `Display` only makes it safe to print).
+/// carries the child's own stderr, in which the step's secret is replaced
+/// ([`secret_of`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WpSetupError {
     /// Label of the failed step.
@@ -554,6 +554,18 @@ fn check_output(expect: &Expectation, stdout: &str) -> Result<(), SetupFailure> 
     }
 }
 
+/// Shortest secret that is looked for in a child's output, the minimum of a
+/// password. A shorter option value could be a part of any word.
+const SECRET_MIN_LEN: usize = 8;
+
+/// The secret a step gets on stdin, without the line end of a password; `None`
+/// if it has none or it is shorter than [`SECRET_MIN_LEN`].
+fn secret_of(step: &SetupStep) -> Option<&str> {
+    let stdin = step.cli.stdin.as_deref().filter(|_| step.stdin_secret)?;
+    let secret = stdin.strip_suffix('\n').unwrap_or(stdin);
+    (secret.len() >= SECRET_MIN_LEN).then_some(secret)
+}
+
 /// Runs one step and checks its output.
 ///
 /// # Errors
@@ -562,6 +574,10 @@ fn check_output(expect: &Expectation, stdout: &str) -> Result<(), SetupFailure> 
 fn run_step(runner: &impl RunStep, step: &SetupStep) -> Result<(), WpSetupError> {
     runner
         .run(&step.cli)
+        .map_err(|e| match secret_of(step) {
+            Some(secret) => e.redacted(secret),
+            None => e,
+        })
         .map_err(SetupFailure::Command)
         .and_then(|out| check_output(&step.expect, &out))
         .map_err(|source| WpSetupError {
@@ -772,6 +788,49 @@ mod tests {
         // stderr is complete.
         assert_eq!(interpret_is_installed(Err(failed("notice"))), Ok(false));
         assert!(interpret_is_installed(Err(failed(&truncated("notice")))).is_err());
+    }
+
+    // --- secrets in a child's stderr ----------------------------------------------
+
+    #[test]
+    fn a_secret_the_child_prints_is_hidden_in_the_error() {
+        let steps = plan(&SetupProfile {
+            options: [
+                ("key".to_string(), OptionValue::Str("licence-1234".into())),
+                ("short".to_string(), OptionValue::Str("seven-7".into())),
+                (
+                    "long_enough".to_string(),
+                    OptionValue::Str("eight--8".into()),
+                ),
+            ]
+            .into(),
+            ..profile()
+        });
+        // As PHP has the value: without the line end of a password.
+        let quotes_stdin = Mock::new(|s: &WpCliStep| {
+            let stdin = s.stdin.clone().unwrap_or_default();
+            Err(failed(&format!("Error on \"{}\"", stdin.trim_end())))
+        });
+        let error = |label: &str| {
+            let step = steps.iter().find(|s| s.cli.label == label).unwrap();
+            run_step(&quotes_stdin, step).unwrap_err().to_string()
+        };
+        let install = error(CORE_INSTALL_LABEL);
+        assert!(install.contains("Error on \"***\""), "{install}");
+        assert!(!install.contains("s3cr3t"), "{install}");
+        assert!(error("set option key").contains("Error on \"***\""));
+        assert!(error("set option long_enough").contains("Error on \"***\""));
+        // Public, or too short to be told from other text.
+        assert!(error("set option blog_public").contains("\"0\""));
+        assert!(error("set option short").contains("Error on \"seven-7\""));
+
+        let timed_out = WpCliError::TimedOut {
+            label: "x".into(),
+            after: WP_CLI_LOCAL_TIMEOUT,
+            stderr: "a PASS PASS b".into(),
+        };
+        let text = timed_out.redacted("PASS").to_string();
+        assert!(text.contains("a *** *** b"), "{text}");
     }
 
     // --- scheme / URL ---------------------------------------------------------

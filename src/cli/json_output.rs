@@ -14,7 +14,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use crate::cli::outcome::{EXIT_FAILURE, Outcome, document, exit_code};
+use crate::cli::outcome::{EXIT_DOCUMENT_LOST, Outcome, document, exit_code, lost_document_lines};
 use crate::utils::term::err;
 
 /// Pause before writing again to a non-blocking stdout without room.
@@ -67,18 +67,18 @@ impl StdoutGuard {
     ///
     /// # Returns
     ///
-    /// The exit code of `outcome`, or 1 if the document could not be written
-    /// (reader gone, disk full): stderr then says so, followed by
-    /// [`crate::cli::outcome::CommandOutput::if_lost`].
+    /// The exit code of `outcome`, or [`EXIT_DOCUMENT_LOST`] if the document
+    /// could not be written (reader gone, disk full): stderr then says so,
+    /// followed by [`lost_document_lines`].
     pub fn finish(self, command: Option<&str>, outcome: &Outcome) -> ExitCode {
         let written = document(command, outcome)
             .map_err(io::Error::from)
             .and_then(|document| self.write(&document));
         if let Err(e) = written {
             err!("✗ The JSON result could not be written to stdout: {e}");
-            let hints = outcome.iter().flat_map(|output| &output.if_lost);
-            hints.for_each(|line| err!("{line}"));
-            return ExitCode::from(EXIT_FAILURE);
+            let lines = lost_document_lines(outcome);
+            lines.iter().for_each(|line| err!("{line}"));
+            return ExitCode::from(EXIT_DOCUMENT_LOST);
         }
         ExitCode::from(exit_code(outcome))
     }
@@ -286,7 +286,8 @@ mod tests {
         };
         let code = guard.finish(Some("helper"), &Ok(output));
         out_part!("late");
-        std::process::exit(i32::from(code != ExitCode::SUCCESS));
+        let code = (0..=u8::MAX).find(|&n| ExitCode::from(n) == code);
+        std::process::exit(code.unwrap().into());
     }
 
     /// Runs [`guard_helper`] in its own process with `mode` and `stdout`.
@@ -324,7 +325,7 @@ mod tests {
     #[test]
     fn a_lost_document_is_reported_with_its_hints() {
         let out = run_guard_helper("full", Stdio::piped());
-        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
         let stderr = String::from_utf8(out.stderr).unwrap();
         let report = "✗ The JSON result could not be written to stdout: ";
         let (_, report) = stderr.split_once(report).unwrap();
