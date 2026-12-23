@@ -170,7 +170,7 @@ update --setup [--wp] [--ssl] [--php] [--profile P]:
   is_installed: exit 0 → installed; exit 1 without an `Error:` line → not installed; else Err (fail closed)
 ```
 - `--setup` conflicts with `spawn --no-wp` (exit 2); `--profile` requires `--setup` (exit 2).
-- `update --setup` never reverts: a failed `core install` → re-run hint; a later failed step → the site is installed, so the tool prints the logins that exist and the exact sandboxed `wp` commands (no secrets) for the remaining steps.
+- `update --setup` never reverts: a failed `core install` → re-run hint, and unless it never ran the administrator's login (it may exist) and the commands that complete it; a later failed step → the site is installed, so the tool prints the logins that exist and the exact sandboxed `wp` commands (no secrets) for the remaining steps.
 
 ---
 

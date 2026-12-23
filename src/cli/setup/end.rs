@@ -189,6 +189,11 @@ impl EndedSetup {
             self.end,
             SetupEnd::Unfinished(Some(NonAdminState::Unknown | NonAdminState::NotCreated))
         );
+        // Without a lost password there is nothing to say.
+        if self.end == SetupEnd::InstallUnknown && !lines.is_empty() {
+            let what = "  If the user is missing or has no admin rights, run the commands above that create it and set its role, with a new password.";
+            lines.push(what.to_string());
+        }
         if to_create {
             let what =
                 "  If you create the second user by hand, choose a new password for it as well.";
@@ -211,7 +216,7 @@ impl EndedSetup {
 mod tests {
     use super::*;
     use crate::cli::outcome::PasswordSource;
-    use crate::utils::setup_profile::{SetupProfile, resolve};
+    use crate::utils::setup_profile::{Secret, SetupProfile, resolve};
     use crate::utils::wp_cli::ParentFault;
     use crate::utils::wp_setup::{Scheme, SiteUrl, plan_setup};
     use std::time::Duration;
@@ -389,6 +394,18 @@ mod tests {
         }
     }
 
+    /// Its password is in the profile, so nothing is lost.
+    #[test]
+    fn a_lost_document_without_a_generated_password_says_nothing() {
+        let profile = SetupProfile {
+            admin_password: Some(Secret::new("Prof-pass-word-1".to_string())),
+            ..SetupProfile::default()
+        };
+        let mut ended = EndedSetup::for_tests(SetupEnd::InstallUnknown);
+        ended.setup.resolved = resolve(&profile, "example.com").unwrap();
+        assert_eq!(ended.lost_document_lines(), [""; 0]);
+    }
+
     /// Exactly the passwords that are, or may be, in use need a new one.
     #[test]
     fn a_lost_document_names_a_command_per_password_in_use() {
@@ -441,6 +458,10 @@ mod tests {
             let by_hand = lines.iter().any(|l| l.contains("second user"));
             let to_create = says.contains("second user");
             assert_eq!(by_hand, to_create, "{end:?}");
+            let incomplete = lines
+                .iter()
+                .any(|l| l.contains("missing or has no admin rights"));
+            assert_eq!(incomplete, end == SetupEnd::InstallUnknown, "{end:?}");
         }
         for end in [
             SetupEnd::Skipped,

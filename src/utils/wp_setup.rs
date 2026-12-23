@@ -29,7 +29,7 @@ use crate::constants::{
 };
 use crate::utils::bounded_process::is_truncated;
 use crate::utils::redact::{SECRET_MIN_LEN, hide_secrets};
-use crate::utils::setup_profile::{NonAdminUser, ResolvedSetup};
+use crate::utils::setup_profile::{NonAdminUser, ResolvedSetup, Secret};
 use crate::utils::term::out;
 use crate::utils::untrusted::inline;
 use crate::utils::wp_cli::{RunStep, WpCliError, WpCliStep};
@@ -44,6 +44,9 @@ const INSTALLED_MESSAGE: &str = "Success: WordPress installed successfully.";
 /// Why a result cannot be trusted when its output was cut.
 const OUTPUT_TRUNCATED: &str =
     "it printed too much output to tell the result (does a plugin print on every request?)";
+
+/// Role of the administrator that `core install` creates.
+pub const ADMIN_ROLE: &str = "administrator";
 
 /// Label of the `core install` step (the first step of every plan).
 pub const CORE_INSTALL_LABEL: &str = "install WordPress";
@@ -167,6 +170,12 @@ pub enum Expectation {
 pub enum StepKind {
     /// Installs or configures WordPress; safe to repeat by hand.
     Configure,
+    /// Creates the administrator if `core install` did not get that far; its
+    /// stdin is the password line. Never part of a plan.
+    CreateAdmin {
+        /// The password was generated, so no profile holds it.
+        password_generated: bool,
+    },
     /// Creates the non-admin user; its stdin is the password line.
     CreateNonAdmin {
         /// The password was generated, so no profile holds it.
@@ -425,33 +434,75 @@ fn permalink_step(structure: Option<&str>) -> Option<SetupStep> {
     })
 }
 
-/// `user create` for the non-admin user, password on stdin for `--prompt`
-/// (D7). WP-CLI sends no email unless asked to (`--send-email`) and exits
-/// non-zero when the login or email is taken or the role does not exist, so
-/// exit 0 is enough. Validation guarantees neither positional argument starts
-/// with `-`.
-fn create_non_admin_step(user: &NonAdminUser) -> SetupStep {
-    let role = format!("--role={}", user.role().as_str());
-    let args = [
-        "user",
-        "create",
-        user.login(),
-        user.email(),
-        &role,
-        "--prompt=user_pass",
-    ];
+/// `user create`, password on stdin for `--prompt` (D7). WP-CLI sends no email
+/// unless asked to (`--send-email`) and exits non-zero when the login or email
+/// is taken or the role does not exist, so exit 0 is enough. Validation
+/// guarantees neither positional argument starts with `-`.
+///
+/// # Arguments
+///
+/// * `login`, `email`, `role`, `password` - Of the user.
+/// * `kind` - What the step is.
+fn create_user_step(
+    login: &str,
+    email: &str,
+    role: &str,
+    password: &Secret,
+    kind: StepKind,
+) -> SetupStep {
+    let role = format!("--role={role}");
+    let args = ["user", "create", login, email, &role, "--prompt=user_pass"];
     SetupStep {
-        kind: StepKind::CreateNonAdmin {
-            password_generated: user.password_generated(),
-        },
+        kind,
         ..step(
-            format!("create user {}", user.login()),
+            format!("create user {login}"),
             &args,
-            Some(format!("{}\n", user.password().expose())),
+            Some(format!("{}\n", password.expose())),
             Expectation::Success,
             WP_CLI_LOCAL_TIMEOUT,
         )
     }
+}
+
+/// [`create_user_step`] for the non-admin user.
+fn create_non_admin_step(user: &NonAdminUser) -> SetupStep {
+    let kind = StepKind::CreateNonAdmin {
+        password_generated: user.password_generated(),
+    };
+    let role = user.role().as_str();
+    create_user_step(user.login(), user.email(), role, user.password(), kind)
+}
+
+/// `user set-role`. Changes nothing if the user has the role already.
+fn set_role_step(login: &str, role: &str) -> SetupStep {
+    step(
+        format!("set role of user {login}"),
+        &["user", "set-role", login, role],
+        None,
+        Expectation::Success,
+        WP_CLI_LOCAL_TIMEOUT,
+    )
+}
+
+/// The steps that complete the administrator of a `core install` that stopped
+/// halfway: WordPress counts as installed before the user exists, and the user
+/// exists before it has its role. Not part of the plan; printed after a failed
+/// `core install`. Run in order they are right in every case: the first one
+/// fails, and changes nothing, if the user exists. Neither runs as the
+/// administrator (D15), who may be missing.
+///
+/// # Arguments
+///
+/// * `setup` - The setup that ran.
+pub fn complete_admin_steps(setup: &ResolvedSetup) -> [SetupStep; 2] {
+    let (login, email) = (setup.admin_user(), setup.admin_email());
+    let kind = StepKind::CreateAdmin {
+        password_generated: setup.password_generated(),
+    };
+    [
+        create_user_step(login, email, ADMIN_ROLE, setup.admin_password(), kind),
+        set_role_step(login, ADMIN_ROLE),
+    ]
 }
 
 /// `user set-role` for the non-admin user: finishes a creation that stopped
@@ -463,20 +514,9 @@ fn create_non_admin_step(user: &NonAdminUser) -> SetupStep {
 /// * `setup` - The setup that ran (names the admin to run as, D15).
 /// * `user` - Its non-admin user.
 pub fn set_non_admin_role_step(setup: &ResolvedSetup, user: &NonAdminUser) -> SetupStep {
-    let login = user.login();
-    step(
-        format!("set role of user {login}"),
-        &[
-            "user",
-            "set-role",
-            login,
-            user.role().as_str(),
-            &admin_user_flag(setup),
-        ],
-        None,
-        Expectation::Success,
-        WP_CLI_LOCAL_TIMEOUT,
-    )
+    let mut step = set_role_step(user.login(), user.role().as_str());
+    step.cli.args.push(admin_user_flag(setup));
+    step
 }
 
 /// `user update` with a new password read from the terminal or stdin (WP-CLI
@@ -751,7 +791,7 @@ pub fn is_installed_before(runner: &impl RunStep, plan: &[SetupStep]) -> Result<
 mod tests {
     use super::*;
     use crate::constants::NGINX_HTTP_CONFIG_MARKER;
-    use crate::utils::setup_profile::{OptionValue, Secret, SetupProfile, resolve};
+    use crate::utils::setup_profile::{OptionValue, SetupProfile, resolve};
     use std::cell::RefCell;
 
     const SITE: &str = "example.com";
@@ -1333,7 +1373,7 @@ mod tests {
         let generated = |p: &SetupProfile| {
             plan(p).iter().find_map(|s| match s.kind {
                 StepKind::CreateNonAdmin { password_generated } => Some(password_generated),
-                StepKind::Configure => None,
+                StepKind::Configure | StepKind::CreateAdmin { .. } => None,
             })
         };
         assert_eq!(generated(&two_user_profile()), Some(false));
@@ -1370,6 +1410,28 @@ mod tests {
         );
         assert_eq!(step.cli.stdin, None);
         assert!(!step.stdin_secret);
+    }
+
+    #[test]
+    fn complete_admin_steps_need_no_admin_and_hide_the_password() {
+        for password_generated in [true, false] {
+            let setup = resolved(&SetupProfile {
+                admin_user: Some("qa boss".into()),
+                admin_password: (!password_generated).then(|| Secret::new(PASSWORD.to_string())),
+                ..SetupProfile::default()
+            });
+            let [create, role] = complete_admin_steps(&setup);
+            let email = "admin@example.com";
+            let expected = ["user", "create", "qa boss", email, "--role=administrator"];
+            let expected = [&expected[..], &["--prompt=user_pass"]].concat();
+            assert_eq!(create.cli.args, args(&expected));
+            let stdin = format!("{}\n", setup.admin_password().expose());
+            assert_eq!(create.cli.stdin, Some(stdin));
+            assert!(create.stdin_secret);
+            assert_eq!(create.kind, StepKind::CreateAdmin { password_generated });
+            let expected = args(&["user", "set-role", "qa boss", "administrator"]);
+            assert_eq!((role.cli.args, role.cli.stdin), (expected, None));
+        }
     }
 
     // --- run_setup ----------------------------------------------------------------

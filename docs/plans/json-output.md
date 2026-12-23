@@ -713,8 +713,10 @@ Entry `setup`. `installed` and `users`:
 - Commands to finish by hand can need a secret on stdin, so they stay in `details`, not in `recovery`.
 - The second user's `created` is `wp_setup::non_admin_state(plan, failed)`: `Created` → `true`, `Unknown` → `null`, `NotCreated` → `false`; after a failed `core install` it is `NotCreated`, as in the table.
 - **Log and `details` are the same lines** (`document_failure_lines`), never with a password: the cause, `Login: see the JSON result`, the commands to finish by hand. The one for a second user that was not created says to use its password from the document, also one from the profile, which the caller may not know. Without `--json` only the cause is recorded, as the printed lines hold passwords.
-- After a `core install` that may have worked, the text says so instead of "WordPress was not installed", which would contradict `installed: null`. Human output still says the latter, and does not show the administrator's password (**open**, not changed here).
-- **Lost document:** a reset command for each generated password whose user exists or may exist (`created` not `false`).
+- After a `core install` that may have worked, the text says so instead of "WordPress was not installed", which would contradict `installed: null`. Human output decides by `SetupEnd` too and shows the administrator's login, never recorded for the error: a generated password must be shown at least once.
+- **Half an administrator:** WordPress counts as installed as soon as its options exist, then come the user and its role. So the text after such a failure has `wp user create` and `wp user set-role` for the administrator (`complete_admin_steps`): run in order they are right in every case.
+- **"Already installed" is proof only as a line of its own** (`check_fresh_install`): WP-CLI repeats the command, title included. As a part of a line without WP-CLI's success line it is `InstallUnknown`.
+- **Lost document:** a reset command for each generated password whose user exists or may exist (`created` not `false`); after `InstallUnknown` also that the user may be missing.
 
 **Done when:** each row and each preflight code has a test, `Spawn` included, and a root e2e run matches the partial-setup example in fields, codes, statuses and state.
 
@@ -736,6 +738,7 @@ Entry `setup`. `installed` and `users`:
 | Passwords in logs | Only on stdout, only in `password`; README on file mode and masking; D4 accepted by the user |
 | The mechanical replacement (J0.6) conflicts with other branches | It runs alone |
 | nginx needs more than 60 s on a slow host | One constant; the message names the limit |
+| A bug panics after `core install`: `internal_error` with `result: null`, so the generated logins are lost and no reset command is printed (accepted) | No such panic is known, and after it e2sp only runs WP-CLI and formats text. Logins would have to go through the panic guard, which hides all run-time text on purpose. `wp user update` sets new passwords (README) |
 | A consumer never reads stderr and blocks e2sp while it holds the lock | Documented; other runs stop at `--wait` |
 | The schema turns out wrong | Additive changes are free; `list` and `spawn` ship first |
 

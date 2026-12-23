@@ -35,7 +35,7 @@ use crate::utils::setup_profile::{
 use crate::utils::term::{self, err, out};
 use crate::utils::wp_cli::{PhpCliChoice, RunStep, WpCli, WpCliError, ensure_wp_cli_state_dir};
 use crate::utils::wp_setup::{
-    CORE_INSTALL_LABEL, SetupFailure, SiteUrl, SslOutcome, WpSetupError, plan_setup,
+    ADMIN_ROLE, CORE_INSTALL_LABEL, SetupFailure, SiteUrl, SslOutcome, WpSetupError, plan_setup,
     reset_password_step, run_setup, setup_scheme,
 };
 
@@ -43,9 +43,6 @@ use end::Created;
 
 /// Path appended to the site URL for the admin login.
 const ADMIN_PATH: &str = "/wp-admin";
-
-/// Role of the user `core install` creates.
-const ADMIN_ROLE: &str = "administrator";
 
 /// Last line of every `spawn` pre-mutation failure report.
 const NOTHING_CREATED: &str = "Nothing was created.";

@@ -1,4 +1,13 @@
 ✗ WordPress setup step 'install WordPress' failed: install WordPress failed (exit 1): Error: injected
   Make sure the PHP 8.3 CLI and its MySQL extension are installed: sudo apt install php8.3-cli php8.3-mysql
-  WordPress was not installed; fix the cause and re-run: sudo e2sp update golden-up-setup.e2sp.test --setup
+  WordPress may be installed all the same. If it is, log in with:
+  Login:    http://golden-up-setup.e2sp.test/wp-admin
+  User:     test
+  Password: <PASSWORD>  (generated; shown only once, save it now)
+  Fix the cause and re-run: sudo e2sp update golden-up-setup.e2sp.test --setup (refused if WordPress is installed)
+  If it is refused, and the login fails or has no admin rights, run both commands (the first one fails if the user exists):
+    # create user test (reads the password on stdin: set VALUE to the password above)
+    cd / && printf '%s\n' "$VALUE" | sudo /usr/sbin/runuser -u www-data -- /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/var/cache/e2sp/wp-cli/home WP_CLI_CACHE_DIR=/var/cache/e2sp/wp-cli/cache WP_CLI_CONFIG_PATH=/dev/null WP_CLI_DISABLE_AUTO_CHECK_UPDATE=1 WP_CLI_FORCE_USER_LOGIN=1 WP_CLI_PACKAGES_DIR=/dev/null/packages /usr/bin/php8.3 /usr/local/bin/wp --path=/var/www/html/golden-up-setup.e2sp.test --skip-packages user create test admin@golden-up-setup.e2sp.test --role=administrator --prompt=user_pass
+    # set role of user test
+    cd / && sudo /usr/sbin/runuser -u www-data -- /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/var/cache/e2sp/wp-cli/home WP_CLI_CACHE_DIR=/var/cache/e2sp/wp-cli/cache WP_CLI_CONFIG_PATH=/dev/null WP_CLI_DISABLE_AUTO_CHECK_UPDATE=1 WP_CLI_FORCE_USER_LOGIN=1 WP_CLI_PACKAGES_DIR=/dev/null/packages /usr/bin/php8.3 /usr/local/bin/wp --path=/var/www/html/golden-up-setup.e2sp.test --skip-packages user set-role test administrator
 ✗ Update of site 'golden-up-setup.e2sp.test' finished with errors.

@@ -1398,6 +1398,110 @@ fn update_partial_setup_is_finished_by_hand_as_root() {
     assert_refused(&update(&site, &["--setup"]), "wordpress_already_installed");
 }
 
+/// Empties the database of `site` (grants stay) and makes its next `core install` die in the hook
+/// `dies_in`, with the real WordPress.
+fn break_install(site: &Site, dies_in: &str) {
+    let database = format!("wp_{}", site.0.replace(['.', '-'], "_"));
+    assert!(Database::sql(&format!("DROP DATABASE {database}")));
+    assert!(Database::sql(&format!("CREATE DATABASE {database}")));
+    let plugins = format!("/var/www/html/{}/wp-content/mu-plugins", site.0);
+    std::fs::create_dir_all(&plugins).unwrap();
+    let plugin = format!(
+        "<?php add_action('{dies_in}', function () {{ fwrite(STDERR, \"Error: injected\\n\"); exit(1); }});"
+    );
+    std::fs::write(format!("{plugins}/dies.php"), plugin).unwrap();
+}
+
+/// The cause is fixed, but `site` counts as installed.
+fn assert_repeat_is_refused(site: &Site) {
+    std::fs::remove_dir_all(format!("/var/www/html/{}/wp-content/mu-plugins", site.0)).unwrap();
+    assert_refused(&update(site, &["--setup"]), "wordpress_already_installed");
+}
+
+/// Runs the commands in `text` that complete the administrator, as they are, with
+/// `password`. Returns whether each worked.
+fn complete_admin(text: &str, password: &str) -> [bool; 2] {
+    let run = |comment: &str| {
+        let mut lines = text.lines().map(str::trim_start);
+        lines.find(|line| line.starts_with(comment)).expect(comment);
+        let command = lines.next().unwrap();
+        assert!(!command.contains(password), "{command}");
+        let mut shell = Command::new("sh");
+        shell.args(["-c", command]).env("VALUE", password);
+        shell.output().unwrap().status.success()
+    };
+    [
+        run("# create user test (reads the password"),
+        run("# set role of user test"),
+    ]
+}
+
+/// `core install` dies before WordPress has its administrator, before the
+/// administrator has its role, or when all is done: a repeat is refused, and the
+/// login of the first run works, at the latest after the commands it named. With
+/// the real WordPress; downloads wordpress.org.
+#[test]
+#[ignore]
+fn update_half_installed_administrator_is_completed_by_hand_as_root() {
+    let _root = root_test_lock();
+    if !may_run("update_half_installed_administrator_is_completed_by_hand_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-half.e2sp.test");
+    spawn_static(&site);
+    updated(&update(&site, &["--wp"]));
+    let url = format!("http://{}", site.0);
+    let role = || {
+        let role = wp(&site, &["user", "get", "test", "--field=roles"]);
+        String::from_utf8_lossy(&role.stdout).trim_end().to_string()
+    };
+    let cases = [
+        ("update_option_blogname", "", [true, true]),
+        ("user_register", "subscriber", [false, true]),
+        ("wp_install", "administrator", [false, true]),
+    ];
+    for (dies_in, left, works) in cases {
+        break_install(&site, dies_in);
+        let out = update(&site, &["--setup"]);
+        let (error, result) = failed(&out, "wordpress_setup_failed", "partial");
+        let wordpress = wordpress(&result);
+        assert_eq!(wordpress.installed, None);
+        assert_eq!(logins(wordpress), both(None, Some(false)));
+        assert_repeat_is_refused(&site);
+        assert_eq!(role(), left, "{dies_in}");
+        let admin = &wordpress.users[0];
+        let details = error.details.join("\n");
+        assert_eq!(complete_admin(&details, &admin.password), works);
+        assert_login_works(&site, &url, admin);
+    }
+
+    // Without `--json` the password is shown, as nobody else has it.
+    for (dies_in, _, works) in cases {
+        break_install(&site, dies_in);
+        let out = e2sp(&["update", site.0, "--setup"]);
+        assert_eq!(out.status.code(), Some(1));
+        assert_repeat_is_refused(&site);
+        let log = log(&out);
+        let password = log.lines().find_map(|l| l.strip_prefix("  Password: "));
+        let (password, _) = password.unwrap().split_once("  (generated").unwrap();
+        assert_eq!(complete_admin(&log, password), works, "{dies_in}");
+        assert!(can_log_in(&site, &url, "test", password), "{dies_in}");
+        assert_eq!(role(), "administrator");
+    }
+
+    // The document is lost, and there is no user whose password could be set.
+    break_install(&site, "update_option_blogname");
+    let out = into_full_disk(&update_args(&site, &["--setup"]));
+    assert_eq!(out.status.code(), Some(3));
+    assert_repeat_is_refused(&site);
+    let log = log(&out);
+    assert!(log.contains("If the user is missing"), "{log}");
+    let password = "New-pass-word-1";
+    assert_eq!(complete_admin(&log, password), [true, true]);
+    assert!(can_log_in(&site, &url, "test", password));
+    assert_eq!(role(), "administrator");
+}
+
 /// All flags together, with the real WordPress: both logins work over HTTPS.
 /// Downloads wordpress.org.
 #[test]
