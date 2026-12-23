@@ -931,7 +931,6 @@ fn golden_update_refusals_as_root() {
     let php = |name: &str| e2sp(&["update", name, "--php", "8.3"]);
     let conf = |name: &str| TestFile::create(format!("{CONF_D}/{name}"), "server {}\n");
     golden_test(&golden_dir(), E2SP, |golden| {
-        golden.check("update-nothing", 0, &e2sp(&["update", "not a name"]));
         golden.check("update-invalid-name", 1, &php("golden_no.e2sp.test"));
         {
             let _no_ssl = NoSslParent::remove();
@@ -950,7 +949,14 @@ fn golden_update_refusals_as_root() {
             let _hand_written = conf("golden-up-none.e2sp.test.conf");
             golden.check("update-unmanaged", 1, &php(unknown));
         }
+        {
+            let _directory = TestFile::create(format!("/var/www/html/{unknown}/x"), "");
+            golden.check("update-no-config", 1, &php(unknown));
+            golden.check("spawn-no-config", 1, &e2sp(&["spawn", unknown]));
+        }
+        std::fs::remove_dir(format!("/var/www/html/{unknown}")).unwrap();
         spawn_static(&site);
+        golden.check("update-nothing", 0, &e2sp(&["update", site.0]));
         let config = config_of(&site);
         let before = std::fs::read_to_string(&config).unwrap();
         assert!(e2sp(&["deactivate", site.0]).status.success());

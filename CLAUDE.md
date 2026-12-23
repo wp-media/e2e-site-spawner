@@ -69,7 +69,9 @@ src/
 │   ├── command.rs           # run_nginx: every nginx command, bounded in time and output
 │   ├── config.rs            # NginxConfig, NginxProtocol, config generation & `nginx -t`
 │   ├── conf_scan.rs         # cross-site checks: shared DB names, letter-case variants, `nginx -T` dump / path references
-│   ├── https_block.rs       # is e2sp's HTTPS block active in a site config? any `server` block or TLS at all? (tokenizer, pure)
+│   ├── dir_use.rs           # which configs use a directory (nginx -T, conf.d): before one is removed, or a person is told to
+│   ├── https_block.rs       # is e2sp's HTTPS block active, or commented out, in a site config? any `server` block or TLS at all? (tokenizer, pure)
+│   ├── temp_files.rs        # names of the temporary files through which a config is replaced; those a killed run left
 │   ├── managed.rs           # managed-marker state + rename/delete/update decisions (fail closed)
 │   ├── php_fpm.rs           # detect/rewrite a config's PHP-FPM version
 │   └── utils.rs             # create/append config files, reload, managed-marker checks
@@ -231,7 +233,7 @@ The codebase uses a deliberate two-layer strategy — follow it:
   root-trust rules → `utils::trust`, child processes with a time limit →
   `utils::bounded_process`, Nginx files → `nginx::utils`, running
   the nginx program → `nginx::command` (never `Command::new("nginx")` elsewhere), Nginx config
-  model → `nginx::config`, managed/cross-site decisions → `nginx::{managed,conf_scan}`,
+  model → `nginx::config`, managed/cross-site decisions → `nginx::{managed,conf_scan,dir_use}`,
   anything root does inside a site directory → `utils::safe_dir` (never `chown`/
   `chmod`/open by path there: any local user can swap an entry for a symlink;
   `fs::remove_dir_all` is fine, it is handle-based),
@@ -348,8 +350,8 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 1282 unit + 68 integration + 33 golden + 176 JSON + 29 e2e-shard
-pass; 282 are `#[ignore]`d (50 unit + 119 integration + 32 golden + 81 JSON: root / Nginx / MySQL / WP-CLI /
+**zero warnings**. `cargo test --locked`: 1296 unit + 68 integration + 33 golden + 176 JSON + 29 e2e-shard
+pass; 288 are `#[ignore]`d (52 unit + 119 integration + 32 golden + 85 JSON: root / Nginx / MySQL / WP-CLI /
 network / acme.sh), all green in the Docker e2e stack on both databases (the 11
 `test_pebble_*` ones in its Pebble leg, skipped elsewhere).
 **Keep it green — do not introduce new fmt/clippy violations, test failures, or

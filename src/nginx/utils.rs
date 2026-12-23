@@ -38,6 +38,7 @@ use std::process::Output;
 
 use crate::constants::{NGINX_HTTP_CONFIG_MARKER, NGINX_HTTPS_CONFIG_MARKER};
 use crate::nginx::command::{ReloadError, run_reload};
+use crate::nginx::temp_files::temp_file_name;
 use crate::utils::fs_new;
 use crate::utils::sites::FileCreationError;
 use crate::utils::term::out;
@@ -460,8 +461,7 @@ fn temp_sibling_path(file_path: &Path, display: &str) -> Result<PathBuf, FileCre
     let invalid = || FileCreationError::InvalidPath(format!("Invalid target '{}'", display));
     let dir = file_path.parent().ok_or_else(invalid)?;
     let name = file_path.file_name().ok_or_else(invalid)?.to_string_lossy();
-    let suffix: u64 = rand::random();
-    Ok(dir.join(format!(".{name}.{}.{suffix:016x}.tmp", std::process::id())))
+    Ok(dir.join(temp_file_name(&name, std::process::id(), rand::random())))
 }
 
 /// Writes `content` to a brand-new `tmp_path`, copies `meta`'s mode and
@@ -1243,6 +1243,19 @@ mod tests {
     }
 
     // ===== Overwrite Tests =====
+
+    /// Else `delete` would never find what a killed run left.
+    #[test]
+    fn a_temporary_file_is_found_by_the_name_of_its_target() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tmp_dir();
+        let target = dir.path().join("a.test.conf");
+        let temp = temp_sibling_path(&target, "a.test.conf").unwrap();
+        fs::write(&temp, "").unwrap();
+        let owner = fs::metadata(&temp).unwrap().uid();
+        let found = crate::nginx::temp_files::temp_files_of(&target, owner);
+        assert_eq!(found.unwrap(), [temp]);
+    }
 
     /// Creates a `TempDir` under `/tmp`, an allowed nginx prefix.
     fn tmp_dir() -> tempfile::TempDir {

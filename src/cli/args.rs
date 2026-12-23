@@ -268,7 +268,7 @@ pub fn build_cli() -> Command {
         .subcommand(
             Command::new("delete")
                 .about("Completely removes a site and all associated resources")
-                .long_about("Completely removes a site including: site files, database, Nginx configuration (active or deactivated), and SSL certificates (if present). Refuses (exit 1, nothing removed) a site whose Nginx config is not managed by e2sp. When the site has no e2sp config, reloads Nginx and exits 0 if nothing of it exists, otherwise lists the leftovers (site dir, SSL dir, database, acme.sh registration) and exits 1 unless --force. A database another configured site maps to ('.' and '-' both become '_') is never dropped, unless that site is a static e2sp site. Refuses (exit 1, nothing removed) when another Nginx config references the site dir or SSL dir. Exits 1 if any removal step failed")
+                .long_about("Completely removes a site including: site files, database, Nginx configuration (active or deactivated, with temporary files an interrupted run left), and SSL certificates (if present). Refuses (exit 1, nothing removed) a site whose Nginx config is not managed by e2sp. When the site has no e2sp config, reloads Nginx and exits 0 if nothing of it exists, otherwise lists the leftovers (site dir, SSL dir, database, acme.sh registration) and exits 1 unless --force. A database another configured site maps to ('.' and '-' both become '_') is never dropped, unless that site is a static e2sp site. Refuses (exit 1, nothing removed) when another Nginx config references the site dir or SSL dir. Exits 1 if any removal step failed")
                 .after_help("EXAMPLES:\n    \
                     e2sp delete example.e2e.rocketlabsqa.ovh          # Delete site and all associated resources\n    \
                     e2sp delete example.e2e.rocketlabsqa.ovh --force  # No e2sp config left: remove its leftovers anyway\n    \
@@ -320,7 +320,7 @@ pub fn build_cli() -> Command {
         .subcommand(
             Command::new("update")
                 .about("Modifies an existing site's configuration")
-                .long_about("Updates an existing site: switches its PHP-FPM version, adds WordPress and/or adds SSL. Steps run in that order; --ssl keeps the site's PHP version (or the --php target). --ssl also switches an already installed WordPress (siteurl/home) to https via WP-CLI once HTTPS is live. --setup then installs WordPress via WP-CLI, only if every other step and the final nginx validation and reload succeeded. Nginx is reloaded also when nothing had to be changed, so repeating an interrupted run finishes it")
+                .long_about("Updates an existing site: switches its PHP-FPM version, adds WordPress and/or adds SSL. Steps run in that order; --ssl keeps the site's PHP version (or the --php target). --ssl also switches an already installed WordPress (siteurl/home) to https via WP-CLI once HTTPS is live. --setup then installs WordPress via WP-CLI, only if every other step and the final nginx validation and reload succeeded. Nginx is reloaded also when nothing had to be changed, so repeating an interrupted run finishes it. Without any of these flags only the site name and the site are checked")
                 .after_help("EXAMPLES:\n    \
                     e2sp update example.e2e.rocketlabsqa.ovh --wp       # Add WordPress to a static site\n    \
                     e2sp update example.e2e.rocketlabsqa.ovh --ssl      # Add SSL certificate to HTTP-only site\n    \
@@ -340,6 +340,7 @@ pub fn build_cli() -> Command {
                     error.code      of the failed step; update_failed if several failed\n    \
                     error.recovery  commands that finish or undo the run; run them at once, as root, in order\n    \
                     Repeating an update is safe, but --wp is refused (already_enabled) once wp-config.php exists\n    \
+                    https_not_working  --ssl: HTTPS is set up, but does not work (e.g. expired certificate): never take it for done\n    \
                     Full reference: README, \"Use from scripts and agents\"")
                 .arg(
                     site_name_arg("The name of the site to update"),

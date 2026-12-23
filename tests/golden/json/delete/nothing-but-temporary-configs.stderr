@@ -1,0 +1,4 @@
+Preparing to delete site: json-temp.e2sp.test
+Validating Nginx configuration... ok
+✓ Site 'json-temp.e2sp.test' does not exist; nothing to delete.
+  Note: The Nginx configuration was gone already; 2 temporary file(s) that an interrupted run had left in /etc/nginx/conf.d were removed.

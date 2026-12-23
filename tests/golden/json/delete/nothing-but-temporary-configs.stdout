@@ -1,0 +1,1 @@
+{"schema_version":1,"e2sp_version":"<VERSION>","command":"delete","ok":true,"result":{"site":"json-temp.e2sp.test","existed":false,"steps":[{"step":"nginx_config","status":"absent","code":null,"messages":["The Nginx configuration was gone already; 2 temporary file(s) that an interrupted run had left in /etc/nginx/conf.d were removed."]}]},"error":null,"warnings":[]}

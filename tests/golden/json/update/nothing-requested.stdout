@@ -1,1 +1,1 @@
-{"schema_version":1,"e2sp_version":"<VERSION>","command":"update","ok":true,"result":{"site":"not a name","url":null,"php_version":null,"ssl":null,"steps":[],"wordpress":null},"error":null,"warnings":[]}
+{"schema_version":1,"e2sp_version":"<VERSION>","command":"update","ok":true,"result":{"site":"json-up-no.e2sp.test","url":null,"php_version":null,"ssl":null,"steps":[],"wordpress":null},"error":null,"warnings":[]}

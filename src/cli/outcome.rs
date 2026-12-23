@@ -85,23 +85,24 @@ codes! {
         NginxInvalid = "nginx_invalid",
         /// Not a domain name, or too long for a database name.
         InvalidSiteName = "invalid_site_name",
-        /// `spawn` of a site whose directory or config exists.
+        /// `spawn` of a site whose config exists.
         SiteExists = "site_exists",
         /// The site is deactivated.
         SiteDeactivated = "site_deactivated",
-        /// `update` or `activate` of a site that does not exist.
+        /// `update` or `activate` of a site without any config.
         SiteNotFound = "site_not_found",
         /// The site's config is not e2sp's, or a symlink.
         SiteNotManaged = "site_not_managed",
         /// Another site has this name in other letter case, or the same
         /// database name.
         NameConflict = "name_conflict",
-        /// Something of a site without config is there already.
+        /// Something of the site is there already although no nginx config
+        /// uses it.
         LeftoversFound = "leftovers_found",
         /// The site's database exists.
         DatabaseExists = "database_exists",
-        /// Another nginx config uses files `delete` would remove, or that
-        /// cannot be checked.
+        /// Another nginx config uses files that `delete` would remove, or that
+        /// are in the way of `--ssl`; or that cannot be checked.
         FilesInUse = "files_in_use",
         /// `activate` or `deactivate` would overwrite a config.
         TargetExists = "target_exists",
@@ -121,10 +122,15 @@ codes! {
         WordpressSetupFailed = "wordpress_setup_failed",
         /// The database server cannot be asked, or refuses.
         DatabaseFailed = "database_failed",
-        /// `update` was asked for something the site has already, and cannot
-        /// tell that it works.
+        /// `update` was asked for something the site has already, in a form that
+        /// e2sp did not make or does not recognise.
         AlreadyEnabled = "already_enabled",
-        /// HTTPS works, but a WordPress URL was not switched to it.
+        /// The site has e2sp's HTTPS block, but it is commented out, or nginx
+        /// does not serve the site with a valid certificate, or that cannot be
+        /// checked.
+        HttpsNotWorking = "https_not_working",
+        /// HTTPS works, but a WordPress URL was not switched to it, or cannot be
+        /// read.
         WordpressUrlsFailed = "wordpress_urls_failed",
         /// `delete` could not remove everything.
         DeleteIncomplete = "delete_incomplete",

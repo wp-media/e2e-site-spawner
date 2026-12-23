@@ -13,6 +13,9 @@ pub mod config;
 /// variants of legacy sites).
 pub mod conf_scan;
 
+/// Which configs use a directory that is to be removed.
+pub mod dir_use;
+
 /// Whether e2sp's HTTPS block in a site config is active (parsed, not
 /// searched).
 pub mod https_block;
@@ -23,6 +26,10 @@ pub mod managed;
 
 /// Detection and rewriting of the PHP-FPM version in existing site configs.
 pub mod php_fpm;
+
+/// Names of the temporary files through which a config is replaced, and those
+/// that a killed run left.
+pub mod temp_files;
 
 mod utils;
 

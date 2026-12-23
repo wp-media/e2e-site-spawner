@@ -1,3 +1,3 @@
-✗ Failed to create SSL directory: Failed to create directory: Directory already exists: /etc/nginx/ssl/golden-up-cert.e2sp.test
-  '/etc/nginx/ssl/golden-up-cert.e2sp.test' is likely left over from an earlier attempt; inspect it and remove it manually before retrying.
+✗ SSL cannot be enabled for site 'golden-up-cert.e2sp.test': '/etc/nginx/ssl/golden-up-cert.e2sp.test' already exists, without certificate files. Cannot update.
+  No Nginx config uses it. If it is left over (e.g. from an update that was killed), remove it, then retry: sudo rm -r /etc/nginx/ssl/golden-up-cert.e2sp.test
 ✗ Update of site 'golden-up-cert.e2sp.test' finished with errors.

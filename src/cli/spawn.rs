@@ -331,7 +331,9 @@ fn check_spawn(
 ///
 /// # Errors
 ///
-/// `site_exists` or `site_deactivated`, printed.
+/// `site_deactivated`; `site_exists` for an active config; `leftovers_found` for
+/// a directory without any config: no other command takes that for a site
+/// either. Printed.
 fn check_name_unused(config: &NginxConfig) -> Result<(), CommandError> {
     let site_name = &config.site_name;
     let configs = SiteConfigs::inspect(&config.nginx_config_file_path);
@@ -340,11 +342,32 @@ fn check_name_unused(config: &NginxConfig) -> Result<(), CommandError> {
         return Err(CommandError::refusal(ErrorCode::SiteDeactivated, &lines));
     }
     // An active config that cannot be looked up counts as one.
-    if has_active || sites::check_if_site_exists(config) {
+    if has_active {
         let line = format!("✗ Site '{site_name}' seems to already exist. Cannot continue.");
         return Err(CommandError::refusal(ErrorCode::SiteExists, &[line]));
     }
+    if sites::check_if_site_exists(config) {
+        let lines = directory_left_refusal(site_name, &config.root);
+        return Err(CommandError::refusal(ErrorCode::LeftoversFound, &lines));
+    }
     Ok(())
+}
+
+/// Message for a name whose site directory exists without any config (pure).
+///
+/// # Arguments
+///
+/// * `site_name` - The site that was not created.
+/// * `root` - Its directory.
+fn directory_left_refusal(site_name: &str, root: &str) -> [String; 2] {
+    [
+        format!(
+            "✗ Site '{site_name}' seems to already exist: '{root}' is there, but no Nginx config. Cannot continue."
+        ),
+        format!(
+            "  Nothing was changed. `e2sp delete {site_name}` lists what is left under the name; or choose another name."
+        ),
+    ]
 }
 
 /// `spawn --setup` preflight, before any mutation: resolves `profile` for
@@ -1389,6 +1412,17 @@ mod tests {
 
         std::fs::remove_file(&config.nginx_config_file_path).unwrap();
         std::fs::create_dir(&config.root).unwrap();
-        assert_eq!(code(&config), ErrorCode::SiteExists);
+        assert_eq!(code(&config), ErrorCode::LeftoversFound);
+    }
+
+    #[test]
+    fn a_directory_without_config_is_named_and_nothing_is_to_be_removed_blindly() {
+        let lines = directory_left_refusal("a.test", "/srv/a.test").join("\n");
+        assert!(lines.contains("'/srv/a.test' is there"), "{lines}");
+        assert!(lines.contains("`e2sp delete a.test` lists"), "{lines}");
+        assert!(
+            !lines.contains("--force") && !lines.contains("rm "),
+            "{lines}"
+        );
     }
 }
