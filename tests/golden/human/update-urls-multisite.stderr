@@ -1,3 +1,3 @@
-<DATE> [warn] <PID>: the "listen ... http2" directive is deprecated, use the "http2" directive instead in /etc/nginx/conf.d/golden-up-urls.e2sp.test.conf:34
+<DATE> [warn] <PID>: the "listen ... http2" directive is deprecated, use the "http2" directive instead in /etc/nginx/conf.d/golden-up-urls.e2sp.test.conf:40
 <DATE> [notice] <PID>: signal process started
 ⚠ WordPress multisite: its URLs were left unchanged; switch the network's sites to https by hand

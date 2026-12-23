@@ -21,6 +21,18 @@ server {
     # (Optional) if you generate a dhparam:
     # ssl_dhparam       !{{ssl_path}}!/dhparam.pem;
 
+    # Serve ACME challenges
+    location ^~ /.well-known/acme-challenge/ {
+        default_type "text/plain";
+        root !{{acme_root}}!;
+        try_files $uri @e2sp_site_challenge;
+    }
+    # For a certificate registered with the site directory, and tools of the site itself
+    location @e2sp_site_challenge {
+        default_type "text/plain";
+        root !{{site_path}}!;
+    }
+
     # Your original locations
     location / {
         try_files $uri $uri/ /index.php?$args;

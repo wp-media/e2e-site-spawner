@@ -37,7 +37,8 @@
 //! ```
 
 use crate::constants::{
-    NGINX_HTTP_TEMPLATE, NGINX_HTTPS_TEMPLATE, NGINX_OUTPUT_LIMIT, SITES_SSL_PATH,
+    ACME_CHALLENGE_ROOT, NGINX_HTTP_TEMPLATE, NGINX_HTTPS_TEMPLATE, NGINX_OUTPUT_LIMIT,
+    SITES_SSL_PATH,
 };
 use crate::nginx::command::run_nginx;
 use crate::nginx::https_block::{HttpsBlock, https_block};
@@ -424,6 +425,7 @@ impl NginxConfig {
     /// Available placeholders:
     /// - `!{{site_name}}!` - Replaced with the site's domain name
     /// - `!{{site_path}}!` - Replaced with the site's root directory path
+    /// - `!{{acme_root}}!` - Replaced with [`ACME_CHALLENGE_ROOT`]
     /// - `!{{php_fpm_socket}}!` - Replaced with [`PhpVersion::fpm_socket_path`]
     ///   of `php_version` (e.g. `/var/run/php/php8.5-fpm.sock`)
     /// - `!{{ssl_path}}!` - Replaced with the SSL certificate directory path (HTTPS only)
@@ -480,6 +482,8 @@ impl NginxConfig {
 
         // Replace site_path placeholder with the root path
         config = config.replace("!{{site_path}}!", &self.root);
+
+        config = config.replace("!{{acme_root}}!", ACME_CHALLENGE_ROOT);
 
         // Point PHP requests at the selected PHP-FPM version's socket
         config = config.replace("!{{php_fpm_socket}}!", &self.php_version.fpm_socket_path());

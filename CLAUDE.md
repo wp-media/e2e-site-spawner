@@ -42,7 +42,7 @@ src/
 ├── main.rs                  # Entry point: clap dispatch, privilege gate, acme.sh / WP-CLI prechecks, config file load (profiles + download URL)
 ├── constants.rs             # All paths, DB settings, templates, markers
 ├── assets/                  # Templates embedded at compile time (include_str!)
-│   ├── http.conf.template   #   placeholders: !{{site_name}}!, !{{site_path}}!, !{{php_fpm_socket}}!
+│   ├── http.conf.template   #   placeholders: !{{site_name}}!, !{{site_path}}!, !{{acme_root}}!, !{{php_fpm_socket}}!
 │   ├── https.conf.template  #   + !{{ssl_path}}!
 │   └── default-index.html   #   static-site landing page (--no-wp)
 ├── cli/
@@ -69,6 +69,7 @@ src/
 ├── nginx/
 │   ├── command.rs           # run_nginx: every nginx command, bounded in time and output
 │   ├── config.rs            # NginxConfig, NginxProtocol, config generation & `nginx -t`
+│   ├── challenge.rs         # where a config looks for ACME tokens: old / new / unknown text, replace and exact undo (pure)
 │   ├── conf_scan.rs         # cross-site checks: shared DB names, letter-case variants, `nginx -T` dump / path references
 │   ├── dir_use.rs           # which configs use a directory (nginx -T, conf.d): before one is removed, or a person is told to
 │   ├── https_block.rs       # is e2sp's HTTPS block active, or commented out, in a site config? any `server` block or TLS at all? (tokenizer, pure)
@@ -122,6 +123,7 @@ tests/
 ├── golden/json/{spawn,delete,toggle,update}/ # whole documents and their logs; regenerate like golden/human
 ├── golden/human/            # golden files; regenerate, never edit by hand (docker/README.md)
 └── support/
+    ├── legacy/              # nginx templates of e2sp 0.1.x / early 0.2.0, as they were; never edit
     ├── json.rs              # strict reader of the --json document
     ├── mod.rs               # root-test safety gates, shared with unit tests (crate::test_support)
     ├── spawn_env.rs         # root tests with failures: runs, cleanup guards, stubs that make each step fail offline
@@ -129,7 +131,8 @@ tests/
 docker/                      # Docker e2e stack (see docker/README.md)
 ```
 
-Design and decisions of `--setup`: `docs/plans/wp-auto-setup.md`.
+Design and decisions of `--setup`: `docs/plans/wp-auto-setup.md`. ACME challenges
+outside the sites (open phases): `docs/plans/acme-challenge-dir.md`.
 
 ### Key patterns to preserve
 
@@ -363,9 +366,9 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 1355 unit + 71 integration + 35 golden + 189 JSON + 25 README + 31 e2e-shard
-pass; 313 are `#[ignore]`d (50 unit + 135 integration + 32 golden + 90 JSON + 6 README: root / Nginx / MySQL / WP-CLI /
-network / acme.sh), all green in the Docker e2e stack on both databases (the 11
+**zero warnings**. `cargo test --locked`: 1369 unit + 73 integration + 37 golden + 201 JSON + 27 README + 33 e2e-shard
+pass; 316 are `#[ignore]`d (50 unit + 138 integration + 32 golden + 90 JSON + 6 README: root / Nginx / MySQL / WP-CLI /
+network / acme.sh), all green in the Docker e2e stack on both databases (the 12
 `test_pebble_*` ones in its Pebble leg, skipped elsewhere).
 **Keep it green — do not introduce new fmt/clippy violations, test failures, or
 rustdoc warnings.**

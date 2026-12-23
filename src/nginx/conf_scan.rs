@@ -467,6 +467,8 @@ pub fn name_conflict(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::constants::{NGINX_CONF_PREFIX, SITES_SSL_PATH};
+    use crate::nginx::config::{NginxConfig, NginxProtocol};
     use tempfile::TempDir;
 
     /// Owned names for the pure functions.
@@ -938,6 +940,22 @@ ssl_certificate /etc/nginx/ssl/a.x/k;\n";
             ),
             Ok(vec![])
         );
+    }
+
+    #[test]
+    fn a_generated_config_uses_only_the_directories_of_its_own_site() {
+        let uses = |name: &str, dir: &str| {
+            let (sites, conf_d) = (SITES_PATH.to_string(), NGINX_CONF_D_PATH.to_string());
+            let config = NginxConfig::new(name.to_string(), sites, conf_d, true);
+            [NginxProtocol::Http, NginxProtocol::Https]
+                .map(|protocol| config.generate_config(protocol))
+                .iter()
+                .any(|text| config_uses_dir(text, dir, NGINX_CONF_PREFIX))
+        };
+        for dir in [SITES_PATH, SITES_SSL_PATH] {
+            assert!(uses("a.x", &format!("{dir}/a.x")));
+            assert!(!uses("b.x", &format!("{dir}/a.x")));
+        }
     }
 
     #[test]
