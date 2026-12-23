@@ -512,9 +512,10 @@ fn finish_setup_as_root() {
     ];
     assert!(wp(&site, &install).status.success());
     let shell = Shell::new(Stubs::new());
-    // As after a kill before the administrator was there, then before its role
-    // was set, then when everything is done.
-    let states: [&[&str]; 3] = [
+    // As after a kill before the roles were there, then before the administrator
+    // was, then before its role was set, then when everything is done.
+    let states: [&[&str]; 4] = [
+        &["option", "delete", "wp_user_roles"],
         &["user", "delete", "test", "--yes"],
         &["user", "set-role", "test", "subscriber"],
         &["cli", "version"],
