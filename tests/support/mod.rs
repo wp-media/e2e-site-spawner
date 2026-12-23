@@ -17,6 +17,7 @@ use std::net::{IpAddr, ToSocketAddrs};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 /// Env var the e2e image sets (`ENV E2SP_E2E=1`). Only the exact value `1`
 /// means "inside the image" (see [`is_e2e_image_value`]).
@@ -66,6 +67,59 @@ pub fn write_executable(path: &Path, content: &[u8], mode: u32) {
     assert!(status.success(), "write {}: {status}", path.display());
     sent.expect("send the content");
     std::fs::set_permissions(path, Permissions::from_mode(mode)).expect("chmod");
+}
+
+/// Where the running nginx writes the pid of its master (Debian, Ubuntu).
+const NGINX_PID_FILE: &str = "/run/nginx.pid";
+
+/// How long nginx may take for its reloads, also on a busy host.
+const RELOADS_LIMIT: Duration = Duration::from_secs(30);
+
+/// Waits until nginx has carried out every reload it was asked for. Call it
+/// before a change on the disk that nginx must not notice.
+///
+/// `nginx -s reload` only sends a signal. The master pauses 100 ms in every
+/// reload, keeps the next signal waiting meanwhile, and then loads what is on
+/// the disk *by then*. The last reload of a `spawn` can therefore load what a
+/// later command has changed, even if nginx serves the new site already: an
+/// earlier reload of the same `spawn` can have done that.
+///
+/// # Panics
+/// If nginx does not run, or is not done within [`RELOADS_LIMIT`].
+pub fn wait_for_pending_reloads() {
+    let pid = std::fs::read_to_string(NGINX_PID_FILE).expect(NGINX_PID_FILE);
+    let path = format!("/proc/{}/status", pid.trim());
+    let started = Instant::now();
+    loop {
+        let status = std::fs::read_to_string(&path).expect(&path);
+        if no_reload_pending(&status) {
+            return;
+        }
+        assert!(started.elapsed() < RELOADS_LIMIT, "still busy:\n{status}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Whether the nginx master with this `/proc/<pid>/status` waits for signals and
+/// has none for a reload (SIGHUP). It blocks SIGHUP all the time but in that
+/// wait. A signal wakes it before the sender's `kill` returns, so it does not
+/// count as asleep between getting the signal and acting on it.
+///
+/// # Panics
+/// If a field is missing.
+fn no_reload_pending(status: &str) -> bool {
+    const SIGHUP: u64 = 1; // Signal 1 is the lowest bit.
+    let field = |name: &str| {
+        let value = status.lines().find_map(|line| line.strip_prefix(name));
+        value
+            .unwrap_or_else(|| panic!("no {name} in {status}"))
+            .trim()
+    };
+    let has_sighup = |name| u64::from_str_radix(field(name), 16).expect(name) & SIGHUP != 0;
+    field("State:").starts_with('S')
+        && !["SigBlk:", "SigPnd:", "ShdPnd:"]
+            .into_iter()
+            .any(has_sighup)
 }
 
 /// The command-line clients of MariaDB and MySQL, in lookup order. MariaDB's
@@ -439,6 +493,40 @@ mod tests {
         for run in runs {
             assert_eq!(run.expect("the stub starts").code(), Some(7));
         }
+    }
+
+    /// The states of a real master (nginx 1.26) around two reloads.
+    #[test]
+    fn a_reload_is_pending_until_the_master_waits_again() {
+        let status = |state: &str, pending: &str, blocked: &str| {
+            format!(
+                "Name:\tnginx\nState:\t{state}\nSigPnd:\t0000000000000000\n\
+                 ShdPnd:\t{pending}\nSigBlk:\t{blocked}\nSigIgn:\t0000000040001000\n"
+            )
+        };
+        let (none, all) = ("0000000000000000", "0000000018016a07");
+        let (asleep, running) = ("S (sleeping)", "R (running)");
+        assert!(no_reload_pending(&status(asleep, none, none)));
+        // The end of an old worker (SIGCHLD) is no reload.
+        assert!(no_reload_pending(&status(asleep, "0000000000010000", none)));
+        for busy in [
+            status(asleep, none, all),                // Pauses in a reload.
+            status(asleep, "0000000000000001", all),  // The next one waits.
+            status(asleep, "0000000000000001", none), // Has just been asked.
+            status(running, none, none),              // Wakes up for one.
+            status("T (stopped)", none, none),
+        ] {
+            assert!(!no_reload_pending(&busy), "{busy}");
+        }
+        let own_thread = status(asleep, none, none)
+            .replace("SigPnd:\t0000000000000000", "SigPnd:\t0000000000000001");
+        assert!(!no_reload_pending(&own_thread));
+    }
+
+    #[test]
+    #[should_panic(expected = "no SigBlk:")]
+    fn an_unknown_status_format_is_not_read_as_done() {
+        no_reload_pending("State:\tS (sleeping)\nSigPnd:\t0\nShdPnd:\t0\n");
     }
 
     #[test]

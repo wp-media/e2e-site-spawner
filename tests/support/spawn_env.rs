@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use nix::sys::signal::{SigHandler, Signal, kill, signal};
 
-use crate::support::{db_client, write_executable};
+use crate::support::{db_client, wait_for_pending_reloads, write_executable};
 
 /// The e2sp binary under test.
 pub const E2SP: &str = env!("CARGO_BIN_EXE_e2sp");
@@ -81,11 +81,13 @@ pub fn run_into(args: &[&str], env: &[(&str, &str)], stdout: impl Into<Stdio>) -
 
 /// Starts `command`, an e2sp that is going to hang, and sends it SIGINT as soon
 /// as the file `hangs` exists, i.e. as by Ctrl-C. Returns how it ended and its
-/// stdout.
+/// stdout. What it changes before that does not reach nginx through a reload of
+/// an earlier command ([`wait_for_pending_reloads`]).
 ///
 /// # Panics
 /// If it ends before that, or the file does not appear within 60 s.
 pub fn interrupt_when(mut command: Command, hangs: &Path) -> (ExitStatus, Vec<u8>) {
+    wait_for_pending_reloads();
     command.stdout(Stdio::piped()).stderr(Stdio::null());
     // The tests may have been started with SIGINT ignored.
     // SAFETY: only calls sigaction, which is async-signal-safe.

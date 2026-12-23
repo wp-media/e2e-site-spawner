@@ -334,6 +334,10 @@ All new code MUST be tested and MUST NOT break existing passing tests.
   Any file a test writes and then executes directly (stubs, shims) is created with
   `write_executable` (shims on `PATH`: `urls_path_shim`), never `fs::write`: a
   concurrent fork makes running it fail with "Text file busy".
+  A test that changes a config and expects nginx *not* to load it calls
+  `wait_for_pending_reloads` first (`interrupt_when` does): nginx may still have
+  to carry out the last reload of the command before, and loads what is on the
+  disk by then. That the site is served does not prove that this is over.
   `E2SP_E2E=1` (set in the image) turns those skips into failures. Running root tests on a disposable
   QA VM: README "Development".
 
@@ -355,7 +359,7 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 1315 unit + 69 integration + 33 golden + 177 JSON + 19 README + 29 e2e-shard
+**zero warnings**. `cargo test --locked`: 1317 unit + 71 integration + 35 golden + 189 JSON + 21 README + 31 e2e-shard
 pass; 297 are `#[ignore]`d (52 unit + 119 integration + 32 golden + 88 JSON + 6 README: root / Nginx / MySQL / WP-CLI /
 network / acme.sh), all green in the Docker e2e stack on both databases (the 11
 `test_pebble_*` ones in its Pebble leg, skipped elsewhere).
