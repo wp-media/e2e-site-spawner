@@ -68,7 +68,7 @@ pub fn catch_up(
 ///
 /// * `problem` - See [`catch_up`].
 /// * `cause` - Why nginx was not reloaded.
-fn text(problem: &str, cause: &str) -> String {
+pub(super) fn text(problem: &str, cause: &str) -> String {
     format!(
         "✗ {problem}\nNginx error: \n{cause}\n  \
          Fix the cause, then run: sudo nginx -t && sudo systemctl reload nginx"

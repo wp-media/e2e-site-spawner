@@ -314,14 +314,13 @@ impl UrlSwitch {
     }
 
     /// Whether Nginx must be reloaded even if no step changes its config: an
-    /// earlier reload may have failed, leaving the HTTPS block on disk only.
+    /// earlier reload may have failed, leaving the HTTPS block on disk only. Not
+    /// again if [`UrlSwitch::prepare`] did it or failed to.
     pub(super) fn reload(&self) -> Reload {
         match self {
             Self::Resume(_) => Reload::Always,
-            Self::AlreadyEnabled(_) => Reload::Done,
-            Self::NotRequested | Self::AfterSsl | Self::Refused(_) | Self::NotLoaded(..) => {
-                Reload::Quietly
-            }
+            Self::AlreadyEnabled(_) | Self::Refused(_) | Self::NotLoaded(..) => Reload::Done,
+            Self::NotRequested | Self::AfterSsl => Reload::Quietly,
         }
     }
 
@@ -1103,7 +1102,7 @@ mod tests {
             let refused = after_load(state.clone(), &expired);
             assert_eq!(refused, not_live(state));
             assert!(!refused.replaces_ssl_step());
-            assert_eq!(refused.reload(), Reload::Quietly);
+            assert_eq!(refused.reload(), Reload::Done, "loaded before the steps");
         }
     }
 
@@ -1124,6 +1123,7 @@ mod tests {
             UrlSwitch::for_https_site(state.clone(), || Err(not_loaded()), || panic!("asked"));
         assert_eq!(switch, UrlSwitch::NotLoaded(not_loaded(), state));
         assert!(switch.replaces_ssl_step());
+        assert_eq!(switch.reload(), Reload::Done, "tried, and reported");
         assert_eq!(switch.announcement(SITE), None);
         let action = |state| {
             let switch = UrlSwitch::NotLoaded(not_loaded(), state);
@@ -1133,6 +1133,31 @@ mod tests {
         assert_eq!(multisite, UrlAction::Report(WpUrlState::Multisite));
         assert_eq!(action(Some(WpUrlState::NotInstalled)), UrlAction::Nothing);
         assert_eq!(action(None), UrlAction::Nothing);
+    }
+
+    /// A `--ssl` that was refused or skipped says nothing about WordPress where
+    /// that would mislead, but its outcome is still known.
+    #[test]
+    fn what_is_not_said_about_wordpress_still_has_an_outcome() {
+        use StepOutcome::{Skipped, Unchanged};
+        let unknown = || WpUrlState::Unknown("x".to_string());
+        for (state, outcome) in [
+            (Some(WpUrlState::NotInstalled), Some(Unchanged)),
+            (Some(unknown()), Some(Skipped)),
+            (Some(WpUrlState::NotWordPress), None),
+            (None, None),
+        ] {
+            let not_live = SslRefusal::NotLive(HttpsProblem::NotServed, state.clone());
+            let refused = UrlSwitch::Refused(not_live);
+            assert_eq!(refused.unsaid_outcome(), outcome, "{state:?}");
+            let not_loaded = UrlSwitch::NotLoaded(not_loaded(), state.clone());
+            assert_eq!(not_loaded.unsaid_outcome(), outcome, "{state:?}");
+        }
+        // The way `update` asks: nothing is printed for a new WordPress.
+        let fresh = UrlSwitch::NotLoaded(not_loaded(), Some(WpUrlState::NotInstalled));
+        let ended = fresh.finish(&site(), run(NginxApply::NotNeeded));
+        assert_eq!(ended, Some(Unchanged));
+        assert_eq!(crate::utils::diag::take_error_lines(), [""; 0]);
     }
 
     #[test]

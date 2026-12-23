@@ -1380,6 +1380,8 @@ fn golden_update_ssl_resumed_as_root() {
         pending();
         let reload = Stubs::nginx("-s reload", 1, NGINX_FAILS).e2sp(&args);
         golden.check("update-again-reload-fails", 1, &reload);
+        let invalid = Stubs::nginx("-t", 2, NGINX_FAILS).e2sp(&args);
+        golden.check("update-again-config-invalid", 1, &invalid);
 
         let _no_openssl = MovedAway::hide("/usr/bin/openssl");
         golden.check("update-again-not-live", 1, &e2sp(&args));

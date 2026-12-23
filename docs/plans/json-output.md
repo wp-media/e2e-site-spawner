@@ -602,6 +602,7 @@ This is the worst case: a language download that hangs after the database exists
 - **Tests:** each of the 13 mutations that survived J5.1's tests is now caught by a unit test; `test_repeat_of_a_killed_*_as_root` kills e2sp at its reload and repeats the command.
 - **For J5.2:**
   - Status and step code follow from `outcome` and `part`, `messages` from `lines` (a skipped part has its reason there; not a `--ssl` skipped after a failed reload, which is explained by the `nginx_reload` record).
+  - At most one `NginxReload` record per run (`Records::push_nginx_failure`).
   - `recovery`: `RunningNginx::after_steps` gives the same answer before and after the restore. A record with `nginx_reload_failed` → the reload command; `NginxApply::CheckFailed` → none.
   - `rollback` needs what each step undid: `StepError` does not have it.
   - The ⚠ texts of the URL switch are printed but not recorded as warnings yet; `ssl_ownership_failed` is.
@@ -637,8 +638,9 @@ This is the worst case: a language download that hangs after the database exists
 | `ssl` | `nginx -t` fails with the HTTPS block | `nginx_config_failed` | same |
 
 - PHP already at that version: `unchanged`, no error, but see the next point. SSL not tried because PHP failed: `skipped`, not a failure of its own.
-- **`ok: true` needs a reload in this run (shipped, J5.2a).** If nothing failed and no step changed the config, `update` runs `cli::catch_up` as `delete` and the toggles do: silent if it works, human mode too, not for "no update requested"; before `wordpress_urls` and `setup`. Else the repeat of a run that ended before its reload says "nothing to change" while nginx runs the old PHP version. If it fails: step `nginx_reload`, `failed`, with its code; state `partial`; its `recovery` (still to do).
+- **nginx always gets a reload in this run (shipped, J5.2a).** If no step changed the config, `update` runs `cli::catch_up` as `delete` and the toggles do: silent if it works, human mode too, not for "no update requested"; before `wordpress_urls` and `setup`. Else the repeat of a run that ended before its reload says "nothing to change" while nginx runs the old PHP version. Also if a step failed (`--php X --wp` on a site that has WordPress), unless that step left the config modified. If it fails: step `nginx_reload`, `failed`, with its code; state `partial`; its `recovery` (still to do).
   - **With `--ssl` on an existing HTTPS block, the reload comes before `check_site_https`** (`UrlSwitch::prepare`), and not again at the end. If it fails, nobody can tell whether HTTPS works: `nginx_reload` is `failed` as above and `ssl` `skipped` (`UrlSwitch::NotLoaded`); the other steps still run.
+  - **At most one `nginx_reload` entry per run:** if the reload after the steps fails too, it joins the first (messages of both in order, the later code, the worse state). If only the first failed, the entry stays, next to e.g. a `php: changed` that is live by then: exit 1 is right, as HTTPS was never judged.
 - **`StepReport`/`StepStatus` exist since J4.2:** add the statuses `changed`, `unchanged`, `undone`, `skipped` and the step codes `php`, `wordpress`, `ssl`, `wordpress_urls`, `setup`. New step codes break the exhaustive `match` in `delete::failure_code`: give `delete` a step type of its own, or move the code to the caller; no wildcard.
 - **`--ssl` on a site that already serves HTTPS is a no-op** (exit 0, `UrlSwitch::AlreadyEnabled`): `ssl` is `unchanged`, `ok: true`. Same with other flags, `--setup` included. Only the refusals in the table give `already_enabled` (exit 1).
 
@@ -647,11 +649,11 @@ This is the worst case: a language download that hangs after the database exists
 | Result | Effect on the document |
 |---|---|
 | `Reloaded` | none |
-| `NotNeeded` | none: a step failed, or nginx was reloaded before the steps |
-| `CheckFailed`: nothing changed, but `nginx -t` fails | add `nginx_reload`, `failed`, `nginx_config_failed`, `partial` |
+| `NotNeeded` | none of its own: the reload was done or tried before the steps |
+| `CheckFailed`: no step changed the config (a resumed switch included), but `nginx -t` fails; nothing is restored | add `nginx_reload`, `failed`, `nginx_config_failed`, `partial` |
 | `ReloadFailed` | steps stay `changed` (it is on disk, not live); add `nginx_reload`, `failed`, `nginx_reload_failed`, always `partial`: also if no step changed anything (a resumed switch), as in `delete` and the toggles |
 | `Restored`, `RestoreFailed` after the combined `nginx -t` failed | add `nginx_reload`, `failed`, `nginx_config_failed` |
-| `Restored`, `RestoreFailed` because a step left the config modified | no extra entry: that step is already `failed` |
+| `Restored`, `RestoreFailed` because a step left the config modified | no extra entry: that step is already `failed`. It stays `partial` even if this retry worked, so `partial` can come with `recovery: []` |
 | `Restored`, `RestoreFailed` with `RunningNginx::MaybeNewPhp` (`--php` changed the config, then acme.sh ran) | nginx may run the new PHP version although the file does not say so: see "Combining" |
 | any `Restored` | also turn `changed` of `php` and `ssl` into `undone`; `ssl` files stay on disk |
 | any `RestoreFailed` | `php` and `ssl` stay `changed`: the modified config is still there |

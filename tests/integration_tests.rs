@@ -7287,7 +7287,8 @@ exit $code"#
 
     /// `update --php` killed before its reload: the config names the new version
     /// and nginx runs the old one. The repeat has nothing to change, but says so
-    /// only once nginx has loaded the config.
+    /// only once nginx has loaded the config: also if `--wp` fails in both runs,
+    /// because the site has a WordPress.
     #[test]
     #[ignore]
     fn test_repeat_of_a_killed_php_switch_reaches_nginx_as_root() {
@@ -7317,11 +7318,27 @@ exit $code"#
         assert!(stdout.contains("nothing to change"), "{stdout}");
         assert!(!stdout.contains("reloaded"), "{stdout}");
         assert_runs("8.5");
+
+        let wp_config = format!("{}/wp-config.php", cleanup.site.root());
+        std::fs::write(wp_config, "<?php\n").unwrap();
+        let update = ["update", site, "--php", "8.3", "--wp"];
+        killed_before_reload(&cleanup.site.conf(), "php8.3-fpm", &update);
+        assert_runs("8.5");
+        let (code, stdout, stderr) = x67_run(&mut cleanup, &update);
+        assert_eq!(code, Some(1), "{stderr}");
+        assert!(stdout.contains("nothing to change"), "{stdout}");
+        assert!(
+            stderr.contains("WordPress seems to already exist"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("reload"), "{stderr}");
+        assert_runs("8.3");
     }
 
     /// `update --ssl` killed before its last reload: nginx has never seen the
-    /// HTTPS block. The repeat is not refused as "not live", with and without a
-    /// WordPress whose URLs are still to be switched.
+    /// HTTPS block. The repeat of the static site is not refused as "not live".
+    /// (With URLs still to be switched, the reload comes at the end:
+    /// `UrlSwitch::Resume`.)
     #[test]
     #[ignore]
     fn test_repeat_of_a_killed_ssl_update_serves_https_as_root() {
