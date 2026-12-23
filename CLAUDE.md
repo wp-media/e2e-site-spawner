@@ -51,7 +51,8 @@ src/
 │   ├── json_output.rs       # --json I/O: StdoutGuard (stdout only for the document, all else to stderr; also completes on a non-blocking pipe), argv scan
 │   ├── outcome.rs           # what commands return (CommandOutput / CommandError, stable codes) and the --json document (pure)
 │   ├── panic_guard.rs       # panic hook (hides run-time text) and guarded(): a panic becomes `internal_error`, exit 1
-│   ├── commands.rs          # delete / update / list, SpawnSteps, checks shared with spawn
+│   ├── commands.rs          # update / list, SpawnSteps, checks shared with spawn and delete
+│   ├── delete.rs            # delete: check_delete (changes nothing) → remove_everything → final nginx -t + reload; error and recovery
 │   ├── spawn.rs             # spawn: check_spawn (changes nothing), provision (never rolls back), transact (the one rollback)
 │   ├── toggle.rs            # deactivate / activate: rename, `nginx -t` (else undo), reload, as one transaction
 │   ├── recovery.rs          # what a failed spawn leaves: `state`, `recovery` commands, rollback report (pure)
@@ -101,10 +102,11 @@ tests/
 ├── human_golden.rs          # full human output vs golden/human/<case>.{stdout,stderr} (+ #[ignore] root cases)
 ├── json_contract.rs         # --json contract, read by strict structs (+ #[ignore] root cases)
 ├── json_spawn.rs            # spawn --json: every ending, logins, passwords nowhere else (+ #[ignore] root cases)
+├── json_delete.rs           # delete --json: every ending, recovery run as given (+ #[ignore] root cases)
 ├── json_lock.rs             # host lock and --wait (+ #[ignore] root cases)
 ├── json_toggle.rs           # activate / deactivate --json: every ending (+ #[ignore] root cases)
 ├── golden/json/codes.txt    # every published --json code, append only
-├── golden/json/{spawn,toggle}/ # whole documents and their logs; regenerate like golden/human
+├── golden/json/{spawn,delete,toggle}/ # whole documents and their logs; regenerate like golden/human
 ├── golden/human/            # golden files; regenerate, never edit by hand (docker/README.md)
 └── support/
     ├── json.rs              # strict reader of the --json document
@@ -339,8 +341,8 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 1165 unit + 66 integration + 33 golden + 109 JSON + 29 e2e-shard
-pass; 217 are `#[ignore]`d (44 unit + 116 integration + 17 golden + 40 JSON: root / Nginx / MySQL / WP-CLI /
+**zero warnings**. `cargo test --locked`: 1175 unit + 67 integration + 33 golden + 142 JSON + 29 e2e-shard
+pass; 239 are `#[ignore]`d (46 unit + 116 integration + 22 golden + 55 JSON: root / Nginx / MySQL / WP-CLI /
 network / acme.sh), all green in the Docker e2e stack on both databases (the 10
 `test_pebble_*` ones in its Pebble leg, skipped elsewhere).
 **Keep it green — do not introduce new fmt/clippy violations, test failures, or

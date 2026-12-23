@@ -1,0 +1,10 @@
+Preparing to delete site: json-del.e2sp.test
+Validating Nginx configuration... ok
+Attempting to delete site resources... ok
+Attempting to remove Nginx configuration '/etc/nginx/conf.d/json-del.e2sp.test.conf'... ok
+Attempting to remove site from acme (Deactivate SSL renewal)... ok
+✓ Site is not registered with acme, skipping removal.
+Attempting to remove SSL files... ok
+✓ No SSL directory found, skipping removal.
+Attempting to drop database 'wp_json_del_e2sp_test'... ok
+<DATE> [notice] <PID>: signal process started

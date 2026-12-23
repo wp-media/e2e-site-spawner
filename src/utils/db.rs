@@ -1079,6 +1079,33 @@ pub fn drop_database(db_name: &str) -> Result<DropOutcome, DbError> {
     drop_database_with(db_name, &DbLimits::PRODUCTION)
 }
 
+/// [`drop_database`] for `delete`, which tells its user whether there was one.
+/// A grant that stays is only a warning, already recorded.
+///
+/// # Arguments
+///
+/// * `db_name` - The database to drop.
+///
+/// # Returns
+///
+/// Whether the database existed. Asked before the drop: the note that
+/// `IF EXISTS` gives depends on server settings (`sql_notes`,
+/// `max_error_count`).
+///
+/// # Errors
+///
+/// See [`drop_database`]. If the server cannot say whether the database exists,
+/// nothing is dropped.
+pub fn drop_database_if_present(db_name: &str) -> Result<bool, DbError> {
+    let limits = &DbLimits::PRODUCTION;
+    validate_db_name(db_name)?;
+    let mut conn = create_connection_with(&DbConfig::default(), limits)?;
+    let existed = schema_exists(&mut conn, db_name, limits)?;
+    // Also without a database: a grant on its name may be left.
+    drop_and_revoke(&mut conn, db_name, limits)?;
+    Ok(existed)
+}
+
 /// What [`drop_database`] did to the grant of a dropped database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DropOutcome {
@@ -1102,12 +1129,31 @@ pub enum DropOutcome {
 fn drop_database_with(db_name: &str, limits: &DbLimits) -> Result<DropOutcome, DbError> {
     validate_db_name(db_name)?;
     let mut conn = create_connection_with(&DbConfig::default(), limits)?;
+    drop_and_revoke(&mut conn, db_name, limits)
+}
+
+/// Does what [`drop_database`] describes.
+///
+/// # Arguments
+///
+/// * `conn` - A connection of MySQL root.
+/// * `db_name` - The database to drop (validated).
+/// * `limits` - The session's limits.
+///
+/// # Errors
+///
+/// See [`drop_database`].
+fn drop_and_revoke(
+    conn: &mut Conn,
+    db_name: &str,
+    limits: &DbLimits,
+) -> Result<DropOutcome, DbError> {
     let drop_query = drop_statement(db_name);
     let hint = TimeoutHint::MaybeDropped {
         db_name: db_name.to_string(),
     };
-    run_bounded(&mut conn, limits, hint, |c| c.exec_drop(&drop_query, ()))?;
-    if let Err(e) = revoke_wordpress_grant(&mut conn, db_name, limits) {
+    run_bounded(conn, limits, hint, |c| c.exec_drop(&drop_query, ()))?;
+    if let Err(e) = revoke_wordpress_grant(conn, db_name, limits) {
         let text = format!(
             "⚠ Database '{db_name}' was dropped, but revoking its grant failed ({e}). As MySQL root, run: {}",
             revoke_statement(db_name)
@@ -2759,6 +2805,69 @@ mod tests {
         assert!(!database_exists(&db_name, None).unwrap());
         assert!(wordpress_grant_exists(&db_name));
         assert_eq!(drop_database(&db_name), Ok(DropOutcome::Clean));
+        assert!(!wordpress_grant_exists(&db_name));
+    }
+
+    /// Global settings that hide the note of `DROP DATABASE IF EXISTS`; the old
+    /// values come back on drop.
+    struct NoNotes(Conn, (u64, u64));
+
+    impl NoNotes {
+        /// Applies them to every new session.
+        fn set() -> Self {
+            let mut conn = create_connection(&DbConfig::default()).unwrap();
+            let query = "SELECT @@GLOBAL.sql_notes, @@GLOBAL.max_error_count";
+            let old = conn.query_first(query).unwrap().unwrap();
+            let mut guard = Self(conn, old);
+            guard.apply((0, 0));
+            guard
+        }
+
+        /// Sets both.
+        fn apply(&mut self, (notes, errors): (u64, u64)) {
+            let set = format!("SET GLOBAL sql_notes = {notes}, GLOBAL max_error_count = {errors}");
+            self.0.query_drop(set).unwrap();
+        }
+    }
+
+    impl Drop for NoNotes {
+        /// Restores the old values.
+        fn drop(&mut self) {
+            self.apply(self.1);
+        }
+    }
+
+    /// Whatever the server's settings for notes are.
+    #[test]
+    #[ignore] // Requires root + MySQL server
+    fn test_drop_database_if_present_tells_whether_there_was_one() {
+        let _root = root_test_lock();
+        let db_name = unique_test_db_name("wp_test_present");
+        let _cleanup = DropDbs(vec![db_name.clone()]);
+        let assert_told_apart = || {
+            create_wordpress_database(&db_name, false).unwrap();
+            assert_eq!(drop_database_if_present(&db_name), Ok(true));
+            assert!(!database_exists(&db_name, None).unwrap());
+            assert!(!wordpress_grant_exists(&db_name));
+            assert_eq!(drop_database_if_present(&db_name), Ok(false));
+        };
+        assert_told_apart();
+        let _no_notes = NoNotes::set();
+        assert_told_apart();
+    }
+
+    /// A grant left on the name of a database that is gone is revoked too.
+    #[test]
+    #[ignore] // Requires root + MySQL server
+    fn test_drop_database_if_present_revokes_a_grant_without_a_database() {
+        let _root = root_test_lock();
+        let db_name = unique_test_db_name("wp_test_onlygrant");
+        let _cleanup = DropDbs(vec![db_name.clone()]);
+        create_wordpress_database(&db_name, false).unwrap();
+        let mut conn = create_connection(&DbConfig::default()).unwrap();
+        conn.query_drop(drop_statement(&db_name)).unwrap();
+        assert!(wordpress_grant_exists(&db_name));
+        assert_eq!(drop_database_if_present(&db_name), Ok(false));
         assert!(!wordpress_grant_exists(&db_name));
     }
 

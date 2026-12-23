@@ -1,0 +1,5 @@
+✗ Failed to remove site from acme: Failed to remove site golden-part.e2sp.test from acme:
+Error output:
+    | acme.sh: injected
+<DATE> [notice] <PID>: signal process started
+✗ Site 'golden-part.e2sp.test' was only partially deleted: fix the errors above and re-run `e2sp delete golden-part.e2sp.test` (add --force once its config is gone).

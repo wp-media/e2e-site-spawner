@@ -48,3 +48,5 @@ warning ssl_ownership_failed
 warning index_not_created
 error busy
 error lock_failed
+warning acme_unusable
+kept used_by_other_site

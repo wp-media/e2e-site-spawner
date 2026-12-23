@@ -1,0 +1,1 @@
+⚠ acme.sh cannot be used (refusing to run acme.sh at /root/.acme.sh/acme.sh: /root/.acme.sh/acme.sh must not be group/world-writable (mode 0777)); no acme.sh registration of 'golden-other.e2sp.test' in /root/.acme.sh, treating it as not registered

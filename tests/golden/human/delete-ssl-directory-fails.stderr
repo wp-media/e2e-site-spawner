@@ -1,0 +1,3 @@
+✗ Failed to remove SSL directory: Failed to create directory: Cannot remove directory '/etc/nginx/ssl/golden-part.e2sp.test': Permission denied (os error 13)
+<DATE> [notice] <PID>: signal process started
+✗ Site 'golden-part.e2sp.test' was only partially deleted: fix the errors above and re-run `e2sp delete golden-part.e2sp.test` (add --force once its config is gone).

@@ -1,0 +1,4 @@
+Preparing to delete site: golden-del.e2sp.test
+Validating Nginx configuration... ok
+✓ Site 'golden-del.e2sp.test' does not exist; nothing to delete.
+  Note: database wp_golden_del_e2sp_test is used by site golden.del.e2sp.test (never dropped).

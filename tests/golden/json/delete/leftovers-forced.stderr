@@ -1,0 +1,10 @@
+Preparing to delete site: json-left-over.e2sp.test
+Validating Nginx configuration... ok
+⚠ Site 'json-left-over.e2sp.test' has no e2sp Nginx config; removing its leftovers (--force).
+Attempting to delete site resources... ok
+Attempting to remove Nginx configuration... ok
+✓ No Nginx configuration found, skipping removal.
+Attempting to remove site from acme (Deactivate SSL renewal)... ok
+Attempting to remove SSL files... ok
+Attempting to drop database 'wp_json_left_over_e2sp_test'... ok
+<DATE> [notice] <PID>: signal process started

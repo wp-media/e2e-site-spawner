@@ -168,7 +168,7 @@ use crate::utils::wp_setup::SiteUrl;
 ///
 /// # See Also
 ///
-/// * [`crate::cli::commands::delete_site`] - To remove a created site
+/// * [`crate::cli::delete::delete_site`] - To remove a created site
 /// * [`crate::cli::toggle::deactivate_site`] - To temporarily disable a site
 pub fn spawn_site(
     site_name: &str,

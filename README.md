@@ -133,7 +133,7 @@ Database names fold `.` and `-` to `_` (`wp_<site>`), so `a-b.example.com` and `
 | Command | Description |
 | --- | --- |
 | `spawn <site> [--ssl] [--no-wp] [--php X.Y] [--setup [--profile NAME]] [--json]` | Creates a new site, sets up nginx, filesystem, default WordPress install, optional SSL. `--php` picks the PHP-FPM version (default `8.5`). `--setup` finishes the WordPress install (no wizard), with values from a [setup profile](#setup-profiles). `--json` prints the result, passwords included, as [one JSON document](#use-from-scripts-and-agents). |
-| `delete <site> [--force]` | Removes nginx configs (`.conf` and/or `.conf.deactivated`), site files, SSL certificates, and the MySQL database. Refuses sites not managed by e2sp; `--force` only cleans leftovers of a site with no e2sp config. |
+| `delete <site> [--force] [--json]` | Removes nginx configs (`.conf` and/or `.conf.deactivated`), site files, SSL certificates, and the MySQL database. Refuses sites not managed by e2sp; `--force` only cleans leftovers of a site with no e2sp config. `--json`: [for programs](#delete-from-a-program). |
 | `deactivate <site> [--json]` | Renames the nginx config to `.conf.deactivated` to take the site offline without deleting assets. Refuses sites not managed by e2sp. `--json`: [one JSON document](#toggle-json-output). |
 | `activate <site> [--json]` | Reverts the `.deactivated` config back to `.conf` and reloads nginx. Refuses sites not managed by e2sp. `--json`: [one JSON document](#toggle-json-output). |
 | `update <site> [--wp] [--ssl] [--php X.Y] [--setup [--profile NAME]]` | Switches an existing site's PHP-FPM version, adds WordPress to a static site and/or enables SSL on an HTTP-only deployment (an installed WordPress is switched to `https` URLs). `--php` has no default (omitted = keep the current version). `--setup` then finishes a not-yet-installed WordPress (no wizard), with values from a [setup profile](#setup-profiles). |
@@ -279,7 +279,7 @@ Destroys everything created by `spawn`, including SSL directories and databases,
 
 Like `deactivate`, `activate` and `update`, it only acts on sites managed by e2sp: if `<site>.conf` or `<site>.conf.deactivated` exists without e2sp's marker comment (a hand-written config) or cannot be read, it exits 1 with `✗ Site '<site>' is not managed by e2sp. Cannot delete.` and changes nothing (files, SSL, acme.sh and database included). A symlinked config counts as unmanaged (e2sp never creates one).
 
-When neither config exists, e2sp cannot tell whose the name's remaining resources are (e.g. a site served by a differently named config). If nothing exists (site dir, SSL dir, database `wp_<site>`, acme.sh registration) it prints `✓ Site '<site>' does not exist; nothing to delete.` and exits 0; a database that belongs to another site is only noted (`Note: database … is used by site …`). On a host without acme.sh (it is only needed for `--ssl`), nothing counts as registered with it, unless `/root/.acme.sh/<site>[_ecc]/<site>.conf` exists (see below). Otherwise it exits 1 with `✗ Site '<site>' does not exist (no e2sp Nginx config), but leftovers were found:`, one line per leftover (a check that could not run, e.g. MySQL down, is listed as `(could not check: …)`), and changes nothing. `e2sp delete <site> --force` removes those leftovers anyway; it never removes or overrides a config not managed by e2sp, nor a database used by another site, nor a config differing only in letter case.
+When neither config exists, e2sp cannot tell whose the name's remaining resources are (e.g. a site served by a differently named config). If nothing exists (site dir, SSL dir, database `wp_<site>`, acme.sh registration) it reloads nginx, which may still serve the site from memory after an interrupted `delete`, prints `✓ Site '<site>' does not exist; nothing to delete.` and exits 0 (1 if nginx cannot be reloaded, e.g. because it is stopped); a database that belongs to another site is only noted (`Note: database … is used by site …`). On a host without acme.sh (it is only needed for `--ssl`), nothing counts as registered with it, unless `/root/.acme.sh/<site>[_ecc]/<site>.conf` exists (see below). Otherwise it exits 1 with `✗ Site '<site>' does not exist (no e2sp Nginx config), but leftovers were found:`, one line per leftover (a check that could not run, e.g. MySQL down, is listed as `(could not check: …)`), and changes nothing. `e2sp delete <site> --force` removes those leftovers anyway; it never removes or overrides a config not managed by e2sp, nor a database used by another site, nor a config differing only in letter case.
 
 Before removing anything, `delete` (with or without `--force`) refuses when another config uses the site directory or `/etc/nginx/ssl/<site>`: anything nginx loads (`nginx -T`: `conf.d`, `sites-enabled`, `include`d files; paths relative to `/etc/nginx` such as `ssl/<site>/…` and spellings like `./ssl/<site>` or `/etc/nginx//ssl/<site>` count; paths built from variables cannot be detected) plus deactivated `conf.d` configs. Removing them would break that config. It exits 1 with `✗ Cannot delete site '<site>': another Nginx config uses its files:` plus one `- <dir> is used by <file>` line each and changes nothing. If `nginx -T` fails or a config cannot be read, it refuses too (`… cannot check whether another Nginx config uses its files:`). A symlink at either path is removed as a link, never followed.
 
@@ -445,7 +445,7 @@ Directories and special files named `*.conf` are left out without a warning.
 
 ## Use from scripts and agents
 
-`spawn`, `activate`, `deactivate` and `list` accept `--json`; the other commands answer it with a usage error (exit 2) and do nothing.
+`spawn`, `delete`, `activate`, `deactivate` and `list` accept `--json`; `update` answers it with a usage error (exit 2) and does nothing.
 
 ### Calling it
 
@@ -560,7 +560,7 @@ jq -er '.error.recovery[]' result.json | while IFS= read -r command; do
 done || { echo "not cleaned up, a person must look" >&2; exit 1; }
 ```
 
-If all of them work after a `spawn`, nothing of the run is left and you can `spawn` again. If one fails (e.g. MySQL is down), fix the cause and go on with that command, but only while nobody has used the name again: `recovery` removes only what this run created, e.g. `rm -r /var/www/html/shop.example.com`, but later the same path or database can belong to a new site.
+If all of them work after a `spawn`, nothing of the run is left and you can `spawn` again. If one fails (e.g. MySQL is down), fix the cause and go on with that command, but only while nobody has used the name again: `recovery` of a `spawn` removes only what that run created, e.g. `rm -r /var/www/html/shop.example.com`, but later the same path or database can belong to a new site. The one of a `delete` goes by the name alone: see [below](#delete-from-a-program).
 
 Retry automatically only after `busy`, `wordpress_download_failed` and `database_failed`, a few times with a pause, and never while the state is `partial`. Do not loop on `ssl_failed`: Let's Encrypt limits failed attempts.
 
@@ -588,6 +588,66 @@ Retry automatically only after `busy`, `wordpress_download_failed` and `database
 | `ssl_ownership_failed` | The certificate directory belongs to root alone. Harmless |
 | `grant_not_revoked` | The database is gone, but the MySQL user keeps its grant on the name; `message` has the statement |
 | `mysql_session_not_ended` | A MySQL statement that e2sp gave up on may still take effect |
+
+### `delete` from a program
+
+`delete shop.example.com --json`, wrapped here, `steps` shortened:
+
+```json
+{
+  "schema_version": 1,
+  "e2sp_version": "0.2.0",
+  "command": "delete",
+  "ok": false,
+  "result": {
+    "site": "shop.example.com",
+    "existed": true,
+    "steps": [
+      {"step": "site_directory", "status": "removed", "code": null, "messages": []},
+      {"step": "ssl_directory", "status": "absent", "code": null, "messages": ["No SSL directory found, skipping removal."]},
+      {"step": "database", "status": "failed", "code": "database_failed", "messages": ["Failed to drop database 'wp_shop_example_com': …"]}
+    ]
+  },
+  "error": {
+    "code": "delete_incomplete",
+    "message": "Site 'shop.example.com' was only partially deleted",
+    "details": ["Failed to drop database 'wp_shop_example_com': …"],
+    "state": "partial",
+    "recovery": ["e2sp delete shop.example.com --force"],
+    "rollback": null
+  },
+  "warnings": []
+}
+```
+
+- **Repeating it is safe while the name is unused.** A site that does not exist is a success: `ok: true`, `existed: false`. nginx is reloaded then too, so a repeat also finishes a `delete` that was killed before its reload. `steps` holds only what is still there: a `kept` database, or a failed `nginx_reload`.
+- **A repeat can be refused in later versions:** if they keep more (`kept`, below), a repeat after a successful `delete` finds what was kept and answers `leftovers_found`, exit 1, instead of `existed: false`. Nothing is lost then; a person decides.
+- **It goes by the name alone:** a site created under this name in the meantime is deleted like the old one, with or without `--force`. So run `recovery` at once and never keep it for later, and never repeat a `delete` after someone may have used the name again.
+- **Never add `--force` yourself.** `leftovers_found` means that the name has no e2sp config and that `details` lists things that may belong to someone else: a person decides. The `--force` in `recovery` only finishes the run that printed it.
+- `result` is `null` when the run was refused (`state` is `unchanged`) or hit a bug (`internal_error`). Otherwise `steps` has every part in order, also when `ok` is `false`. There is no rollback: what is removed stays removed.
+
+| `status` | Meaning | `code` |
+| --- | --- | --- |
+| `removed` | It was there and is gone | `null` |
+| `absent` | It was not there, so there is nothing to do | `null` |
+| `kept` | Left alone on purpose, so no failure (`ok` can be `true`): it is, or may be, still there | The reason. `used_by_other_site`: the database name belongs to another site too |
+| `failed` | It did not work | An error code |
+
+**If nothing may be left, check for `kept` too**: `jq -e '.ok and all(.result.steps[]; .status != "kept")'`. Later versions may keep more, with new reasons; treat an unknown one as "still there, a person decides". A `step` can appear twice (an active and a deactivated config), and `nginx_reload` appears only if it failed. `skipped` is not used by `delete`: in other commands it will mean "wanted, but not done", never "nothing to do".
+
+| `error.code` of `delete` | Cause, and what `recovery` holds |
+| --- | --- |
+| `delete_incomplete` | At least one part is left. The command that removes the rest; `[]` if nginx rejects its configuration or another site's name differs only in letter case: a person must look first |
+| `nginx_config_failed` | Everything is removed (or was not there: `existed: false`), but nginx rejects its configuration, or could not check it, and was not reloaded: `[]`, a person must repair it |
+| `nginx_reload_failed` | The same, but the reload failed, so nginx may still serve the site: the reload. It fails while nginx is stopped: starting nginx is enough then |
+| `leftovers_found`, `site_not_managed`, `name_conflict` | Refused: no e2sp config, see above; a config that is not e2sp's; another site whose name differs only in letter case |
+| `files_in_use` | Refused: another nginx config uses the site's files, or that cannot be checked |
+| `acme_unavailable` | Refused: acme.sh has the domain, but cannot be run to remove it |
+| `busy`, `lock_failed`, `nginx_invalid`, `invalid_site_name`, `filesystem_failed`, `usage`, `not_root`, `internal_error` | As for `spawn`; `filesystem_failed`: a directory e2sp needs is missing |
+
+Warnings: `acme_unusable` (acme.sh cannot be asked, but nothing on the disk says that it knows the domain), `grant_not_revoked` and `mysql_session_not_ended` as above.
+
+**No complete document:** `delete` stops where it was killed. Run it again; if it then answers `leftovers_found`, and only if you know that the site was yours and the name was not used again, finish with `--force`. The 40 minutes above are enough for `delete` too.
 
 ### Passwords
 

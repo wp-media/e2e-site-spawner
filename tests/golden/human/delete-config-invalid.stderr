@@ -1,0 +1,5 @@
+✗ Nginx configuration is invalid after deleting site 'golden-end.e2sp.test'; Nginx was not reloaded.
+Nginx error: 
+Nginx configuration validation failed:
+    | nginx: injected
+  Fix the configuration until `nginx -t` passes, then reload Nginx.

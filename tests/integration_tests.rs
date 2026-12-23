@@ -5390,6 +5390,13 @@ admin_user = "Non-Admin"
         assert!(missing.is_empty(), "{missing:?}");
     }
 
+    /// The same for the root tests in `json_delete.rs`.
+    #[test]
+    fn test_every_ignored_json_delete_test_takes_the_root_lock() {
+        let missing = ignored_tests_without_root_lock(include_str!("json_delete.rs"));
+        assert!(missing.is_empty(), "{missing:?}");
+    }
+
     /// The same for the root tests in `json_lock.rs`.
     #[test]
     fn test_every_ignored_json_lock_test_takes_the_root_lock() {

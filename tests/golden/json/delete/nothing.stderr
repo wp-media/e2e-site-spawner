@@ -1,0 +1,3 @@
+Preparing to delete site: json-del.e2sp.test
+Validating Nginx configuration... ok
+✓ Site 'json-del.e2sp.test' does not exist; nothing to delete.

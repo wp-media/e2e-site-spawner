@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use nix::sys::signal::{SigHandler, Signal, kill, killpg, signal};
 use nix::unistd::{Pid, getpgid};
 
-use json::{Document, ErrorObject, SpawnResult};
+use json::{DeleteResult, Document, ErrorObject, SpawnResult};
 use spawn_env::*;
 use support::{e2e_image_or_skip, fake_acme_or_skip, root_test_lock};
 
@@ -293,6 +293,9 @@ fn wait_zero_gives_up_at_once_as_root() {
     let error = assert_refused(&out, "busy");
     assert_eq!(error.message, active);
     assert_eq!(error.details, [advice]);
+    let out = e2sp(&[LOCKING[1], &["--wait", "0", "--json"]].concat());
+    let delete: Document<DeleteResult> = json::document(&out);
+    assert_eq!((delete.error, delete.result), (Some(error), None));
     Site::assert_absent("lock-none.e2sp.test");
     for args in [&["list"][..], &["list", "--json"]] {
         assert!(e2sp(args).status.success());
@@ -670,6 +673,8 @@ fn every_command_works_under_the_lock_as_root() {
     let removal = ["nginx -T", "nginx -s reload", "acme.sh --remove"];
     run(&["delete", name], &removal);
     assert_eq!(watch.state(), "", "the delete left something");
+    // Nothing left to delete, but nginx is reloaded all the same.
+    run(&["delete", name], &switch);
     assert_unregistered(&site);
 }
 

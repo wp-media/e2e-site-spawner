@@ -39,7 +39,7 @@ docker run --rm -v "$PWD:$PWD" -v "$target:$target" -w "$PWD" e2sp-e2e:nginx \
 ```
 
 - Filter tests: append `-- <name filter>` (passed to every binary; with `--acme pebble` it selects from `tests.txt`), e.g. `-- qa_`.
-- Threads: the runner passes `--test-threads=1` (readable output). Every root test also holds a per-binary lock (`tests/support/mod.rs`; `test_every_ignored_{,golden_,json_,json_spawn_,json_lock_,json_toggle_}test_takes_the_root_lock` enforce it for each file in `tests/`), so running a binary with more threads is safe too.
+- Threads: the runner passes `--test-threads=1` (readable output). Every root test also holds a per-binary lock (`tests/support/mod.rs`; `test_every_ignored_{,golden_,json_,json_spawn_,json_delete_,json_lock_,json_toggle_}test_takes_the_root_lock` enforce it for each file in `tests/`), so running a binary with more threads is safe too.
 - Explore interactively: `docker run --rm -it -v "$PWD:$PWD" -w "$PWD" e2sp-e2e:nginx` (then e.g. `target/debug/e2sp spawn a.test`, `curl -H 'Host: a.test' http://127.0.0.1`).
 - PHP versions: `--build-arg PHP_VERSIONS="…"` (default `8.1 8.3 8.5`). Keep all three for the test suite: `test_spawn_with_php_as_root` uses 8.3, `test_update_php_as_root` switches 8.1 → 8.5, and the `qa_*` tests use the default 8.5. Without 8.1 or 8.3 the two `--php` tests still pass, but only through their "not available" branch.
 - Needs internet: the fixture and every WordPress spawn download `wordpress.org/latest.tar.gz` (the `test_mirror_*` tests a pinned `wordpress.org/wordpress-<ver>.tar.gz`, set through `[wordpress] download_url`).
@@ -186,6 +186,8 @@ Not covered: public DNS, Let's Encrypt's own limits and wording, IPv6 validation
 
 `*_as_root` in `tests/json_spawn.rs` (domains `json-*.e2sp.test`, `E2SP_E2E=1` only, those with SSL need the fake acme.sh): how each `spawn --json` ends. Failures are made as in the golden tests below (`tests/support/spawn_env.rs`). Some documents and logs are golden files too, in `tests/golden/json/spawn/`. A script in place of the phar records what WP-CLI gets, so the tests know the passwords and look for them in the log, in every process of the container and in its files. The `--setup` tests download wordpress.org; `first_reload_killed_at_its_limit` waits 60 s.
 
+`*_as_root` in `tests/json_delete.rs` (domains `json-*.e2sp.test`, `E2SP_E2E=1`, fake acme.sh): how each `delete --json` ends, with golden files in `tests/golden/json/delete/`. Every `recovery` runs as pasted. One test takes the `GRANT OPTION` from MySQL's `root` for a moment, so that the grant of a dropped database stays.
+
 `*_as_root` in `tests/json_toggle.rs` (domains `toggle*.e2sp.test`, `E2SP_E2E=1` only): how each `activate --json` and `deactivate --json` ends, offline; golden files in `tests/golden/json/toggle/`. A rename that breaks the configuration is made with the real nginx, also in the way only `nginx -t` notices, and must be undone; `recovery` is run as given, and nginx must then serve the site or not.
 
 ## Host lock tests
@@ -194,13 +196,13 @@ Not covered: public DNS, Let's Encrypt's own limits and wording, IPv6 validation
 
 ## Golden output tests
 
-`golden_*_as_root` (`tests/human_golden.rs`; domains `golden-*.e2sp.test`, `E2SP_E2E=1` only, the SSL ones need the fake acme.sh) compare e2sp's whole stdout and stderr, and its exit code, with `tests/golden/human/<case>.{stdout,stderr}`; the cases without root run in plain `cargo test`. Masked: the e2sp path, generated passwords (exactly 24 letters or digits), date and pid of nginx's messages, the WP-CLI version. Not checked: how the two streams interleave. The files also hold nginx's and the fake acme.sh's own messages, so an update of those can change them. `golden_spawn_{refusals,unreadable_directories,steps_fail,ssl_steps_fail,wordpress_steps_fail,rollback_fails}` make each check and step of `spawn` fail once, `golden_toggle_*` those of `activate` and `deactivate`, offline: scripts on `PATH` replace nginx, acme.sh and curl (which delivers a tiny archive), `setpriv` and `ulimit` take rights and file size away, and the MySQL socket is replaced by a file. A failing WP-CLI command is injected by a script in place of the phar, and the `preflight` cases also write `/etc/e2sp/config.toml` and hide or chmod programs for a moment, so apart from the wordpress.org download nothing depends on a live service.
+`golden_*_as_root` (`tests/human_golden.rs`; domains `golden-*.e2sp.test`, `E2SP_E2E=1` only, the SSL ones need the fake acme.sh) compare e2sp's whole stdout and stderr, and its exit code, with `tests/golden/human/<case>.{stdout,stderr}`; the cases without root run in plain `cargo test`. Masked: the e2sp path, generated passwords (exactly 24 letters or digits), date and pid of nginx's messages, the WP-CLI version. Not checked: how the two streams interleave. The files also hold nginx's and the fake acme.sh's own messages, so an update of those can change them. `golden_spawn_{refusals,unreadable_directories,steps_fail,ssl_steps_fail,wordpress_steps_fail,rollback_fails}` make each check and step of `spawn` fail once, `golden_delete_{sites,leftovers,refusals,steps_fail,nginx_fails}` those of `delete`, `golden_toggle_*` those of `activate` and `deactivate`, offline: scripts on `PATH` replace nginx, acme.sh and curl (which delivers a tiny archive), `setpriv` and `ulimit` take rights and file size away, and the MySQL socket is replaced by a file. A failing WP-CLI command is injected by a script in place of the phar, and the `preflight` cases also write `/etc/e2sp/config.toml` and hide or chmod programs for a moment, so apart from the wordpress.org download nothing depends on a live service.
 
 Regenerate after an intended change of the output, then review `git diff`. These runs always end as failed, and a case that is no longer used must be deleted by hand:
 
 ```bash
 E2SP_UPDATE_GOLDEN=1 cargo test --test human_golden  # as a normal user: cases without root
-# Steps 1-3 above, with `-e E2SP_UPDATE_GOLDEN=1` for `docker run` and `-- golden_` (`-- spawn_` for `tests/golden/json/spawn/`, `-- toggle_` for `toggle/`) at the end
+# Steps 1-3 above, with `-e E2SP_UPDATE_GOLDEN=1` for `docker run` and `-- golden_` (`-- spawn_` for `tests/golden/json/spawn/`, `-- delete_` for `delete/`, `-- toggle_` for `toggle/`) at the end
 ```
 
 ## CI

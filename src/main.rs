@@ -41,7 +41,8 @@ use crate::utils::setup_profile::NamedProfile;
 use crate::utils::term::{err, out};
 use crate::utils::wp_cli::{ParentFault, WpCliError, check_phar};
 use cli::args::site_name;
-use cli::commands::{delete_site, list_sites, update_site};
+use cli::commands::{list_sites, update_site};
+use cli::delete::delete_site;
 use cli::json_output::{StdoutGuard, asks_for_json};
 use cli::locking::with_host_lock;
 use cli::outcome::{
@@ -200,8 +201,8 @@ fn with_document(command: Option<&str>, run: impl FnOnce() -> Outcome) -> ExitCo
 ///
 /// # Errors
 ///
-/// Why the command was refused or failed. `delete` and, after its
-/// first checks, `update` still end the process themselves.
+/// Why the command was refused or failed. After its first checks, `update`
+/// still ends the process itself.
 fn run_command(command: &str, args: &clap::ArgMatches) -> Outcome {
     require_elevated_privileges()?;
     match command {
@@ -225,11 +226,10 @@ fn run_command(command: &str, args: &clap::ArgMatches) -> Outcome {
 fn run_locked(command: &str, args: &clap::ArgMatches) -> Outcome {
     match command {
         "delete" => delete_site(site_name(args), args.get_flag("force")),
-        "deactivate" => return deactivate_site(site_name(args)),
-        "activate" => return activate_site(site_name(args)),
-        _ => {} // clap accepts no other name.
+        "deactivate" => deactivate_site(site_name(args)),
+        "activate" => activate_site(site_name(args)),
+        _ => Ok(CommandOutput::default()), // clap accepts no other name.
     }
-    Ok(CommandOutput::default())
 }
 
 /// Checks what `spawn` needs besides root, then runs it.

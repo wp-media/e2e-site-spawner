@@ -1,6 +1,6 @@
 # Plan: machine-readable output (`--json`)
 
-**Status (2026-12-22):** audited, approved for implementation. Shipped: J0.1-J0.6, J1.1-J1.3, J2.1, J2.2, J3, J4.1. Line numbers refer to commit `453328e`; other work shifts them, so search by function name.
+**Status (2026-12-22):** audited, approved for implementation. Shipped: J0.1-J0.6, J1.1-J1.3, J2.1, J2.2, J3, J4.1, J4.2. Line numbers refer to commit `453328e`; other work shifts them, so search by function name.
 
 ## TLDR
 
@@ -61,7 +61,7 @@ User decisions are marked **(user)** and are final.
 | `e2sp_version` | string | `CARGO_PKG_VERSION` |
 | `command` | string or null | Subcommand; `null` when the command line did not parse |
 | `ok` | bool | `true` exactly when the exit code is 0 |
-| `result` | object or null | Per command. `null` when the run was refused before its first step or panicked, and for every failed `spawn` (its site is rolled back, or removed by `recovery`). Otherwise set, even when `ok` is false |
+| `result` | object or null | Per command. `null` when the run was refused before its first step, after `internal_error`, and for every failed `spawn` (its site is rolled back, or removed by `recovery`). Otherwise set, even when `ok` is false |
 | `error` | object or null | `null` exactly when `ok` is true |
 | `warnings` | array | `{code, path, message}`; the run went on. `path`: the file or directory concerned (also one that is missing, e.g. the `index.html` of `index_not_created`), else `null`. It is an exact value (not cleaned, any character); bytes that are not UTF-8 become `U+FFFD`, so such a path names no file |
 
@@ -240,10 +240,10 @@ In the examples `e2sp_version` is illustrative and `details` is shortened.
 | Command | Fields |
 |---|---|
 | `activate`, `deactivate` | `site`, `exists`, `active` (null if no such site), `changed`. `deactivate` of an unknown site exits 0, as before, with `exists: false`; `activate` of one is `site_not_found`. |
-| `delete` | `site`, `existed`, `steps`; `status`: `removed`, `skipped`, `failed` |
+| `delete` | `site`, `existed` (`false` only if nothing of the site exists), `steps`; `status`: `removed`, `absent`, `kept` (left on purpose), `failed` |
 | `update` | `site`, `url`, `php_version`, `ssl`, `steps`, `wordpress`; `status`: `changed`, `unchanged`, `undone`, `failed`, `skipped`. Details in J5.2 and J5.3 |
 
-`steps` is `[{step, status, code, messages}]` in execution order for both; `code` is an error code when `status` is `failed`, else `null`. A step code can repeat (`delete` removes an active and a deactivated config). `nginx_reload` is listed only when the final `nginx -t` or reload **failed**.
+`steps` is `[{step, status, code, messages}]` in execution order for both; `code` is an error code when `status` is `failed`, the reason when it is `kept` ([kept codes](#codes)), else `null`; both have `messages`. **`absent`**: it was not there, the goal is reached. **`skipped`**: wanted, but not done (e.g. because an earlier step failed), the goal is not reached. Never use one for the other: one consumer reads the `steps` of all commands. **`kept` is no failure**: the thing is, or may be, there, `ok` stays `true`, and a consumer that needs everything gone must look for it. A step code can repeat (`delete` removes an active and a deactivated config). `nginx_reload` is listed only when the final `nginx -t` or reload **failed**.
 
 ### Codes
 
@@ -287,6 +287,8 @@ Not errors (`ok: true`): :874 nothing to delete, :1377 nothing to toggle, :1865 
 
 Warning codes: `conf_dir_missing`, `config_unreadable`, `config_not_a_site`, `config_name_invalid` (`list`), `php_cli_fallback` (`setup.rs:267`), `grant_not_revoked` (`db.rs:848`), `mysql_session_not_ended` (`db.rs:281`), `acme_unusable` (`ssl.rs:1070`), `ssl_ownership_failed` (:494, :3574), `index_not_created` (:557), `wordpress_url_kept`, `wordpress_multisite`, `wordpress_urls_unknown` (`update --ssl`), `https_block_inactive` (`update --setup` installs with `http` although the config has e2sp's HTTPS block, `setup/update.rs`). A failed acme.sh rollback is only in `rollback[]`.
 
+Kept codes (`code` of a `kept` step): `used_by_other_site` (`delete`: the database name belongs to another configured site too). New reasons need no version bump; consumers treat an unknown one as "still there, a person decides".
+
 Step codes: `nginx_config`, `site_directory`, `ssl_directory`, `acme_registration`, `database`, `nginx_reload`; `update`: `php`, `wordpress`, `ssl`, `wordpress_urls`, `setup`.
 
 A time limit has no code of its own: the code names the step, the message says it timed out.
@@ -327,6 +329,7 @@ main() -> ExitCode
 | `src/cli/json_output.rs` (I/O) | `StdoutGuard`, argv scan, document writer |
 | `src/cli/panic_guard.rs` | Panic hook, `guarded` |
 | `src/cli/spawn.rs` | `check_spawn`, `provision`, `transact` (the one rollback) |
+| `src/cli/delete.rs` | `check_delete`, `remove_everything`, final nginx result, error and `recovery` of `delete` |
 | `src/cli/toggle.rs` | `activate`, `deactivate` |
 | `src/cli/recovery.rs` (pure) | `state`, `recovery` and rollback report of a failed `spawn` |
 | `src/utils/term.rs` (J0.6) | `out!`, `out_part!`, `err!` macros |
@@ -364,8 +367,8 @@ Rust 2024, MSRV 1.100. `serde` 1.0.230, `colored` 3 (present); `nix` 0.32 (prese
 | J2.1 ✅ | `spawn` returns errors, one rollback call | J1.3 | J1.2 | M | Hard |
 | J2.2 ✅ | **`spawn --json`** | J1.2, J2.1, **E** | none | M | Medium |
 | J3 ✅ | Host lock and `--wait` | J2.2 | J4.1, J4.2 | M | Medium |
-| J4.1 | `activate`/`deactivate --json` | J2.2 | J3, J4.2 | S | Easy |
-| J4.2 | `delete --json` | J2.2 | J3, J4.1 | S | Medium |
+| J4.1 ✅ | `activate`/`deactivate --json` | J2.2 | J3, J4.2 | S | Easy |
+| J4.2 ✅ | `delete --json` | J2.2 | J3, J4.1 | S | Medium |
 | J5.1 | `update` returns errors | J4.x, **A** | none | M | Hard |
 | J5.2 | `update --json`: steps and final nginx result | J5.1 | none | M | Medium |
 | J5.3 | `update --setup --json`: setup outcome | J5.2 | none | S | Medium |
@@ -491,9 +494,9 @@ Every phase: validation suite and Docker e2e green; from J0.5 on the golden file
   - A deactivated site is `site_deactivated` with the `activate` hint also if its directory exists, as it normally does, in human mode too. An active config next to it, or a directory alone, is `site_exists`.
   - What nginx says about a failed reload is printed apart, so the document adds it: to `details`, and to the `nginx_reload` step of the rollback (`ReloadError::with_output`, `sites::StillLoaded`).
   - The log says `Login: see the JSON result` where the login would be.
-  - New warning codes: `php_cli_fallback`, `grant_not_revoked`, `mysql_session_not_ended`, `ssl_ownership_failed`, `index_not_created`. `acme_unusable` comes from `delete` only: J4.2.
+  - New warning codes: `php_cli_fallback`, `grant_not_revoked`, `mysql_session_not_ended`, `ssl_ownership_failed`, `index_not_created`.
 - **Tests** (`tests/json_spawn.rs`): byte-for-byte documents and logs in `tests/golden/json/spawn/` (static, WordPress, `--setup`, `--ssl --setup`, odd profile passwords, warnings, name taken, one rollback, one `partial`); code, state and rollback steps of every refusal and failing step; both logins through WP-CLI and the login form; `recovery` run as given; SIGINT; hostile acme.sh output; lost documents; umask 077. Passwords are searched for in the log, the arguments and environment of all processes, and the files of the host, also after failed setup steps that print them. Shared helpers: `tests/support/spawn_env.rs`.
-- **For J4.2 and J5:** a failed command returns its `result` with `CommandError::with_output`, see J4.1.
+- **For J5:** a failed command returns its `result` with `CommandError::with_output`, see J4.1.
 
 ### J3: Host lock ✅
 
@@ -502,7 +505,7 @@ Every phase: validation suite and Docker e2e green; from J0.5 on the golden file
 - **Lock:** `flock` on `/run/e2sp.lock` (0600), `File::try_lock` every 500 ms, monotonic clock. Only `WouldBlock` means "held". The file is opened anew for each attempt, with `O_NOFOLLOW`, and must be a regular file of root. A mode with group or other bits (e.g. after `sudo touch`) is tightened to 0600 through the descriptor: whoever can open the file, even only to read, can lock it. **Remaining gap:** a descriptor opened before that still can, until its process ends. The file holds pid, start and command for messages only: untrusted text, never a basis for a decision. Creating it does not count as a change (`unchanged`).
 - **Hard to misuse:** the lock itself is private to `utils::host_lock`; a command runs as a closure inside `with_lock`, so no caller can drop it too early (`let _ = …`).
 - **Order:** before it only root, acme.sh, WP-CLI phar and config file; after it everything about the site. Do not move a check out. A new command locks unless `run_command` exempts it. Freed before `spawn`'s login summary and before the document.
-- **Frees itself:** return, panic, `process::exit` (`update`, `delete`, toggles), signals, `kill -9`. Checked: during `acme.sh --issue` only e2sp has the file open (close-on-exec), and after `kill -9` the lock is free at once. acme.sh itself then gets SIGTERM, but its current child (e.g. `curl`) lives on **until it ends by itself**, not just a moment; WP-CLI's PHP was gone within a second.
+- **Frees itself:** return, panic, `process::exit` (`update`), signals, `kill -9`. Checked: during `acme.sh --issue` only e2sp has the file open (close-on-exec), and after `kill -9` the lock is free at once. acme.sh itself then gets SIGTERM, but its current child (e.g. `curl`) lives on **until it ends by itself**, not just a moment; WP-CLI's PHP was gone within a second.
 
 **Why 2400 s:** a run that hangs in its longest step and then hits every limit of the rollback still ends in time (rows checked against the code; `constants.rs` breaks the build if a limit outgrows the wait):
 
@@ -515,7 +518,7 @@ Every phase: validation suite and Docker e2e green; from J0.5 on the golden file
 | **Sum** | | **2220** |
 | Room for the steps that ran normally | | 180 |
 
-This is the worst case: a language download that hangs after the database exists. A hung certificate request has no database yet: 900 + 600 + 120 = 1620 s. The non-admin user is one local step (300 s). The reload that J2.1 added to the rollback is the one in the table: it also runs after a *first* reload killed at its limit, but then those 60 s replace the longest step. A run in which every step hits its limit needs about two hours; waiting for that helps nobody.
+This is the worst case: a language download that hangs after the database exists. A hung certificate request has no database yet: 900 + 600 + 120 = 1620 s. The non-admin user is one local step (300 s). The reload that J2.1 added to the rollback is the one in the table: it also runs after a *first* reload killed at its limit, but then those 60 s replace the longest step. A run in which every step hits its limit needs about two hours; waiting for that helps nobody. `delete` alone stays below it even if everything hangs: nginx 4 × 60 s, acme.sh 2 × 300 s, MySQL 10 × 120 s (look for leftovers: connect, `SELECT`, connect, `KILL`; drop: the five of the table and a `SELECT`), 2040 s in all.
 
 - **Tests of the 60 s nginx limit** overlap on purpose, or their hangs would add up (six runs: 60 s → 6 min). They delete the lock file as soon as a run has it (`let_the_next_run_overlap`), so the next run locks a new file: no switch in e2sp, and it shows why nobody else may delete the file.
 - **Not covered:** see the README. New for callers: two runs of one name no longer collide, but the lock does not reserve a name, so "it was free before my run" proves nothing if another caller may use it too.
@@ -543,14 +546,17 @@ This is the worst case: a language download that hangs after the database exists
 - **Human output changed on purpose:** the undo; a hint after a failed reload; no `✓` before a failure.
 - **Tests:** `tests/json_toggle.rs`, golden files in `tests/golden/json/toggle/`; human golden cases `activate-*` and `deactivate-*`, recorded before the change.
 
-### J4.2: `delete --json`
+### J4.2: `delete --json` ✅
 
-- **Open, waits for the user:** which resources `delete` may remove, see "What `delete` may remove" in [`wp-auto-setup.md`](wp-auto-setup.md#follow-ups). Settle it first: it decides which steps are skipped, and their text.
-- First add golden human files.
-- Record the warning `acme_unusable` (`ssl::is_registered_with_acme_if_installed`) with `diag::warn`, and add its code.
-- `report_delete_step` (:1038) also returns the step entry. Codes of failed steps: `site_directory`, `nginx_config`, `ssl_directory` → `filesystem_failed`; `acme_registration` → `ssl_failed`; `database` → `database_failed`. A grant that stays is only the warning `grant_not_revoked`, exit 0 as today.
-- Nothing to delete → `ok: true`, `existed: false`, `steps: []`.
-- Outcome after the removals (`steps` always filled, state always `partial`):
+- **Shipped:** `cli::delete` (moved out of `commands.rs`), `StepReport`, `StepStatus`, `KeepReason` and `DeleteReport` in `cli::outcome`, warning `acme_unusable`. What `delete` removes and prints is unchanged, but for the reload without a site (below). README "`delete` from a program", `delete --help`.
+- **Open, waits for the user:** which resources `delete` may remove, see "What `delete` may remove" in [`wp-auto-setup.md`](wp-auto-setup.md#follow-ups). The contract is ready for the safer rule: a resource that is not proven to be the site's becomes a `kept` step with a new reason code, exit 0, `ok: true`. The README already says that later versions may keep more. What the rule must bring along:
+  - **A repeat changes its answer:** after a successful `delete` that kept something, the same command finds leftovers without a config and is refused with `leftovers_found`, exit 1, where it is `existed: false`, exit 0, today. The README announces it.
+  - **`recovery` must differ:** `delete <site> --force` would remove what this run kept because it was not proven. After such a run `recovery` must not contain `--force`: name the exact rest, or `[]`.
+- **`removed` is never said of something that was not there,** or the rule above would later turn it into another status. So the document tells a missing site directory and a missing database as `absent`, although the text only says `ok`. `db::drop_database_if_present` asks before the drop: the note of `DROP DATABASE IF EXISTS` is missing with `sql_notes = 0` or `max_error_count = 0`, and MariaDB is going to remove `sql_notes`.
+- Codes of failed steps: `site_directory`, `nginx_config`, `ssl_directory` → `filesystem_failed`; `acme_registration` → `ssl_failed`; `database` → `database_failed`, also when it is not dropped because nobody can tell which sites use it. A grant that stays is only the warning `grant_not_revoked`, exit 0.
+- Nothing to delete → `ok: true`, `existed: false`. `steps` has only a `kept` database that another site uses, so that "is anything left?" has the same answer in every run, and a failed `nginx_reload`.
+- **Nothing to delete reloads nginx too** (`nginx -t`, reload; silent if both work): after a `delete` killed before its reload nothing is left on the disk, but nginx still serves the site, HTTPS included, and a repeat must end that. If it fails: rows 1 and 2 below with `existed: false`, also `partial`: this run changed nothing, but e2sp cannot prove that nothing of the site remains. In human mode this is exit 1 as well (was 0), also with a stopped nginx.
+- Outcome after the removals (state always `partial`):
 
 | Removals | Final nginx | `error.code` | `recovery` |
 |---|---|---|---|
@@ -560,8 +566,11 @@ This is the worst case: a language download that hangs after the database exists
 | one failed | `nginx -t` fails | `delete_incomplete` | `[]`, as above |
 | one failed | reload fails | `delete_incomplete` | `e2sp delete <site> --force`, then `nginx -t && nginx -s reload` |
 
-- Repeating `delete --force` is safe here: the user asked to delete this site, and `--force` only matters once its config is gone. Today a failed reload (:1565) exits before the "partially deleted" line; keep that text as it is.
+- **`recovery` works as pasted:** it names the full path of the program unless `e2sp` on the `PATH` is the same file. It is left out if `delete --force` would be refused: the site's config is gone and another site's name differs only in letter case.
+- **Repeating `delete --force` goes by the name:** it would also delete a site created in the meantime. Help and README say so, and that `recovery` expires at once.
+- `message` of `delete_incomplete` is its own line (`Site '…' was only partially deleted`), and `details` has the errors of all failed steps: the first printed line would be about nginx, and after a failed reload the text never says that the delete is incomplete (unchanged).
 - Refused leftovers → one per entry in `details`, `recovery: []`: they may belong to someone else.
+- **Tests:** human golden cases `delete-*`, recorded before the change; `tests/json_delete.rs`.
 
 ### J5.1: `update` returns errors
 

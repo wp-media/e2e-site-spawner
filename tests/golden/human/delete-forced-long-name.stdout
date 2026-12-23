@@ -1,0 +1,12 @@
+Preparing to delete site: golden-long-long-long-long-long-long-long-long-long-name.e2sp.test
+Validating Nginx configuration... ok
+⚠ Site 'golden-long-long-long-long-long-long-long-long-long-name.e2sp.test' has no e2sp Nginx config; removing its leftovers (--force).
+Attempting to delete site resources... ok
+Attempting to remove Nginx configuration... ok
+✓ No Nginx configuration found, skipping removal.
+Attempting to remove site from acme (Deactivate SSL renewal)... ok
+✓ Site is not registered with acme, skipping removal.
+Attempting to remove SSL files... ok
+✓ No SSL directory found, skipping removal.
+Attempting to drop database 'wp_golden_long_long_long_long_long_long_long_long_long_name_e2sp_test'... ok
+✓ No database to drop: 'wp_golden_long_long_long_long_long_long_long_long_long_name_e2sp_test' cannot exist (Invalid database name: Database name too long (max 64 characters)).

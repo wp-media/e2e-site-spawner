@@ -1,0 +1,7 @@
+✗ Site 'golden-left.e2sp.test' does not exist (no e2sp Nginx config), but leftovers were found:
+  - site directory /var/www/html/golden-left.e2sp.test
+  - SSL directory /etc/nginx/ssl/golden-left.e2sp.test
+  - database wp_golden_left_e2sp_test (could not check: Connection failed: DriverError { Could not connect to address `/var/run/mysqld/mysqld.sock': Connection refused (os error 111) })
+  - acme.sh registration of golden-left.e2sp.test
+  They may belong to a site e2sp does not manage; nothing was changed.
+  To remove them anyway: e2sp delete golden-left.e2sp.test --force

@@ -1,0 +1,4 @@
+Preparing to delete site: json-kept.e2sp.test
+Validating Nginx configuration... ok
+✓ Site 'json-kept.e2sp.test' does not exist; nothing to delete.
+  Note: database wp_json_kept_e2sp_test is used by site json.kept.e2sp.test (never dropped).

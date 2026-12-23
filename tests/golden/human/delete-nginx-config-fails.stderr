@@ -1,0 +1,3 @@
+✗ Failed to remove Nginx configuration file: Failed to write file: Cannot remove file '/etc/nginx/conf.d/golden-part.e2sp.test.conf': Permission denied (os error 13)
+<DATE> [notice] <PID>: signal process started
+✗ Site 'golden-part.e2sp.test' was only partially deleted: fix the errors above and re-run `e2sp delete golden-part.e2sp.test` (add --force once its config is gone).

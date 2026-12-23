@@ -325,6 +325,7 @@ Tests the **whole tool** in a throwaway all-in-one container laid out like a QA 
 
     A missing site root or a failed check also keeps. Kept → step skipped with a notice naming `e2sp delete <site> --force`, exit 0.
   - Do not negate `is_static_managed_site`: it is `false` on any doubt, which would mean "drop".
+  - `delete --json` is shipped with today's behaviour and does not wait for this: a kept resource becomes a step with `status: "kept"` and a new reason in `code` ([J4.2](json-output.md#j42-delete---json-)). The README announces that later versions may keep more, and that a repeat is then refused with `leftovers_found`; `recovery` must not name `--force` for something kept.
   - Cost: an interrupted spawn, or certificates kept by a restored update, need the extra `--force` run.
 
 ### Approved, in progress (go given 2026-12-22)

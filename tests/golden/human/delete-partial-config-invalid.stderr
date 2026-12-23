@@ -1,0 +1,7 @@
+✗ Failed to drop database 'wp_golden_end_e2sp_test': Connection failed: DriverError { Could not connect to address `/var/run/mysqld/mysqld.sock': Connection refused (os error 111) }
+✗ Nginx configuration is invalid after deleting site 'golden-end.e2sp.test'; Nginx was not reloaded.
+Nginx error: 
+Nginx configuration validation failed:
+    | nginx: injected
+  Fix the configuration until `nginx -t` passes, then reload Nginx.
+✗ Site 'golden-end.e2sp.test' was only partially deleted: fix the errors above and re-run `e2sp delete golden-end.e2sp.test` (add --force once its config is gone).

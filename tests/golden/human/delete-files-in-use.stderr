@@ -1,0 +1,4 @@
+✗ Cannot delete site 'golden-keep.e2sp.test': another Nginx config uses its files:
+  - /var/www/html/golden-keep.e2sp.test is used by /etc/nginx/conf.d/golden-user.e2sp.test.conf
+  Removing them would break that config; nothing was changed.
+  Point that config elsewhere (or remove it), then re-run `e2sp delete golden-keep.e2sp.test`.

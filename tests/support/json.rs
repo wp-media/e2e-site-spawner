@@ -148,6 +148,45 @@ pub struct User {
     pub created: Option<bool>,
 }
 
+/// `result` of `delete`.
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteResult {
+    pub site: String,
+    pub existed: bool,
+    pub steps: Vec<Step>,
+}
+
+/// One entry of `result.steps`.
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Step {
+    pub step: String,
+    pub status: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub code: Option<String>,
+    pub messages: Vec<String>,
+}
+
+impl Step {
+    /// Checks the rules for every entry: published codes, and a `code` exactly
+    /// for the statuses in `coded`, each with the kind of its codes.
+    ///
+    /// # Panics
+    ///
+    /// When one is broken.
+    pub fn assert_valid(&self, coded: &[(&str, &str)]) {
+        assert_published("step", &self.step);
+        let kind = coded.iter().find(|(status, _)| *status == self.status);
+        assert_eq!(self.code.is_some(), kind.is_some(), "{self:?}");
+        if let (Some((_, kind)), Some(code)) = (kind, &self.code) {
+            assert_published(kind, code);
+            assert!(!self.messages.is_empty(), "{self:?}");
+        }
+        self.messages.iter().for_each(|line| assert_text(line));
+    }
+}
+
 /// `password_source`.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(rename_all = "snake_case")]
