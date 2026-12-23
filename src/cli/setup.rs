@@ -8,7 +8,7 @@
 //! ([`print_setup_summary`](crate::cli::setup::print_setup_summary)).
 //!
 //! This is the CLI error boundary: preflight failures are printed and returned
-//! as a [`CommandError`], before anything is changed. Step failures are returned
+//! as a [`CommandError`](crate::cli::outcome::CommandError), before anything is changed. Step failures are returned
 //! so the caller can roll back.
 //! Checks run through small traits ([`RunStep`](crate::utils::wp_cli::RunStep), `PreflightChecks`) and
 //! messages are built by pure functions, so everything is unit-testable.

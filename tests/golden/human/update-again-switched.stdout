@@ -1,0 +1,7 @@
+Preparing to update site: golden-up-again.e2sp.test
+✓ SSL is already enabled for site 'golden-up-again.e2sp.test'; finishing the switch of WordPress to https
+✓ Nginx reloaded successfully
+Switching WordPress to https with WP-CLI...
+✓ WordPress siteurl: http://golden-up-again.e2sp.test -> https://golden-up-again.e2sp.test
+✓ WordPress home: http://golden-up-again.e2sp.test -> https://golden-up-again.e2sp.test
+✓ Site 'golden-up-again.e2sp.test' updated successfully

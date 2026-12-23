@@ -22,7 +22,7 @@
 
 ## Context
 
-- WP flow of `spawn` (`cli::spawn::provision`): `put_wordpress_in_site_directory` → `create_site_database` → `create_wp_config_file` → `create_wp_uploads_directory` → `set_web_server_ownership` → (`--setup`: `set_up_wordpress`) → reload → `print_setup_summary`. `update_with_wordpress` (`src/cli/commands.rs`) does the same for a static site; without `--setup` it still prints "Navigate to … to complete WordPress setup".
+- WP flow of `spawn` (`cli::spawn::provision`): `put_wordpress_in_site_directory` → `create_site_database` → `create_wp_config_file` → `create_wp_uploads_directory` → `set_web_server_ownership` → (`--setup`: `set_up_wordpress`) → reload → `print_setup_summary`. `update_with_wordpress` (`src/cli/update/wordpress.rs`) does the same for a static site; without `--setup` it still prints "Navigate to … to complete WordPress setup".
 - Setup needs a working DB + `wp-config.php` + files owned by `www-data`, so it runs **after** ownership hand-over. It does not depend on nginx: WP-CLI talks to MySQL directly.
 
 ## Decisions

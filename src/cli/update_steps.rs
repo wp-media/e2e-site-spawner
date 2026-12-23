@@ -1,16 +1,17 @@
 //! The sub-steps `update` can run and how they left Nginx (pure data).
 //!
-//! Shared by [`crate::cli::commands::update_site`], which runs the steps
+//! Shared by [`crate::cli::update::update_site`], which runs the steps
 //! (`UpdateStep::run` lives there, next to the I/O it calls), and
 //! [`crate::cli::setup::update`], which plans an `update --setup` re-run
 //! from their outcomes. Keeping them here makes that dependency one-way.
 
+use crate::cli::outcome::{ErrorCode, SiteState};
 use crate::utils::download_url::DownloadUrl;
 use crate::utils::php::PhpVersion;
 
 /// Whether a successful `update` sub-step modified the site's Nginx config.
 ///
-/// Lets [`crate::cli::commands::update_site`] decide if Nginx must be
+/// Lets [`crate::cli::update::update_site`] decide if Nginx must be
 /// validated and reloaded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum NginxChange {
@@ -23,7 +24,7 @@ pub(super) enum NginxChange {
 /// One sub-step `update` can run, with what it needs to run.
 ///
 /// Adding a step means adding a variant, its [`UpdateStep::nginx_change`] arm,
-/// its `UpdateStep::run` arm (in `cli::commands`), and its place in
+/// its `UpdateStep::run` arm (in `cli::update`), and its place in
 /// [`UpdateStep::requested`]; the compiler flags every match to update.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum UpdateStep {
@@ -92,7 +93,7 @@ impl UpdateStep {
     ///
     /// [`NginxChange::Changed`] for steps that rewrite the site's config (a
     /// PHP switch to the version already in use is reported as unchanged by
-    /// `UpdateStep::run` in `cli::commands`).
+    /// `UpdateStep::run` in `cli::update`).
     pub(super) fn nginx_change(&self) -> NginxChange {
         match self {
             Self::Php(_) | Self::Ssl => NginxChange::Changed,
@@ -108,7 +109,7 @@ pub(super) enum StepFailure {
     /// restored), or the step was skipped.
     ConfigIntact,
     /// The step wrote the config and could not restore it;
-    /// `cli::commands::finish_update` must retry restoring the pre-update
+    /// `cli::update::finish_update` must retry restoring the pre-update
     /// config.
     ConfigLeftModified,
     /// The step's feature already exists (refused before any change, so the
@@ -121,7 +122,7 @@ impl StepFailure {
     ///
     /// # Arguments
     ///
-    /// * `restored` - Result of `cli::commands::restore_nginx_config` (or a
+    /// * `restored` - Result of `cli::update::restore_nginx_config` (or a
     ///   rollback built on it).
     ///
     /// # Returns
@@ -136,11 +137,74 @@ impl StepFailure {
     }
 }
 
-/// Result of one `update` sub-step: the Nginx impact on success, or how the
-/// step failed (already reported).
+/// Why a sub-step failed, and what it left. Already printed, through
+/// [`crate::utils::diag::error_line`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct StepError {
+    /// What happened to the Nginx config: drives the final restore and the
+    /// re-run hints.
+    pub(super) failure: StepFailure,
+    /// Stable code.
+    pub(super) code: ErrorCode,
+    /// What the step left behind.
+    pub(super) state: SiteState,
+}
+
+impl StepError {
+    /// The feature exists already; refused, nothing was changed.
+    pub(super) fn already_enabled() -> Self {
+        Self {
+            failure: StepFailure::AlreadyPresent,
+            code: ErrorCode::AlreadyEnabled,
+            state: SiteState::Unchanged,
+        }
+    }
+
+    /// The step failed with `code` before it changed anything.
+    pub(super) fn unchanged(code: ErrorCode) -> Self {
+        Self::undone(code, SiteState::Unchanged)
+    }
+
+    /// The step failed with `code` and left something, but not in the config.
+    pub(super) fn partial(code: ErrorCode) -> Self {
+        Self::undone(code, SiteState::Partial)
+    }
+
+    /// The step failed with `code` and the config is as before it.
+    ///
+    /// # Arguments
+    ///
+    /// * `code` - Stable code.
+    /// * `state` - What is left apart from the config.
+    pub(super) fn undone(code: ErrorCode, state: SiteState) -> Self {
+        Self {
+            failure: StepFailure::ConfigIntact,
+            code,
+            state,
+        }
+    }
+
+    /// The step failed with `code` after it wrote the config.
+    ///
+    /// # Arguments
+    ///
+    /// * `code` - Stable code.
+    /// * `restored` - Whether the config could be restored, and if so, what is
+    ///   left apart from it.
+    pub(super) fn after_restore(code: ErrorCode, restored: Result<SiteState, ()>) -> Self {
+        Self {
+            failure: StepFailure::after_restore(restored.map(|_| ())),
+            code,
+            state: restored.unwrap_or(SiteState::Partial),
+        }
+    }
+}
+
+/// Result of one `update` sub-step as far as Nginx cares: the impact on
+/// success, or how the step failed ([`StepError::failure`]).
 pub(super) type UpdateStepOutcome = Result<NginxChange, StepFailure>;
 
-/// Where `cli::commands::finish_update` left Nginx.
+/// Where `cli::update::finish_update` left Nginx.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum NginxApply {
     /// No step changed the config; Nginx was left alone.
@@ -153,7 +217,7 @@ pub(super) enum NginxApply {
     /// The pre-update config was written back (not reloaded): every change of
     /// this update to the config file is undone; files the successful steps
     /// created are kept. After `--php` with `--ssl` Nginx may still run the
-    /// new PHP version (`cli::commands::RunningNginx`).
+    /// new PHP version (`cli::update::RunningNginx`).
     Restored,
     /// Writing the pre-update config back failed (reported as CRITICAL).
     RestoreFailed,
@@ -169,7 +233,7 @@ impl NginxApply {
     ///
     /// # Arguments
     ///
-    /// * `restored` - Result of `cli::commands::restore_pre_update_config`.
+    /// * `restored` - Result of `cli::update::restore_pre_update_config`.
     pub(super) fn after_restore(restored: Result<(), ()>) -> Self {
         match restored {
             Ok(()) => Self::Restored,
@@ -269,6 +333,51 @@ mod tests {
             StepFailure::after_restore(Err(())),
             StepFailure::ConfigLeftModified
         );
+    }
+
+    #[test]
+    fn step_errors_say_what_is_left() {
+        let code = ErrorCode::SslFailed;
+        for (error, failure, state) in [
+            (
+                StepError::unchanged(code),
+                StepFailure::ConfigIntact,
+                SiteState::Unchanged,
+            ),
+            (
+                StepError::undone(code, SiteState::RolledBack),
+                StepFailure::ConfigIntact,
+                SiteState::RolledBack,
+            ),
+            (
+                StepError::partial(code),
+                StepFailure::ConfigIntact,
+                SiteState::Partial,
+            ),
+            (
+                StepError::after_restore(code, Ok(SiteState::RolledBack)),
+                StepFailure::ConfigIntact,
+                SiteState::RolledBack,
+            ),
+            (
+                StepError::after_restore(code, Err(())),
+                StepFailure::ConfigLeftModified,
+                SiteState::Partial,
+            ),
+        ] {
+            let expected = StepError {
+                failure,
+                code,
+                state,
+            };
+            assert_eq!(error, expected);
+        }
+        let present = StepError {
+            failure: StepFailure::AlreadyPresent,
+            code: ErrorCode::AlreadyEnabled,
+            state: SiteState::Unchanged,
+        };
+        assert_eq!(StepError::already_enabled(), present);
     }
 
     #[test]

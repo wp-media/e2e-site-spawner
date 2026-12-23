@@ -1,0 +1,2 @@
+✗ SSL generation failed: Failed to execute acme.sh: cannot start /tmp/golden-stubs/acme.sh: not found. Please ensure acme.sh is installed for root, on root's PATH or at /root/.acme.sh/acme.sh: https://github.com/acmesh-official/acme.sh
+✗ Update of site 'golden-up-cert.e2sp.test' finished with errors.

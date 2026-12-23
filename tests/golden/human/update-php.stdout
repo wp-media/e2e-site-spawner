@@ -1,0 +1,4 @@
+Preparing to update site: golden-up-php.e2sp.test
+✓ Site 'golden-up-php.e2sp.test' switched to PHP 8.3
+✓ Nginx reloaded successfully
+✓ Site 'golden-up-php.e2sp.test' updated successfully

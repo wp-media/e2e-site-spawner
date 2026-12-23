@@ -1,0 +1,4 @@
+<DATE> [warn] <PID>: the "listen ... http2" directive is deprecated, use the "http2" directive instead in /etc/nginx/conf.d/golden-up-urls.e2sp.test.conf:34
+<DATE> [notice] <PID>: signal process started
+⚠ WordPress siteurl left unchanged (http://golden-up-urls.e2sp.test): a constant sets it. To use https, set it where it is defined (usually wp-config.php): define( 'WP_SITEURL', 'https://golden-up-urls.e2sp.test' );
+⚠ WordPress home left unchanged (http://elsewhere.test): it points to another host

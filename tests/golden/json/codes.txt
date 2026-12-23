@@ -50,3 +50,7 @@ error busy
 error lock_failed
 warning acme_unusable
 kept used_by_other_site
+error php_undetectable
+error update_failed
+error already_enabled
+error wordpress_urls_failed

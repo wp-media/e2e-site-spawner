@@ -1,0 +1,3 @@
+✗ Failed to check database existence: Connection failed: DriverError { Could not connect to address `/var/run/mysqld/mysqld.sock': Connection refused (os error 111) }
+  Cannot proceed without verifying database state.
+✗ Update of site 'golden-up-wp.e2sp.test' finished with errors.

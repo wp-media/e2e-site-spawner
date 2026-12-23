@@ -1,0 +1,1 @@
+✗ Cannot detect the site's PHP version (unrecognized fastcgi_pass (expected unix:/var/run/php/phpX.Y-fpm.sock;): fastcgi_pass 127.0.0.1:9000;); point every fastcgi_pass at a PHP-FPM socket (unix:/var/run/php/phpX.Y-fpm.sock) by hand first; --php cannot rewrite this config

@@ -1,0 +1,5 @@
+✗ Failed to set site directory ownership: Failed to set permissions: Cannot set ownership below /var/www/html/golden-up-wp.e2sp.test: '/var/www/html/golden-up-wp.e2sp.test': Operation not permitted (os error 1)
+  WordPress is installed but its files still belong to root, so uploads,
+  plugin installs, and debug logging will fail. Fix it with:
+    sudo chown -R www-data:www-data /var/www/html/golden-up-wp.e2sp.test
+✗ Update of site 'golden-up-wp.e2sp.test' finished with errors.

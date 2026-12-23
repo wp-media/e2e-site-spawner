@@ -1,0 +1,4 @@
+✗ WordPress setup step 'install WordPress' failed: install WordPress failed (exit 1): Error: injected
+  Make sure the PHP 8.3 CLI and its MySQL extension are installed: sudo apt install php8.3-cli php8.3-mysql
+  WordPress was not installed; fix the cause and re-run: sudo e2sp update golden-up-setup.e2sp.test --setup
+✗ Update of site 'golden-up-setup.e2sp.test' finished with errors.

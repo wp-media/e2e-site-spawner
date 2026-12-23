@@ -1,0 +1,3 @@
+✗ SSL seems to already exist for site 'golden-up-cert.e2sp.test': certificate files are in '/etc/nginx/ssl/golden-up-cert.e2sp.test' but its config has no HTTPS block. Cannot update.
+  If they are left over (e.g. kept by a restored update), remove them, then retry: sudo rm -r /etc/nginx/ssl/golden-up-cert.e2sp.test
+✗ Update of site 'golden-up-cert.e2sp.test' finished with errors.

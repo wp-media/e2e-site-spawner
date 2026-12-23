@@ -911,3 +911,539 @@ fn golden_toggle_steps_fail_as_root() {
         golden.check("activate-not-loaded", 1, &not_valid("activate"));
     });
 }
+
+// ===== `update` =====
+// `update-all`, `update-ssl-{fails,coloured}` and some `update-setup-*` are
+// above. Offline: WordPress is a tiny archive, WP-CLI `SimulatedWpCli`.
+
+/// Deletes `site` and what acme.sh keeps of it, then creates it again, static.
+fn respawn_static(site: &Site) {
+    drop(Site(site.0));
+    Site::assert_absent(site.0);
+    spawn_static(site);
+}
+
+/// [`respawn_static`] with a WordPress, which is not installed yet.
+fn respawn_wordpress(site: &Site) {
+    drop(Site(site.0));
+    Site::assert_absent(site.0);
+    let stubs = Stubs::new().wordpress(&WORDPRESS_FILES, "");
+    let out = stubs.e2sp(&["spawn", site.0]);
+    assert!(out.status.success(), "{out:?}");
+}
+
+/// The nginx config of `site`.
+fn config_of(site: &Site) -> String {
+    format!("{CONF_D}/{}.conf", site.0)
+}
+
+/// Runs `e2sp <args>` with `stubs` and without root's right to ignore file
+/// modes, for scripts that make a directory read-only. The modes are restored.
+fn e2sp_with_modes(stubs: &Stubs, args: &[&str]) -> Output {
+    let _logs = NGINX_LOGS.map(|path| TestMode::set(path, 0o666));
+    let _modes = [CONF_D, NoSslParent::PATH].map(|path| TestMode::set(path, 0o755));
+    e2sp_limited(&WITHOUT_DAC, args, &[("PATH", &stubs.path())])
+}
+
+/// nginx whose `run`-th `-t` fails and makes `conf.d` read-only, so that no
+/// config can be restored.
+fn nginx_blocking_restore(run: u32) -> Stubs {
+    let action = format!("{{ chmod 0555 {CONF_D}; echo 'nginx: injected' >&2; false; }}");
+    Stubs::nginx("-t", run, &action)
+}
+
+/// Every refusal of `update` before its first change, in the order of the
+/// checks, and an `update` without anything to do.
+#[test]
+#[ignore]
+fn golden_update_refusals_as_root() {
+    let _root = root_test_lock();
+    let test = "golden_update_refusals_as_root";
+    if !image_or_skip(test) || !fake_acme_or_skip(test) {
+        return;
+    }
+    let site = Site::fresh("golden-up-no.e2sp.test");
+    let unknown = "golden-up-none.e2sp.test";
+    let php = |name: &str| e2sp(&["update", name, "--php", "8.3"]);
+    let conf = |name: &str| TestFile::create(format!("{CONF_D}/{name}"), "server {}\n");
+    golden_test(&golden_dir(), E2SP, |golden| {
+        golden.check("update-nothing", 0, &e2sp(&["update", "not a name"]));
+        golden.check("update-invalid-name", 1, &php("golden_no.e2sp.test"));
+        {
+            let _no_ssl = NoSslParent::remove();
+            let no_ssl = e2sp(&["update", unknown, "--ssl"]);
+            golden.check("update-ssl-parent-missing", 1, &no_ssl);
+        }
+        let nginx = Stubs::nginx("-t", 1, NGINX_FAILS);
+        let invalid = nginx.e2sp(&["update", unknown, "--wp"]);
+        golden.check("update-nginx-invalid", 1, &invalid);
+        golden.check("update-unknown-site", 1, &php(unknown));
+        {
+            let _other_case = conf("Golden-Up-None.e2sp.test.conf");
+            golden.check("update-letter-case", 1, &php(unknown));
+        }
+        {
+            let _hand_written = conf("golden-up-none.e2sp.test.conf");
+            golden.check("update-unmanaged", 1, &php(unknown));
+        }
+        spawn_static(&site);
+        let config = config_of(&site);
+        let before = std::fs::read_to_string(&config).unwrap();
+        assert!(e2sp(&["deactivate", site.0]).status.success());
+        golden.check("update-deactivated", 1, &php(site.0));
+        assert!(e2sp(&["activate", site.0]).status.success());
+        {
+            let _same_database = conf("golden.up.no.e2sp.test.conf");
+            let shared = e2sp(&["update", site.0, "--wp"]);
+            golden.check("update-shared-database", 1, &shared);
+        }
+        let no_php = e2sp(&["update", site.0, "--php", "7.4"]);
+        golden.check("update-php-unavailable", 1, &no_php);
+        let socket = "unix:/var/run/php/php8.5-fpm.sock";
+        std::fs::write(&config, before.replace(socket, "127.0.0.1:9000")).unwrap();
+        let undetected = e2sp(&["update", site.0, "--ssl"]);
+        golden.check("update-php-undetectable", 1, &undetected);
+        // `--php` wins over the detection, so its step refuses instead.
+        golden.check("update-php-not-rewritten", 1, &php(site.0));
+        std::fs::write(&config, before).unwrap();
+    });
+}
+
+/// `--php` alone: done, nothing to do, and each failure up to the final reload.
+#[test]
+#[ignore]
+fn golden_update_php_as_root() {
+    let _root = root_test_lock();
+    if !image_or_skip("golden_update_php_as_root") {
+        return;
+    }
+    let site = Site::fresh("golden-up-php.e2sp.test");
+    spawn_static(&site);
+    let args = ["update", site.0, "--php", "8.3"];
+    let config = || std::fs::read_to_string(config_of(&site)).unwrap();
+    let before = config();
+    golden_test(&golden_dir(), E2SP, |golden| {
+        let write = e2sp_limited(&FILES_OF_512_BYTES, &args, &[]);
+        golden.check("update-php-write-fails", 1, &write);
+        assert_eq!(config(), before);
+        let invalid = Stubs::nginx("-t", 2, NGINX_FAILS).e2sp(&args);
+        golden.check("update-php-config-invalid", 1, &invalid);
+        assert_eq!(config(), before);
+        let stuck = e2sp_with_modes(&nginx_blocking_restore(2), &args);
+        golden.check("update-php-restore-fails", 1, &stuck);
+        assert_ne!(config(), before);
+        std::fs::write(config_of(&site), &before).unwrap();
+        let combined = Stubs::nginx("-t", 3, NGINX_FAILS).e2sp(&args);
+        golden.check("update-final-config-invalid", 1, &combined);
+        assert_eq!(config(), before);
+        let stuck = e2sp_with_modes(&nginx_blocking_restore(3), &args);
+        golden.check("update-final-restore-fails", 1, &stuck);
+        assert_ne!(config(), before);
+        std::fs::write(config_of(&site), &before).unwrap();
+        let reload = Stubs::nginx("-s reload", 1, NGINX_FAILS).e2sp(&args);
+        golden.check("update-reload-fails", 1, &reload);
+        assert_ne!(config(), before);
+        std::fs::write(config_of(&site), &before).unwrap();
+        golden.check("update-php", 0, &e2sp(&args));
+        golden.check("update-php-unchanged", 0, &e2sp(&args));
+    });
+}
+
+/// `--wp`: done, and each step of it fails once.
+#[test]
+#[ignore]
+fn golden_update_wordpress_as_root() {
+    let _root = root_test_lock();
+    if !image_or_skip("golden_update_wordpress_as_root") {
+        return;
+    }
+    let site = Site::fresh("golden-up-wp.e2sp.test");
+    let _socket = DbSocket;
+    let args = ["update", site.0, "--wp"];
+    let with = |files: &[&str], before: &str| Stubs::new().wordpress(files, before).e2sp(&args);
+    golden_test(&golden_dir(), E2SP, |golden| {
+        spawn_static(&site);
+        {
+            let content = format!("/var/www/html/{}/wp-content", site.0);
+            std::os::unix::fs::symlink("/tmp", &content).unwrap();
+            golden.check("update-wp-path-unsafe", 1, &e2sp(&args));
+            std::fs::remove_file(content).unwrap();
+        }
+        let database = Database::create("wp_golden_up_wp_e2sp_test");
+        golden.check("update-wp-database-exists", 1, &e2sp(&args));
+        drop(database);
+        assert!(run_shell(BREAK_DB));
+        golden.check("update-wp-database-unknown", 1, &e2sp(&args));
+        drop(DbSocket);
+        let download = Stubs::new().with("curl", "echo 'curl: injected' >&2; exit 7");
+        golden.check("update-wp-download-fails", 1, &download.e2sp(&args));
+        let database = with(&WORDPRESS_FILES, BREAK_DB);
+        golden.check("update-wp-database-fails", 1, &database);
+        drop(DbSocket);
+        respawn_static(&site);
+        let config = with(&["index.php", "wp-content/"], "");
+        golden.check("update-wp-config-fails", 1, &config);
+        respawn_static(&site);
+        let uploads = with(&["index.php", "wp-config-sample.php", "wp-content"], "");
+        golden.check("update-wp-uploads-fails", 1, &uploads);
+        respawn_static(&site);
+        let stubs = Stubs::new().wordpress(&WORDPRESS_FILES, "");
+        let ownership = e2sp_limited(&WITHOUT_CHOWN, &args, &[("PATH", &stubs.path())]);
+        golden.check("update-wp-ownership-fails", 1, &ownership);
+        respawn_static(&site);
+        golden.check("update-wp", 0, &with(&WORDPRESS_FILES, ""));
+        golden.check("update-wp-exists", 1, &e2sp(&args));
+    });
+}
+
+/// `--wp` for a site whose name is too long for a database. It has only its
+/// config: nginx would need a setting to serve it.
+#[test]
+#[ignore]
+fn golden_update_wordpress_long_name_as_root() {
+    let _root = root_test_lock();
+    if !image_or_skip("golden_update_wordpress_long_name_as_root") {
+        return;
+    }
+    let source = Site::fresh("golden-up-src.e2sp.test");
+    spawn_static(&source);
+    let long = format!("golden-{}name.e2sp.test", "long-".repeat(9));
+    let content = std::fs::read_to_string(config_of(&source)).unwrap();
+    let _config = TestFile::create(format!("{CONF_D}/{long}.conf"), &content);
+    let nginx = Stubs::new().with("nginx", "exit 0");
+    golden_test(&golden_dir(), E2SP, |golden| {
+        let refused = nginx.e2sp(&["update", &long, "--wp"]);
+        golden.check("update-wp-name-too-long", 1, &refused);
+    });
+}
+
+/// `--ssl` on a site with SSL, or parts of it, and each failure up to the
+/// certificate.
+#[test]
+#[ignore]
+fn golden_update_ssl_certificate_fails_as_root() {
+    let _root = root_test_lock();
+    let test = "golden_update_ssl_certificate_fails_as_root";
+    if !image_or_skip(test) || !fake_acme_or_skip(test) {
+        return;
+    }
+    let site = Site::fresh("golden-up-cert.e2sp.test");
+    let ssl = format!("/etc/nginx/ssl/{}", site.0);
+    let args = ["update", site.0, "--ssl"];
+    golden_test(&golden_dir(), E2SP, |golden| {
+        spawn_static(&site);
+        std::fs::create_dir(&ssl).unwrap();
+        golden.check("update-ssl-directory-exists", 1, &e2sp(&args));
+        std::fs::write(format!("{ssl}/privkey.pem"), "").unwrap();
+        golden.check("update-ssl-leftovers", 1, &e2sp(&args));
+        std::fs::remove_dir_all(&ssl).unwrap();
+        // Works for the preflight, then is gone.
+        let vanishing = Stubs::at_fixed_path().with("acme.sh", "rm \"$0\"\necho v3");
+        let vanishing = vanishing.e2sp(&args);
+        golden.check("update-ssl-registration-unknown", 1, &vanishing);
+        let refuses = e2sp_with(&args, &[ACME_REFUSES]);
+        golden.check("update-ssl-only-fails", 1, &refuses);
+        assert!(!Path::new(&ssl).exists());
+
+        respawn_static(&site);
+        let install = e2sp_with(&args, &[("E2SP_FAKE_ACME_FAIL", "install")]);
+        golden.check("update-ssl-install-fails", 1, &install);
+
+        // Tracked by acme.sh before the run: that stays.
+        respawn_static(&site);
+        let root = format!("/var/www/html/{}", site.0);
+        let issue = ["--issue", "-d", site.0, "--webroot", &root];
+        let mut acme = Command::new("acme.sh");
+        let issued = acme.args(issue).args(["--server", "letsencrypt"]).output();
+        assert!(issued.unwrap().status.success());
+        let install = e2sp_with(&args, &[("E2SP_FAKE_ACME_FAIL", "install")]);
+        golden.check("update-ssl-registered-before", 1, &install);
+
+        // Neither the directory nor the registration can be removed.
+        respawn_static(&site);
+        let stuck = Stubs::new().with(
+            "acme.sh",
+            "case \"$1\" in\n\
+             --install-cert) chmod 0555 /etc/nginx/ssl; echo 'acme.sh: injected' >&2; exit 1 ;;\n\
+             --remove) echo 'acme.sh: injected' >&2; exit 1 ;;\n\
+             esac\n\
+             exec /usr/local/bin/acme.sh \"$@\"",
+        );
+        let stuck = e2sp_with_modes(&stuck, &args);
+        golden.check("update-ssl-undo-fails", 1, &stuck);
+        assert!(Path::new(&ssl).exists());
+    });
+}
+
+/// `--ssl` fails after the certificate was installed, up to the final reload,
+/// also together with `--php`: acme.sh has then reloaded nginx with the new
+/// PHP version.
+#[test]
+#[ignore]
+fn golden_update_ssl_config_fails_as_root() {
+    let _root = root_test_lock();
+    let test = "golden_update_ssl_config_fails_as_root";
+    if !image_or_skip(test) || !fake_acme_or_skip(test) {
+        return;
+    }
+    let site = Site::fresh("golden-up-https.e2sp.test");
+    let config = config_of(&site);
+    let ssl = ["update", site.0, "--ssl"];
+    let both = ["update", site.0, "--php", "8.3", "--ssl"];
+    golden_test(&golden_dir(), E2SP, |golden| {
+        spawn_static(&site);
+        let before = std::fs::read_to_string(&config).unwrap();
+        // The config is away when it is read again.
+        let vanishing = Stubs::new().with(
+            "acme.sh",
+            &format!(
+                "/usr/local/bin/acme.sh \"$@\" || exit\n\
+                 [ \"$1\" != --install-cert ] || mv '{config}' \"$dir/config\""
+            ),
+        );
+        golden.check("update-ssl-config-unreadable", 1, &vanishing.e2sp(&ssl));
+        std::fs::write(&config, &before).unwrap();
+
+        respawn_static(&site);
+        let append = e2sp_limited(&FILES_OF_1536_BYTES, &ssl, &[]);
+        golden.check("update-ssl-append-fails", 1, &append);
+        respawn_static(&site);
+        let invalid = Stubs::nginx("-t", 2, NGINX_FAILS).e2sp(&ssl);
+        golden.check("update-ssl-config-invalid", 1, &invalid);
+        respawn_static(&site);
+        let stuck = e2sp_with_modes(&nginx_blocking_restore(2), &ssl);
+        golden.check("update-ssl-restore-fails", 1, &stuck);
+
+        respawn_static(&site);
+        let php = Stubs::nginx("-t", 2, NGINX_FAILS).e2sp(&both);
+        golden.check("update-ssl-skipped", 1, &php);
+        let combined = Stubs::nginx("-t", 4, NGINX_FAILS).e2sp(&both);
+        golden.check("update-php-ssl-final-config-invalid", 1, &combined);
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), before);
+        respawn_static(&site);
+        let stuck = e2sp_with_modes(&nginx_blocking_restore(4), &both);
+        golden.check("update-php-ssl-final-restore-fails", 1, &stuck);
+        respawn_static(&site);
+        // The first reload is acme.sh's.
+        let reload = Stubs::nginx("-s reload", 2, NGINX_FAILS).e2sp(&both);
+        golden.check("update-php-ssl-reload-fails", 1, &reload);
+        let block_off = std::fs::read_to_string(&config).unwrap();
+        let block_off = block_off.replace("listen 443 ssl", "# listen 443 ssl");
+        std::fs::write(&config, block_off).unwrap();
+        golden.check("update-ssl-block-disabled", 1, &e2sp(&ssl));
+
+        // The certificate stays root's: a warning only.
+        respawn_static(&site);
+        const USER: &str = "golden-gone";
+        assert!(run_shell(&format!("useradd {USER}")));
+        // Gone after acme.sh's reload command, which names it too.
+        let acme = Stubs::new().with(
+            "acme.sh",
+            &format!(
+                "/usr/local/bin/acme.sh \"$@\" || exit\n\
+                 [ \"$1\" != --install-cert ] || userdel {USER}"
+            ),
+        );
+        let env = [("PATH", &*acme.path()), ("SUDO_USER", USER)];
+        golden.check("update-ssl-ownership-fails", 0, &e2sp_with(&ssl, &env));
+        golden.check("update-ssl-enabled", 0, &e2sp(&ssl));
+        golden.check("update-ssl-enabled-php", 0, &e2sp(&both));
+    });
+}
+
+/// A failed step whose config is only restored at the end, when that works
+/// again: `--wp` runs in between.
+#[test]
+#[ignore]
+fn golden_update_restore_retried_as_root() {
+    let _root = root_test_lock();
+    if !image_or_skip("golden_update_restore_retried_as_root") {
+        return;
+    }
+    let site = Site::fresh("golden-up-retry.e2sp.test");
+    spawn_static(&site);
+    let before = std::fs::read(config_of(&site)).unwrap();
+    let _wp_cli = SimulatedWpCli::install();
+    // Made by this run or not: root needs its right to ignore file modes to
+    // look into an existing one.
+    let _ = std::fs::remove_dir_all("/var/cache/e2sp/wp-cli");
+    let stubs = nginx_blocking_restore(2).wordpress(&WORDPRESS_FILES, &unblock_restore());
+    golden_test(&golden_dir(), E2SP, |golden| {
+        let args = ["update", site.0, "--php", "8.3", "--wp", "--setup"];
+        let out = e2sp_with_modes(&stubs, &args);
+        golden.check("update-restore-retried", 1, &out);
+    });
+    assert_eq!(std::fs::read(config_of(&site)).unwrap(), before);
+}
+
+/// Undoes [`nginx_blocking_restore`].
+fn unblock_restore() -> String {
+    format!("chmod 0755 {CONF_D}")
+}
+
+/// Runs a shell command; returns whether it succeeded.
+fn run_shell(command: &str) -> bool {
+    let status = Command::new("sh").args(["-c", command]).status();
+    status.unwrap().success()
+}
+
+/// Every way the URLs of an installed WordPress end after a new certificate.
+#[test]
+#[ignore]
+fn golden_update_ssl_switches_urls_as_root() {
+    let _root = root_test_lock();
+    let test = "golden_update_ssl_switches_urls_as_root";
+    if !image_or_skip(test) || !fake_acme_or_skip(test) {
+        return;
+    }
+    let site = Site::fresh("golden-up-urls.e2sp.test");
+    let args = ["update", site.0, "--ssl"];
+    let http = format!("http://{}", site.0);
+    let wp_cli = SimulatedWpCli::install();
+    golden_test(&golden_dir(), E2SP, |golden| {
+        respawn_wordpress(&site);
+        golden.check("update-urls-not-installed", 0, &e2sp(&args));
+
+        respawn_wordpress(&site);
+        wp_cli.installed(&http, &http);
+        golden.check("update-urls-switched", 0, &e2sp(&args));
+
+        respawn_wordpress(&site);
+        wp_cli.installed(&http, &http);
+        wp_cli.set("multisite", "");
+        golden.check("update-urls-multisite", 0, &e2sp(&args));
+
+        respawn_wordpress(&site);
+        wp_cli.installed(&http, "http://elsewhere.test");
+        wp_cli.set("siteurl.constant", "");
+        golden.check("update-urls-kept", 0, &e2sp(&args));
+
+        respawn_wordpress(&site);
+        wp_cli.set("fails", "core is-installed");
+        golden.check("update-urls-unknown", 0, &e2sp(&args));
+
+        // The first reload is acme.sh's.
+        respawn_wordpress(&site);
+        wp_cli.installed(&http, &http);
+        let reload = Stubs::nginx("-s reload", 2, NGINX_FAILS).e2sp(&args);
+        golden.check("update-urls-postponed", 1, &reload);
+    });
+}
+
+/// `--ssl` on a site with HTTPS: finishes the switch of the URLs, has nothing to
+/// do, or is refused; and each failure of a switch.
+#[test]
+#[ignore]
+fn golden_update_ssl_resumed_as_root() {
+    let _root = root_test_lock();
+    let test = "golden_update_ssl_resumed_as_root";
+    if !image_or_skip(test) || !fake_acme_or_skip(test) {
+        return;
+    }
+    let site = Site::fresh("golden-up-again.e2sp.test");
+    spawn_complete(&site);
+    let args = ["update", site.0, "--ssl"];
+    let http = format!("http://{}", site.0);
+    let https = format!("https://{}", site.0);
+    let wp_cli = SimulatedWpCli::install();
+    let pending = || wp_cli.installed(&http, &http);
+    golden_test(&golden_dir(), E2SP, |golden| {
+        golden.check("update-again-not-installed", 0, &e2sp(&args));
+        pending();
+        golden.check("update-again-switched", 0, &e2sp(&args));
+        golden.check("update-again-nothing-left", 0, &e2sp(&args));
+        wp_cli.installed(&https, "http://elsewhere.test");
+        golden.check("update-again-kept", 0, &e2sp(&args));
+        wp_cli.set("multisite", "");
+        golden.check("update-again-multisite", 0, &e2sp(&args));
+        wp_cli.set("fails", "eval");
+        golden.check("update-again-unknown", 1, &e2sp(&args));
+
+        pending();
+        wp_cli.set("fails", "option update home");
+        golden.check("update-again-write-fails", 1, &e2sp(&args));
+        pending();
+        wp_cli.set("siteurl.ignored", "");
+        wp_cli.set("home.used", &http);
+        golden.check("update-again-not-used", 1, &e2sp(&args));
+        pending();
+        wp_cli.set("fails-after-update", "eval");
+        golden.check("update-again-not-read-back", 1, &e2sp(&args));
+        pending();
+        let reload = Stubs::nginx("-s reload", 1, NGINX_FAILS).e2sp(&args);
+        golden.check("update-again-reload-fails", 1, &reload);
+
+        let _no_openssl = MovedAway::hide("/usr/bin/openssl");
+        golden.check("update-again-not-live", 1, &e2sp(&args));
+        wp_cli.installed(&https, &https);
+        wp_cli.set("multisite", "");
+        golden.check("update-again-refused", 1, &e2sp(&args));
+        wp_cli.not_installed();
+        let not_installed = e2sp(&args);
+        golden.check("update-again-refused-not-installed", 1, &not_installed);
+    });
+}
+
+/// `--setup` that was prepared but does not run, or fails; and the warning when
+/// it installs with `http`.
+#[test]
+#[ignore]
+fn golden_update_setup_fails_as_root() {
+    let _root = root_test_lock();
+    let test = "golden_update_setup_fails_as_root";
+    if !image_or_skip(test) || !fake_acme_or_skip(test) {
+        return;
+    }
+    let site = Site::fresh("golden-up-setup.e2sp.test");
+    respawn_wordpress(&site);
+    let setup = ["update", site.0, "--setup"];
+    // `--php` only for its reload, during which something happens.
+    let switch = |php| ["update", site.0, "--php", php, "--setup"];
+    let wp_cli = SimulatedWpCli::install();
+    let state = |name: &str, content: &str| {
+        let path = format!("{}/{name}", SimulatedWpCli::STATE);
+        format!("printf '{content}' > {path}")
+    };
+    golden_test(&golden_dir(), E2SP, |golden| {
+        let during_reload =
+            |php, action: &str| Stubs::nginx("-s reload", 1, action).e2sp(&switch(php));
+        let installed = during_reload("8.3", &state("installed", ""));
+        golden.check("update-setup-installed-meanwhile", 1, &installed);
+        wp_cli.not_installed();
+        let unknown = during_reload("8.5", &state("fails", "core is-installed"));
+        golden.check("update-setup-unknown-meanwhile", 1, &unknown);
+        wp_cli.not_installed();
+        let wp_config = format!("/var/www/html/{}/wp-config.php", site.0);
+        let gone = during_reload("8.3", &format!("mv {wp_config} {wp_config}.away"));
+        golden.check("update-setup-gone-meanwhile", 1, &gone);
+        std::fs::rename(format!("{wp_config}.away"), &wp_config).unwrap();
+
+        wp_cli.not_installed();
+        wp_cli.set("installed-late", "");
+        golden.check("update-setup-installed-late", 1, &e2sp(&setup));
+        let failing = |command: &str| {
+            wp_cli.not_installed();
+            wp_cli.set("fails", command);
+            e2sp(&setup)
+        };
+        golden.check("update-setup-install-fails", 1, &failing("core install"));
+        golden.check("update-setup-option-fails", 1, &failing("option get"));
+        golden.check("update-setup-user-fails", 1, &failing("user create"));
+
+        wp_cli.not_installed();
+        let skipped = Stubs::nginx("-t", 2, NGINX_FAILS);
+        let skipped = skipped.e2sp(&["update", site.0, "--php", "8.5", "--ssl", "--setup"]);
+        golden.check("update-setup-skipped", 1, &skipped);
+        let reload = Stubs::nginx("-s reload", 1, NGINX_FAILS).e2sp(&switch("8.5"));
+        golden.check("update-setup-reload-fails", 1, &reload);
+        let wordpress = e2sp(&["update", site.0, "--wp", "--setup"]);
+        golden.check("update-setup-wp-exists", 1, &wordpress);
+
+        assert!(e2sp(&["update", site.0, "--ssl"]).status.success());
+        let config = std::fs::read_to_string(config_of(&site)).unwrap();
+        let disabled = config.replace("listen 443 ssl", "# listen 443 ssl");
+        std::fs::write(config_of(&site), disabled).unwrap();
+        golden.check("update-setup-http", 0, &e2sp(&setup));
+        std::fs::write(config_of(&site), config).unwrap();
+    });
+}

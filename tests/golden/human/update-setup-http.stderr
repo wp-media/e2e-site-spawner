@@ -1,0 +1,3 @@
+⚠ WordPress will use http://golden-up-setup.e2sp.test: the site's HTTPS block is not recognised as active (commented out, edited, or its certificate is not /etc/nginx/ssl/golden-up-setup.e2sp.test/fullchain.pem).
+  For https: restore the block, reload Nginx, then run: sudo e2sp update golden-up-setup.e2sp.test --ssl
+  If HTTPS works with another certificate: change both URLs in wp-admin > Settings > General.

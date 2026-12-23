@@ -1,0 +1,6 @@
+✗ WordPress seems to already exist for site 'golden-up-setup.e2sp.test'. Cannot update.
+  Found existing wp-config.php at: /var/www/html/golden-up-setup.e2sp.test/wp-config.php
+✗ setup skipped: a requested update step failed
+  --wp is not repeated: the site already has a wp-config.php.
+  Fix the cause, then run: sudo e2sp update golden-up-setup.e2sp.test --setup
+✗ Update of site 'golden-up-setup.e2sp.test' finished with errors.

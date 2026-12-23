@@ -224,7 +224,6 @@ impl FailingWpCli {
     /// Installs the script; `command` (e.g. `["user", "create"]`) fails.
     /// Panics if an earlier script was never restored.
     pub fn install(command: [&str; 2]) -> Self {
-        assert!(!Path::new(REAL_WP_CLI).exists(), "{REAL_WP_CLI} exists");
         let [group, action] = command;
         let script = format!(
             "<?php\n\
@@ -235,6 +234,13 @@ impl FailingWpCli {
              pcntl_exec(PHP_BINARY, ['{REAL_WP_CLI}', ...array_slice($argv, 1)]);\n\
              exit(99);\n"
         );
+        Self::replace(&script)
+    }
+
+    /// Puts the PHP `script` in place of the phar. Panics if an earlier one was
+    /// never restored.
+    fn replace(script: &str) -> Self {
+        assert!(!Path::new(REAL_WP_CLI).exists(), "{REAL_WP_CLI} exists");
         std::fs::rename(WP_CLI, REAL_WP_CLI).unwrap();
         let guard = Self;
         write_executable(Path::new(WP_CLI), script.as_bytes(), 0o755);
@@ -250,6 +256,119 @@ impl Drop for FailingWpCli {
         }
     }
 }
+
+/// Replaces the WP-CLI phar by a script that simulates an installed WordPress:
+/// offline, and in every state a test asks for. Its state is a set of files in
+/// [`SimulatedWpCli::STATE`]; tests and stubs change them during a run:
+///
+/// - `installed`, `multisite`: exist or not;
+/// - `installed-late`: exists if only `core install` finds it installed;
+/// - `siteurl`, `home`: the stored options, like every other option;
+/// - `<option>.used`: what WordPress uses instead (a plugin or constant);
+/// - `<option>.constant`: exists if a constant sets it;
+/// - `<option>.ignored`: exists if a write is dropped although it "succeeds";
+/// - `fails`: beginnings of the commands that fail, one per line;
+/// - `fails-after-update`: becomes `fails` after the first `option update`.
+///
+/// Restored on drop.
+pub struct SimulatedWpCli(FailingWpCli);
+
+impl SimulatedWpCli {
+    /// Directory of the state.
+    pub const STATE: &str = "/tmp/golden-wordpress";
+
+    /// Installs the script; WordPress is not installed yet. Panics if an earlier
+    /// script was never restored.
+    pub fn install() -> Self {
+        let guard = Self(FailingWpCli::replace(SIMULATED_WP_CLI));
+        std::fs::create_dir(Self::STATE).unwrap();
+        // WP-CLI runs as `www-data`.
+        make_writable(Path::new(Self::STATE), 0o777);
+        guard
+    }
+
+    /// Installs WordPress with the URLs `siteurl` and `home`; nothing else of
+    /// an earlier state is left.
+    pub fn installed(&self, siteurl: &str, home: &str) {
+        self.not_installed();
+        let state = [("installed", ""), ("siteurl", siteurl), ("home", home)];
+        state.iter().for_each(|(name, value)| self.set(name, value));
+    }
+
+    /// WordPress is not installed; nothing of an earlier state is left.
+    pub fn not_installed(&self) {
+        for entry in std::fs::read_dir(Self::STATE).unwrap() {
+            std::fs::remove_file(entry.unwrap().path()).unwrap();
+        }
+    }
+
+    /// Writes the state file `name`.
+    pub fn set(&self, name: &str, value: &str) {
+        let path = Path::new(Self::STATE).join(name);
+        std::fs::write(&path, value).unwrap();
+        make_writable(&path, 0o666);
+    }
+}
+
+impl Drop for SimulatedWpCli {
+    /// Removes the state; the phar is restored by [`FailingWpCli`].
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(Self::STATE);
+    }
+}
+
+/// Gives `path` the permission bits `mode`, whatever the umask is.
+fn make_writable(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, PermissionsExt::from_mode(mode)).unwrap();
+}
+
+/// The script of [`SimulatedWpCli`].
+const SIMULATED_WP_CLI: &str = r#"<?php
+chdir('/tmp/golden-wordpress');
+$read = fn($name) => is_file($name) ? file_get_contents($name) : '';
+$words = array_values(array_filter(array_slice($argv, 1), fn($word) => $word[0] !== '-'));
+$command = implode(' ', $words);
+foreach (array_filter(explode("\n", $read('fails'))) as $fails) {
+    if (str_starts_with($command, $fails)) {
+        fwrite(STDERR, "Error: injected\n");
+        exit(1);
+    }
+}
+$option = $words[2] ?? '';
+switch ("$words[0] $words[1]") {
+    case 'cli version':
+        exit("WP-CLI 3.0.1\n");
+    case 'core is-installed':
+        exit(is_file('installed') ? 0 : 1);
+    case 'core install':
+        if (is_file('installed') || is_file('installed-late')) {
+            exit("WordPress is already installed.\n");
+        }
+        touch('installed');
+        break;
+    case 'option get':
+        exit($read($option) . "\n");
+    case 'option update':
+        if (!is_file("$option.ignored")) {
+            file_put_contents($option, stream_get_contents(STDIN));
+        }
+        if (is_file('fails-after-update')) {
+            rename('fails-after-update', 'fails');
+        }
+        break;
+}
+if ($words[0] === 'eval') {
+    $urls = fn($name) => [
+        (int) is_file("$name.constant"),
+        bin2hex($read(is_file("$name.used") ? "$name.used" : $name)),
+        bin2hex($read($name)),
+    ];
+    $fields = ['E2SP-URLS', (int) is_file('multisite'), ...$urls('siteurl'), ...$urls('home')];
+    exit(implode(':', $fields) . "\n");
+}
+echo "Success\n";
+"#;
 
 /// A file moved out of the way; moved back on drop.
 pub struct MovedAway(pub &'static str);

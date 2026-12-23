@@ -1,0 +1,8 @@
+✗ Nginx configuration validation failed after updating; not reloading.
+Nginx error: 
+Nginx configuration validation failed:
+    | nginx: injected
+  The config file is back to its pre-update state, but acme.sh may already have reloaded Nginx with the new PHP version.
+  Once the Nginx configuration is valid, run: sudo nginx -t && sudo systemctl reload nginx
+  Files the successful steps created (certificates, WordPress) were kept.
+✗ Update of site 'golden-up-https.e2sp.test' finished with errors.

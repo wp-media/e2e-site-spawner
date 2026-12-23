@@ -1,0 +1,3 @@
+<DATE> [notice] <PID>: signal process started
+✗ WordPress is already installed on this site; --setup only finishes a fresh install
+✗ Update of site 'golden-up-setup.e2sp.test' finished with errors.

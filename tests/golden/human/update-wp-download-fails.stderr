@@ -1,0 +1,3 @@
+✗ Failed to install WordPress files: Failed to write file: Command failed with status exit status: 7: curl: injected
+  Ensure the site directory exists and is writable.
+✗ Update of site 'golden-up-wp.e2sp.test' finished with errors.

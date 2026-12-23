@@ -1,0 +1,13 @@
+✗ Nginx configuration validation failed after SSL update: Nginx configuration validation failed:
+    | nginx: injected
+✗ CRITICAL: Failed to revert Nginx configuration file: Failed to write file: '/etc/nginx/conf.d/golden-up-https.e2sp.test.conf': Permission denied (os error 13)
+  The Nginx configuration may be in an invalid state.
+  Manual intervention required to fix '/etc/nginx/conf.d/golden-up-https.e2sp.test.conf'.
+  SSL files kept in '/etc/nginx/ssl/golden-up-https.e2sp.test'.
+✗ A failed step left the Nginx config modified; restoring its pre-update state.
+✗ CRITICAL: Failed to revert Nginx configuration file: Failed to write file: '/etc/nginx/conf.d/golden-up-https.e2sp.test.conf': Permission denied (os error 13)
+  The Nginx configuration may be in an invalid state.
+  Manual intervention required to fix '/etc/nginx/conf.d/golden-up-https.e2sp.test.conf'.
+  Nginx was not reloaded and still runs the pre-update configuration.
+  Do not reload Nginx until `sudo nginx -t` passes again.
+✗ Update of site 'golden-up-https.e2sp.test' finished with errors.

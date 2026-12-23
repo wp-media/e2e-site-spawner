@@ -32,10 +32,10 @@ use crate::constants::{
 use crate::nginx;
 use crate::utils::acme_bin::{AcmeBinary, acme_binary, acme_command};
 use crate::utils::bounded_process::{self, Input};
-use crate::utils::diag;
+use crate::utils::diag::{self, error_line};
 use crate::utils::fs_atomic::rename_noreplace;
 use crate::utils::sites::get_sudo_user;
-use crate::utils::term::{err, out};
+use crate::utils::term::out;
 use crate::utils::untrusted::quoted_block;
 use colored::*;
 use std::fs;
@@ -1341,11 +1341,12 @@ pub fn rollback_acme_registration_best_effort(
             Ok(action)
         }
         Err(e) => {
-            err!("✗ Failed to remove '{}' from acme.sh: {}", site_name, e);
-            err!(
-                "  Run `acme.sh --remove -d {}` to stop its renewals.",
-                site_name
-            );
+            error_line(&format!(
+                "✗ Failed to remove '{site_name}' from acme.sh: {e}"
+            ));
+            error_line(&format!(
+                "  Run `acme.sh --remove -d {site_name}` to stop its renewals."
+            ));
             Err(e)
         }
     }
@@ -1378,7 +1379,7 @@ fn acme_tracking_note(site_name: &str, command: &str) -> String {
 /// * `command` - The e2sp subcommand that reuses it with `--ssl` (`spawn` or
 ///   `update`)
 pub fn print_acme_tracking_note(site_name: &str, command: &str) {
-    err!("{}", acme_tracking_note(site_name, command));
+    error_line(&acme_tracking_note(site_name, command));
 }
 
 /// Checks if SSL certificate files exist in the specified directory.
@@ -1478,7 +1479,7 @@ pub fn print_acme_tracking_note(site_name: &str, command: &str) {
 ///
 /// Works in conjunction with:
 /// - [`generate_ssl`] - Creates the certificates this function checks for
-/// - [`crate::cli::commands::update_site`] - Its `update_with_ssl` step uses this to
+/// - [`crate::cli::update::update_site`] - Its `update_with_ssl` step uses this to
 ///   prevent duplicate SSL setup
 /// - [`crate::cli::delete::delete_site`] - Should remove files this function checks
 ///

@@ -1,0 +1,3 @@
+✗ Cannot install WordPress: Failed to create directory: '/var/www/html/golden-up-wp.e2sp.test/wp-content' is a symbolic link; refusing to follow it
+  WordPress was not installed. Correct the path named above, then retry.
+✗ Update of site 'golden-up-wp.e2sp.test' finished with errors.

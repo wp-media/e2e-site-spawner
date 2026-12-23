@@ -1,0 +1,2 @@
+✗ Cannot add WordPress to site 'golden-up-no.e2sp.test': its database name 'wp_golden_up_no_e2sp_test' belongs to site 'golden.up.no.e2sp.test' ('.' and '-' both map to '_').
+  Nothing was changed; a site whose database name is free is needed.

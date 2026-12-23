@@ -1,0 +1,11 @@
+✗ SSL generation failed: Domain verification failed for 'golden-up-cert.e2sp.test'.
+Please ensure:
+• The domain is pointing to this server's IP
+• DNS has propagated (can take up to 48 hours)
+• Port 80 is accessible from the internet
+• The webroot path /var/www/html/golden-up-cert.e2sp.test exists and is accessible
+
+Error output:
+    | [e2sp-fake-acme] golden-up-cert.e2sp.test: Invalid status. Verification
+    | error details: injected by E2SP_FAKE_ACME_FAIL=issue
+✗ Update of site 'golden-up-cert.e2sp.test' finished with errors.
