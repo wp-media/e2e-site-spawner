@@ -202,6 +202,9 @@ mod tests {
             }
             let php = UpdatePart::Step(UpdateStep::Php(ver("8.3")));
             records.push(php, StepOutcome::Undone, vec![]);
+            // What another step left does not matter here.
+            let files = StepOutcome::Failed(StepError::partial(ErrorCode::DatabaseFailed));
+            records.push(UpdatePart::Step(wp_step()), files, vec![]);
             let second = StepError::undone(NginxConfigFailed, RolledBack);
             records.push_nginx_failure(second, vec![]);
             assert_eq!(recovery(&records, None), expected, "early: {early}");
@@ -248,6 +251,9 @@ mod tests {
             // Steps that undid their own changes.
             (run([FAILED, Skipped], None, &[true]), vec![]),
             (run([Unchanged, FAILED], None, &[true]), vec![]),
+            // Nor could nginx catch up.
+            (run([FAILED, Skipped], reload, &[]), vec![RELOAD_NGINX]),
+            (run([FAILED, Skipped], invalid, &[]), vec![]),
         ] {
             assert_eq!(recovery(&records, Some(DIR)), expected, "{records:?}");
             // The config refers to the certificates, or nobody can tell.

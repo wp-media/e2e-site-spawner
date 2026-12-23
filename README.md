@@ -692,7 +692,7 @@ Warnings: `acme_unusable` (acme.sh cannot be asked, but nothing on the disk says
 - Without any of `--php`, `--wp` and `--ssl` nothing is looked at, not even the name: `ok: true`, `steps: []`, everything but `site` is `null`.
 - `result` is `null` when the run was refused before its first step (`state` is `unchanged`) or hit a bug (`internal_error`).
 
-`steps` has every requested part in the order it ran (`php`, `wordpress`, `ssl`; an `ssl` that has nothing to do comes first), then `nginx_reload`, only if nginx could not be checked or reloaded (first, if that was needed before the steps), and `wordpress_urls`, only if `--ssl` met a WordPress that was there before:
+`steps` has every requested part in the order it ran (`php`, `wordpress`, `ssl`; an `ssl` that has nothing to do comes first), then `nginx_reload`, only if nginx could not be checked or reloaded (first, if that failed before the steps: `ssl` is then `skipped`, but another part can be `changed` and live), and `wordpress_urls`, only if `--ssl` met a WordPress that was there before:
 
 | `status` | Meaning |
 | --- | --- |
@@ -718,7 +718,7 @@ Warnings: `acme_unusable` (acme.sh cannot be asked, but nothing on the disk says
 | `php_unavailable`, `acme_unavailable`, `config_invalid`, `nginx_invalid`, `invalid_site_name`, `busy`, `lock_failed`, `usage`, `not_root`, `internal_error` | As for `spawn` |
 
 - **`rollback`** lists what was taken back, in order, `null` if nothing was: `nginx_config` (twice if a second try was needed), `ssl_directory` and `acme_registration` of a failed `ssl`, `database` of a failed `wordpress`.
-- **`recovery`** has at most two commands: the removal of certificates that this run made and nothing uses (else `--ssl` is refused with `leftovers_found`), and the reload of nginx. Everything else that is `partial` needs a person, e.g. WordPress files after a failed `wordpress`, which are among the files of the site.
+- **`recovery`** has at most two commands: the removal of certificates that this run made and nothing uses (else `--ssl` is refused with `leftovers_found`), and the reload of nginx. Everything else that is `partial` needs a person, e.g. WordPress files after a failed `wordpress`, which are among the files of the site. Only a config that was restored at the second try (two `nginx_config` entries, the last `ok`) is `partial` without anything to do for nginx.
 - **No complete document, or trying again:** run the same command again. What is done is `unchanged`, nginx is reloaded, and a switch of the WordPress URLs is finished. If the run was killed in the middle of a step, the repeat refuses what it finds, and a person must look: `already_enabled` or `database_exists` for `--wp` (with `wp-config.php` there, leave out the flag if the site works), `leftovers_found` or `filesystem_failed` for `--ssl` (`/etc/nginx/ssl/<site>` is left).
 
 | Warning of `update` | Meaning |

@@ -19,6 +19,7 @@ mod spawn_env;
 /// Root-test gates shared with `tests/integration_tests.rs`.
 mod support;
 
+use std::collections::BTreeSet;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -33,6 +34,10 @@ use support::{e2e_image_or_skip, fake_acme_or_skip, root_test_lock};
 
 /// Reloads nginx, as `recovery` says it.
 const RELOAD: &str = "nginx -t && nginx -s reload";
+
+/// nginx that checks the configuration, but never reloads it.
+const RELOADS_FAIL: &str = "[ \"$1\" != -s ] || { echo 'nginx: injected' >&2; exit 1; }\n\
+     exec /usr/sbin/nginx \"$@\"";
 
 /// The password e2sp writes into `wp-config.php`; the document leaves it out.
 const DB_PASSWORD: &str = "pleaseadvise";
@@ -57,6 +62,8 @@ fn document(out: &Output) -> Document<UpdateResult> {
         let known = ["changed", "unchanged", "undone", "skipped", "failed"];
         assert!(known.contains(&&*step.status), "{step:?}");
     }
+    let names: BTreeSet<&str> = steps.iter().map(|step| &*step.step).collect();
+    assert_eq!(names.len(), steps.len(), "a step is named once: {steps:?}");
     if let Some(error) = &document.error {
         assert!(log(out).contains(&error.message), "{out:?}");
         assert_error_follows(error, document.result.is_none(), &steps);
@@ -424,6 +431,26 @@ fn update_wordpress_as_root() {
         assert_eq!((error.recovery.len(), &error.rollback), (0, &None));
         // It was there before, and nobody asked whether it is installed.
         assert_eq!(installed(&result), Some(None));
+
+        // nginx has to catch up also after a failed step.
+        for (nginx, code, recovery) in [
+            (
+                Stubs::nginx("-s reload", 1, NGINX_FAILS),
+                "nginx_reload_failed",
+                vec![RELOAD.to_string()],
+            ),
+            (
+                Stubs::nginx("-t", 2, NGINX_FAILS),
+                "nginx_config_failed",
+                vec![],
+            ),
+        ] {
+            let (error, result) = failed(&nginx.e2sp(&args), "update_failed", "partial");
+            let expected = [("wordpress", "failed"), ("nginx_reload", "failed")];
+            assert_eq!(endings(&result), expected);
+            assert_eq!(result.steps[1].code.as_deref(), Some(code));
+            assert_eq!((error.recovery, error.rollback), (recovery, None));
+        }
     });
 }
 
@@ -534,6 +561,29 @@ fn update_ssl_as_root() {
         assert_eq!(endings(&result), not_loaded);
         assert_eq!(error.recovery, [RELOAD]);
 
+        // Only that reload fails: the one after `--php` makes everything live,
+        // but HTTPS was never judged.
+        let back = update_args(&site, &["--php", "8.5", "--ssl"]);
+        let with_php = [not_loaded[0], not_loaded[1], ("php", "changed")];
+        let out = Stubs::nginx("-s reload", 1, NGINX_FAILS).e2sp(&back);
+        let (error, result) = failed(&out, "nginx_reload_failed", "partial");
+        assert_eq!(endings(&result), with_php);
+        assert_site(&result, &https, "8.5", true);
+        assert_eq!(
+            (&error.recovery[..], &error.rollback),
+            (&[RELOAD.to_string()][..], &None)
+        );
+        recover(&error);
+        // Both fail: one entry has the lines of both.
+        let out = Stubs::new().with("nginx", RELOADS_FAIL).e2sp(&both);
+        let (error, result) = failed(&out, "nginx_reload_failed", "partial");
+        assert_eq!(endings(&result), with_php);
+        let failures = result.steps[0].messages.iter();
+        let injected = failures.filter(|line| line.contains("injected"));
+        assert_eq!(injected.count(), 2);
+        assert_eq!(error.recovery, [RELOAD]);
+        recover(&error);
+
         // The certificates are in use, so `recovery` must not remove them.
         respawn_static(&site);
         let out = e2sp_with_modes(&nginx_blocking_restore(4), &both);
@@ -626,7 +676,33 @@ fn update_resumes_the_url_switch_as_root() {
         ];
         assert_eq!(endings(&result), postponed);
         recover(&error);
+        // The same with `nginx -t`: there was no change to take back.
+        let out = Stubs::nginx("-t", 2, NGINX_FAILS).e2sp(&args);
+        let (error, result) = failed(&out, "nginx_config_failed", "partial");
+        assert_eq!(endings(&result), postponed);
+        assert_eq!((error.recovery.len(), error.rollback), (0, None));
         assert_eq!(endings(&updated(&ssl())), entries("changed"));
+
+        // Nothing to switch, but nginx did not load the HTTPS block: what was
+        // found out about WordPress is told all the same.
+        let not_loaded = |status| {
+            let args = update_args(&site, &["--ssl"]);
+            let out = Stubs::nginx("-s reload", 1, NGINX_FAILS).e2sp(&args);
+            let (_, result) = failed(&out, "nginx_reload_failed", "partial");
+            let expected = [
+                ("nginx_reload", "failed"),
+                ("ssl", "skipped"),
+                ("wordpress_urls", status),
+            ];
+            assert_eq!(endings(&result), expected);
+            warned(&out)
+        };
+        assert_eq!(not_loaded("unchanged"), [""; 0]);
+        wp_cli.set("fails", "eval");
+        assert_eq!(not_loaded("skipped"), ["wordpress_urls_unknown"]);
+        wp_cli.not_installed();
+        assert_eq!(not_loaded("unchanged"), [""; 0]);
+        wp_cli.installed(&https, &https);
 
         // The site changes its PHP version, for which there is no CLI then.
         let result = updated(&update(&site, &["--php", "8.3", "--ssl"]));
