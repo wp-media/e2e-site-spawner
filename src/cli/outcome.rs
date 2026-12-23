@@ -73,6 +73,10 @@ codes! {
         NotWordpress = "not_wordpress",
         /// `update --setup` on a site whose WordPress is installed.
         WordpressAlreadyInstalled = "wordpress_already_installed",
+        /// `update --setup` on a site whose database has tables, but no
+        /// installed WordPress. If `recovery` is set, it empties the database
+        /// and a repeat works; if not, a person must look.
+        WordpressIncomplete = "wordpress_incomplete",
         /// A file or directory cannot be read, created or changed.
         FilesystemFailed = "filesystem_failed",
         /// e2sp panicked: a bug.
@@ -687,7 +691,8 @@ pub struct CommandError {
     details: Vec<SafeText>,
     /// What this run left behind.
     state: SiteState,
-    /// Shell commands that finish or undo what this run touched.
+    /// Shell commands that finish or undo what this run touched, or that make a
+    /// repeat possible (`wordpress_incomplete`).
     recovery: Vec<String>,
     /// The rollback's steps, in the order they ran; `None` without a rollback.
     rollback: Option<Vec<RollbackStep>>,
@@ -782,8 +787,14 @@ impl CommandError {
         if self.recovery.is_empty() {
             return Vec::new();
         }
-        let what =
-            "  Something of this run is left. Run these commands at once, as root, in this order:";
+        let what = match self.state {
+            SiteState::Unchanged => {
+                "  Run these commands at once, as root, in this order, then try again:"
+            }
+            SiteState::RolledBack | SiteState::Partial => {
+                "  Something of this run is left. Run these commands at once, as root, in this order:"
+            }
+        };
         let commands = self.recovery.iter().map(|command| format!("    {command}"));
         std::iter::once(what.to_string()).chain(commands).collect()
     }
@@ -1102,6 +1113,16 @@ mod tests {
         assert_eq!(lost_document_lines(&with_output(Vec::new())), ["  a"]);
         let both = lost_document_lines(&with_output(vec!["rm -r /a".into()]));
         assert_eq!(both[1..], ["    rm -r /a", "  a"]);
+    }
+
+    /// Nothing is of this run then, so the text must not say so.
+    #[test]
+    fn commands_of_a_run_that_changed_nothing_allow_a_repeat() {
+        let state = SiteState::Unchanged;
+        let error = CommandError::new(ErrorCode::WordpressIncomplete, state, "x");
+        let lines = lost_document_lines(&Err(error.with_recovery(vec!["reset".into()])));
+        let what = "  Run these commands at once, as root, in this order, then try again:";
+        assert_eq!(lines, [what, "    reset"]);
     }
 
     /// `result`, `error` and the error's own warnings in one document.

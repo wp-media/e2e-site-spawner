@@ -284,8 +284,10 @@ fn apply_update(
     };
     let left = left_behind(&records, removable(&config, parts.new_registration));
     let acme = acme_path(acme_binary());
+    let mut recovery = recovery_commands(&left, &config, &acme);
+    recovery.extend_from_slice(setup.as_ref().map_or(&[], EndedSetup::recovery));
     Err(error
-        .with_recovery(recovery_commands(&left, &config, &acme))
+        .with_recovery(recovery)
         .with_output(with_lost_logins(report::failed(report), setup.as_ref())))
 }
 

@@ -1,0 +1,413 @@
+//! Looks into the database of a WordPress that cannot say whether it is
+//! installed: an installation that was interrupted before the site had its
+//! address in the options table leaves tables behind, and WordPress then refuses
+//! everything, its own installer included. A damaged site looks the same, so
+//! [`find_unfinished`](crate::utils::wp_tables::find_unfinished) also tells
+//! whether a reset of the database would lose anything.
+//!
+//! Every question goes through `wp db`, which reads `wp-config.php` but loads
+//! neither WordPress nor plugins: same server, account, database and client as
+//! [`reset_step`](crate::utils::wp_tables::reset_step), which is what the answers
+//! are about.
+
+use std::time::Duration;
+
+use crate::utils::db::validate_db_name;
+use crate::utils::wp_cli::{RunStep, WpCliStep};
+
+/// Limit of one query. Short, as they run after a failed check while the host
+/// is locked, and each one reads a few rows at most.
+const QUERY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Lets the MySQL client read the host's option files, e.g. for the path of the
+/// socket. WP-CLI skips them otherwise, and the client may then look elsewhere
+/// than PHP.
+const HOST_CLIENT_OPTIONS: &str = "--defaults";
+
+/// First the database that is in use, then its tables and views, one per line:
+/// kind, tab, name.
+const LIST_SQL: &str = "SELECT DATABASE(); SELECT table_type, table_name \
+     FROM information_schema.tables WHERE table_schema = DATABASE()";
+
+/// `table_type` of a real table, in contrast to a view or a sequence.
+const BASE_TABLE: &str = "BASE TABLE";
+
+/// Name of the options table, without the prefix.
+const OPTIONS: &str = "options";
+
+/// The other tables `core install` creates, without the prefix.
+const CORE_TABLES: [&str; 11] = [
+    "users",
+    "usermeta",
+    "termmeta",
+    "terms",
+    "term_taxonomy",
+    "term_relationships",
+    "commentmeta",
+    "comments",
+    "links",
+    "postmeta",
+    "posts",
+];
+
+/// A database that has tables, but no installed WordPress.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unfinished {
+    /// Name of the database, a valid one ([`validate_db_name`]).
+    pub database: String,
+    /// Name of the site's options table.
+    pub options_table: String,
+    /// Why a reset may lose something; `None` if it is proven that it cannot:
+    /// there is no options table, only other tables of WordPress, all empty.
+    pub doubt: Option<Doubt>,
+}
+
+/// Why it is not proven that a database holds nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Doubt {
+    /// The options table is there, but has no address of the site.
+    NoAddress,
+    /// There are tables or views that no `core install` with this prefix makes.
+    OtherTables,
+    /// A table has rows.
+    Rows,
+    /// Nobody can tell whether the tables have rows.
+    Unknown,
+}
+
+/// The tables of a database, from [`LIST_SQL`].
+#[derive(Debug, PartialEq, Eq)]
+struct Listing {
+    /// Name of the database.
+    database: String,
+    /// Kind and name of each table and view.
+    tables: Vec<(String, String)>,
+}
+
+impl Listing {
+    /// Parses the output of [`LIST_SQL`] (pure); `None` if it is anything else.
+    fn parse(stdout: &str) -> Option<Self> {
+        let mut lines = stdout.lines();
+        let database = lines.next()?.to_string();
+        validate_db_name(&database).ok()?;
+        let table = |line: &str| {
+            let (kind, name) = line.split_once('\t')?;
+            Some((kind.to_string(), name.to_string()))
+        };
+        let tables = lines.map(table).collect::<Option<_>>()?;
+        Some(Self { database, tables })
+    }
+
+    /// Whether there is a table or view `name`. In any letter case, as some
+    /// servers do not tell them apart.
+    fn has(&self, name: &str) -> bool {
+        let mut names = self.tables.iter().map(|(_, name)| name);
+        names.any(|table| table.eq_ignore_ascii_case(name))
+    }
+
+    /// Whether all are tables that `core install` makes with `prefix`, other than
+    /// the options table.
+    fn is_core_only(&self, prefix: &str) -> bool {
+        let is_core = |name: &str| {
+            let name = name.strip_prefix(prefix);
+            name.is_some_and(|name| CORE_TABLES.contains(&name))
+        };
+        let mut tables = self.tables.iter();
+        tables.all(|(kind, name)| kind == BASE_TABLE && is_core(name))
+    }
+
+    /// The query that answers `0` if no table has a row, else `1`.
+    ///
+    /// Only for tables of [`Self::is_core_only`], whose names need no escaping,
+    /// and not for an empty list.
+    fn any_row_sql(&self) -> String {
+        let has_row = |(_, name): &(String, String)| format!("EXISTS(SELECT 1 FROM `{name}`)");
+        let checks: Vec<String> = self.tables.iter().map(has_row).collect();
+        format!("SELECT {}", checks.join(" OR "))
+    }
+}
+
+/// Finds out whether the site's database has tables, but no installed WordPress.
+/// Only reads.
+///
+/// # Arguments
+///
+/// * `runner` - Runs WP-CLI for the site, whose `wp core is-installed` failed.
+///
+/// # Returns
+///
+/// `None` if that is not so (no tables, or the site has its address), or if the
+/// database cannot be asked. The cause of the failure is another one then.
+pub fn find_unfinished(runner: &impl RunStep) -> Option<Unfinished> {
+    let prefix = table_prefix(runner)?;
+    let listing = Listing::parse(&query(runner, LIST_SQL)?)?;
+    if listing.tables.is_empty() {
+        return None;
+    }
+    let options_table = format!("{prefix}{OPTIONS}");
+    let doubt = if listing.has(&options_table) {
+        if has_address(runner, &options_table)? {
+            return None;
+        }
+        Some(Doubt::NoAddress)
+    } else {
+        doubt_without_options(runner, &listing, &prefix)
+    };
+    Some(Unfinished {
+        database: listing.database,
+        options_table,
+        doubt,
+    })
+}
+
+/// `wp db reset --yes`: drops the database and creates it again, empty.
+pub fn reset_step() -> WpCliStep {
+    let args = ["db", "reset", "--yes", HOST_CLIENT_OPTIONS];
+    step("reset the database", &args)
+}
+
+/// Why the tables of a database without options table may hold something.
+///
+/// # Arguments
+///
+/// * `runner` - See [`find_unfinished`].
+/// * `listing` - The tables, at least one.
+/// * `prefix` - Of the site's tables.
+fn doubt_without_options(runner: &impl RunStep, listing: &Listing, prefix: &str) -> Option<Doubt> {
+    if !listing.is_core_only(prefix) {
+        return Some(Doubt::OtherTables);
+    }
+    match query_flag(runner, &listing.any_row_sql()) {
+        Some(false) => None,
+        Some(true) => Some(Doubt::Rows),
+        None => Some(Doubt::Unknown),
+    }
+}
+
+/// Whether the options table `table` has an address of the site, i.e. WordPress
+/// counts as installed; `None` if it cannot be read.
+fn has_address(runner: &impl RunStep, table: &str) -> Option<bool> {
+    let sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM `{table}` WHERE option_name = 'siteurl' AND option_value <> '')"
+    );
+    query_flag(runner, &sql)
+}
+
+/// The site's table prefix, from `wp-config.php`; `None` if it cannot be read, or
+/// is none that WordPress accepts.
+fn table_prefix(runner: &impl RunStep) -> Option<String> {
+    let args = ["config", "get", "table_prefix", "--type=variable"];
+    let stdout = runner.run(&step("read the table prefix", &args)).ok()?;
+    let prefix = stdout.trim_end();
+    let is_valid = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    (!prefix.is_empty() && prefix.chars().all(is_valid)).then(|| prefix.to_string())
+}
+
+/// The answer to `sql`, which selects a single truth value; `None` if there is no
+/// clear one.
+fn query_flag(runner: &impl RunStep, sql: &str) -> Option<bool> {
+    match query(runner, sql)?.trim_end() {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    }
+}
+
+/// What the MySQL client prints for `sql`, without column names; `None` if it
+/// fails. The error is dropped: the caller has a better one.
+fn query(runner: &impl RunStep, sql: &str) -> Option<String> {
+    let args = [
+        "db",
+        "query",
+        sql,
+        "--skip-column-names",
+        HOST_CLIENT_OPTIONS,
+    ];
+    runner.run(&step("look into the database", &args)).ok()
+}
+
+/// A WP-CLI command without input, limited by [`QUERY_TIMEOUT`].
+fn step(label: &str, args: &[&str]) -> WpCliStep {
+    WpCliStep {
+        label: label.to_string(),
+        args: args.iter().map(ToString::to_string).collect(),
+        stdin: None,
+        timeout: QUERY_TIMEOUT,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::bounded_process::truncated;
+    use crate::utils::wp_cli::WpCliError;
+    use std::cell::RefCell;
+
+    /// The site's WP-CLI: answers per question, `None` for a failure.
+    struct Site {
+        /// To `config get table_prefix`.
+        prefix: Option<&'static str>,
+        /// To [`LIST_SQL`].
+        list: Option<String>,
+        /// To every other query.
+        flag: Option<&'static str>,
+        /// The queries it was asked, apart from [`LIST_SQL`].
+        asked: RefCell<Vec<String>>,
+    }
+
+    impl RunStep for Site {
+        /// Answers `step`, which must be bounded and without input.
+        fn run(&self, step: &WpCliStep) -> Result<String, WpCliError> {
+            assert_eq!((step.timeout, &step.stdin), (QUERY_TIMEOUT, &None));
+            let args: Vec<&str> = step.args.iter().map(String::as_str).collect();
+            let answer = match args[..] {
+                ["config", "get", "table_prefix", "--type=variable"] => {
+                    self.prefix.map(String::from)
+                }
+                ["db", "query", sql, "--skip-column-names", "--defaults"] if sql == LIST_SQL => {
+                    self.list.clone()
+                }
+                ["db", "query", sql, "--skip-column-names", "--defaults"] => {
+                    self.asked.borrow_mut().push(sql.to_string());
+                    self.flag.map(String::from)
+                }
+                _ => panic!("{args:?}"),
+            };
+            answer.ok_or(WpCliError::Failed {
+                label: step.label.clone(),
+                status: 1,
+                stderr: "Error: no".into(),
+            })
+        }
+    }
+
+    /// A site whose database `wp_a_test` has `tables` and whose other queries
+    /// are answered by `flag`.
+    fn site(tables: &[&str], flag: Option<&'static str>) -> Site {
+        let lines = tables.iter().map(|name| format!("BASE TABLE\t{name}\n"));
+        Site {
+            prefix: Some("wp_\n"),
+            list: Some(format!("wp_a_test\n{}", lines.collect::<String>())),
+            flag,
+            asked: RefCell::default(),
+        }
+    }
+
+    /// The finding for the database of [`site`].
+    fn unfinished(doubt: Option<Doubt>) -> Option<Unfinished> {
+        Some(Unfinished {
+            database: "wp_a_test".into(),
+            options_table: "wp_options".into(),
+            doubt,
+        })
+    }
+
+    #[test]
+    fn only_empty_core_tables_without_options_leave_no_doubt() {
+        let started = ["wp_users", "wp_usermeta"];
+        for (flag, doubt) in [
+            (Some("0\n"), None),
+            (Some("1\n"), Some(Doubt::Rows)),
+            (Some("0\n0\n"), Some(Doubt::Unknown)),
+            (Some(""), Some(Doubt::Unknown)),
+            (Some("NULL\n"), Some(Doubt::Unknown)),
+            (None, Some(Doubt::Unknown)),
+        ] {
+            let site = site(&started, flag);
+            assert_eq!(find_unfinished(&site), unfinished(doubt), "{flag:?}");
+            let sql =
+                "SELECT EXISTS(SELECT 1 FROM `wp_users`) OR EXISTS(SELECT 1 FROM `wp_usermeta`)";
+            assert_eq!(*site.asked.borrow(), [sql]);
+        }
+    }
+
+    #[test]
+    fn every_core_table_is_known() {
+        let all = CORE_TABLES.map(|name| format!("wp_{name}"));
+        let all: Vec<&str> = all.iter().map(String::as_str).collect();
+        assert_eq!(find_unfinished(&site(&all, Some("0"))), unfinished(None));
+    }
+
+    /// Foreign tables are never queried: their names could hold anything.
+    #[test]
+    fn a_table_of_something_else_is_a_doubt() {
+        for other in [
+            "wp_shop_orders",
+            "b_users",
+            "users",
+            "WP_users",
+            "wp_`x",
+            "",
+        ] {
+            let site = site(&["wp_users", other], Some("0"));
+            assert_eq!(find_unfinished(&site), unfinished(Some(Doubt::OtherTables)));
+            assert!(site.asked.borrow().is_empty(), "{other}");
+        }
+        for kind in ["VIEW", "SEQUENCE", "SYSTEM VERSIONED"] {
+            let mut site = site(&[], Some("0"));
+            site.list = Some(format!("wp_a_test\n{kind}\twp_users\n"));
+            assert_eq!(find_unfinished(&site), unfinished(Some(Doubt::OtherTables)));
+        }
+    }
+
+    /// WordPress refuses with an options table without address as well.
+    #[test]
+    fn an_options_table_is_always_a_doubt_or_an_installed_site() {
+        for name in ["wp_options", "WP_Options"] {
+            let without = site(&["wp_users", name], Some("0\n"));
+            assert_eq!(
+                find_unfinished(&without),
+                unfinished(Some(Doubt::NoAddress))
+            );
+            let asked = without.asked.borrow();
+            assert!(asked[0].contains("`wp_options` WHERE option_name = 'siteurl'"));
+            // An empty one does not count for WordPress either.
+            assert!(asked[0].ends_with(" AND option_value <> '')"));
+        }
+        for answer in [Some("1\n"), None, Some("?")] {
+            let installed = site(&["wp_users", "wp_options"], answer);
+            assert_eq!(find_unfinished(&installed), None, "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn the_prefix_of_the_site_counts() {
+        let mut site = site(&["b_users"], Some("0"));
+        site.prefix = Some("b_\n");
+        let found = find_unfinished(&site).unwrap();
+        assert_eq!((&*found.options_table, found.doubt), ("b_options", None));
+    }
+
+    #[test]
+    fn whatever_cannot_be_asked_is_no_finding() {
+        assert_eq!(find_unfinished(&site(&[], Some("0"))), None);
+        for prefix in [None, Some(""), Some("\n"), Some("w`p"), Some("a\nb")] {
+            let mut site = site(&["wp_users"], Some("0"));
+            site.prefix = prefix;
+            assert_eq!(find_unfinished(&site), None, "{prefix:?}");
+        }
+        let cut = truncated("wp_a_test\nBASE TABLE\twp_us");
+        for list in [
+            "",
+            "NULL?\n",
+            "wp_a_test\nwp_users\n",
+            "Warning: x\nwp_a_test\n",
+            "Warning: x\nBASE TABLE\twp_users\n",
+            &cut,
+        ] {
+            let mut site = site(&[], Some("0"));
+            site.list = Some(list.into());
+            assert_eq!(find_unfinished(&site), None, "{list:?}");
+        }
+        let mut site = site(&[], Some("0"));
+        site.list = None;
+        assert_eq!(find_unfinished(&site), None);
+    }
+
+    #[test]
+    fn the_reset_asks_nothing_and_uses_the_same_client_options() {
+        let step = reset_step();
+        assert_eq!(step.args, ["db", "reset", "--yes", HOST_CLIENT_OPTIONS]);
+        assert_eq!(step.stdin, None);
+    }
+}

@@ -26,7 +26,7 @@ use crate::utils::diag::{self, error_line};
 use crate::utils::php::PhpVersion;
 use crate::utils::setup_profile::{NonAdminUser, SetupProfile};
 use crate::utils::term::err;
-use crate::utils::wp_cli::{RunStep, WpCli};
+use crate::utils::wp_cli::{RunStep, WpCli, WpCliStep};
 use crate::utils::wp_setup::{
     ADMIN_ROLE, Expectation, NonAdminState, Scheme, SetupStep, SiteUrl, SslOutcome, StepKind,
     WpSetupError, complete_admin_steps, is_installed_before, plan_setup, restore_roles_step,
@@ -34,6 +34,7 @@ use crate::utils::wp_setup::{
 };
 
 use super::end::{EndedSetup, SetupEnd};
+use super::incomplete::{Target, refine};
 use super::{
     LoginOutput, PreparedSetup, SetupCommand, announce_setup, non_admin_lines, password_text,
     prepare_setup, print_setup_done, print_setup_summary, role_line, setup_failure_lines,
@@ -102,7 +103,12 @@ pub fn prepare_update_setup(
     if target_check_needed(wp_requested, has_config) {
         // Only its secrets matter here, so any URL will do
         let plan = plan_setup(&prepared.resolved, &SiteUrl::new(Scheme::Http, site_name));
-        inspect_setup_target(&prepared.cli, has_config, &plan)
+        let target = Target {
+            site_name,
+            site_root,
+            then: "run the same e2sp command again.",
+        };
+        check_target(&prepared.cli, has_config, &plan, target)
             .map_err(|refusal| refusal.into_error(command))?;
     }
     Ok(prepared)
@@ -110,11 +116,13 @@ pub fn prepare_update_setup(
 
 /// Why setup must not run on a site.
 #[derive(Debug, PartialEq, Eq)]
-struct TargetRefusal {
+pub(super) struct TargetRefusal {
     /// Stable code.
-    code: ErrorCode,
-    /// The user-facing reason (without `✗`).
-    reason: String,
+    pub(super) code: ErrorCode,
+    /// The user-facing reason (without `✗`), one or more lines.
+    pub(super) reason: String,
+    /// The commands after which a repeat works; mostly none.
+    pub(super) recovery: Vec<String>,
 }
 
 impl TargetRefusal {
@@ -124,7 +132,7 @@ impl TargetRefusal {
             format!("✗ {}", self.reason),
             command.nothing_done().to_string(),
         ];
-        CommandError::refusal(self.code, &lines)
+        CommandError::refusal(self.code, &lines).with_recovery(self.recovery)
     }
 }
 
@@ -197,7 +205,13 @@ fn inspect_setup_target(
     has_wp_config: bool,
     plan: &[SetupStep],
 ) -> Result<(), TargetRefusal> {
-    let refusal = |code| move |reason| TargetRefusal { code, reason };
+    let refusal = |code| {
+        move |reason| TargetRefusal {
+            code,
+            reason,
+            recovery: Vec::new(),
+        }
+    };
     if !has_wp_config {
         return setup_precondition(false, false).map_err(refusal(ErrorCode::NotWordpress));
     }
@@ -205,6 +219,30 @@ fn inspect_setup_target(
         .map_err(|e| format!("cannot tell whether WordPress is installed: {e}"))
         .map_err(refusal(ErrorCode::SetupPreflightFailed))?;
     setup_precondition(true, installed).map_err(refusal(ErrorCode::WordpressAlreadyInstalled))
+}
+
+/// [`inspect_setup_target`] that recognizes an interrupted installation
+/// ([`incomplete::refine`](super::incomplete::refine)).
+///
+/// # Arguments
+///
+/// * `cli` - The site's WP-CLI.
+/// * `has_wp_config`, `plan` - See [`inspect_setup_target`].
+/// * `target` - The site.
+///
+/// # Errors
+///
+/// See [`inspect_setup_target`]; also `wordpress_incomplete`.
+fn check_target(
+    cli: &WpCli,
+    has_wp_config: bool,
+    plan: &[SetupStep],
+    target: Target,
+) -> Result<(), TargetRefusal> {
+    inspect_setup_target(cli, has_wp_config, plan).map_err(|refusal| match refusal.code {
+        ErrorCode::SetupPreflightFailed => refine(refusal, cli, target),
+        _ => refusal,
+    })
 }
 
 /// Whether `update --setup` may run after the update steps (pure, D13).
@@ -244,20 +282,32 @@ pub fn setup_allowed(any_step_failed: bool, finish_ok: bool) -> Result<(), &'sta
 ///
 /// # Returns
 ///
-/// How it ended; the text is already reported.
-fn run_update_setup(nginx_config: &NginxConfig, ctx: &UpdateSetupContext) -> SetupEnd {
+/// How it ended, and the commands after which a refused setup works; the text is
+/// already reported.
+fn run_update_setup(
+    nginx_config: &NginxConfig,
+    ctx: &UpdateSetupContext,
+) -> (SetupEnd, Vec<String>) {
     let setup = &ctx.setup;
-    let url = SiteUrl::new(ctx.scheme, &nginx_config.site_name);
-    let has_config = has_wp_config(Path::new(&nginx_config.root));
-    let plan = plan_setup(&setup.resolved, &url);
-    if let Err(refusal) = inspect_setup_target(&setup.cli, has_config, &plan) {
-        error_line(&format!("✗ {}", refusal.reason));
-        return SetupEnd::Refused(refusal.code);
-    }
     let site_name = &nginx_config.site_name;
-    apply_setup(&setup.cli, setup, &url, site_name, ctx.login, || {
+    let site_root = Path::new(&nginx_config.root);
+    let url = SiteUrl::new(ctx.scheme, site_name);
+    let plan = plan_setup(&setup.resolved, &url);
+    let rerun = update_setup_command(site_name, &[], &setup.profile_name);
+    let target = Target {
+        site_name,
+        site_root,
+        then: &format!("run: {rerun}"),
+    };
+    let checked = check_target(&setup.cli, has_wp_config(site_root), &plan, target);
+    if let Err(refusal) = checked {
+        error_line(&format!("✗ {}", refusal.reason));
+        return (SetupEnd::Refused(refusal.code), refusal.recovery);
+    }
+    let end = apply_setup(&setup.cli, setup, &url, site_name, ctx.login, || {
         show_login(setup, &url, ctx.login)
-    })
+    });
+    (end, Vec::new())
 }
 
 /// Shows the login of a finished setup where it belongs.
@@ -639,12 +689,7 @@ pub(in crate::cli) fn manual_step_lines(cli: &WpCli, step: &SetupStep) -> [Strin
 
 /// [`manual_step_lines`] for a run whose logins go to `login` (pure).
 fn step_lines(cli: &WpCli, step: &SetupStep, login: LoginOutput) -> [String; 2] {
-    let command = cli
-        .command_argv(&step.cli)
-        .iter()
-        .map(|arg| shell_quote(arg))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let command = shell_command(cli, &step.cli);
     match &step.cli.stdin {
         Some(value) if !step.stdin_secret => [
             format!("    # {}", step.cli.label),
@@ -665,6 +710,14 @@ fn step_lines(cli: &WpCli, step: &SetupStep, login: LoginOutput) -> [String; 2] 
             format!("    cd / && sudo {command}"),
         ],
     }
+}
+
+/// The exact command e2sp runs for `step`, quoted for a shell (pure). To be run
+/// as root from `/`; without what the step reads on stdin.
+pub(super) fn shell_command(cli: &WpCli, step: &WpCliStep) -> String {
+    let argv = cli.command_argv(step);
+    let quoted: Vec<String> = argv.iter().map(|arg| shell_quote(arg)).collect();
+    quoted.join(" ")
 }
 
 /// How to feed a step's secret stdin by hand (pure).
@@ -997,6 +1050,7 @@ pub(in crate::cli) fn setup_after_update(
         return EndedSetup {
             setup: prepared,
             end: SetupEnd::Skipped,
+            recovery: Vec::new(),
         };
     }
     let ctx = UpdateSetupContext {
@@ -1008,10 +1062,11 @@ pub(in crate::cli) fn setup_after_update(
         let text = format!("{} {}", "⚠".yellow(), http_fallback_warning(nginx_config));
         diag::warn(WarningCode::HttpsBlockInactive, None, &text);
     }
-    let end = run_update_setup(nginx_config, &ctx);
+    let (end, recovery) = run_update_setup(nginx_config, &ctx);
     EndedSetup {
         setup: ctx.setup,
         end,
+        recovery,
     }
 }
 
@@ -1243,11 +1298,13 @@ mod tests {
         let refusal = TargetRefusal {
             code: ErrorCode::NotWordpress,
             reason: "no".to_string(),
+            recovery: vec!["repair".to_string()],
         };
         let lines = ["✗ no", "Nothing was changed."].map(String::from);
         assert_eq!(
             refusal.into_error(SetupCommand::Update),
             CommandError::refusal(ErrorCode::NotWordpress, &lines)
+                .with_recovery(vec!["repair".to_string()])
         );
     }
 
@@ -1818,7 +1875,8 @@ mod tests {
             scheme: Scheme::Http,
             login: LoginOutput::Terminal,
         };
-        let refused = run_update_setup(&config, &ctx);
+        let (refused, recovery) = run_update_setup(&config, &ctx);
+        assert!(recovery.is_empty());
         assert_eq!(
             refused.failure(),
             Some((ErrorCode::NotWordpress, SiteState::Unchanged))
@@ -1910,7 +1968,13 @@ mod tests {
         let document = LoginOutput::Document;
         let end = apply_setup(&runner, &setup, &url(), SITE, document, shown);
         let lines = crate::utils::diag::take_error_lines();
-        (EndedSetup { setup, end }, lines)
+        let recovery = Vec::new();
+        let ended = EndedSetup {
+            setup,
+            end,
+            recovery,
+        };
+        (ended, lines)
     }
 
     /// Whichever step fails, and whatever the child printed: the lines never
