@@ -473,7 +473,7 @@ fn write_urls(runner: &impl RunStep, cli: &WpCli, plan: &UrlPlan, site_name: &st
     if report.failed.is_empty() {
         StepOutcome::Changed
     } else {
-        switch_failed(state_after_writes(&plan.changes, &written, &after))
+        switch_failed(state_after_writes(plan, &written, &after))
     }
 }
 
@@ -481,24 +481,21 @@ fn write_urls(runner: &impl RunStep, cli: &WpCli, plan: &UrlPlan, site_name: &st
 ///
 /// # Arguments
 ///
-/// * `changes` - What was to be written.
+/// * `plan` - What was to be written, and both rows before that.
 /// * `written`, `after` - From [`write_and_read_back`].
 ///
 /// # Returns
 ///
-/// `Unchanged` only if it is certain: every write failed, and no option holds
-/// its new value. A write that WP-CLI calls a success but WordPress does not
-/// show may have stored anything.
+/// `Unchanged` only if it is certain: every write failed, and both rows are
+/// what they were. Code of the site can store another value than the one it
+/// was given, or change the other option too, and still make the command fail.
 fn state_after_writes(
-    changes: &[UrlChange],
+    plan: &UrlPlan,
     written: &[Written],
     after: &Result<SiteUrls, WpCliError>,
 ) -> SiteState {
-    let untouched = |(change, written): (&UrlChange, &Written)| {
-        let after = after.as_ref();
-        written.is_err() && after.is_ok_and(|urls| verdict(change, urls) == Verdict::NotStored)
-    };
-    if changes.iter().zip(written).all(untouched) {
+    let rows_kept = after.as_ref().is_ok_and(|urls| urls.rows() == plan.rows);
+    if rows_kept && written.iter().all(Result::is_err) {
         SiteState::Unchanged
     } else {
         SiteState::Partial
@@ -1286,8 +1283,8 @@ mod tests {
 
     #[test]
     fn a_failed_switch_is_unchanged_only_if_nothing_can_be_written() {
-        let changes = pending().changes;
-        let state = |written: [Written; 2], after| state_after_writes(&changes, &written, &after);
+        let plan = pending();
+        let state = |written: [Written; 2], after| state_after_writes(&plan, &written, &after);
         let no = || Err(failed(1, "Error: no"));
         let old = || Ok(read_back((HTTP, HTTP), (HTTP, HTTP)));
         assert_eq!(state([no(), no()], old()), SiteState::Unchanged);
@@ -1296,6 +1293,13 @@ mod tests {
             ([no(), Ok(())], Ok(read_back((HTTP, HTTP), (HTTPS, HTTPS)))),
             // The row is new, although a plugin overrides it.
             ([no(), no()], Ok(read_back((HTTP, HTTPS), (HTTP, HTTP)))),
+            // The site's code stored something else, then failed the command.
+            (
+                [no(), no()],
+                Ok(read_back((HTTP, "https://www.example.com"), (HTTP, HTTP))),
+            ),
+            // The other option changed along with the first.
+            ([no(), no()], Ok(read_back((HTTP, HTTP), (HTTP, "")))),
             // A plugin changed the write, maybe to something else.
             ([Ok(()), no()], old()),
             // Nobody can tell.

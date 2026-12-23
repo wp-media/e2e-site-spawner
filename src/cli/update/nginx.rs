@@ -152,15 +152,16 @@ fn nginx_code(apply: NginxApply) -> Option<ErrorCode> {
     }
 }
 
-/// What the final restore of the config left (pure): `Partial` if it failed, or
-/// if the running Nginx may have the new PHP version although the config has
-/// not.
+/// What the final Nginx result left (pure): `Partial` if the running Nginx may
+/// differ from the config on the disk (a failed reload may have worked all the
+/// same, and the config may be of an earlier run; or it has the new PHP version
+/// although the config has not), or if the restore failed.
 fn nginx_state(apply: NginxApply, running: RunningNginx) -> SiteState {
     match (apply, running) {
-        (NginxApply::RestoreFailed, _) | (NginxApply::Restored, RunningNginx::MaybeNewPhp) => {
-            SiteState::Partial
-        }
-        _ => SiteState::Unchanged,
+        (NginxApply::ReloadFailed | NginxApply::RestoreFailed, _)
+        | (NginxApply::Restored, RunningNginx::MaybeNewPhp) => SiteState::Partial,
+        (NginxApply::NotNeeded | NginxApply::Reloaded, _)
+        | (NginxApply::Restored, RunningNginx::PreUpdate) => SiteState::Unchanged,
     }
 }
 
@@ -542,7 +543,7 @@ mod tests {
         for (apply, old_php, maybe_new_php) in [
             (NotNeeded, Unchanged, Unchanged),
             (Reloaded, Unchanged, Unchanged),
-            (ReloadFailed, Unchanged, Unchanged),
+            (ReloadFailed, Partial, Partial),
             (Restored, Unchanged, Partial),
             (RestoreFailed, Partial, Partial),
         ] {
@@ -660,8 +661,11 @@ mod tests {
         let (apply, records, config) = finish(&fails, true);
         assert_eq!((apply, &*config), (ReloadFailed, "changed"));
         assert_eq!(records.php(), Some(Changed));
-        let (code, _, text) = only_failure(&records);
-        assert_eq!(code, ErrorCode::NginxReloadFailed);
+        let (code, state, text) = only_failure(&records);
+        assert_eq!(
+            (code, state),
+            (ErrorCode::NginxReloadFailed, SiteState::Partial)
+        );
         assert_eq!(
             text,
             "✗ Failed to reload Nginx: status 1\n    | why\n  \

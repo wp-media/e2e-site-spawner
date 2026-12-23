@@ -738,7 +738,7 @@ mod tests {
 
         fn finish_nginx(&mut self, records: &mut Records) -> NginxApply {
             if !self.nginx.succeeded() {
-                let error = StepError::undone(ErrorCode::NginxReloadFailed, SiteState::Unchanged);
+                let error = StepError::partial(ErrorCode::NginxReloadFailed);
                 let lines = vec!["✗ nginx".to_string()];
                 records.push(UpdatePart::NginxReload, StepOutcome::Failed(error), lines);
             }
@@ -816,7 +816,7 @@ mod tests {
             (step(Unchanged), SslFailed, Unchanged, "✗ --ssl"),
             (step(RolledBack), SslFailed, RolledBack, "✗ --ssl"),
             (step(Partial), SslFailed, Partial, "✗ --ssl"),
-            (nginx, NginxReloadFailed, Unchanged, "✗ nginx"),
+            (nginx, NginxReloadFailed, Partial, "✗ nginx"),
             (urls(Unchanged), WordpressUrlsFailed, Unchanged, "✗ urls"),
             (urls(Partial), WordpressUrlsFailed, Partial, "✗ urls"),
             (setup(Unchanged), WordpressSetupFailed, Unchanged, "✗ setup"),

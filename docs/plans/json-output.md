@@ -74,9 +74,15 @@ Every field listed in this contract is always present; "no value" is `null` or `
 | `code` | string | Stable, see [codes](#codes) |
 | `message` | string | One line for people |
 | `details` | string array | More lines for people |
-| `state` | string | `unchanged`: this run changed nothing. `rolled_back`: it changed something, and all of it is undone. `partial`: a change remains (wanted or not), or e2sp cannot prove otherwise. **When in doubt: `partial`**. Exception, never counted: the shared, harmless WP-CLI state directory (`/var/cache/e2sp/wp-cli`), which `--setup` creates on first use and nothing removes |
+| `state` | string | `unchanged`: this run changed nothing. `rolled_back`: it changed something, and all of it is undone. `partial`: a change remains (wanted or not), or e2sp cannot prove otherwise. **When in doubt: `partial`**. Three harmless leftovers never count: see below |
 | `recovery` | string array | Shell commands, to run as root in order, that finish or undo **only what this run touched**. `[]`: nothing to run, or a person must look |
 | `rollback` | array or null | `[{step, ok, message}]` in execution order; `null` when no rollback ran |
+
+**Not counted in `state` (decided):** `unchanged` and `rolled_back` ignore exactly these three harmless leftovers:
+
+1. the shared WP-CLI state directory (`/var/cache/e2sp/wp-cli`), which `--setup` creates on first use and nothing removes;
+2. the HTTP-01 token in `<webroot>/.well-known/acme-challenge/` after an acme.sh that was killed at its time limit: public by design, and only acme.sh knows its name;
+3. the settings of an acme.sh registration from before the run (install paths, reload command), which a failed `--ssl` has updated.
 
 **Invariant: e2sp's rollback and `recovery` never destroy anything this run did not create.** So a failed spawn names its exact leftovers, e.g. `rm -r /var/www/html/<site>`, and never `e2sp delete --force`: that removes everything carrying the name, including an acme.sh registration that existed before. (`delete` itself removes what the user asked for; its recovery may repeat that command.)
 
@@ -628,7 +634,7 @@ This is the worst case: a language download that hangs after the database exists
 |---|---|
 | `Reloaded` | none |
 | `NotNeeded` | none if the reload described above works, or a step failed |
-| `ReloadFailed` | steps stay `changed` (it is on disk, not live); add `nginx_reload`, `failed`, `nginx_reload_failed` |
+| `ReloadFailed` | steps stay `changed` (it is on disk, not live); add `nginx_reload`, `failed`, `nginx_reload_failed`, always `partial`: also if no step changed anything (a resumed switch), as in `delete` and the toggles |
 | `Restored`, `RestoreFailed` after the combined `nginx -t` failed | add `nginx_reload`, `failed`, `nginx_config_failed` |
 | `Restored`, `RestoreFailed` because a step left the config modified | no extra entry: that step is already `failed` |
 | `Restored`, `RestoreFailed` with `RunningNginx::MaybeNewPhp` (`--php` changed the config, then acme.sh ran) | nginx may run the new PHP version although the file does not say so: see "Combining" |
@@ -646,7 +652,7 @@ This is the worst case: a language download that hangs after the database exists
 | WordPress not installed yet | `unchanged` | there is nothing to switch yet |
 | Site or WP-CLI cannot be asked | `skipped` | warning `wordpress_urls_unknown`; `ok: true`, exit 0 as today (decided): consumers check for `skipped`, see J6 |
 | Postponed because the reload failed | `skipped` | |
-| HTTPS not live (expired certificate included), or any URL not switched (write failed, read-back failed, a plugin overrides it) | `failed` | `wordpress_urls_failed`, state unchanged only if HTTPS is not live, or every write failed and no option holds its new value; else partial (also for an overridden value: the option was written) |
+| HTTPS not live (expired certificate included), or any URL not switched (write failed, read-back failed, a plugin overrides it) | `failed` | `wordpress_urls_failed`, state unchanged only if HTTPS is not live, or every write failed and both database rows are what they were; else partial (also for an overridden value: the option was written) |
 
 In a **resumed** switch and in the no-op the SSL step does not run (`UrlSwitch::replaces_ssl_step`, so it is not in `steps` of `update_site`): list `ssl` as `unchanged`, then `wordpress_urls` with what was found. If `--ssl` is refused (`UrlSwitch::Refused`), `ssl` fails with `already_enabled` and `wordpress_urls` still reports what was found; when the refusal is *because* the URLs cannot be read, the human text appears once, in `ssl`, and `wordpress_urls` is `skipped` with the `wordpress_urls_unknown` warning. Each URL is written independently, so a `failed` `wordpress_urls` may have switched one of them.
 

@@ -567,7 +567,7 @@ If all of them work after a `spawn`, nothing of the run is left and you can `spa
 
 Retry automatically only after `busy`, `wordpress_download_failed` and `database_failed`, a few times with a pause, and never while the state is `partial`. Do not loop on `ssl_failed`: Let's Encrypt limits failed attempts.
 
-`rollback` is `null` when none ran; a `step` is `nginx_config`, `site_directory`, `ssl_directory`, `acme_registration`, `database` or `nginx_reload`. A `message` that ends with a colon goes on in `details`. The shared WP-CLI state directory, which `--setup` creates on first use, never counts as a change.
+`rollback` is `null` when none ran; a `step` is `nginx_config`, `site_directory`, `ssl_directory`, `acme_registration`, `database` or `nginx_reload`. A `message` that ends with a colon goes on in `details`. Three harmless leftovers never count as a change, so `unchanged` and `rolled_back` are said in spite of them: the shared WP-CLI state directory, which `--setup` creates on first use; the public challenge file in `.well-known/acme-challenge/` after an acme.sh that was killed at its time limit; and the updated settings (install paths, reload command) of an acme.sh registration that existed before.
 
 | `error.code` of `spawn` | Cause |
 | --- | --- |

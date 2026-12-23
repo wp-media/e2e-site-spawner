@@ -338,7 +338,7 @@ Each one gets its own worktree, implementation, fresh audit, and merge.
 ### Shipped follow-ups
 - **Real acme.sh in the Docker e2e** (item D): image variant `ACME=pebble` (acme.sh 3.1.8 + Pebble 2.10.3, pinned) and CI job `E2E (nginx-pebble)`, 13 tests; design in [docker/README.md](../../docker/README.md#real-acmesh-pebble). Findings:
   - **Fixed:** since acme.sh 3.0.8 a refused validation is reported as `Verification error`, not `Verify error`, so e2sp no longer showed its DNS/port 80 checklist (`ssl::is_validation_failure` knows both; the fake had the old wording and hid it).
-  - A killed `--issue` (time limit or Ctrl-C) leaves its HTTP-01 token in `<webroot>/.well-known/acme-challenge/`: acme.sh removes it only itself, and later issuances remove only their own. `spawn`'s rollback and `delete` remove it with the site; after `update --ssl` it stays. Not a secret (public by design), harmless.
+  - A killed `--issue` (time limit or Ctrl-C) leaves its HTTP-01 token in `<webroot>/.well-known/acme-challenge/`: acme.sh removes it only itself, and later issuances remove only their own. `spawn`'s rollback and `delete` remove it with the site; after `update --ssl` it stays. Not a secret (public by design), harmless; `error.state` ignores it ([contract](json-output.md#envelope)).
   - Ctrl-C during `update --ssl` leaves the empty `/etc/nginx/ssl/<site>`: the next `--ssl` is refused, naming the directory to remove (unchanged: no rollback on Ctrl-C).
   - Refused validation, 429 and repeated `badNonce` end with acme.sh's reason quoted, and the new registration is removed; a single `badNonce` is retried by acme.sh.
 - **Non-admin user** (was item E; D16, setup step 6). Verified on WP-CLI 3.0.1 / WordPress 7.2:

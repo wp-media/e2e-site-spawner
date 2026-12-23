@@ -190,12 +190,18 @@ codes! {
 
 /// What a failed run left behind (`error.state`). Ordered: the greatest of
 /// several states is that of all of them together.
+///
+/// Three harmless leftovers never count, whatever the command:
+/// - the shared WP-CLI state directory ([`crate::constants::WP_CLI_STATE_DIR`]),
+///   which `--setup` creates on first use and nothing removes;
+/// - the public HTTP-01 token in the webroot after an acme.sh that was killed at
+///   its time limit;
+/// - the updated settings (install paths, reload command) of an acme.sh
+///   registration from before the run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SiteState {
-    /// This run changed nothing, apart from the shared, harmless WP-CLI state
-    /// directory ([`crate::constants::WP_CLI_STATE_DIR`]) that `--setup` creates
-    /// on first use and nothing ever removes.
+    /// This run changed nothing.
     Unchanged,
     /// This run changed something, and all of it is proven to be undone.
     RolledBack,
