@@ -51,11 +51,10 @@ fn tokenize(config: &str) -> Vec<Token> {
             '"' | '\'' => {
                 let mut word = String::new();
                 while let Some(inner) = chars.next().filter(|&inner| inner != c) {
-                    word.extend(if inner == '\\' {
-                        chars.next()
-                    } else {
-                        Some(inner)
-                    });
+                    match inner {
+                        '\\' => push_escaped(&mut word, chars.next()),
+                        _ => word.push(inner),
+                    }
                 }
                 tokens.push(Token::Word(word));
             }
@@ -63,6 +62,22 @@ fn tokenize(config: &str) -> Vec<Token> {
         }
     }
     tokens
+}
+
+/// Adds to `word` what nginx reads for a `\` followed by `next`: it drops the `\`
+/// only before a quote or another `\`, and knows `\t`, `\r` and `\n`; before
+/// anything else, a space included, it stays (measured with nginx 1.26).
+fn push_escaped(word: &mut String, next: Option<char>) {
+    match next {
+        Some(c @ ('"' | '\'' | '\\')) => word.push(c),
+        Some('t') => word.push('\t'),
+        Some('r') => word.push('\r'),
+        Some('n') => word.push('\n'),
+        other => {
+            word.push('\\');
+            word.extend(other);
+        }
+    }
 }
 
 /// The words of a config, without quotes, escapes and comments (pure).
@@ -85,7 +100,7 @@ fn unquoted_word(first: char, chars: &mut std::iter::Peekable<std::str::Chars<'_
     let mut current = Some(first);
     while let Some(c) = current {
         match c {
-            '\\' => word.extend(chars.next()),
+            '\\' => push_escaped(&mut word, chars.next()),
             _ => word.push(c),
         }
         let in_variable = c == '$';
@@ -327,10 +342,34 @@ mod tests {
         let config = "root \"/a b/c\"; # no /x\nserver{listen 80;} include d\\ e/*;";
         let words: Vec<String> = words(config).collect();
         let expected = [
-            "root", "/a b/c", "server", "listen", "80", "include", "d e/*",
+            "root", "/a b/c", "server", "listen", "80", "include", "d\\ e/*",
         ];
         assert_eq!(words, expected);
     }
+
+    /// Each pair as nginx 1.26 names the file of an `include` in its error.
+    #[test]
+    fn escapes_are_read_like_nginx_does() {
+        for (written, read) in [
+            (r"/d\ e", r"/d\ e"),
+            (r"/s\;b", r"/s\;b"),
+            (r"/o\{b", r"/o\{b"),
+            (r"/x\.b", r"/x\.b"),
+            (r"/b\\b", r"/b\b"),
+            (r"/a\\tb", r"/a\tb"),
+            (r"/q\'b", "/q'b"),
+            (r#"/q\"b"#, "/q\"b"),
+            (r"/t\tb", "/t\tb"),
+            (r"/r\rb", "/r\rb"),
+            (r"/n\nb", "/n\nb"),
+        ] {
+            for config in [written.to_string(), format!("\"{written}\"")] {
+                assert_eq!(words(&config).collect::<Vec<_>>(), [read], "{config}");
+            }
+        }
+        assert_eq!(words("a\\").collect::<Vec<_>>(), ["a\\"]);
+    }
+
     use crate::nginx::config::{NginxConfig, NginxProtocol};
 
     const SITE: &str = "example.com";
@@ -535,9 +574,9 @@ mod tests {
                 word("a#b"),
                 word("c;{#\"d"),
                 word("${x}y"),
-                word(";z"),
+                word("\\;z"),
                 Token::End,
-                word("~.php$"),
+                word("~\\.php$"),
                 Token::Open,
                 Token::Close,
             ]

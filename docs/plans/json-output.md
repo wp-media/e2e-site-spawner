@@ -457,7 +457,7 @@ This is the worst case: a language download that hangs after the database exists
 | `wordpress` | database exists | `database_exists` | unchanged; partial if it appeared after the check |
 | `wordpress` | database cannot be checked; its name is too long | `database_failed`; `invalid_site_name` | unchanged |
 | `wordpress` | download, or a damaged archive | `wordpress_download_failed` | partial: files may be there |
-| `wordpress` | an intact archive cannot be extracted (`tar -t` can read all of it: `sites::archive_is_intact`), e.g. no permission or a full disk; same in `spawn` | `filesystem_failed` | partial: files may be there |
+| `wordpress` | the archive cannot be written to `/tmp` (curl's exit code 23, e.g. a full disk), or an intact one cannot be extracted (`tar -t` can read all of it: `sites::archive_is_intact`), e.g. no permission or a full disk; same in `spawn` | `filesystem_failed` | partial: files may be there |
 | `wordpress` | database not created | `database_failed` | partial: files stay |
 | `wordpress` | `wp-config.php`, uploads directory or ownership | `filesystem_failed` | partial |
 | `ssl` | e2sp's HTTPS block is commented out (or only its `listen`), or not live (expired certificate included), or that cannot be checked | `https_not_working` | unchanged |

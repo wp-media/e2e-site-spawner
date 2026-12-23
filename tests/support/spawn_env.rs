@@ -203,8 +203,8 @@ impl TestLink {
     }
 }
 
-/// Runs `check` once per way in which the certificates in `ssl_dir` can be used
-/// through a symlink, while `config` is an nginx config that does so. nginx must
+/// Runs `check` once per way in which `ssl_dir` can be used through a symlink (its
+/// certificates, or as the place of the config itself), while `config` is an nginx config that does so. nginx must
 /// accept its whole configuration before and after `check`.
 pub fn with_linked_certificates(ssl_dir: &str, config: &str, check: impl Fn()) {
     let (parent, site) = ssl_dir.rsplit_once('/').unwrap();
@@ -224,6 +224,12 @@ pub fn with_linked_certificates(ssl_dir: &str, config: &str, check: impl Fn()) {
         check();
         accepted();
     }
+    let kept = format!("{ssl_dir}/e2sp-test-kept.conf");
+    let _kept = TestFile::create(&kept, "server { listen 81; }\n");
+    let _config = TestLink::create(&kept, config);
+    accepted();
+    check();
+    accepted();
 }
 
 /// Drops its database when it goes out of scope. Build it directly for one that
@@ -691,6 +697,12 @@ impl Stubs {
     /// The archive `wordpress.org` answers with is damaged.
     pub fn damaged_wordpress(self) -> Self {
         let script = "while [ \"$1\" != --output ]; do shift; done\necho '<html>' >\"$2\"";
+        self.with("curl", script)
+    }
+
+    /// The archive does not fit on the disk: the real curl finds it full.
+    pub fn full_download_disk(self) -> Self {
+        let script = "exec /usr/bin/curl -sS --output /dev/full file:///etc/passwd";
         self.with("curl", script)
     }
 
