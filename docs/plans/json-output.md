@@ -92,7 +92,7 @@ Every field listed in this contract is always present; "no value" is `null` or `
 
 - All free text (`message`, `details`, `messages`) goes through one type, `SafeText`: split on newlines, clean each line with the existing `utils::untrusted::clean_line` (removes whole ANSI escape sequences and control characters except tab, escapes bidi/invisible characters as `\u{…}`), trim each line and skip empty ones, cut each line at 4 KiB and the whole list at 64 KiB, ending with `[truncated]`. acme.sh, nginx and WP-CLI output is untrusted. Child output is captured up to 1 MiB per stream (`bounded_process::OUTPUT_LIMIT`), and error `Display` texts already quote it as `| ` lines, wrapped to 80 columns for the terminal (`clean_line` itself never wraps or cuts).
 - Passwords and other exact values are **never** cleaned or cut: a profile password may contain a tab.
-- A password appears only in a `password` field. stdout of any step with `SetupStep.stdin_secret` (admin and user passwords, but also custom options, which can be licence keys) is never shown anywhere: `--prompt` echoes the whole command with the password. e2sp drops it, and hides the secret in stderr.
+- A password appears only in a `password` field. stdout of any step with `SetupStep.stdin_secret` (admin and user passwords, but also custom options, which can be licence keys) is never shown anywhere: `--prompt` echoes the whole command with the password. e2sp drops it, and hides every secret of the run in what it quotes of WP-CLI's output.
 
 ### Situations
 
@@ -496,7 +496,7 @@ Every phase: validation suite and Docker e2e green; from J0.5 on the golden file
 - **Shipped:** `utils::diag` (`warn` prints and records, `record` only records, `take` drains; one list per thread). `main::with_document` drains it once, after `panic_guard`, and `outcome::with_warnings` puts it in front of the command's own warnings, after a failure and a panic too. `spawn_site` returns `Spawned`; `Spawned::report(json)` prints the login or hands it over. `SpawnReport` … `UserReport` in `cli::outcome`. README "Use from scripts and agents", `spawn --help`.
 - **Added to the spec (decided):**
   - The document escapes control characters from U+007F on, line separators (U+0085, U+2028, U+2029) and invisible or text-reversing characters as `\uXXXX`: some readers split lines there (Python's `splitlines`), terminals obey some. Parsed values are the same.
-  - A step's secret in WP-CLI's stderr becomes `***`, in human mode too (`WpCliError::redacted`): PHP of the site can write anything there. Only the exact value, from 8 characters on; an escaped or cut form is not recognized.
+  - A secret in the WP-CLI output of an error becomes `***`, in human mode too (`WpCliError::redacted`): PHP of the site can write anything there. Since J5.2a every secret of the run, not only the step's own. Only the exact value, from 8 bytes on; an escaped or cut form is not recognized.
   - A lost document of a success always says that the site was created and stays; with generated passwords, the reset commands follow. After a `partial` failure the `recovery` commands follow.
   - A deactivated site is `site_deactivated` with the `activate` hint also if its directory exists, as it normally does, in human mode too. An active config next to it, or a directory alone, is `site_exists`.
   - What nginx says about a failed reload is printed apart, so the document adds it: to `details`, and to the `nginx_reload` step of the rollback (`ReloadError::with_output`, `sites::StillLoaded`).

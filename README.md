@@ -655,7 +655,7 @@ Warnings: `acme_unusable` (acme.sh cannot be asked, but nothing on the disk says
 ### Passwords
 
 - **stdout holds secrets.** With `--setup` the document has the password of every user, exactly as it is, **also the ones set in `/etc/e2sp/config.toml`**: whoever may run e2sp with `sudo`, and every log that stores the document, gets them. They are only in the `password` fields, never on stderr, in messages or in process arguments.
-- **`***` in a message or on stderr** (without `--json` too) is a password or option value that WordPress or WP-CLI printed in an error. Only the exact value is hidden, from 8 characters on: an escaped or cut one stays visible.
+- **`***` in a message or on stderr** (without `--json` too) is a password or option value that WordPress or WP-CLI printed in an error. Every one of the run is hidden, whichever step printed it, but only as the exact value and from 8 bytes on: an escaped or cut one stays visible.
 - **A generated password is nowhere else.** After exit 3, stderr has a command per user that sets a new one.
 - Store the document with mode 0600, and do not print it in CI. In GitHub Actions, mask the passwords before any step can show them:
 

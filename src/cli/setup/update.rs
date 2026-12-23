@@ -31,8 +31,8 @@ use crate::utils::term::err;
 use crate::utils::wp_cli::{RunStep, WpCli, WpCliError};
 use crate::utils::wp_setup::{
     Expectation, NonAdminState, Scheme, SetupFailure, SetupStep, SiteUrl, SslOutcome, StepKind,
-    WpSetupError, is_installed, non_admin_state, plan_setup, run_setup, set_non_admin_role_step,
-    setup_scheme,
+    WpSetupError, is_installed, non_admin_state, plan_setup, run_plan_tracking,
+    set_non_admin_role_step, setup_scheme,
 };
 
 use super::{
@@ -335,29 +335,6 @@ fn never_started(error: &WpCliError) -> bool {
         | WpCliError::TimedOut { .. }
         | WpCliError::Unexpected { .. } => false,
     }
-}
-
-/// Runs `plan` fail-fast like [`run_setup`], also reporting where it stopped.
-///
-/// # Arguments
-///
-/// * `runner` - Executes the steps.
-/// * `plan` - From [`plan_setup`].
-///
-/// # Returns
-///
-/// `Ok(())` when every step succeeded.
-///
-/// # Errors
-///
-/// The index of the failed step in `plan` and its error.
-fn run_plan_tracking(
-    runner: &impl RunStep,
-    plan: &[SetupStep],
-) -> Result<(), (usize, WpSetupError)> {
-    plan.iter()
-        .enumerate()
-        .try_for_each(|(i, step)| run_setup(runner, std::slice::from_ref(step)).map_err(|e| (i, e)))
 }
 
 /// Lines reporting a failed `update --setup` step (pure).
