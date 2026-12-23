@@ -108,6 +108,7 @@ Build arg `ACME=pebble` replaces the fake by the real acme.sh, whose `--server l
 | `issue_and_renew` | chain up to Pebble's root, conf, no token left; `--renew` skips, `--renew --force` (what e2sp tells users) installs, reloads and serves the new certificate; `update --ssl` no-op |
 | `respawn_reuses_or_reissues` | `delete` → `--remove`; re-spawn restores the registration without any CA request; foreign webroot → `--issue --force` |
 | `refused_validation_reverts_{spawn,update}` | DNS failure: checklist shown, rollback, unregistered (or an older registration kept); re-run works |
+| `recovery_unregisters_an_undone_certificate` (`json-up-pebble.e2sp.test`) | `recovery` of an `update --ssl` that was taken back: `acme.sh --list` has the domain no more; a later `--ssl` works |
 | `failed_reload_reverts_spawn` | failing reload command: rollback; re-run reuses the certificate |
 | `rate_limit_reverts_spawn`, `bad_nonce` | 429 reason and retry time shown, rollback; one `badNonce` retried by acme.sh, 20 in a row end it (~23 s) |
 | `interrupted_issue_leaves_token`, `issue_timeout_leaves_token_and_rolls_back` | Ctrl-C and time limit during the challenge: no process left, but the HTTP-01 token stays in the webroot until `delete` (known, see the plan) |

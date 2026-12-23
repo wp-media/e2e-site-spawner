@@ -607,10 +607,11 @@ This is the worst case: a language download that hangs after the database exists
 - **What was taken back** is recorded where it happens (`diag::record_undone`: the one function that restores a config, and the removal of the SSL directory, the registration and the database), so the order is that of the run and no caller can forget it. `Records` collects it after each part.
 - **Corrected here while building it:** `url` (below), `recovery` also for the certificates of an `ssl` step whose own restore failed, and never after `RestoreFailed`; the `database` entry of `rollback`; `php_cli_fallback` is recorded in the URL switch too.
 - `delete` has a step type of its own (`Removal`).
-- **Known:** if an `ssl` step is undone at the end, the acme.sh registration stays, like the certificates, but `recovery` names only the certificates: the registration may be older than the run, and the next `--ssl` uses it. Without one, acme.sh goes on renewing.
+- **Registration:** if an `ssl` step is undone at the end, the acme.sh registration stays, like the certificates. `recovery` removes both, with the commands of `spawn` (`Left`), but the registration only if there was none before the run (`check_ssl_fits`). An older one now has this run's paths (README).
+- **Known:** `recovery` is `[]` if something could not be removed where it was being created, before the step had it: a new SSL directory whose mode could not be set (`Leftover`), a database whose grant failed. The log says what is left.
 - **Tests:** the rules as unit tests (`report.rs`, `failure.rs`), `tests/json_update.rs`, golden files in `tests/golden/json/update/`.
 
-**After the run, `ssl`, `php_version` and `url` are read from the config on disk**, never from the request: an undone change must not show up as done. `null` if unreadable. `ssl` and `php_version` use the detection of `list`. **`url` is `https` only if the HTTPS block is active** (`https_block_in`), as for `--setup`: with a disabled block `ssl` is `true`, as in `list`, but only `http` is sure to work. `wordpress`: `null` unless `--wp` or `--setup` was requested and `wp-config.php` exists at the end. With `--wp` alone: `installed: false` if this run added the files, also if a later part of the step failed, `null` if they were there before; `users: []`.
+**After the run, `ssl`, `php_version` and `url` are read from the config on disk**, never from the request: an undone change must not show up as done. `null` if unreadable. `ssl` and `php_version` use the detection of `list`. **`url` is `https` only if e2sp's HTTPS block is active on port 443 with e2sp's certificate** (`https_block_in`), as for `--setup`: with a disabled or edited block `ssl` is `true`, as in `list`, but only `http` is sure to work. `wordpress`: `null` unless `--wp` or `--setup` was requested and `wp-config.php` exists at the end. With `--wp` alone: `installed: false` if this run added the files, also if a later part of the step failed, `null` if they were there before; `users: []`.
 
 **No update requested** (:1865, before the name is even checked): `ok: true`, `steps: []`, everything else except `site` is `null`.
 
@@ -628,8 +629,8 @@ This is the worst case: a language download that hangs after the database exists
 | `wordpress` | download or extraction | `wordpress_download_failed` | partial: files may be there |
 | `wordpress` | database not created | `database_failed` | partial: files stay |
 | `wordpress` | `wp-config.php`, uploads directory or ownership | `filesystem_failed` | partial |
-| `ssl` | HTTPS block exists but is disabled, edited, not live (expired certificate included), or the WordPress URLs cannot be read | `already_enabled` | unchanged |
-| `ssl` | SSL directory exists without an HTTPS block | `leftovers_found` | unchanged |
+| `ssl` | HTTPS block exists but is disabled, edited, not e2sp's, not live (expired certificate included), the config refers to the SSL directory (`ExistingSsl`), or the WordPress URLs cannot be read | `already_enabled` | unchanged |
+| `ssl` | SSL directory exists and the config does not refer to it | `leftovers_found` | unchanged |
 | `ssl` | registration cannot be checked | `ssl_failed` | unchanged |
 | `ssl` | SSL directory not created | `filesystem_failed` | unchanged; partial with `Leftover` |
 | `ssl` | certificate not issued or installed | `ssl_failed` | rolled_back; partial if the directory or the new registration stayed |
@@ -637,7 +638,7 @@ This is the worst case: a language download that hangs after the database exists
 | `ssl` | `nginx -t` fails with the HTTPS block | `nginx_config_failed` | same |
 
 - PHP already at that version: `unchanged`, no error, but see the next point. SSL not tried because PHP failed: `skipped`, not a failure of its own.
-- **nginx always gets a reload in this run (shipped, J5.2a).** If no step changed the config, `update` runs `cli::catch_up` as `delete` and the toggles do: silent if it works, human mode too, not for "no update requested"; before `wordpress_urls` and `setup`. Else the repeat of a run that ended before its reload says "nothing to change" while nginx runs the old PHP version. Also if a step failed (`--php X --wp` on a site that has WordPress), unless that step left the config modified. If it fails: step `nginx_reload`, `failed`, with its code; state `partial`; `recovery`: see "Combining".
+- **nginx always gets a reload in this run (shipped, J5.2a).** If no step changed the config, `update` runs `cli::catch_up` as `delete` and the toggles do: silent if it works, human mode too, not for "no update requested"; before `wordpress_urls` and `setup`. Else the repeat of a run that ended before its reload says "nothing to change" while nginx runs the old PHP version. Also if a step failed (`--php X --wp` on a site that has WordPress), unless that step left the config modified. If it fails (and is no known fault, see `CheckFailed` below): step `nginx_reload`, `failed`, with its code; state `partial`; `recovery`: see "Combining".
   - **With `--ssl` on an existing HTTPS block, the reload comes before `check_site_https`** (`UrlSwitch::prepare`), and not again at the end. If it fails, nobody can tell whether HTTPS works: `nginx_reload` is `failed` as above and `ssl` `skipped` (`UrlSwitch::NotLoaded`); the other steps still run.
   - **At most one `nginx_reload` entry per run:** if the reload after the steps fails too, it joins the first (messages of both in order, the later code, the worse state). If only the first failed, the entry stays, next to e.g. a `php: changed` that is live by then: exit 1 is right, as HTTPS was never judged.
 - **`--ssl` on a site that already serves HTTPS is a no-op** (exit 0, `UrlSwitch::AlreadyEnabled`): `ssl` is `unchanged`, `ok: true`. Same with other flags, `--setup` included. Only the refusals in the table give `already_enabled` (exit 1).
@@ -648,7 +649,7 @@ This is the worst case: a language download that hangs after the database exists
 |---|---|
 | `Reloaded` | none |
 | `NotNeeded` | none of its own: the reload was done or tried before the steps |
-| `CheckFailed`: no step changed the config (a resumed switch included), but `nginx -t` fails; nothing is restored | add `nginx_reload`, `failed`, `nginx_config_failed`, `partial` |
+| `CheckFailed`: no step changed the config (a resumed switch included), but `nginx -t` fails; nothing is restored | add `nginx_reload`, `failed`, `nginx_config_failed`, `partial`. **Nothing if a step met that fault already** (`nginx_config_failed`, config restored) and no other step is `unchanged` in the belief that nginx runs the file (`check_failure_is_known`): the same fault gives the same document, whenever it begins |
 | `ReloadFailed` | steps stay `changed` (it is on disk, not live); add `nginx_reload`, `failed`, `nginx_reload_failed`, always `partial`: also if no step changed anything (a resumed switch), as in `delete` and the toggles |
 | `Restored`, `RestoreFailed` after the combined `nginx -t` failed | add `nginx_reload`, `failed`, `nginx_config_failed` |
 | `Restored`, `RestoreFailed` because a step left the config modified | no extra entry: that step is already `failed`. It stays `partial` even if this retry worked, so `partial` can come with `recovery: []` |
@@ -660,7 +661,7 @@ This is the worst case: a language download that hangs after the database exists
 
 | Outcome | Status | Also |
 |---|---|---|
-| Not requested, static site, `ssl` failed or undone, WordPress added in this run, `--setup` given | no entry | |
+| Not requested, static site, `ssl` failed or undone, WordPress added in this run (also by a `wordpress` step that failed after it wrote `wp-config.php`), `--setup` given | no entry | |
 | All switchable URLs switched | `changed` | warning `wordpress_url_kept` per URL left on purpose |
 | Nothing to switch | `unchanged` | same warnings |
 | Multisite | `unchanged` | warning `wordpress_multisite` |
@@ -675,7 +676,7 @@ In a **resumed** switch and in the no-op the SSL step does not run (`UrlSwitch::
 - `error.code`: the code of the only `failed` entry, or `update_failed` with several. `skipped` and `undone` do not count.
 - `message`: the first line of the first `failed` entry; `details`: the other error lines in order.
 - `state`: `partial` if any entry is `changed`, if a failed one is `partial`, if `ssl` was undone (its files stay), if the restore failed or with `MaybeNewPhp` after a restore; else `rolled_back` if anything was undone or rolled back; else `unchanged`.
-- `recovery`: after `ReloadFailed`, a failed reload before the steps (also if a second failure joined it and has another code), or `Restored` with `MaybeNewPhp`, `nginx -t && nginx -s reload`. After `Restored` with an `ssl` step that is undone, or whose own restore had failed (it keeps the certificates then), first `rm -r /etc/nginx/ssl/<site>`, but only if the config no longer refers to it (`ssl_dir_referenced`). Else `[]`, and always after a failed last restore: a person must repair the config.
+- `recovery`: after `ReloadFailed`, a failed reload before the steps (also if a second failure joined it and has another code), or `Restored` with `MaybeNewPhp`, `nginx -t && nginx -s reload`. After `Restored` with an `ssl` step that is undone, or whose own restore had failed (it keeps the certificates then), before that `acme.sh --remove -d <site>` (only a registration of this run) and `rm -r /etc/nginx/ssl/<site>`, both only if the config no longer refers to the directory (`removable`). A failed step: the same commands, or those for the database, for each failed entry of `rollback`. Else `[]`, and always after a failed last restore: a person must repair the config.
 - `error.rollback`: what was taken back, in execution order; `null` if nothing was tried. `rolled_back` never comes with `null`, as in the other commands. The same shape and step codes as for `spawn`:
 
 | What ran | Entries |

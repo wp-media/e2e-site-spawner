@@ -111,7 +111,8 @@ pub(super) enum SslRefusal {
 pub(super) struct UpdateRun {
     /// Outcome of the `--ssl` step.
     ssl: SslOutcome,
-    /// `--wp` added WordPress in this run, so it cannot be installed yet.
+    /// `--wp` added WordPress in this run, maybe not completely, so it cannot be
+    /// installed yet.
     wordpress_added: bool,
     /// Where the final apply left Nginx.
     apply: NginxApply,
@@ -127,7 +128,9 @@ impl UpdateRun {
     pub(super) fn collect(records: &Records, apply: NginxApply) -> Self {
         Self {
             ssl: update_ssl_outcome(records),
-            wordpress_added: records.wordpress() == Some(StepOutcome::Changed),
+            wordpress_added: records
+                .wordpress()
+                .is_some_and(StepOutcome::may_have_added_wordpress),
             apply,
         }
     }
@@ -1319,6 +1322,9 @@ mod tests {
                 ..run(NginxApply::Reloaded)
             }
         );
+        // A later part of `--wp` failed.
+        let partly = StepOutcome::Failed(StepError::partial(ErrorCode::FilesystemFailed));
+        assert_eq!(collect(&[ok, partly, ok]), collect(&[ok, ok, ok]));
         // An existing WordPress refused `--wp`: it may well be installed.
         assert_eq!(collect(&[ok, PRESENT, ok]), run(NginxApply::Reloaded));
         assert_eq!(collect(&[ok, ok, FAILED]).ssl, SslOutcome::Failed);

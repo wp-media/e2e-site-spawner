@@ -9,12 +9,16 @@ use super::nginx::{read_nginx_config_backup, restore_nginx_config};
 use crate::cli::commands::leftover_hint;
 use crate::cli::outcome::{ErrorCode, RollbackStep, SiteState, StepCode, WarningCode};
 use crate::cli::update_steps::StepError;
+use crate::constants::NGINX_CONF_PREFIX;
+use crate::nginx::conf_scan::config_uses_path;
 use crate::nginx::config::{ConfigCheckError, validate_nginx_configuration};
-use crate::nginx::{self, append_to_nginx_file, check_if_https_in_nginx_config_file};
+use crate::nginx::https_block::has_tls;
+use crate::nginx::{self, append_to_nginx_file};
 use crate::utils::diag::{self, error_line};
 use crate::utils::sites::{self, FileCreationError, get_sudo_user};
 use crate::utils::ssl::{self, AcmeRollbackAction};
 use crate::utils::term::out;
+use crate::utils::wp_setup::config_has_https;
 
 /// The programs the step runs. A trait, so that the tests can make each of them
 /// fail.
@@ -55,6 +59,29 @@ impl SslHost for Host {
     }
 }
 
+/// Refuses a site that has SSL already, before anything is changed.
+///
+/// # Arguments
+///
+/// * `host` - Runs acme.sh.
+/// * `nginx_config` - The site; see [`update_with_ssl`].
+///
+/// # Returns
+///
+/// Whether acme.sh tracks the site already.
+///
+/// # Errors
+///
+/// Already printed: [`refuse_existing_ssl`], [`acme_registration_before_update`].
+pub(super) fn check_ssl_fits(
+    host: &impl SslHost,
+    nginx_config: &nginx::config::NginxConfig,
+) -> Result<bool, StepError> {
+    refuse_existing_ssl(nginx_config, &nginx_config.ssl_dir())?;
+    out!("Attempting to enable SSL for this site...");
+    acme_registration_before_update(host, &nginx_config.site_name)
+}
+
 /// Adds SSL/HTTPS support to an existing HTTP-only site.
 ///
 /// Issues a Let's Encrypt certificate, installs it into the site's SSL
@@ -68,11 +95,11 @@ impl SslHost for Host {
 /// * `nginx_config` - The site's Nginx configuration; must be built with SSL
 ///   enabled so `ssl_root` is set, and with the site's resolved PHP version
 ///   (see [`super::update_site`]) so the HTTPS block matches the HTTP block.
+/// * `registered_before` - From [`check_ssl_fits`].
 ///
 /// # Errors
 ///
-/// Already printed, see Rollback Behavior: `already_enabled` or
-/// `leftovers_found` ([`refuse_existing_ssl`]); `ssl_failed` without a
+/// Already printed, see Rollback Behavior: `ssl_failed` without a
 /// certificate; `filesystem_failed` if the directory or the config cannot be
 /// changed; `nginx_config_failed` if `nginx -t` rejects the HTTPS block. If the
 /// block could not be taken out again the failure is `ConfigLeftModified`, and
@@ -80,8 +107,7 @@ impl SslHost for Host {
 ///
 /// # Process Flow
 ///
-/// 1. **Pre-flight**: refuses if certificate files or an HTTPS block already
-///    exist.
+/// 1. **Pre-flight**: [`check_ssl_fits`], called before.
 /// 2. **Certificate**: creates `/etc/nginx/ssl/{site_name}/` (mode 750), issues
 ///    and installs the certificate via [`ssl::generate_ssl`], then hands the
 ///    directory to `{sudo_user}:root` (a failure here is reported, not fatal).
@@ -127,22 +153,18 @@ impl SslHost for Host {
 ///
 /// # See Also
 ///
-/// * [`check_if_https_in_nginx_config_file`] - Detects an existing HTTPS block
+/// * [`ExistingSsl::find`] - Detects an existing HTTPS block
 /// * [`validate_nginx_configuration`] - Validates Nginx syntax
 pub(super) fn update_with_ssl(
     host: &impl SslHost,
     nginx_config: &nginx::config::NginxConfig,
+    registered_before: bool,
 ) -> Result<(), StepError> {
     let site_name = &nginx_config.site_name;
 
     // Invariant: update_site builds the config with SSL enabled, so ssl_root is Some
     let ssl_root = nginx_config.ssl_root.as_ref().unwrap();
 
-    refuse_existing_ssl(nginx_config, ssl_root)?;
-
-    out!("Attempting to enable SSL for this site...");
-
-    let registered_before = acme_registration_before_update(host, site_name)?;
     create_ssl_directory(ssl_root)?;
     let undo = || undo_certificate(host, site_name, ssl_root, registered_before);
     if let Err(e) = host.issue(nginx_config) {
@@ -227,6 +249,61 @@ fn undone_state(ssl_root: &str, released: bool) -> SiteState {
     }
 }
 
+/// What a site's config already has of SSL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExistingSsl {
+    /// An HTTPS block: e2sp's, in whatever state, or another one on any port.
+    Block,
+    /// Only a mention of the site's SSL directory, maybe in a comment.
+    Mention,
+}
+
+impl ExistingSsl {
+    /// Looks for it (pure).
+    ///
+    /// # Arguments
+    ///
+    /// * `config` - The site's Nginx config.
+    /// * `ssl_root` - Its SSL directory.
+    fn find(config: &str, ssl_root: &str) -> Option<Self> {
+        if config_has_https(config) || has_tls(config) {
+            Some(Self::Block)
+        } else if config_uses_path(config, ssl_root, NGINX_CONF_PREFIX) {
+            Some(Self::Mention)
+        } else {
+            None
+        }
+    }
+
+    /// Why `--ssl` is refused, and what to do (pure). The directory may only be
+    /// removed once the config does not name it any more.
+    ///
+    /// # Arguments
+    ///
+    /// * `site_name` - The site.
+    /// * `ssl_root` - Its SSL directory.
+    fn refusal(self, site_name: &str, ssl_root: &str) -> [String; 2] {
+        let (found, remedy) = match self {
+            Self::Block => (
+                "has an HTTPS block".to_string(),
+                format!(
+                    "If that block is commented out, edited or uses a certificate other than {ssl_root}/fullchain.pem: restore it (or remove it and {ssl_root}), run"
+                ),
+            ),
+            Self::Mention => (
+                format!("refers to {ssl_root}"),
+                "Take those lines out of the config (comments too), run".to_string(),
+            ),
+        };
+        [
+            format!(
+                "✗ SSL seems to already exist for site '{site_name}' (its config {found}). Cannot update."
+            ),
+            format!("  {remedy} `sudo nginx -t && sudo systemctl reload nginx`, then retry."),
+        ]
+    }
+}
+
 /// Refuses `update --ssl` when SSL was (partially) set up already, before
 /// anything is changed.
 ///
@@ -237,21 +314,20 @@ fn undone_state(ssl_root: &str, released: bool) -> SiteState {
 ///
 /// # Errors
 ///
-/// Already reported: `already_enabled` when the config has an HTTPS block;
-/// `leftovers_found` when only certificate files exist (e.g. kept by a
-/// restore), naming the directory to remove.
+/// Already reported: `already_enabled` if the config has something of SSL
+/// ([`ExistingSsl`]); `leftovers_found` when only certificate files exist (e.g.
+/// kept by a restore), naming the directory to remove, which the config then
+/// certainly does not use; `filesystem_failed` if the config cannot be read.
 fn refuse_existing_ssl(
     nginx_config: &nginx::config::NginxConfig,
     ssl_root: &str,
 ) -> Result<(), StepError> {
     let site_name = &nginx_config.site_name;
-    if check_if_https_in_nginx_config_file(&nginx_config.nginx_config_file_path) {
-        error_line(&format!(
-            "✗ SSL seems to already exist for site '{site_name}' (its config has an HTTPS block). Cannot update."
-        ));
-        error_line(&format!(
-            "  If that block is commented out, edited or uses a certificate other than {ssl_root}/fullchain.pem: restore it (or remove it and {ssl_root}), run `sudo nginx -t && sudo systemctl reload nginx`, then retry."
-        ));
+    let config = read_nginx_config_backup(nginx_config)
+        .map_err(|()| StepError::unchanged(ErrorCode::FilesystemFailed))?;
+    if let Some(existing) = ExistingSsl::find(&config, ssl_root) {
+        let lines = existing.refusal(site_name, ssl_root);
+        lines.iter().for_each(|line| error_line(line));
         return Err(StepError::already_enabled());
     }
     if ssl::check_if_ssl_files_exist(ssl_root) {
@@ -650,7 +726,6 @@ mod tests {
             refuse_existing_ssl(&config, &ssl_root),
             Err(StepError::unchanged(ErrorCode::LeftoversFound))
         );
-        // What `check_if_https_in_nginx_config_file` looks for.
         let https = "server {}\nserver { listen 443 ssl; ssl_certificate /x/fullchain.pem; }";
         fs::write(&config.nginx_config_file_path, https).unwrap();
         assert_eq!(
@@ -662,6 +737,53 @@ mod tests {
             refuse_existing_ssl(&config, &ssl_root),
             Err(StepError::already_enabled())
         );
+    }
+
+    #[test]
+    fn existing_ssl_is_a_block_or_a_mention_of_the_directory() {
+        const DIR: &str = "/etc/nginx/ssl/x.com";
+        use ExistingSsl::{Block, Mention};
+        let disabled = format!("server {{}}\n{NGINX_HTTPS_CONFIG_MARKER}\n# server {{}}\n");
+        for (config, expected) in [
+            ("server { listen 80; }", None),
+            ("# listen 443 ssl; ssl_certificate /etc/other.pem", None),
+            ("# /etc/nginx/ssl/x.com.old/fullchain.pem", None),
+            (&*disabled, Some(Block)),
+            ("server { listen 8443 ssl; }", Some(Block)),
+            ("server { ssl_certificate /etc/other.pem; }", Some(Block)),
+            ("# /etc/nginx/ssl/x.com/fullchain.pem", Some(Mention)),
+            ("server { root ssl/x.com; }", Some(Mention)),
+        ] {
+            assert_eq!(ExistingSsl::find(config, DIR), expected, "{config}");
+        }
+        for existing in [Block, Mention] {
+            let text = existing.refusal("x.com", DIR).join("\n");
+            assert!(text.contains(DIR) && !text.contains("rm -r"), "{text}");
+        }
+    }
+
+    /// The directory is in use: nobody may be told to remove it.
+    #[test]
+    fn a_config_that_uses_the_certificates_is_never_a_leftover() {
+        let tmp = TempDir::new().unwrap();
+        let config = config_in(tmp.path());
+        let ssl_root = make_ssl_dir(&tmp).to_string_lossy().into_owned();
+        for text in [
+            format!("server {{ listen 8443 ssl; ssl_certificate {ssl_root}/fullchain.pem; }}"),
+            format!("server {{ location /ca {{ alias {ssl_root}/; }} }}"),
+        ] {
+            fs::write(&config.nginx_config_file_path, text).unwrap();
+            let refused = refuse_existing_ssl(&config, &ssl_root);
+            assert_eq!(refused, Err(StepError::already_enabled()));
+            let lines = diag::take_error_lines().join("\n");
+            assert!(!lines.contains("rm -r"), "{lines}");
+        }
+        // Nobody can tell whether it is in use.
+        fs::remove_file(&config.nginx_config_file_path).unwrap();
+        let refused = refuse_existing_ssl(&config, &ssl_root);
+        let expected = StepError::unchanged(ErrorCode::FilesystemFailed);
+        assert_eq!(refused, Err(expected));
+        diag::take_error_lines();
     }
 
     #[test]
@@ -738,7 +860,8 @@ mod tests {
     /// and that an undone step left neither HTTPS block nor SSL directory.
     fn ssl_step(host: &FakeHost, tmp: &TempDir) -> Result<(), StepError> {
         let config = http_site(tmp);
-        let result = update_with_ssl(host, &config);
+        let result = check_ssl_fits(host, &config)
+            .and_then(|registered| update_with_ssl(host, &config, registered));
         let lines = diag::take_error_lines();
         assert_eq!(result.is_err(), !lines.is_empty(), "{lines:?}");
         if result.is_err_and(|e| e.state == SiteState::RolledBack) {
@@ -764,6 +887,25 @@ mod tests {
         assert!(config.contains(NGINX_HTTPS_CONFIG_MARKER));
         assert!(tmp.path().join("ssl/fullchain.pem").exists());
         assert_eq!(host.unregistered.get(), 0);
+    }
+
+    /// `recovery` must know whose registration it is.
+    #[test]
+    fn the_check_tells_whether_the_site_was_registered_before() {
+        for registered in [false, true] {
+            let tmp = nginx_writable_tmp();
+            let host = FakeHost {
+                registered: Ok(registered),
+                ..working()
+            };
+            let config = http_site(&tmp);
+            assert_eq!(check_ssl_fits(&host, &config), Ok(registered));
+            let https = "server { listen 8443 ssl; }";
+            fs::write(&config.nginx_config_file_path, https).unwrap();
+            let refused = Err(StepError::already_enabled());
+            assert_eq!(check_ssl_fits(&host, &config), refused);
+        }
+        diag::take_error_lines();
     }
 
     #[test]
@@ -922,7 +1064,7 @@ mod tests {
         };
         let expected = StepError::after_restore(ErrorCode::NginxConfigFailed, Err(()));
         let config = http_site(&tmp);
-        assert_eq!(update_with_ssl(&host, &config), Err(expected));
+        assert_eq!(update_with_ssl(&host, &config, false), Err(expected));
         let lines = diag::take_error_lines();
         let kept = format!("  SSL files kept in '{}'.", config.ssl_root.unwrap());
         assert!(lines.contains(&kept), "{lines:?}");

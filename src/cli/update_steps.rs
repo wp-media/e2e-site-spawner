@@ -209,6 +209,17 @@ impl StepOutcome {
         }
     }
 
+    /// Whether the `--wp` step that ended like this may have written the site's
+    /// `wp-config.php`: also if a later part of it failed. It does nothing
+    /// before it knows that there is none.
+    pub(super) fn may_have_added_wordpress(self) -> bool {
+        match self {
+            Self::Changed => true,
+            Self::Failed(error) => error.state == SiteState::Partial,
+            Self::Unchanged | Self::Undone | Self::Skipped => false,
+        }
+    }
+
     /// Whether it failed or was not done.
     pub(super) fn is_missing(self) -> bool {
         matches!(self, Self::Failed(_) | Self::Skipped)
@@ -513,6 +524,22 @@ mod tests {
     fn test_update_step_nginx_change_mapping() {
         assert!(!wp_step().changes_config());
         assert!(UpdateStep::Ssl.changes_config());
+    }
+
+    #[test]
+    fn a_wordpress_step_that_left_something_may_have_added_it() {
+        let failed = |error| StepOutcome::Failed(error);
+        let code = ErrorCode::FilesystemFailed;
+        for (outcome, added) in [
+            (StepOutcome::Changed, true),
+            (failed(StepError::partial(code)), true),
+            (failed(StepError::unchanged(code)), false),
+            (PRESENT, false),
+            (StepOutcome::Unchanged, false),
+            (StepOutcome::Skipped, false),
+        ] {
+            assert_eq!(outcome.may_have_added_wordpress(), added, "{outcome:?}");
+        }
     }
 
     #[test]

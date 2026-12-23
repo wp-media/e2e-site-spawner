@@ -7,7 +7,9 @@ use std::fs;
 use super::Host;
 use crate::cli::catch_up::{NotCaughtUp, catch_up, text as catch_up_text};
 use crate::cli::outcome::{ErrorCode, RollbackStep, SiteState, StepCode};
-use crate::cli::update_steps::{NginxApply, Records, Reload, StepError, StepFailure, StepOutcome};
+use crate::cli::update_steps::{
+    NginxApply, Records, Reload, StepError, StepFailure, StepOutcome, UpdateStep,
+};
 use crate::nginx::config::{ConfigCheckError, NginxConfig, validate_nginx_configuration};
 use crate::nginx::{ReloadError, overwrite_nginx_file, reload_nginx, reload_nginx_quietly};
 use crate::utils::diag::{
@@ -220,7 +222,9 @@ pub(super) fn finish_update(
     let problem = not_loaded_problem(&nginx_config.site_name, step_failed);
     let apply = match FinalNginxAction::after(records, reload) {
         FinalNginxAction::Nothing => NginxApply::NotNeeded,
-        FinalNginxAction::CatchUp => load_unchanged(host, &problem),
+        FinalNginxAction::CatchUp => {
+            load_unchanged(host, &problem, check_failure_is_known(records))
+        }
         FinalNginxAction::ApplyChanges => {
             if records.config_changed() {
                 apply_nginx_changes(host, nginx_config, pre_update_config, running)
@@ -252,18 +256,50 @@ fn not_loaded_problem(site_name: &str, step_failed: bool) -> String {
     format!("{unchanged}, but Nginx could not be reloaded and may still use an older one.")
 }
 
+/// Whether a failed `nginx -t` at the end is a fault that a step has reported
+/// already (pure): the step met it, took its change back, and Nginx was left
+/// alone. Without this the same fault would be one failure or two, depending on
+/// when it began.
+///
+/// Not if another step relies on Nginx running the config as it was, i.e. is
+/// `Unchanged`: an earlier run may have ended before its reload.
+///
+/// # Arguments
+///
+/// * `records` - Of the steps.
+fn check_failure_is_known(records: &Records) -> bool {
+    let relies_on_nginx =
+        |(_, outcome): (&UpdateStep, StepOutcome)| outcome == StepOutcome::Unchanged;
+    let met_it = |(_, outcome): (&UpdateStep, StepOutcome)| {
+        outcome.error().is_some_and(|error| {
+            error.code == ErrorCode::NginxConfigFailed && error.failure == StepFailure::ConfigIntact
+        })
+    };
+    records.steps().any(met_it) && !records.steps().any(relies_on_nginx)
+}
+
 /// Has Nginx load the site's config, which no step changed.
 ///
 /// # Arguments
 ///
 /// * `host` - Runs nginx.
 /// * `problem` - From [`not_loaded_problem`].
+/// * `check_failure_is_known` - See the function of that name.
 ///
 /// # Returns
 ///
-/// [`NginxApply::Reloaded`], silently; else, reported, which part failed.
-fn load_unchanged(host: &impl NginxHost, problem: &str) -> NginxApply {
-    let Err(failed) = load_config(host, problem) else {
+/// [`NginxApply::Reloaded`], silently; else which part failed, reported unless
+/// that is known.
+fn load_unchanged(
+    host: &impl NginxHost,
+    problem: &str,
+    check_failure_is_known: bool,
+) -> NginxApply {
+    let checked = host.check();
+    if checked.is_err() && check_failure_is_known {
+        return NginxApply::CheckFailed;
+    }
+    let Err(failed) = catch_up(problem, (|| checked, || host.reload_quietly())) else {
         return NginxApply::Reloaded;
     };
     record_error_line(&failed.text); // printed already
@@ -288,7 +324,8 @@ pub(super) fn load_config(host: &impl NginxHost, problem: &str) -> Result<(), No
     catch_up(problem, (|| host.check(), || host.reload_quietly()))
 }
 
-/// Records the final Nginx result, if it failed.
+/// Records the final Nginx result, if it failed, unless a step has reported the
+/// same already ([`check_failure_is_known`]).
 ///
 /// If a step had left the config modified, which is why it was restored, that
 /// step has failed already: the result belongs to its record. A restore that
@@ -308,10 +345,11 @@ fn record_result(
     lines: Vec<String>,
 ) {
     let state = nginx_state(apply, running);
+    let known = apply == NginxApply::CheckFailed && check_failure_is_known(records);
     if let Some((error, step_lines)) = records.left_modified() {
         error.state = error.state.max(state);
         step_lines.extend(lines);
-    } else if let Some(code) = nginx_code(apply) {
+    } else if let Some(code) = nginx_code(apply).filter(|_| !known) {
         records.push_nginx_failure(StepError::undone(code, state), lines);
     }
     if apply == NginxApply::Restored {
@@ -538,9 +576,7 @@ mod tests {
     use super::*;
     use crate::cli::update_steps::NginxApply::*;
     use crate::cli::update_steps::StepOutcome::{Changed, Skipped, Unchanged};
-    use crate::cli::update_steps::{
-        FAILED, LEFT_MODIFIED, PRESENT, UpdatePart, UpdateStep, ver, wp_step,
-    };
+    use crate::cli::update_steps::{FAILED, LEFT_MODIFIED, PRESENT, UpdatePart, ver, wp_step};
     use tempfile::TempDir;
 
     #[test]
@@ -953,6 +989,72 @@ mod tests {
             let problem =
                 "✗ This update did not change the Nginx config of site 'example.com', but";
             assert!(text.starts_with(problem) && text.contains(cause), "{text}");
+        }
+    }
+
+    /// A step that `nginx -t` made to fail, and that took its change back.
+    const REJECTED: StepOutcome = StepOutcome::Failed(StepError {
+        failure: StepFailure::ConfigIntact,
+        code: ErrorCode::NginxConfigFailed,
+        state: SiteState::RolledBack,
+    });
+
+    /// One fault is one failure, whenever it began; but a step that relies on
+    /// Nginx is no less unsure because of it, and a failed reload is news.
+    #[test]
+    fn a_fault_that_a_step_has_met_is_not_reported_again() {
+        let php_ssl = [UpdateStep::Php(ver("8.3")), UpdateStep::Ssl];
+        let reload_fails = || FakeNginx {
+            check: Ok(()),
+            reload: Err(refused()),
+        };
+        for (outcomes, known) in [
+            ([REJECTED, Skipped], true),
+            ([Unchanged, REJECTED], false),
+            ([REJECTED, Unchanged], false),
+            // Another failure says nothing about Nginx.
+            ([FAILED, Skipped], false),
+            ([FAILED, REJECTED], true),
+            ([Unchanged, Unchanged], false),
+        ] {
+            let before = Records::of(&php_ssl, &outcomes);
+            let mut records = Records::of(&php_ssl, &outcomes);
+            let apply = finish_unchanged(&invalid(), Reload::Quietly, &mut records);
+            assert_eq!(apply, CheckFailed, "{outcomes:?}");
+            assert_eq!(records == before, known, "{outcomes:?}");
+            let expected = match known {
+                true => before.state(),
+                false => SiteState::Partial,
+            };
+            assert_eq!(records.state(), expected, "{outcomes:?}");
+
+            let mut records = Records::of(&php_ssl, &outcomes);
+            let apply = finish_unchanged(&reload_fails(), Reload::Quietly, &mut records);
+            assert_eq!(apply, ReloadFailed);
+            let news = |(_, error): (_, StepError)| error.code == ErrorCode::NginxReloadFailed;
+            assert!(records.failures().any(news), "{outcomes:?}");
+            assert_eq!(records.state(), SiteState::Partial);
+        }
+        // A WordPress that was added does not rely on Nginx.
+        let steps = [UpdateStep::Php(ver("8.3")), wp_step()];
+        assert!(check_failure_is_known(&Records::of(
+            &steps,
+            &[REJECTED, Changed]
+        )));
+        // Nor is a fault known that a step could not take back.
+        assert!(!check_failure_is_known(&Records::of(
+            &steps,
+            &[LEFT_MODIFIED, Changed]
+        )));
+    }
+
+    /// Nothing is printed for a known fault; without one the caller hears of it.
+    #[test]
+    fn a_known_fault_is_not_printed_again() {
+        for (known, lines) in [(true, 0), (false, 1)] {
+            take_error_lines(); // Of another test, if all run in one thread.
+            assert_eq!(load_unchanged(&invalid(), "x", known), CheckFailed);
+            assert_eq!(take_error_lines().len().min(1), lines);
         }
     }
 

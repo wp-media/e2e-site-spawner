@@ -30,13 +30,31 @@ use nix::sys::signal::Signal;
 use golden::{directory_problems, golden_test};
 use json::{Document, ErrorObject, PasswordSource, Step, UpdateResult, User, Wordpress};
 use spawn_env::*;
-use support::{e2e_image_or_skip, fake_acme_or_skip, root_test_lock};
+use support::{
+    INSTALLED_ACME, e2e_image_or_skip, fake_acme_or_skip, pebble_acme_or_skip, root_test_lock,
+};
 
 /// Reloads nginx, as `recovery` says it.
 const RELOAD: &str = "nginx -t && nginx -s reload";
 
 /// nginx that checks the configuration, but never reloads it.
 const RELOADS_FAIL: &str = "[ \"$1\" != -s ] || { echo 'nginx: injected' >&2; exit 1; }\n\
+     exec /usr/sbin/nginx \"$@\"";
+
+/// acme.sh that cannot install the certificate, after which neither the SSL
+/// directory can be removed nor, before the file `$dir/repaired` exists, the
+/// registration.
+const ACME_STUCK: &str = "case \"$1\" in\n\
+     --install-cert) chmod 0555 /etc/nginx/ssl; echo 'acme.sh: injected' >&2; exit 1 ;;\n\
+     --remove) [ -e \"$dir/repaired\" ] || { echo 'acme.sh: injected' >&2; exit 1; } ;;\n\
+     esac\n\
+     exec /usr/local/bin/acme.sh \"$@\"";
+
+/// nginx whose second check and every reload fail.
+const CHECK_2_AND_RELOADS_FAIL: &str = "echo \"$*\" >> \"$dir/runs\"\n\
+     case \"$1:$(grep -cx -e -t \"$dir/runs\")\" in\n\
+     -t:2|-s:*) echo 'nginx: injected' >&2; exit 1 ;;\n\
+     esac\n\
      exec /usr/sbin/nginx \"$@\"";
 
 /// The password e2sp writes into `wp-config.php`; the document leaves it out.
@@ -313,6 +331,16 @@ fn update_php_as_root() {
         assert_eq!(endings(&result), [("php", "failed")]);
         assert_eq!(rollback(&error), [("nginx_config", true)]);
         assert!(error.recovery.is_empty());
+        // The same document if the fault stays: it is one failure.
+        let stays = Stubs::nginx("-t", 2, NGINX_BREAKS).e2sp(&args);
+        assert_eq!((&stays.stdout, &stays.stderr), (&out.stdout, &out.stderr));
+        // But if only the reload fails after that, it is another one.
+        let stubs = Stubs::new().with("nginx", CHECK_2_AND_RELOADS_FAIL);
+        let (error, result) = failed(&stubs.e2sp(&args), "update_failed", "partial");
+        let two = [("php", "failed"), ("nginx_reload", "failed")];
+        assert_eq!(endings(&result), two);
+        assert_eq!(error.recovery, [RELOAD]);
+        recover(&error);
 
         let out = Stubs::nginx("-t", 3, NGINX_FAILS).e2sp(&args);
         golden.check("undone", 1, &out);
@@ -422,6 +450,15 @@ fn update_wordpress_as_root() {
         (error.rollback, installed(&result)),
         (None, Some(Some(false)))
     );
+    // Its files are of this run, so nobody is told about their URLs.
+    respawn_static(&site);
+    let uploads = Stubs::new().wordpress(&["index.php", "wp-config-sample.php", "wp-content"], "");
+    let both = uploads.e2sp(&update_args(&site, &["--wp", "--ssl"]));
+    let (_, result) = failed(&both, "filesystem_failed", "partial");
+    let expected = [("wordpress", "failed"), ("ssl", "changed")];
+    assert_eq!(endings(&result), expected);
+    assert_eq!(document(&both).warnings, vec![]);
+    assert_eq!(installed(&result), Some(Some(false)));
 
     respawn_static(&site);
     golden_test(&golden_dir(), E2SP, |golden| {
@@ -522,6 +559,7 @@ fn update_ssl_as_root() {
     spawn_static(&site);
     let (http, https) = (format!("http://{}", site.0), format!("https://{}", site.0));
     let ssl_dir = format!("{}/{}", NoSslParent::PATH, site.0);
+    let registration = format!("{}/{}.conf", Site::acme_dir(site.0), site.0);
     let ssl = update_args(&site, &["--ssl"]);
     let both = update_args(&site, &["--php", "8.3", "--ssl"]);
     golden_test(&golden_dir(), E2SP, |golden| {
@@ -538,6 +576,41 @@ fn update_ssl_as_root() {
         let (error, _) = failed(&out, "nginx_config_failed", "rolled_back");
         let all = [("nginx_config", true), certificate[0], certificate[1]];
         assert_eq!(rollback(&error), all);
+        // The same if the fault stays.
+        respawn_static(&site);
+        let out = Stubs::nginx("-t", 2, NGINX_BREAKS).e2sp(&ssl);
+        let (error, result) = failed(&out, "nginx_config_failed", "rolled_back");
+        assert_eq!(endings(&result), [("ssl", "failed")]);
+        assert_eq!(rollback(&error), all);
+        assert!(error.recovery.is_empty() && !Path::new(&ssl_dir).exists());
+
+        let remove = format!("rm -r {ssl_dir}");
+        // Neither can be removed by the step itself, until the cause is gone.
+        respawn_static(&site);
+        let stuck = Stubs::new().with("acme.sh", ACME_STUCK);
+        let out = e2sp_with_modes(&stuck, &ssl);
+        let (error, _) = failed(&out, "ssl_failed", "partial");
+        let undone = [("ssl_directory", false), ("acme_registration", false)];
+        assert_eq!(rollback(&error), undone);
+        let acme = stuck.0.path().join("acme.sh");
+        let unregister = format!("{} --remove -d {}", acme.display(), site.0);
+        assert_eq!(error.recovery, [unregister, remove.clone()]);
+        std::fs::write(stuck.0.path().join("repaired"), "").unwrap();
+        recover(&error);
+        assert!(!Path::new(&ssl_dir).exists() && !Path::new(&registration).exists());
+
+        // A registration from before the run is not this run's to remove.
+        respawn_static(&site);
+        let root = format!("/var/www/html/{}", site.0);
+        let issue = ["--issue", "-d", site.0, "--webroot", &root];
+        let mut acme = Command::new("acme.sh");
+        let issued = acme.args(issue).args(["--server", "letsencrypt"]).output();
+        assert!(issued.unwrap().status.success());
+        let out = Stubs::nginx("-t", 3, NGINX_FAILS).e2sp(&ssl);
+        let (error, _) = failed(&out, "nginx_config_failed", "partial");
+        assert_eq!(error.recovery, [remove.as_str()]);
+        recover(&error);
+        assert!(Path::new(&registration).exists());
 
         // nginx rejects both changes together. acme.sh has reloaded it with the
         // new PHP version.
@@ -555,12 +628,13 @@ fn update_ssl_as_root() {
             ]
         );
         assert_eq!(rollback(&error), [("nginx_config", true)]);
-        assert_eq!(
-            error.recovery,
-            [format!("rm -r {ssl_dir}"), RELOAD.to_string()]
-        );
+        let unregister = format!("/usr/local/bin/acme.sh --remove -d {}", site.0);
+        let certificate = [unregister, remove];
+        assert_eq!(error.recovery[..2], certificate);
+        assert_eq!(error.recovery[2..], [RELOAD]);
+        assert!(Path::new(&registration).exists());
         recover(&error);
-        assert!(!Path::new(&ssl_dir).exists());
+        assert!(!Path::new(&ssl_dir).exists() && !Path::new(&registration).exists());
 
         // `recovery` cleared the way; acme.sh reuses its key.
         let result = updated(&e2sp(&both));
@@ -580,9 +654,15 @@ fn update_ssl_as_root() {
         assert_eq!(endings(&result), not_loaded);
         assert_eq!(error.recovery, [RELOAD]);
 
+        // HTTPS was live when a step met a fault that stays: also one failure.
+        let back = update_args(&site, &["--php", "8.5", "--ssl"]);
+        let out = Stubs::nginx("-t", 3, NGINX_BREAKS).e2sp(&back);
+        let (error, result) = failed(&out, "nginx_config_failed", "rolled_back");
+        assert_eq!(endings(&result), [("ssl", "unchanged"), ("php", "failed")]);
+        assert!(error.recovery.is_empty());
+
         // Only that reload fails: the one after `--php` makes everything live,
         // but HTTPS was never judged.
-        let back = update_args(&site, &["--php", "8.5", "--ssl"]);
         let with_php = [not_loaded[0], not_loaded[1], ("php", "changed")];
         let out = Stubs::nginx("-s reload", 1, NGINX_FAILS).e2sp(&back);
         let (error, result) = failed(&out, "nginx_reload_failed", "partial");
@@ -611,6 +691,76 @@ fn update_ssl_as_root() {
         assert_eq!(rollback(&error), [("nginx_config", false)]);
         assert!(error.recovery.is_empty() && Path::new(&ssl_dir).exists());
     });
+}
+
+/// `recovery` after a certificate that was taken back, with the real acme.sh: the
+/// domain is not renewed any more, and a later `--ssl` works.
+#[test]
+#[ignore]
+fn test_pebble_recovery_unregisters_an_undone_certificate_as_root() {
+    let _root = root_test_lock();
+    let test = "test_pebble_recovery_unregisters_an_undone_certificate_as_root";
+    if !pebble_acme_or_skip(test) {
+        return;
+    }
+    let site = Site::fresh("json-up-pebble.e2sp.test");
+    spawn_static(&site);
+    let is_listed = || {
+        let list = Command::new(INSTALLED_ACME).arg("--list").output().unwrap();
+        assert!(list.status.success(), "{list:?}");
+        String::from_utf8_lossy(&list.stdout).contains(site.0)
+    };
+    let args = update_args(&site, &["--ssl"]);
+    let out = Stubs::nginx("-t", 3, NGINX_FAILS).e2sp(&args);
+    let (error, result) = failed(&out, "nginx_config_failed", "partial");
+    let expected = [("ssl", "undone"), ("nginx_reload", "failed")];
+    assert_eq!(endings(&result), expected);
+    assert!(is_listed(), "it would be renewed");
+    assert_eq!(error.recovery.len(), 2, "{error:?}");
+    recover(&error);
+    assert!(!is_listed());
+    let result = updated(&e2sp(&args));
+    assert_site(&result, &format!("https://{}", site.0), "8.5", true);
+    assert!(is_listed());
+}
+
+/// An HTTPS block that somebody moved to another port still uses the
+/// certificates: `--ssl` is refused, and nothing says to remove them, which would
+/// break nginx for every site. The same for any other mention of them.
+#[test]
+#[ignore]
+fn update_ssl_never_advises_to_remove_used_certificates_as_root() {
+    let _root = root_test_lock();
+    if !may_run("update_ssl_never_advises_to_remove_used_certificates_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-port.e2sp.test");
+    spawn_static(&site);
+    let config = || std::fs::read_to_string(config_of(&site)).unwrap();
+    let write = |content: &str| std::fs::write(config_of(&site), content).unwrap();
+    let ssl_dir = format!("{}/{}", NoSslParent::PATH, site.0);
+    let http_only = config();
+    updated(&update(&site, &["--ssl"]));
+    let moved = config().replace("listen 443 ssl", "listen 8443 ssl");
+    let mentioned = format!("{http_only}# old: {ssl_dir}/fullchain.pem\n");
+    for (content, ssl) in [(moved, true), (mentioned, false)] {
+        write(&content);
+        let out = update(&site, &["--ssl"]);
+        let (error, result) = failed(&out, "already_enabled", "unchanged");
+        assert_site(&result, &format!("http://{}", site.0), "8.5", ssl);
+        assert!(error.recovery.is_empty() && !log(&out).contains("rm -r"));
+        assert_eq!(config(), content);
+        assert!(Path::new(&ssl_dir).join("fullchain.pem").exists());
+        let nginx = Command::new("nginx").arg("-t").output().unwrap();
+        assert!(nginx.status.success(), "{nginx:?}");
+    }
+    // Now nothing uses them, and the advice clears the way.
+    write(&http_only);
+    let out = update(&site, &["--ssl"]);
+    failed(&out, "leftovers_found", "unchanged");
+    assert!(log(&out).contains(&format!("sudo rm -r {ssl_dir}")));
+    std::fs::remove_dir_all(&ssl_dir).unwrap();
+    updated(&update(&site, &["--ssl"]));
 }
 
 /// `--ssl` on a site with HTTPS and an installed WordPress: a switch of its URLs
@@ -1090,6 +1240,28 @@ fn update_setup_with_other_flags_as_root() {
             assert_eq!(error.recovery, recovery);
             not_installed(&result);
         }
+
+        // nginx breaks for good during `--php`: one fault, told once, and the
+        // failed step is why the setup did not run.
+        let nginx = Stubs::nginx("-t", 2, NGINX_BREAKS);
+        let out = nginx.e2sp(&update_args(&site, &["--php", "8.3", "--setup"]));
+        let (error, result) = failed(&out, "nginx_config_failed", "rolled_back");
+        assert_eq!(endings(&result), [("php", "failed"), ("setup", "skipped")]);
+        assert_eq!(
+            result.steps[1].messages[0],
+            "setup skipped: a requested update step failed"
+        );
+        assert!(error.recovery.is_empty());
+        not_installed(&result);
+
+        // `--wp` fails after it wrote `wp-config.php`.
+        respawn_static(&site);
+        let files = ["index.php", "wp-config-sample.php", "wp-content"];
+        let broken = Stubs::new().wordpress(&files, "");
+        let out = broken.e2sp(&update_args(&site, &["--wp", "--setup"]));
+        let (_, result) = failed(&out, "filesystem_failed", "partial");
+        assert_eq!(endings(&result), skipped);
+        not_installed(&result);
 
         // Everything at once. The setup writes the `https` URL itself.
         respawn_static(&site);
