@@ -901,6 +901,17 @@ fn spawn_wordpress_steps_fail_as_root() {
     let out = download.e2sp(&args);
     assert_rolled_back(&out, "wordpress_download_failed", &LOADED);
     assert_nothing_left(&site);
+    let out = Stubs::new().damaged_wordpress().e2sp(&args);
+    assert_rolled_back(&out, "wordpress_download_failed", &LOADED);
+    assert_nothing_left(&site);
+    // The archive is fine, but the web server user cannot write to the site.
+    let root = format!("/var/www/html/{}", site.0);
+    let locked = format!("chown root {root}; chmod 755 {root}");
+    let out = Stubs::new()
+        .wordpress(&WORDPRESS_FILES, &locked)
+        .e2sp(&args);
+    assert_rolled_back(&out, "filesystem_failed", &LOADED);
+    assert_nothing_left(&site);
     {
         let _socket = DbSocket;
         let database = Stubs::new().wordpress(&WORDPRESS_FILES, BREAK_DB);

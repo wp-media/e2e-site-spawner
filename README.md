@@ -549,7 +549,7 @@ done || { echo "not cleaned up, a person must look" >&2; exit 1; }
 | --- | --- | --- |
 | `usage`, `not_root` | all | Wrong command line; not started as root |
 | `internal_error` | all | A bug in e2sp. `partial`, except for `list` |
-| `filesystem_failed` | all | A file or directory is missing, or cannot be read, created or changed |
+| `filesystem_failed` | all | A file or directory is missing, or cannot be read, created or changed; also if WordPress cannot be unpacked into the site directory (no permission, disk full) |
 | `busy` | all but `list` | Another e2sp run was active for all of `--wait`; `message` names it |
 | `lock_failed` | all but `list` | `/run/e2sp.lock` cannot be used, e.g. it is a symlink or belongs to another user, or `/run` is missing |
 | `nginx_invalid` | all but `list` | nginx rejected its configuration before any change |
@@ -570,8 +570,10 @@ done || { echo "not cleaned up, a person must look" >&2; exit 1; }
 | `php_unavailable`, `php_undetectable` | `spawn`, `update`; `update` | That PHP-FPM version does not run; the config has no `fastcgi_pass` e2sp can rewrite, or `--ssl` or `--setup` cannot tell the PHP version (`details` or `message` say what helps) |
 | `wp_cli_unavailable`, `setup_preflight_failed` | `--setup` | WP-CLI is missing or unsafe; it, or PHP for it, does not work, or `update` cannot tell whether WordPress is installed |
 | `not_wordpress`, `wordpress_already_installed` | `update --setup` | There is no `wp-config.php` (add `--wp`); WordPress is installed already |
-| `already_enabled`, `https_not_working`, `wordpress_incomplete`, `wordpress_urls_failed`, `update_failed` | `update` | See [`update`](#update---json) |
-| `ssl_failed`, `wordpress_download_failed`, `wordpress_setup_failed`, `database_failed` | `spawn`, `update` | That step failed |
+| `already_enabled`, `https_not_working`, `wordpress_incomplete`, `wordpress_urls_failed` | `update` | See [`update`](#update---json) |
+| `update_failed` | `update` | Several parts failed, each with its code in `steps` |
+| `ssl_failed`, `wordpress_setup_failed`, `database_failed` | `spawn`, `update` | That step failed |
+| `wordpress_download_failed` | `spawn`, `update --wp` | WordPress could not be downloaded, or the archive is damaged |
 | `delete_incomplete` | `delete` | At least one part is left |
 
 ### Warnings

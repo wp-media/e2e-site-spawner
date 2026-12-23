@@ -654,6 +654,12 @@ impl Stubs {
         )
     }
 
+    /// The archive `wordpress.org` answers with is damaged.
+    pub fn damaged_wordpress(self) -> Self {
+        let script = "while [ \"$1\" != --output ]; do shift; done\necho '<html>' >\"$2\"";
+        self.with("curl", script)
+    }
+
     /// `PATH` that finds the scripts first.
     pub fn path(&self) -> String {
         let path = std::env::var("PATH").unwrap();

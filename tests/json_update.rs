@@ -488,6 +488,17 @@ fn update_wordpress_as_root() {
         "partial",
     );
     assert_eq!((error.rollback, result.wordpress), (None, None));
+    let damaged = Stubs::new().damaged_wordpress().e2sp(&args);
+    failed(&damaged, "wordpress_download_failed", "partial");
+    // The archive is fine, but the web server user cannot write to the site.
+    let root = format!("/var/www/html/{}", site.0);
+    let locked = with(
+        &WORDPRESS_FILES,
+        &format!("chown root {root}; chmod 755 {root}"),
+    );
+    let (error, result) = failed(&locked, "filesystem_failed", "partial");
+    assert_eq!((error.rollback, result.wordpress), (None, None));
+    respawn_static(&site);
     let (error, _) = failed(
         &with(&WORDPRESS_FILES, BREAK_DB),
         "database_failed",

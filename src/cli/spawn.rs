@@ -8,7 +8,7 @@ use std::path::Path;
 use crate::cli::commands::{
     NewSiteAction, SpawnSteps, build_spawn_config, check_fpm_available, check_name_and_paths,
     check_name_conflict, check_nginx_configuration, check_site_name, check_spawn_obstacle,
-    database_report, deactivated_spawn_refusal, leftover_hint,
+    database_report, deactivated_spawn_refusal, install_failure_code, leftover_hint,
 };
 use crate::cli::outcome::{
     CommandError, CommandOutput, ErrorCode, Outcome, Report, SiteState, SpawnReport, WarningCode,
@@ -772,7 +772,7 @@ fn add_https_block(
 ///
 /// # Errors
 ///
-/// `wordpress_download_failed`, `database_exists`, `database_failed` or
+/// See [`install_failure_code`]; `database_exists`, `database_failed` or
 /// `filesystem_failed`.
 fn install_wordpress(
     config: &NginxConfig,
@@ -806,19 +806,19 @@ fn create_uploads_directory(config: &NginxConfig) -> Result<(), ProvisionError> 
 ///
 /// # Errors
 ///
-/// `wordpress_download_failed`.
+/// See [`install_failure_code`].
 fn download_wordpress(config: &NginxConfig, url: &DownloadUrl) -> Result<(), ProvisionError> {
     sites::put_wordpress_in_site_directory(&config.root, url)
-        .map_err(|e| download_failed(&e, config))?;
+        .map_err(|e| files_not_installed(&e, config))?;
     out!("✓ WordPress installed successfully in site directory");
     Ok(())
 }
 
-/// The error for WordPress files that were not installed:
-/// `wordpress_download_failed`, with the download directory if that is left.
-fn download_failed(error: &FileCreationError, config: &NginxConfig) -> ProvisionError {
+/// The error for WordPress files that were not installed, with the download
+/// directory if that is left.
+fn files_not_installed(error: &FileCreationError, config: &NginxConfig) -> ProvisionError {
     let text = format!("✗ Failed to install WordPress: {error}");
-    ProvisionError::report(ErrorCode::WordpressDownloadFailed, text)
+    ProvisionError::report(install_failure_code(error), text)
         .leaving(Left::by_creation(error, config))
 }
 
@@ -1252,8 +1252,9 @@ mod tests {
     fn steps_whose_program_fails_have_their_own_code() {
         let why = || "x".to_string();
         let plain = || FileCreationError::FileWriteFailed(why());
-        let left = FileCreationError::DownloadLeft {
-            cause: Box::new(plain()),
+        let download = || FileCreationError::DownloadFailed(why());
+        let left = |cause| FileCreationError::DownloadLeft {
+            cause: Box::new(cause),
             path: "/tmp/e2sp-wp-download-1-2".into(),
         };
         let config = config();
@@ -1272,13 +1273,23 @@ mod tests {
             ),
             (ssl_failed("x"), ErrorCode::SslFailed, clean),
             (
-                download_failed(&plain(), &config),
+                files_not_installed(&download(), &config),
                 ErrorCode::WordpressDownloadFailed,
                 clean,
             ),
             (
-                download_failed(&left, &config),
+                files_not_installed(&left(download()), &config),
                 ErrorCode::WordpressDownloadFailed,
+                partial,
+            ),
+            (
+                files_not_installed(&plain(), &config),
+                ErrorCode::FilesystemFailed,
+                clean,
+            ),
+            (
+                files_not_installed(&left(plain()), &config),
+                ErrorCode::FilesystemFailed,
                 partial,
             ),
             (setup_failed(why()), ErrorCode::WordpressSetupFailed, clean),
