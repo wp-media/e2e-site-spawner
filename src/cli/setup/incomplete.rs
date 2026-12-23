@@ -106,7 +106,7 @@ fn refusal(found: &Unfinished, foreign: Option<&str>, cli: &WpCli, then: &str) -
         "WordPress is only half installed: the database '{}' has tables, but no '{}' with the address of the site. An installation was interrupted, or the database is damaged.",
         found.database, found.options_table
     )];
-    let doubt = found.doubt.map(|doubt| doubt_text(doubt, found));
+    let doubt = found.doubt.map(doubt_text);
     let mut recovery = Vec::new();
     match (foreign, doubt) {
         (Some(foreign), _) => lines.extend([
@@ -138,17 +138,13 @@ fn refusal(found: &Unfinished, foreign: Option<&str>, cli: &WpCli, then: &str) -
 }
 
 /// `doubt` in words (pure).
-fn doubt_text(doubt: Doubt, found: &Unfinished) -> String {
+fn doubt_text(doubt: Doubt) -> &'static str {
     match doubt {
-        Doubt::NoAddress => format!(
-            "'{}' exists, so the site may have been in use",
-            found.options_table
-        ),
         Doubt::OtherTables => {
-            "there are tables or views that are not from an installation of this site".to_string()
+            "there are tables or views that are not from an installation of this site"
         }
-        Doubt::Rows => "there is data in the tables".to_string(),
-        Doubt::Unknown => "e2sp cannot tell whether there is data in the tables".to_string(),
+        Doubt::Rows => "there is data in the tables",
+        Doubt::Unknown => "e2sp cannot tell whether there is data in the tables",
     }
 }
 
@@ -204,7 +200,6 @@ mod tests {
     #[test]
     fn any_doubt_leaves_the_reset_to_a_person() {
         for (doubt, why) in [
-            (Doubt::NoAddress, "'wp_options' exists"),
             (Doubt::OtherTables, "not from an installation"),
             (Doubt::Rows, "there is data"),
             (Doubt::Unknown, "cannot tell"),

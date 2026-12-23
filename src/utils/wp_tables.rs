@@ -35,8 +35,9 @@ const BASE_TABLE: &str = "BASE TABLE";
 /// Name of the options table, without the prefix.
 const OPTIONS: &str = "options";
 
-/// The other tables `core install` creates, without the prefix.
-const CORE_TABLES: [&str; 11] = [
+/// The tables `core install` creates, without the prefix.
+const CORE_TABLES: [&str; 12] = [
+    OPTIONS,
     "users",
     "usermeta",
     "termmeta",
@@ -58,15 +59,13 @@ pub struct Unfinished {
     /// Name of the site's options table.
     pub options_table: String,
     /// Why a reset may lose something; `None` if it is proven that it cannot:
-    /// there is no options table, only other tables of WordPress, all empty.
+    /// there are only tables of this WordPress, all empty.
     pub doubt: Option<Doubt>,
 }
 
 /// Why it is not proven that a database holds nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Doubt {
-    /// The options table is there, but has no address of the site.
-    NoAddress,
     /// There are tables or views that no `core install` with this prefix makes.
     OtherTables,
     /// A table has rows.
@@ -105,8 +104,7 @@ impl Listing {
         names.any(|table| table.eq_ignore_ascii_case(name))
     }
 
-    /// Whether all are tables that `core install` makes with `prefix`, other than
-    /// the options table.
+    /// Whether all are tables that `core install` makes with `prefix`.
     fn is_core_only(&self, prefix: &str) -> bool {
         let is_core = |name: &str| {
             let name = name.strip_prefix(prefix);
@@ -145,18 +143,13 @@ pub fn find_unfinished(runner: &impl RunStep) -> Option<Unfinished> {
         return None;
     }
     let options_table = format!("{prefix}{OPTIONS}");
-    let doubt = if listing.has(&options_table) {
-        if has_address(runner, &options_table)? {
-            return None;
-        }
-        Some(Doubt::NoAddress)
-    } else {
-        doubt_without_options(runner, &listing, &prefix)
-    };
+    if listing.has(&options_table) && has_address(runner, &options_table)? {
+        return None;
+    }
     Some(Unfinished {
+        doubt: doubt_about(runner, &listing, &prefix),
         database: listing.database,
         options_table,
-        doubt,
     })
 }
 
@@ -166,14 +159,14 @@ pub fn reset_step() -> WpCliStep {
     step("reset the database", &args)
 }
 
-/// Why the tables of a database without options table may hold something.
+/// Why the tables may hold something; `None` if it is proven that they do not.
 ///
 /// # Arguments
 ///
 /// * `runner` - See [`find_unfinished`].
 /// * `listing` - The tables, at least one.
 /// * `prefix` - Of the site's tables.
-fn doubt_without_options(runner: &impl RunStep, listing: &Listing, prefix: &str) -> Option<Doubt> {
+fn doubt_about(runner: &impl RunStep, listing: &Listing, prefix: &str) -> Option<Doubt> {
     if !listing.is_core_only(prefix) {
         return Some(Doubt::OtherTables);
     }
@@ -249,7 +242,9 @@ mod tests {
         prefix: Option<&'static str>,
         /// To [`LIST_SQL`].
         list: Option<String>,
-        /// To every other query.
+        /// To the query for the address.
+        address: Option<&'static str>,
+        /// To the query for rows.
         flag: Option<&'static str>,
         /// The queries it was asked, apart from [`LIST_SQL`].
         asked: RefCell<Vec<String>>,
@@ -269,7 +264,9 @@ mod tests {
                 }
                 ["db", "query", sql, "--skip-column-names", "--defaults"] => {
                     self.asked.borrow_mut().push(sql.to_string());
-                    self.flag.map(String::from)
+                    let is_address = sql.contains("siteurl");
+                    let answer = if is_address { self.address } else { self.flag };
+                    answer.map(String::from)
                 }
                 _ => panic!("{args:?}"),
             };
@@ -281,13 +278,14 @@ mod tests {
         }
     }
 
-    /// A site whose database `wp_a_test` has `tables` and whose other queries
-    /// are answered by `flag`.
+    /// A site without address whose database `wp_a_test` has `tables`; `flag`
+    /// answers whether they have rows.
     fn site(tables: &[&str], flag: Option<&'static str>) -> Site {
         let lines = tables.iter().map(|name| format!("BASE TABLE\t{name}\n"));
         Site {
             prefix: Some("wp_\n"),
             list: Some(format!("wp_a_test\n{}", lines.collect::<String>())),
+            address: Some("0\n"),
             flag,
             asked: RefCell::default(),
         }
@@ -303,7 +301,7 @@ mod tests {
     }
 
     #[test]
-    fn only_empty_core_tables_without_options_leave_no_doubt() {
+    fn only_empty_core_tables_leave_no_doubt() {
         let started = ["wp_users", "wp_usermeta"];
         for (flag, doubt) in [
             (Some("0\n"), None),
@@ -350,23 +348,30 @@ mod tests {
         }
     }
 
-    /// WordPress refuses with an options table without address as well.
+    /// WordPress refuses with an options table without address as well. It counts
+    /// like every other table: only a row in it, e.g. `cron`, is a doubt.
     #[test]
-    fn an_options_table_is_always_a_doubt_or_an_installed_site() {
-        for name in ["wp_options", "WP_Options"] {
-            let without = site(&["wp_users", name], Some("0\n"));
-            assert_eq!(
-                find_unfinished(&without),
-                unfinished(Some(Doubt::NoAddress))
-            );
-            let asked = without.asked.borrow();
+    fn an_options_table_without_address_must_be_empty() {
+        for (rows, doubt) in [("0\n", None), ("1\n", Some(Doubt::Rows))] {
+            let site = site(&["wp_users", "wp_options"], Some(rows));
+            assert_eq!(find_unfinished(&site), unfinished(doubt), "{rows}");
+            let asked = site.asked.borrow();
             assert!(asked[0].contains("`wp_options` WHERE option_name = 'siteurl'"));
             // An empty one does not count for WordPress either.
             assert!(asked[0].ends_with(" AND option_value <> '')"));
+            assert!(asked[1].ends_with(" OR EXISTS(SELECT 1 FROM `wp_options`)"));
         }
-        for answer in [Some("1\n"), None, Some("?")] {
-            let installed = site(&["wp_users", "wp_options"], answer);
-            assert_eq!(find_unfinished(&installed), None, "{answer:?}");
+    }
+
+    /// Also under a name in other letter case, which the server may not tell apart.
+    #[test]
+    fn a_site_with_an_address_or_unreadable_options_is_no_finding() {
+        for name in ["wp_options", "WP_Options"] {
+            for address in [Some("1\n"), None, Some("?")] {
+                let mut site = site(&["wp_users", name], Some("0"));
+                site.address = address;
+                assert_eq!(find_unfinished(&site), None, "{name} {address:?}");
+            }
         }
     }
 

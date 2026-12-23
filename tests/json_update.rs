@@ -1689,8 +1689,9 @@ fn sql_in(site: &Site, sql: &str) {
 }
 
 /// Gives `site` an empty database and interrupts `update --setup` right before
-/// its `core install` makes the options table, with the real WordPress.
-fn interrupt_before_options(site: &Site) {
+/// its `core install` runs the first query with `sql` in it, with the real
+/// WordPress.
+fn interrupt_before(site: &Site, sql: &str) {
     const HANGS: &str = "/tmp/e2sp-test-install-hangs";
     let _ = std::fs::remove_file(HANGS);
     sql_in(
@@ -1700,7 +1701,7 @@ fn interrupt_before_options(site: &Site) {
     let plugins = format!("/var/www/html/{}/wp-content/mu-plugins", site.0);
     std::fs::create_dir_all(&plugins).unwrap();
     let plugin = format!(
-        "<?php add_filter('query', function ($sql) {{ if (str_contains($sql, 'CREATE TABLE wp_options')) {{ touch('{HANGS}'); sleep(60); }} return $sql; }});"
+        "<?php add_filter('query', function ($sql) {{ if (str_contains($sql, '{sql}')) {{ touch('{HANGS}'); sleep(60); }} return $sql; }});"
     );
     std::fs::write(format!("{plugins}/hangs.php"), plugin).unwrap();
     let mut killed = Command::new(E2SP);
@@ -1743,7 +1744,7 @@ fn update_setup_after_an_interrupted_install_as_root() {
     let other = Site::fresh("json-up-cut-other.e2sp.test");
     spawn_static(&site);
     updated(&update(&site, &["--wp"]));
-    interrupt_before_options(&site);
+    interrupt_before(&site, "CREATE TABLE wp_options");
 
     let reset = " db reset --yes --defaults";
     let config = format!("/etc/nginx/conf.d/{}.conf", site.0);
@@ -1772,12 +1773,7 @@ fn update_setup_after_an_interrupted_install_as_root() {
         "DROP TABLE shop, wp_links; CREATE VIEW wp_links AS SELECT 1 AS a",
     );
     a_person_must_look("tables or views");
-    sql_in(
-        &site,
-        "DROP VIEW wp_links; CREATE TABLE wp_options (option_name INT, option_value INT)",
-    );
-    a_person_must_look("'wp_options' exists");
-    sql_in(&site, "DROP TABLE wp_options");
+    sql_in(&site, "DROP VIEW wp_links");
     let root = format!("/var/www/html/{}", other.0);
     std::fs::create_dir(&root).unwrap();
     let names_it = format!("<?php define('DB_NAME', '{}');", database_of(&site));
@@ -1793,6 +1789,49 @@ fn update_setup_after_an_interrupted_install_as_root() {
     }
 
     recover(&incomplete(&site, &[]));
+    let result = updated(&update(&site, &["--setup"]));
+    let url = format!("http://{}", site.0);
+    for user in &wordpress(&result).users {
+        assert_login_works(&site, &url, user);
+    }
+    assert_eq!(logins(wordpress(&result)), both(Some(true), Some(true)));
+}
+
+/// `core install` is interrupted when WordPress has its options table, but no
+/// address in it. An empty one changes nothing: `recovery` helps. With a row, here
+/// the `cron` of WordPress itself, a person must look. With the real WordPress;
+/// downloads wordpress.org.
+#[test]
+#[ignore]
+fn update_setup_after_an_interrupted_install_with_options_as_root() {
+    let _root = root_test_lock();
+    if !may_run("update_setup_after_an_interrupted_install_with_options_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-cut-late.e2sp.test");
+    spawn_static(&site);
+    updated(&update(&site, &["--wp"]));
+    let option_names = || {
+        let sql = "SELECT option_name FROM wp_options";
+        let names = wp(
+            &site,
+            &["db", "query", sql, "--skip-column-names", "--defaults"],
+        );
+        assert!(names.status.success(), "{names:?}");
+        String::from_utf8(names.stdout).unwrap()
+    };
+
+    interrupt_before(&site, "INSERT INTO wp_options (option_name");
+    assert_eq!(option_names(), "cron\n");
+    let error = incomplete(&site, &[]);
+    assert!(error.recovery.is_empty(), "{error:?}");
+    assert!(error.details[0].contains("there is data in the tables"));
+
+    interrupt_before(&site, "CREATE TABLE wp_postmeta");
+    assert_eq!(option_names(), "");
+    let error = incomplete(&site, &[]);
+    assert_eq!(error.recovery.len(), 1, "{error:?}");
+    recover(&error);
     let result = updated(&update(&site, &["--setup"]));
     let url = format!("http://{}", site.0);
     for user in &wordpress(&result).users {
