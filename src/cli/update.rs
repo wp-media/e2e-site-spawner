@@ -6,6 +6,7 @@
 //! ([`crate::cli::update_steps::StepFailure`]); `finish_update` undoes all of
 //! them if the result is not valid. Files that successful steps created stay.
 
+mod failure;
 mod ssl;
 mod wordpress;
 
@@ -19,20 +20,24 @@ use crate::cli::commands::{
 use crate::cli::https_urls::{UpdateRun, UrlSwitch};
 use crate::cli::outcome::{CommandError, CommandOutput, ErrorCode, Outcome, SiteState};
 use crate::cli::setup::PreparedSetup;
-use crate::cli::setup::update::{AfterSteps, prepare_update_setup, setup_after_update};
+use crate::cli::setup::update::{
+    AfterSteps, SetupOutcome, prepare_update_setup, setup_after_update,
+};
 use crate::cli::update_steps::{
-    NginxApply, NginxChange, StepFailure, UpdateStep, UpdateStepOutcome,
+    NginxApply, NginxChange, StepError, StepFailure, UpdateStep, UpdateStepOutcome,
 };
 use crate::constants::NGINX_CONF_D_PATH;
 use crate::nginx::conf_scan::{config_references_path, config_site_names};
-use crate::nginx::config::validate_nginx_configuration;
+use crate::nginx::config::{ConfigCheckError, validate_nginx_configuration};
 use crate::nginx::managed::{SiteConfigs, UpdateRefusal, update_refusal};
 use crate::nginx::php_fpm::{PhpFpmConfigError, detect_php_version, set_php_version};
 use crate::nginx::{self, ensure_regular_nginx_file, overwrite_nginx_file, reload_nginx};
+use crate::utils::diag::{error_line, record_error_line, take_error_lines};
 use crate::utils::download_url::DownloadUrl;
 use crate::utils::php::PhpVersion;
 use crate::utils::setup_profile::NamedProfile;
 use crate::utils::term::{err, out};
+use failure::{Failure, add_nginx_result, combined, state_of_done_steps};
 use ssl::update_with_ssl;
 use wordpress::{WpNextSteps, refuse_existing_wordpress, update_with_wordpress};
 
@@ -145,6 +150,9 @@ pub fn update_site(
     apply_update(checked, wordpress, ssl, php)
 }
 
+/// This host: what the steps really run. The tests replace it.
+struct Host;
+
 /// A site that passed every check of [`check_update`].
 struct CheckedUpdate {
     /// Its paths, with the PHP version every change will use; built with SSL
@@ -224,19 +232,44 @@ fn apply_update(
     // On a site that already serves HTTPS the SSL step would only refuse
     let steps = UpdateStep::requested(wordpress, ssl && !url_switch.replaces_ssl_step(), php);
     let next = WpNextSteps::for_setup(setup.is_some());
-    let outcomes = run_update_steps(&steps, &config, next, &url_switch);
+    let (outcomes, mut failures) = run_update_steps(&steps, &config, next, &url_switch);
     let summary = UpdateSummary::from_outcomes(&outcomes).with_reload(url_switch.needs_reload());
     let running = RunningNginx::after_steps(&steps, &outcomes);
     let apply = finish_update(&config, &pre_update_config, summary, running);
-    let url_code = url_switch.finish(&config, UpdateRun::collect(&steps, &outcomes, apply));
-    let setup_code = setup.map_or(0, |setup| {
+    let left_modified = summary.restore_needed;
+    add_nginx_result(
+        &mut failures,
+        apply,
+        left_modified,
+        running,
+        take_error_lines(),
+    );
+    let urls = url_switch.finish(&config, UpdateRun::collect(&steps, &outcomes, apply));
+    failures.extend(failure_of(urls.failure()));
+    let setup = setup.map_or(SetupOutcome::NotRequested, |setup| {
         let referenced = ssl_dir_referenced(&config);
         let https_before = config.https_block_in(&pre_update_config);
         let after = AfterSteps::collect(&steps, &outcomes, apply, https_before, referenced);
         setup_after_update(&config, setup, after)
     });
-    let exit_code = summary.final_exit_code(apply).max(setup_code).max(url_code);
-    update_outcome(&config.site_name, exit_code)
+    failures.extend(failure_of(setup.failure()));
+    let exit_code = summary
+        .final_exit_code(apply)
+        .max(setup.exit_code())
+        .max(urls.exit_code());
+    let done = state_of_done_steps(&steps, &outcomes, apply);
+    update_outcome(&config.site_name, exit_code, failures, done)
+}
+
+/// Takes the error lines printed since the last step, and makes a [`Failure`]
+/// of them if there was one.
+///
+/// # Arguments
+///
+/// * `failed` - Its code and state; `None` if nothing failed.
+fn failure_of(failed: Option<(ErrorCode, SiteState)>) -> Option<Failure> {
+    let lines = take_error_lines();
+    failed.map(|(code, state)| Failure { code, state, lines })
 }
 
 /// Whether `update` was asked to do anything (pure); `--setup` alone counts.
@@ -540,24 +573,28 @@ impl UpdateStep {
     ///
     /// # Returns
     ///
-    /// The step's Nginx impact on success, or how it failed (already reported).
+    /// The step's Nginx impact.
+    ///
+    /// # Errors
+    ///
+    /// How it failed (already reported).
     fn run(
         &self,
         nginx_config: &nginx::config::NginxConfig,
         next: WpNextSteps,
         url_switch: &UrlSwitch,
-    ) -> UpdateStepOutcome {
+    ) -> Result<NginxChange, StepError> {
         let changed = match self {
-            Self::Php(version) => update_with_php(nginx_config, *version)?,
+            Self::Php(version) => {
+                update_with_php(nginx_config, *version, validate_nginx_configuration)?
+            }
             Self::WordPress(url) => {
                 refuse_existing_wordpress(nginx_config)?;
-                update_with_wordpress(nginx_config, next, url)
-                    .map(|()| true)
-                    .map_err(|()| StepFailure::ConfigIntact)?
+                update_with_wordpress(&Host, nginx_config, next, url).map(|()| true)?
             }
             Self::Ssl => {
                 url_switch.allow_ssl_step(nginx_config)?;
-                update_with_ssl(nginx_config).map(|()| true)?
+                update_with_ssl(&Host, nginx_config).map(|()| true)?
             }
         };
         Ok(if changed {
@@ -580,22 +617,30 @@ impl UpdateStep {
 ///
 /// # Returns
 ///
-/// One outcome per step; a skipped step counts as failed.
+/// One outcome per step, a skipped one counting as failed; and the failures of
+/// those that ran, in order.
 fn run_update_steps(
     steps: &[UpdateStep],
     nginx_config: &nginx::config::NginxConfig,
     next: WpNextSteps,
     url_switch: &UrlSwitch,
-) -> Vec<UpdateStepOutcome> {
-    fold_step_outcomes(
+) -> (Vec<UpdateStepOutcome>, Vec<Failure>) {
+    let mut failures = Vec::new();
+    let outcomes = fold_step_outcomes(
         steps,
-        |step| step.run(nginx_config, next, url_switch),
+        |step| {
+            let result = step.run(nginx_config, next, url_switch);
+            let error = result.as_ref().err();
+            failures.extend(failure_of(error.map(|e| (e.code, e.state))));
+            result.map_err(|e| e.failure)
+        },
         || {
             err!(
                 "✗ Skipping SSL: the PHP version switch failed, so the HTTPS block would not match."
             );
         },
-    )
+    );
+    (outcomes, failures)
 }
 
 /// Sequencing rule of `update`, decoupled from I/O so it is unit-testable.
@@ -643,38 +688,47 @@ fn fold_step_outcomes(
 ///
 /// * `nginx_config` - The site being updated.
 /// * `target` - The PHP-FPM version to switch to.
+/// * `validate` - Runs `nginx -t`.
 ///
 /// # Returns
 ///
 /// * `Ok(true)` - The config was rewritten and passes `nginx -t`
 /// * `Ok(false)` - The site already uses `target`; nothing changed
-/// * `Err(StepFailure::ConfigIntact)` - Reading, rewriting, writing or
-///   validating failed (already reported); the config holds its original
-///   contents
-/// * `Err(StepFailure::ConfigLeftModified)` - `nginx -t` failed and the
-///   restore failed too; [`finish_update`] retries it
+///
+/// # Errors
+///
+/// Already reported. `filesystem_failed` (config not read or not written) or
+/// `php_undetectable` (no `fastcgi_pass` that can be rewritten), with nothing
+/// changed; `nginx_config_failed` if `nginx -t` rejects the result, with the
+/// original config restored, or else `ConfigLeftModified`: [`finish_update`]
+/// retries it.
 fn update_with_php(
     nginx_config: &nginx::config::NginxConfig,
     target: PhpVersion,
-) -> Result<bool, StepFailure> {
+    validate: impl FnOnce() -> Result<(), ConfigCheckError>,
+) -> Result<bool, StepError> {
     let site_name = &nginx_config.site_name;
-    let original =
-        read_nginx_config_backup(nginx_config).map_err(|()| StepFailure::ConfigIntact)?;
+    let file_failed = |()| StepError::unchanged(ErrorCode::FilesystemFailed);
+    let original = read_nginx_config_backup(nginx_config).map_err(file_failed)?;
     if !php_switch_needed(&detect_php_version(&original), target) {
         out!("✓ Site '{site_name}' already uses PHP {target}; nothing to change");
         return Ok(false);
     }
     let rewritten = set_php_version(&original, target).map_err(|e| {
-        err!("✗ Cannot switch site '{site_name}' to PHP {target}: {e}");
-        StepFailure::ConfigIntact
+        error_line(&format!(
+            "✗ Cannot switch site '{site_name}' to PHP {target}: {e}"
+        ));
+        StepError::unchanged(ErrorCode::PhpUndetectable)
     })?;
-    write_nginx_config(nginx_config, &rewritten).map_err(|()| StepFailure::ConfigIntact)?;
-    if let Err(e) = validate_nginx_configuration() {
-        err!("✗ Nginx configuration validation failed after the PHP switch: {e}");
-        return Err(StepFailure::after_restore(restore_nginx_config(
-            nginx_config,
-            &original,
-        )));
+    write_nginx_config(nginx_config, &rewritten).map_err(file_failed)?;
+    if let Err(e) = validate() {
+        error_line(&format!(
+            "✗ Nginx configuration validation failed after the PHP switch: {e}"
+        ));
+        let code = ErrorCode::NginxConfigFailed;
+        let restored = restore_nginx_config(nginx_config, &original);
+        let restored = restored.map(|()| SiteState::RolledBack);
+        return Err(StepError::after_restore(code, restored));
     }
     out!("✓ Site '{site_name}' switched to PHP {target}");
     Ok(true)
@@ -693,7 +747,7 @@ fn update_with_php(
 /// * `Err(())` - The write failed (already reported); the file is unchanged
 fn write_nginx_config(nginx_config: &nginx::config::NginxConfig, content: &str) -> Result<(), ()> {
     overwrite_nginx_file(&nginx_config.nginx_config_file_path, content).map_err(|e| {
-        err!("✗ Failed to write Nginx configuration file: {e}");
+        error_line(&format!("✗ Failed to write Nginx configuration file: {e}"));
     })
 }
 
@@ -910,21 +964,24 @@ fn finish_update(
 ///
 /// * `site_name` - The updated site.
 /// * `exit_code` - `0` if everything succeeded, `1` otherwise.
+/// * `failures` - Everything that failed, already printed.
+/// * `done` - What the steps that worked have left.
 ///
 /// # Errors
 ///
-/// `update_failed` for any `exit_code` but `0`; the causes are already printed.
-fn update_outcome(site_name: &str, exit_code: i32) -> Outcome {
+/// For any `exit_code` but `0`: see [`combined`].
+fn update_outcome(
+    site_name: &str,
+    exit_code: i32,
+    failures: Vec<Failure>,
+    done: SiteState,
+) -> Outcome {
     if exit_code == 0 {
         out!("✓ Site '{}' updated successfully", site_name);
         return Ok(CommandOutput::default());
     }
-    let text = format!("✗ Update of site '{site_name}' finished with errors.");
-    Err(CommandError::report(
-        ErrorCode::UpdateFailed,
-        SiteState::Partial,
-        &text,
-    ))
+    err!("✗ Update of site '{}' finished with errors.", site_name);
+    Err(combined(failures, done))
 }
 
 /// Second chance for a step whose own restore failed: writes
@@ -948,7 +1005,7 @@ fn retry_pre_update_restore(
     pre_update_config: &str,
     running: RunningNginx,
 ) -> NginxApply {
-    err!("✗ A failed step left the Nginx config modified; restoring its pre-update state.");
+    error_line("✗ A failed step left the Nginx config modified; restoring its pre-update state.");
     NginxApply::after_restore(restore_pre_update_config(
         nginx_config,
         pre_update_config,
@@ -984,7 +1041,7 @@ fn restore_pre_update_config(
         Err(()) => &running.restore_failed_lines(),
     };
     for line in lines {
-        err!("{line}");
+        error_line(line);
     }
     restored
 }
@@ -1013,8 +1070,8 @@ fn apply_nginx_changes(
 ) -> NginxApply {
     // Each step validates its own edit; this gates the combined result of all steps
     if let Err(e) = validate_nginx_configuration() {
-        err!("✗ Nginx configuration validation failed after updating; not reloading.");
-        err!("Nginx error: \n{}", e);
+        error_line("✗ Nginx configuration validation failed after updating; not reloading.");
+        error_line(&format!("Nginx error: \n{e}"));
         // Reported (with recovery steps) either way; the update fails regardless
         return NginxApply::after_restore(restore_pre_update_config(
             nginx_config,
@@ -1023,9 +1080,11 @@ fn apply_nginx_changes(
         ));
     }
     if let Err(e) = reload_nginx() {
-        err!("✗ Failed to reload Nginx: {}", e);
-        err!("  The config is updated and valid; apply it with:");
-        err!("    sudo nginx -t && sudo systemctl reload nginx");
+        let text = |error: &str| format!("✗ Failed to reload Nginx: {error}");
+        err!("{}", text(&e.to_string()));
+        record_error_line(&text(&e.with_output())); // nginx's own is printed already
+        error_line("  The config is updated and valid; apply it with:");
+        error_line("    sudo nginx -t && sudo systemctl reload nginx");
         return NginxApply::ReloadFailed;
     }
     out!("✓ Nginx reloaded successfully");
@@ -1045,8 +1104,8 @@ fn read_pre_update_config(
     nginx_config: &nginx::config::NginxConfig,
 ) -> Result<String, CommandError> {
     read_nginx_config_backup(nginx_config).map_err(|()| {
-        let text = "The site's Nginx configuration file cannot be read.";
-        CommandError::new(ErrorCode::FilesystemFailed, SiteState::Unchanged, text)
+        let text = take_error_lines().join("\n");
+        CommandError::new(ErrorCode::FilesystemFailed, SiteState::Unchanged, &text)
     })
 }
 
@@ -1062,12 +1121,11 @@ fn read_pre_update_config(
 /// * `Err(())` - The file could not be read (already reported)
 fn read_nginx_config_backup(nginx_config: &nginx::config::NginxConfig) -> Result<String, ()> {
     fs::read_to_string(&nginx_config.nginx_config_file_path).map_err(|e| {
-        err!(
+        error_line(&format!(
             "✗ Failed to read existing Nginx configuration file for site '{}': {}",
-            nginx_config.site_name,
-            e
-        );
-        err!("  Cannot proceed with the update without a backup.");
+            nginx_config.site_name, e
+        ));
+        error_line("  Cannot proceed with the update without a backup.");
     })
 }
 
@@ -1094,15 +1152,14 @@ fn restore_nginx_config(
     if !file_content_is(conf_path, original_nginx_config)
         && let Err(e) = overwrite_nginx_file(conf_path, original_nginx_config)
     {
-        err!(
-            "✗ CRITICAL: Failed to revert Nginx configuration file: {}",
-            e
-        );
-        err!("  The Nginx configuration may be in an invalid state.");
-        err!(
+        error_line(&format!(
+            "✗ CRITICAL: Failed to revert Nginx configuration file: {e}"
+        ));
+        error_line("  The Nginx configuration may be in an invalid state.");
+        error_line(&format!(
             "  Manual intervention required to fix '{}'.",
             nginx_config.nginx_config_file_path
-        );
+        ));
         return Err(());
     }
     out!("✓ Successfully reverted Nginx configuration to original state");
@@ -1122,7 +1179,9 @@ fn file_content_is(path: &str, content: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::spawn::spawn_site;
     use crate::cli::update_steps::{ver, wp_step};
+    use crate::test_support::{e2e_image_or_skip, root_test_lock};
     use tempfile::TempDir;
 
     #[test]
@@ -1645,6 +1704,121 @@ mod tests {
             .expect("create temp dir under /tmp")
     }
 
+    /// [`update_with_php`] to 8.3 on a config with `content`: its result and
+    /// what the config then holds. `validate` gets the config's directory.
+    fn php_step(
+        content: &str,
+        validate: impl FnOnce(&Path) -> Result<(), ConfigCheckError>,
+    ) -> (Result<bool, StepError>, String) {
+        let tmp = nginx_writable_tmp();
+        let conf_d = tmp.path().join("conf.d");
+        fs::create_dir(&conf_d).unwrap();
+        let config = config_in(&conf_d);
+        fs::write(&config.nginx_config_file_path, content).unwrap();
+        let result = update_with_php(&config, ver("8.3"), || validate(tmp.path()));
+        // A failed restore: see below.
+        let moved = tmp.path().join("away/example.com.conf");
+        let after = fs::read_to_string(&config.nginx_config_file_path)
+            .or_else(|_| fs::read_to_string(moved));
+        (result, after.unwrap())
+    }
+
+    /// A config on PHP `version`.
+    fn on_php(version: &str) -> String {
+        format!("server {{\n    fastcgi_pass unix:/var/run/php/php{version}-fpm.sock;\n}}\n")
+    }
+
+    #[test]
+    fn php_step_switches_or_has_nothing_to_do() {
+        let switched = php_step(&on_php("8.5"), |_| Ok(()));
+        assert_eq!(switched, (Ok(true), on_php("8.3")));
+        let same = php_step(&on_php("8.3"), |_| panic!("nothing to check"));
+        assert_eq!(same, (Ok(false), on_php("8.3")));
+    }
+
+    #[test]
+    fn php_step_failures_have_their_code_and_state() {
+        let invalid = || Err(ConfigCheckError::Invalid("injected".into()));
+        let tcp = "server {\n    fastcgi_pass 127.0.0.1:9000;\n}\n";
+        let not_rewritten = php_step(tcp, |_| panic!("nothing to check"));
+        let refused = StepError::unchanged(ErrorCode::PhpUndetectable);
+        assert_eq!(not_rewritten, (Err(refused), tcp.to_string()));
+
+        let undone = php_step(&on_php("8.5"), |_| invalid());
+        let code = ErrorCode::NginxConfigFailed;
+        let rolled_back = StepError::undone(code, SiteState::RolledBack);
+        assert_eq!(undone, (Err(rolled_back), on_php("8.5")));
+
+        // The directory is gone, so nothing can be written there.
+        let stuck = php_step(&on_php("8.5"), |tmp| {
+            fs::rename(tmp.join("conf.d"), tmp.join("away")).unwrap();
+            invalid()
+        });
+        let left = StepError::after_restore(code, Err(()));
+        assert_eq!(stuck, (Err(left), on_php("8.3")));
+        take_error_lines();
+    }
+
+    #[test]
+    fn php_step_without_a_usable_config_file_changes_nothing() {
+        let tmp = nginx_writable_tmp();
+        let config = config_in(tmp.path());
+        let step = || update_with_php(&config, ver("8.3"), || panic!("nothing to check"));
+        let expected = Err(StepError::unchanged(ErrorCode::FilesystemFailed));
+        assert_eq!(step(), expected, "missing");
+        // Read through the symlink, but never written.
+        let target = tmp.path().join("target");
+        fs::write(&target, on_php("8.5")).unwrap();
+        std::os::unix::fs::symlink(&target, &config.nginx_config_file_path).unwrap();
+        assert_eq!(step(), expected, "symlink");
+        assert_eq!(fs::read_to_string(target).unwrap(), on_php("8.5"));
+        take_error_lines();
+    }
+
+    #[test]
+    fn an_unreadable_config_is_refused_with_the_printed_text() {
+        let tmp = TempDir::new().unwrap();
+        let refused = read_pre_update_config(&config_in(tmp.path())).unwrap_err();
+        let text = "Failed to read existing Nginx configuration file for site 'example.com': \
+                    No such file or directory (os error 2)\n\
+                    Cannot proceed with the update without a backup.";
+        let expected = CommandError::new(ErrorCode::FilesystemFailed, SiteState::Unchanged, text);
+        assert_eq!(refused, expected);
+    }
+
+    #[test]
+    fn an_undetectable_version_is_refused_before_the_socket_is_checked() {
+        let refused = resolve_update_php(None, true, false, "server {}").unwrap_err();
+        assert_eq!(refused.code(), ErrorCode::PhpUndetectable);
+        assert_eq!(refused.state(), SiteState::Unchanged);
+        // `--wp` alone needs neither version nor socket.
+        let version = resolve_update_php(None, false, false, "server {}");
+        assert_eq!(version, Ok(PhpVersion::default_version()));
+    }
+
+    /// Lines printed by a step that worked never reach a later failure.
+    #[test]
+    fn a_failure_has_only_the_lines_since_the_last_step() {
+        error_line("✗ harmless");
+        assert_eq!(failure_of(None), None);
+        error_line("✗ cause");
+        let failed = failure_of(Some((ErrorCode::SslFailed, SiteState::Partial)));
+        let expected = Failure {
+            code: ErrorCode::SslFailed,
+            state: SiteState::Partial,
+            lines: vec!["✗ cause".to_string()],
+        };
+        assert_eq!(failed, Some(expected));
+    }
+
+    #[test]
+    fn the_exit_code_decides_between_result_and_error() {
+        let done = update_outcome("x.com", 0, vec![], SiteState::Partial);
+        assert_eq!(done, Ok(CommandOutput::default()));
+        let failed = update_outcome("x.com", 1, vec![], SiteState::Partial);
+        assert_eq!(failed, Err(combined(vec![], SiteState::Partial)));
+    }
+
     // ===== update --setup =====
 
     #[test]
@@ -1712,5 +1886,72 @@ mod tests {
             update_refusal_message("x.com", UpdateRefusal::Deactivated),
             "✗ Site 'x.com' is deactivated. Cannot update: run `e2sp activate x.com` first."
         );
+    }
+
+    // ===== As root =====
+
+    /// The site of the root test, deleted on drop.
+    struct RootSite;
+
+    impl RootSite {
+        /// Its name.
+        const NAME: &str = "update-codes.e2sp.test";
+    }
+
+    impl Drop for RootSite {
+        /// Deletes it, best effort.
+        fn drop(&mut self) {
+            let _ = crate::cli::delete::delete_site(Self::NAME, true);
+        }
+    }
+
+    /// What really fails reaches the error with its code, state and text: alone,
+    /// next to a step that worked, and twice.
+    #[test]
+    #[ignore]
+    fn update_errors_have_code_and_state_as_root() {
+        let _root = root_test_lock();
+        let test = "update_errors_have_code_and_state_as_root";
+        if !e2e_image_or_skip(test, "it needs PHP 8.1, 8.3 and 8.5") {
+            return;
+        }
+        let site = RootSite::NAME;
+        let config = build_spawn_config(site, true, PhpVersion::default_version());
+        assert!(!Path::new(&config.root).exists());
+        let _site = RootSite;
+        assert!(spawn_site(site, false, None, ver("8.5"), None).is_ok());
+        let wordpress = || Some(DownloadUrl::default());
+        let failed = |outcome: Outcome| outcome.map_err(|e| (e.code(), e.state())).unwrap_err();
+        let (unchanged, partial) = (SiteState::Unchanged, SiteState::Partial);
+
+        let ssl_root = config.ssl_dir();
+        fs::create_dir(&ssl_root).unwrap();
+        fs::write(format!("{ssl_root}/privkey.pem"), "").unwrap();
+        let leftovers = ErrorCode::LeftoversFound;
+        let ssl = update_site(site, None, true, None, None);
+        assert_eq!(failed(ssl), (leftovers, unchanged));
+        let with_php = update_site(site, None, true, Some(ver("8.3")), None);
+        assert_eq!(failed(with_php), (leftovers, partial));
+
+        fs::write(format!("{}/wp-config.php", config.root), "<?php\n").unwrap();
+        let wp = update_site(site, wordpress(), false, None, None);
+        assert_eq!(failed(wp), (ErrorCode::AlreadyEnabled, unchanged));
+        let both = update_site(site, wordpress(), true, None, None).unwrap_err();
+        let file = format!("{}/wp-config.php", config.root);
+        let text = [
+            format!("✗ WordPress seems to already exist for site '{site}'. Cannot update."),
+            format!("  Found existing wp-config.php at: {file}"),
+            format!(
+                "✗ SSL seems to already exist for site '{site}': certificate files are in '{ssl_root}' but its config has no HTTPS block. Cannot update."
+            ),
+            format!(
+                "  If they are left over (e.g. kept by a restored update), remove them, then retry: sudo rm -r {ssl_root}"
+            ),
+        ];
+        let expected = CommandError::new(ErrorCode::UpdateFailed, unchanged, &text.join("\n"));
+        assert_eq!(both, expected);
+
+        let done = update_site(site, None, false, Some(ver("8.1")), None);
+        assert_eq!(done, Ok(CommandOutput::default()));
     }
 }

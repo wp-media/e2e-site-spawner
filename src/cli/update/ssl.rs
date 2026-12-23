@@ -1,15 +1,58 @@
 //! The `--ssl` step of `update`: certificate, HTTPS block, and their undo.
 
 use std::fs;
+use std::io;
+use std::path::Path;
 
-use super::{read_nginx_config_backup, restore_nginx_config};
+use super::{Host, read_nginx_config_backup, restore_nginx_config};
 use crate::cli::commands::leftover_hint;
-use crate::cli::update_steps::StepFailure;
-use crate::nginx::config::validate_nginx_configuration;
+use crate::cli::outcome::{ErrorCode, SiteState, WarningCode};
+use crate::cli::update_steps::StepError;
+use crate::nginx::config::{ConfigCheckError, validate_nginx_configuration};
 use crate::nginx::{self, append_to_nginx_file, check_if_https_in_nginx_config_file};
+use crate::utils::diag::{self, error_line};
 use crate::utils::sites::{self, FileCreationError, get_sudo_user};
-use crate::utils::ssl;
-use crate::utils::term::{err, out};
+use crate::utils::ssl::{self, AcmeRollbackAction};
+use crate::utils::term::out;
+
+/// The programs the step runs. A trait, so that the tests can make each of them
+/// fail.
+pub(super) trait SslHost {
+    /// See [`ssl::is_registered_with_acme`].
+    fn is_registered(&self, site_name: &str) -> Result<bool, String>;
+    /// See [`ssl::generate_ssl`].
+    fn issue(&self, nginx_config: &nginx::config::NginxConfig) -> Result<(), String>;
+    /// See [`validate_nginx_configuration`].
+    fn check_nginx(&self) -> Result<(), ConfigCheckError>;
+    /// See [`ssl::rollback_acme_registration_best_effort`].
+    fn unregister(
+        &self,
+        site_name: &str,
+        registered_before: bool,
+    ) -> Result<AcmeRollbackAction, String>;
+}
+
+impl SslHost for Host {
+    fn is_registered(&self, site_name: &str) -> Result<bool, String> {
+        ssl::is_registered_with_acme(site_name)
+    }
+
+    fn issue(&self, nginx_config: &nginx::config::NginxConfig) -> Result<(), String> {
+        ssl::generate_ssl(nginx_config)
+    }
+
+    fn check_nginx(&self) -> Result<(), ConfigCheckError> {
+        validate_nginx_configuration()
+    }
+
+    fn unregister(
+        &self,
+        site_name: &str,
+        registered_before: bool,
+    ) -> Result<AcmeRollbackAction, String> {
+        ssl::rollback_acme_registration_best_effort(site_name, registered_before)
+    }
+}
 
 /// Adds SSL/HTTPS support to an existing HTTP-only site.
 ///
@@ -20,18 +63,19 @@ use crate::utils::term::{err, out};
 ///
 /// # Arguments
 ///
+/// * `host` - Runs acme.sh and nginx.
 /// * `nginx_config` - The site's Nginx configuration; must be built with SSL
 ///   enabled so `ssl_root` is set, and with the site's resolved PHP version
 ///   (see [`super::update_site`]) so the HTTPS block matches the HTTP block.
 ///
-/// # Returns
+/// # Errors
 ///
-/// * `Ok(())` - The certificate is installed and the HTTPS block appended and
-///   validated (Nginx config changed, reload pending)
-/// * `Err(StepFailure::ConfigIntact)` - SSL enablement failed and was already
-///   reported; the config is unchanged or was restored, see Rollback Behavior
-/// * `Err(StepFailure::ConfigLeftModified)` - The HTTPS block could not be
-///   rolled back; [`super::finish_update`] retries the restore
+/// Already printed, see Rollback Behavior: `already_enabled` or
+/// `leftovers_found` ([`refuse_existing_ssl`]); `ssl_failed` without a
+/// certificate; `filesystem_failed` if the directory or the config cannot be
+/// changed; `nginx_config_failed` if `nginx -t` rejects the HTTPS block. If the
+/// block could not be taken out again the failure is `ConfigLeftModified`, and
+/// [`super::finish_update`] retries the restore.
 ///
 /// # Process Flow
 ///
@@ -85,8 +129,9 @@ use crate::utils::term::{err, out};
 /// * [`check_if_https_in_nginx_config_file`] - Detects an existing HTTPS block
 /// * [`validate_nginx_configuration`] - Validates Nginx syntax
 pub(super) fn update_with_ssl(
+    host: &impl SslHost,
     nginx_config: &nginx::config::NginxConfig,
-) -> Result<(), StepFailure> {
+) -> Result<(), StepError> {
     let site_name = &nginx_config.site_name;
 
     // Invariant: update_site builds the config with SSL enabled, so ssl_root is Some
@@ -96,28 +141,89 @@ pub(super) fn update_with_ssl(
 
     out!("Attempting to enable SSL for this site...");
 
-    let registered_before = acme_registration_before_update(site_name)?;
-    issue_ssl_certificate(nginx_config, ssl_root, registered_before)
-        .map_err(|()| StepFailure::ConfigIntact)?;
+    let registered_before = acme_registration_before_update(host, site_name)?;
+    create_ssl_directory(ssl_root)?;
+    let undo = || undo_certificate(host, site_name, ssl_root, registered_before);
+    if let Err(e) = host.issue(nginx_config) {
+        error_line(&format!("✗ SSL generation failed: {e}"));
+        return Err(StepError::undone(ErrorCode::SslFailed, undo()));
+    }
+    out!("✓ SSL certificates generated and installed successfully");
     hand_over_ssl_directory(ssl_root);
 
     let Ok(original_nginx_config) = read_nginx_config_backup(nginx_config) else {
         // Config untouched, so only the installed certificates need undoing
-        remove_ssl_directory(ssl_root);
-        release_acme_registration(site_name, registered_before);
-        return Err(StepFailure::ConfigIntact);
+        return Err(StepError::undone(ErrorCode::FilesystemFailed, undo()));
     };
-    if append_https_block(nginx_config).is_err() || validate_https_block().is_err() {
-        let rolled_back = rollback_https_update(nginx_config, ssl_root, &original_nginx_config);
+    if let Err(code) = add_https_block(host, nginx_config) {
         // A failed restore keeps the certs (the config uses them): keep acme.sh's too
-        if rolled_back.is_ok() {
-            release_acme_registration(site_name, registered_before);
-        }
-        return Err(StepFailure::after_restore(rolled_back));
+        let restored = rollback_https_update(nginx_config, ssl_root, &original_nginx_config)
+            .map(|()| release_acme_registration(host, site_name, registered_before))
+            .map(|released| undone_state(ssl_root, released));
+        return Err(StepError::after_restore(code, restored));
     }
 
     out!("✓ SSL successfully enabled for site '{}'", site_name);
     Ok(())
+}
+
+/// Appends the HTTPS block and checks the result.
+///
+/// # Errors
+///
+/// `filesystem_failed` or `nginx_config_failed`; the caller must restore the
+/// backup.
+fn add_https_block(
+    host: &impl SslHost,
+    nginx_config: &nginx::config::NginxConfig,
+) -> Result<(), ErrorCode> {
+    append_https_block(nginx_config).map_err(|()| ErrorCode::FilesystemFailed)?;
+    validate_https_block(host).map_err(|()| ErrorCode::NginxConfigFailed)
+}
+
+/// Removes the certificates and the acme.sh registration of a failed step that
+/// did not change the config.
+///
+/// # Arguments
+///
+/// * `host` - Runs acme.sh.
+/// * `site_name` - The site being updated.
+/// * `ssl_root` - Its SSL directory, created by this step.
+/// * `registered_before` - From [`acme_registration_before_update`].
+///
+/// # Returns
+///
+/// See [`undone_state`].
+fn undo_certificate(
+    host: &impl SslHost,
+    site_name: &str,
+    ssl_root: &str,
+    registered_before: bool,
+) -> SiteState {
+    remove_ssl_directory(ssl_root);
+    undone_state(
+        ssl_root,
+        release_acme_registration(host, site_name, registered_before),
+    )
+}
+
+/// What a failed step left, apart from the config, after its undo.
+///
+/// # Arguments
+///
+/// * `ssl_root` - The SSL directory it created. Looked up on the disk.
+/// * `released` - Whether nothing of this step is left in acme.sh.
+///
+/// # Returns
+///
+/// `RolledBack` only if the directory is certainly gone, too; else `Partial`.
+fn undone_state(ssl_root: &str, released: bool) -> SiteState {
+    let gone = fs::symlink_metadata(ssl_root).is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+    if gone && released {
+        SiteState::RolledBack
+    } else {
+        SiteState::Partial
+    }
 }
 
 /// Refuses `update --ssl` when SSL was (partially) set up already, before
@@ -130,31 +236,31 @@ pub(super) fn update_with_ssl(
 ///
 /// # Errors
 ///
-/// Already reported: [`StepFailure::AlreadyPresent`] when the config has an
-/// HTTPS block; [`StepFailure::ConfigIntact`] when only certificate files
-/// exist (e.g. kept by a restore), naming the directory to remove.
+/// Already reported: `already_enabled` when the config has an HTTPS block;
+/// `leftovers_found` when only certificate files exist (e.g. kept by a
+/// restore), naming the directory to remove.
 fn refuse_existing_ssl(
     nginx_config: &nginx::config::NginxConfig,
     ssl_root: &str,
-) -> Result<(), StepFailure> {
+) -> Result<(), StepError> {
     let site_name = &nginx_config.site_name;
     if check_if_https_in_nginx_config_file(&nginx_config.nginx_config_file_path) {
-        err!(
+        error_line(&format!(
             "✗ SSL seems to already exist for site '{site_name}' (its config has an HTTPS block). Cannot update."
-        );
-        err!(
+        ));
+        error_line(&format!(
             "  If that block is commented out, edited or uses a certificate other than {ssl_root}/fullchain.pem: restore it (or remove it and {ssl_root}), run `sudo nginx -t && sudo systemctl reload nginx`, then retry."
-        );
-        return Err(StepFailure::AlreadyPresent);
+        ));
+        return Err(StepError::already_enabled());
     }
     if ssl::check_if_ssl_files_exist(ssl_root) {
-        err!(
+        error_line(&format!(
             "✗ SSL seems to already exist for site '{site_name}': certificate files are in '{ssl_root}' but its config has no HTTPS block. Cannot update."
-        );
-        err!(
+        ));
+        error_line(&format!(
             "  If they are left over (e.g. kept by a restored update), remove them, then retry: sudo rm -r {ssl_root}"
-        );
-        return Err(StepFailure::ConfigIntact);
+        ));
+        return Err(StepError::unchanged(ErrorCode::LeftoversFound));
     }
     Ok(())
 }
@@ -164,17 +270,19 @@ fn refuse_existing_ssl(
 ///
 /// # Arguments
 ///
+/// * `host` - Runs acme.sh.
 /// * `site_name` - The site being updated.
 ///
-/// # Returns
+/// # Errors
 ///
-/// * `Ok(bool)` - Whether acme.sh already tracked the domain
-/// * `Err(StepFailure::ConfigIntact)` - acme.sh could not be run (reported);
-///   nothing was changed yet
-fn acme_registration_before_update(site_name: &str) -> Result<bool, StepFailure> {
-    ssl::is_registered_with_acme(site_name).map_err(|e| {
-        err!("✗ SSL generation failed: {}", e);
-        StepFailure::ConfigIntact
+/// `ssl_failed` if acme.sh could not be run (reported); nothing was changed yet.
+fn acme_registration_before_update(
+    host: &impl SslHost,
+    site_name: &str,
+) -> Result<bool, StepError> {
+    host.is_registered(site_name).map_err(|e| {
+        error_line(&format!("✗ SSL generation failed: {e}"));
+        StepError::unchanged(ErrorCode::SslFailed)
     })
 }
 
@@ -184,21 +292,30 @@ fn acme_registration_before_update(site_name: &str) -> Result<bool, StepFailure>
 ///
 /// # Arguments
 ///
+/// * `host` - Runs acme.sh.
 /// * `site_name` - The site being updated.
 /// * `registered_before` - From [`acme_registration_before_update`].
-fn release_acme_registration(site_name: &str, registered_before: bool) {
-    if ssl::rollback_acme_registration_best_effort(site_name, registered_before)
-        == Ok(ssl::AcmeRollbackAction::KeepPreExisting)
-    {
+///
+/// # Returns
+///
+/// Whether nothing of this update is left in acme.sh. An earlier registration
+/// is not of this update.
+fn release_acme_registration(
+    host: &impl SslHost,
+    site_name: &str,
+    registered_before: bool,
+) -> bool {
+    let released = host.unregister(site_name, registered_before);
+    if released == Ok(AcmeRollbackAction::KeepPreExisting) {
         ssl::print_acme_tracking_note(site_name, "update");
     }
+    released.is_ok()
 }
 
-/// Creates the SSL directory and issues + installs the certificate into it.
+/// Creates the site's SSL directory.
 ///
-/// On issuance failure the directory is removed again, and the acme.sh
-/// registration too if this update created it. That recursive removal
-/// can only delete what this step created because:
+/// After a later failure it is removed recursively. That can only delete what
+/// this step created because:
 /// - `ssl_root` is `/etc/nginx/ssl/{site_name}` with a site name already
 ///   validated as an RFC 1035 domain, so it cannot traverse elsewhere;
 /// - [`sites::create_directory_if_not_exists`] refuses a path that already
@@ -206,38 +323,29 @@ fn release_acme_registration(site_name: &str, registered_before: bool) {
 /// - `std::fs::remove_dir_all` removes symlinks inside it without following
 ///   them.
 ///
-/// # Arguments
+/// # Errors
 ///
-/// * `nginx_config` - The site to issue the certificate for.
-/// * `ssl_root` - The site's SSL directory (`/etc/nginx/ssl/{site_name}`).
-/// * `registered_before` - From [`acme_registration_before_update`].
-///
-/// # Returns
-///
-/// * `Ok(())` - `privkey.pem` and `fullchain.pem` are installed in `ssl_root`
-/// * `Err(())` - Directory creation or issuance failed (already reported)
-fn issue_ssl_certificate(
-    nginx_config: &nginx::config::NginxConfig,
-    ssl_root: &str,
-    registered_before: bool,
-) -> Result<(), ()> {
+/// `filesystem_failed` (already reported).
+fn create_ssl_directory(ssl_root: &str) -> Result<(), StepError> {
     if let Err(e) = sites::create_directory_if_not_exists(ssl_root, Some(0o750)) {
-        err!("✗ Failed to create SSL directory: {}", e);
+        error_line(&format!("✗ Failed to create SSL directory: {e}"));
         if let Some(hint) = ssl_directory_hint(&e, ssl_root) {
-            err!("{hint}");
+            error_line(&hint);
         }
-        return Err(());
+        return Err(directory_error(&e));
     }
     out!("✓ SSL directory created successfully");
-
-    if let Err(e) = ssl::generate_ssl(nginx_config) {
-        err!("✗ SSL generation failed: {}", e);
-        remove_ssl_directory(ssl_root);
-        release_acme_registration(&nginx_config.site_name, registered_before);
-        return Err(());
-    }
-    out!("✓ SSL certificates generated and installed successfully");
     Ok(())
+}
+
+/// The step's error for an SSL directory that was not created (pure): it is
+/// `partial` only if this run's own directory could not be removed again.
+fn directory_error(error: &FileCreationError) -> StepError {
+    let code = ErrorCode::FilesystemFailed;
+    match error {
+        FileCreationError::Leftover { .. } => StepError::partial(code),
+        _ => StepError::unchanged(code),
+    }
 }
 
 /// What to do about an SSL directory `update --ssl` could not create.
@@ -263,8 +371,8 @@ fn ssl_directory_hint(error: &FileCreationError, ssl_root: &str) -> Option<Strin
 
 /// Hands the SSL directory to `{sudo_user}:root`, matching what `spawn` does.
 ///
-/// Failure is reported but not fatal: Nginx's master process runs as root and
-/// can still read the certificates, so HTTPS works either way.
+/// A failure is only a warning: Nginx's master process runs as root and can
+/// still read the certificates, so HTTPS works either way.
 ///
 /// # Arguments
 ///
@@ -272,12 +380,12 @@ fn ssl_directory_hint(error: &FileCreationError, ssl_root: &str) -> Option<Strin
 fn hand_over_ssl_directory(ssl_root: &str) {
     let current_user = get_sudo_user();
     if let Err(e) = sites::set_path_owner_recursive(Some(&current_user), Some("root"), ssl_root) {
-        err!("✗ Failed to set SSL directory ownership: {}", e);
-        err!(
-            "  HTTPS still works; fix it with: sudo chown -R {}:root {}",
-            current_user,
-            ssl_root
+        let text = format!(
+            "✗ Failed to set SSL directory ownership: {e}\n  \
+             HTTPS still works; fix it with: sudo chown -R {current_user}:root {ssl_root}"
         );
+        let code = WarningCode::SslOwnershipFailed;
+        diag::warn(code, Some(Path::new(ssl_root)), &text);
     }
 }
 
@@ -296,10 +404,9 @@ fn hand_over_ssl_directory(ssl_root: &str) {
 fn append_https_block(nginx_config: &nginx::config::NginxConfig) -> Result<(), ()> {
     let https_config = nginx_config.generate_config(nginx::config::NginxProtocol::Https);
     if let Err(e) = append_to_nginx_file(&nginx_config.nginx_config_file_path, &https_config) {
-        err!(
-            "✗ Failed to update Nginx configuration file for HTTPS: {}",
-            e
-        );
+        error_line(&format!(
+            "✗ Failed to update Nginx configuration file for HTTPS: {e}"
+        ));
         return Err(());
     }
     out!("✓ Nginx configuration file updated for HTTPS successfully");
@@ -308,17 +415,20 @@ fn append_https_block(nginx_config: &nginx::config::NginxConfig) -> Result<(), (
 
 /// Checks the configuration with `nginx -t` right after the HTTPS append.
 ///
+/// # Arguments
+///
+/// * `host` - Runs nginx.
+///
 /// # Returns
 ///
 /// * `Ok(())` - Nginx accepts the configuration
 /// * `Err(())` - Validation failed (already reported); the caller must restore
 ///   the backup
-fn validate_https_block() -> Result<(), ()> {
-    validate_nginx_configuration().map_err(|e| {
-        err!(
-            "✗ Nginx configuration validation failed after SSL update: {}",
-            e
-        );
+fn validate_https_block(host: &impl SslHost) -> Result<(), ()> {
+    host.check_nginx().map_err(|e| {
+        error_line(&format!(
+            "✗ Nginx configuration validation failed after SSL update: {e}"
+        ));
     })
 }
 
@@ -346,7 +456,7 @@ fn rollback_https_update(
     original_nginx_config: &str,
 ) -> Result<(), ()> {
     if restore_nginx_config(nginx_config, original_nginx_config).is_err() {
-        err!("  SSL files kept in '{}'.", ssl_root);
+        error_line(&format!("  SSL files kept in '{ssl_root}'."));
         return Err(());
     }
     remove_ssl_directory(ssl_root);
@@ -389,8 +499,8 @@ fn remove_ssl_directory(ssl_root: &str) -> SslDirCleanup {
             SslDirCleanup::Absent
         }
         Err(e) => {
-            err!("✗ Failed to remove SSL directory: {e}");
-            err!("  Remove it manually before retrying `update --ssl`.");
+            error_line(&format!("✗ Failed to remove SSL directory: {e}"));
+            error_line("  Remove it manually before retrying `update --ssl`.");
             SslDirCleanup::Failed
         }
     }
@@ -401,7 +511,8 @@ mod tests {
     use super::super::tests::{ORIGINAL_CONFIG, config_in, nginx_writable_tmp};
     use super::*;
     use crate::constants::NGINX_HTTPS_CONFIG_MARKER;
-    use std::path::Path;
+    use std::cell::Cell;
+    use std::path::PathBuf;
     use tempfile::TempDir;
 
     /// A [`FileCreationError::Leftover`] for `path`.
@@ -525,19 +636,19 @@ mod tests {
         assert_eq!(refuse_existing_ssl(&config, &empty_dir), Ok(()));
         assert_eq!(
             refuse_existing_ssl(&config, &ssl_root),
-            Err(StepFailure::ConfigIntact)
+            Err(StepError::unchanged(ErrorCode::LeftoversFound))
         );
         // What `check_if_https_in_nginx_config_file` looks for.
         let https = "server {}\nserver { listen 443 ssl; ssl_certificate /x/fullchain.pem; }";
         fs::write(&config.nginx_config_file_path, https).unwrap();
         assert_eq!(
             refuse_existing_ssl(&config, &empty_dir),
-            Err(StepFailure::AlreadyPresent)
+            Err(StepError::already_enabled())
         );
         // Block and files: the block wins (SSL is set up).
         assert_eq!(
             refuse_existing_ssl(&config, &ssl_root),
-            Err(StepFailure::AlreadyPresent)
+            Err(StepError::already_enabled())
         );
     }
 
@@ -549,5 +660,202 @@ mod tests {
             remove_ssl_directory(absent.to_str().unwrap()),
             SslDirCleanup::Absent
         );
+    }
+
+    /// What [`FakeHost`] answers in place of a program.
+    type Answer<T, E> = Box<dyn Fn() -> Result<T, E>>;
+
+    /// acme.sh and nginx, as one test wants them.
+    struct FakeHost {
+        /// Answer to [`SslHost::is_registered`].
+        registered: Result<bool, String>,
+        /// Runs once the certificate files are there.
+        issue: Answer<(), String>,
+        /// Runs as `nginx -t`.
+        check_nginx: Answer<(), ConfigCheckError>,
+        /// Answer to [`SslHost::unregister`].
+        unregister: Result<AcmeRollbackAction, String>,
+        /// How often that was asked.
+        unregistered: Cell<u32>,
+    }
+
+    impl SslHost for FakeHost {
+        fn is_registered(&self, _: &str) -> Result<bool, String> {
+            self.registered.clone()
+        }
+
+        fn issue(&self, config: &nginx::config::NginxConfig) -> Result<(), String> {
+            let ssl_root = Path::new(config.ssl_root.as_ref().unwrap());
+            fs::write(ssl_root.join("fullchain.pem"), "cert").unwrap();
+            (self.issue)()
+        }
+
+        fn check_nginx(&self) -> Result<(), ConfigCheckError> {
+            (self.check_nginx)()
+        }
+
+        fn unregister(&self, _: &str, _: bool) -> Result<AcmeRollbackAction, String> {
+            self.unregistered.set(self.unregistered.get() + 1);
+            self.unregister.clone()
+        }
+    }
+
+    /// A host on which everything works.
+    fn working() -> FakeHost {
+        FakeHost {
+            registered: Ok(false),
+            issue: Box::new(|| Ok(())),
+            check_nginx: Box::new(|| Ok(())),
+            unregister: Ok(AcmeRollbackAction::Unregister),
+            unregistered: Cell::new(0),
+        }
+    }
+
+    /// A site without SSL in `tmp`: its config in `conf.d`, its SSL directory
+    /// to be `ssl`.
+    fn http_site(tmp: &TempDir) -> nginx::config::NginxConfig {
+        let conf_d = tmp.path().join("conf.d");
+        fs::create_dir(&conf_d).unwrap();
+        let mut config = config_in(&conf_d);
+        config.ssl_root = Some(tmp.path().join("ssl").to_str().unwrap().to_string());
+        fs::write(&config.nginx_config_file_path, ORIGINAL_CONFIG).unwrap();
+        config
+    }
+
+    /// [`update_with_ssl`] on [`http_site`]. Asserts that a failure is reported
+    /// and that an undone step left neither HTTPS block nor SSL directory.
+    fn ssl_step(host: &FakeHost, tmp: &TempDir) -> Result<(), StepError> {
+        let config = http_site(tmp);
+        let result = update_with_ssl(host, &config);
+        let lines = diag::take_error_lines();
+        assert_eq!(result.is_err(), !lines.is_empty(), "{lines:?}");
+        if result.is_err_and(|e| e.state == SiteState::RolledBack) {
+            assert!(!tmp.path().join("ssl").exists());
+            if let Ok(content) = fs::read_to_string(&config.nginx_config_file_path) {
+                assert_eq!(content, ORIGINAL_CONFIG);
+            }
+        }
+        result
+    }
+
+    /// nginx refuses the HTTPS block.
+    fn invalid() -> Result<(), ConfigCheckError> {
+        Err(ConfigCheckError::Invalid("injected".into()))
+    }
+
+    #[test]
+    fn ssl_step_adds_certificate_and_block() {
+        let tmp = nginx_writable_tmp();
+        let host = working();
+        assert_eq!(ssl_step(&host, &tmp), Ok(()));
+        let config = fs::read_to_string(tmp.path().join("conf.d/example.com.conf")).unwrap();
+        assert!(config.contains(NGINX_HTTPS_CONFIG_MARKER));
+        assert!(tmp.path().join("ssl/fullchain.pem").exists());
+        assert_eq!(host.unregistered.get(), 0);
+    }
+
+    #[test]
+    fn ssl_step_failures_before_the_first_change_leave_nothing() {
+        let tmp = nginx_writable_tmp();
+        let unknown = FakeHost {
+            registered: Err("no acme.sh".into()),
+            ..working()
+        };
+        let expected = StepError::unchanged(ErrorCode::SslFailed);
+        assert_eq!(ssl_step(&unknown, &tmp), Err(expected));
+        assert!(!tmp.path().join("ssl").exists());
+
+        // Someone else's directory, which stays.
+        let tmp = nginx_writable_tmp();
+        fs::create_dir(tmp.path().join("ssl")).unwrap();
+        let expected = StepError::unchanged(ErrorCode::FilesystemFailed);
+        assert_eq!(ssl_step(&working(), &tmp), Err(expected));
+        assert!(tmp.path().join("ssl").exists());
+    }
+
+    #[test]
+    fn only_a_directory_left_by_this_run_is_partial() {
+        let code = ErrorCode::FilesystemFailed;
+        let exists = FileCreationError::DirectoryCreationFailed("exists".into());
+        assert_eq!(directory_error(&exists), StepError::unchanged(code));
+        let left = leftover_error("/etc/nginx/ssl/x.com");
+        assert_eq!(directory_error(&left), StepError::partial(code));
+    }
+
+    /// Each later failure, and how it ends if acme.sh forgets the site, knew it
+    /// before, or cannot unregister it.
+    #[test]
+    fn ssl_step_failures_are_rolled_back_if_acme_forgets_the_site() {
+        /// Makes the host fail; gets the path of the config.
+        type Break = fn(&mut FakeHost, PathBuf);
+        let failures: [(ErrorCode, &str, Break); 4] = [
+            (ErrorCode::SslFailed, "/tmp", |host, _| {
+                host.issue = Box::new(|| Err("injected".into()));
+            }),
+            // The config is gone when it is read again.
+            (ErrorCode::FilesystemFailed, "/tmp", |host, config| {
+                host.issue = Box::new(move || {
+                    fs::remove_file(&config).unwrap();
+                    Ok(())
+                });
+            }),
+            // Outside the directories nginx files may be written to.
+            (ErrorCode::FilesystemFailed, "/var/tmp", |host, _| {
+                host.check_nginx = Box::new(|| panic!("the append fails"));
+            }),
+            (ErrorCode::NginxConfigFailed, "/tmp", |host, _| {
+                host.check_nginx = Box::new(invalid);
+            }),
+        ];
+        for (code, parent, make_fail) in failures {
+            for (unregister, state) in [
+                (Ok(AcmeRollbackAction::Unregister), SiteState::RolledBack),
+                (
+                    Ok(AcmeRollbackAction::KeepPreExisting),
+                    SiteState::RolledBack,
+                ),
+                (Err("injected".to_string()), SiteState::Partial),
+            ] {
+                let tmp = TempDir::new_in(parent).unwrap();
+                let mut host = FakeHost {
+                    unregister,
+                    ..working()
+                };
+                make_fail(&mut host, tmp.path().join("conf.d/example.com.conf"));
+                let expected = StepError::undone(code, state);
+                assert_eq!(ssl_step(&host, &tmp), Err(expected), "in {parent}");
+                assert_eq!(host.unregistered.get(), 1, "{code:?} in {parent}");
+            }
+        }
+    }
+
+    /// The config still names the certificate: it stays, and so does its
+    /// registration.
+    #[test]
+    fn ssl_step_keeps_the_certificate_if_the_config_cannot_be_restored() {
+        let tmp = nginx_writable_tmp();
+        let (conf_d, away) = (tmp.path().join("conf.d"), tmp.path().join("away"));
+        let host = FakeHost {
+            check_nginx: Box::new(move || {
+                fs::rename(&conf_d, &away).unwrap();
+                invalid()
+            }),
+            ..working()
+        };
+        let expected = StepError::after_restore(ErrorCode::NginxConfigFailed, Err(()));
+        assert_eq!(ssl_step(&host, &tmp), Err(expected));
+        assert!(tmp.path().join("ssl/fullchain.pem").exists());
+        assert_eq!(host.unregistered.get(), 0);
+    }
+
+    #[test]
+    fn undone_needs_the_directory_gone_and_the_registration_released() {
+        let tmp = TempDir::new().unwrap();
+        let there = tmp.path().to_str().unwrap();
+        let gone = tmp.path().join("gone");
+        let gone = gone.to_str().unwrap();
+        assert_eq!(undone_state(gone, true), SiteState::RolledBack);
+        assert_eq!(undone_state(gone, false), SiteState::Partial);
+        assert_eq!(undone_state(there, true), SiteState::Partial);
     }
 }

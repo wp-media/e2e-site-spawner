@@ -17,17 +17,18 @@ use std::path::Path;
 
 use colored::Colorize;
 
-use crate::cli::outcome::{CommandError, ErrorCode};
+use crate::cli::outcome::{CommandError, ErrorCode, SiteState};
 use crate::cli::update_steps::{
     NginxApply, NginxChange, StepFailure, UpdateStep, UpdateStepOutcome,
 };
 use crate::constants::{NGINX_CONF_D_PATH, SITES_SSL_PATH};
 use crate::nginx::config::NginxConfig;
 use crate::nginx::https_block::HttpsBlock;
+use crate::utils::diag::error_line;
 use crate::utils::php::PhpVersion;
 use crate::utils::setup_profile::{NonAdminUser, SetupProfile};
 use crate::utils::term::err;
-use crate::utils::wp_cli::{RunStep, WpCli};
+use crate::utils::wp_cli::{RunStep, WpCli, WpCliError};
 use crate::utils::wp_setup::{
     Expectation, NonAdminState, Scheme, SetupFailure, SetupStep, SiteUrl, SslOutcome, StepKind,
     WpSetupError, is_installed, non_admin_state, plan_setup, run_setup, set_non_admin_role_step,
@@ -197,20 +198,6 @@ fn inspect_setup_target(runner: &impl RunStep, has_wp_config: bool) -> Result<()
     setup_precondition(true, installed).map_err(refusal(ErrorCode::WordpressAlreadyInstalled))
 }
 
-/// [`inspect_setup_target`] without the code, for the second check right before
-/// the setup runs (J5.3 of `docs/plans/json-output.md` needs the code there too).
-///
-/// # Arguments
-///
-/// * `runner`, `has_wp_config` - See [`inspect_setup_target`].
-///
-/// # Errors
-///
-/// The reason only.
-fn check_setup_target(runner: &impl RunStep, has_wp_config: bool) -> Result<(), String> {
-    inspect_setup_target(runner, has_wp_config).map_err(|refusal| refusal.reason)
-}
-
 /// Whether `update --setup` may run after the update steps (pure, D13).
 ///
 /// Setup stores the site URL, so it runs only when the live nginx config is
@@ -248,22 +235,83 @@ pub fn setup_allowed(any_step_failed: bool, finish_ok: bool) -> Result<(), &'sta
 ///
 /// # Errors
 ///
-/// `Err(())` (already reported) if the target is refused, a step failed, or
-/// the login with a generated password could not be shown.
-pub fn run_update_setup(nginx_config: &NginxConfig, ctx: &UpdateSetupContext) -> Result<(), ()> {
+/// Code and state (the text is already reported) if the target is refused, a
+/// step failed ([`setup_failure`]), or the login with a generated password could
+/// not be shown.
+pub fn run_update_setup(
+    nginx_config: &NginxConfig,
+    ctx: &UpdateSetupContext,
+) -> Result<(), (ErrorCode, SiteState)> {
     let setup = &ctx.setup;
-    check_setup_target(&setup.cli, has_wp_config(Path::new(&nginx_config.root)))
-        .map_err(|reason| err!("✗ {reason}"))?;
+    inspect_setup_target(&setup.cli, has_wp_config(Path::new(&nginx_config.root))).map_err(
+        |refusal| {
+            error_line(&format!("✗ {}", refusal.reason));
+            (refusal.code, SiteState::Unchanged)
+        },
+    )?;
     let url = SiteUrl::new(ctx.scheme, &nginx_config.site_name);
     let plan = plan_setup(&setup.resolved, &url);
     announce_setup(&setup.profile_name);
     if let Err((failed, error)) = run_plan_tracking(&setup.cli, &plan) {
-        update_setup_failure_lines(&error, failed, &plan, setup, &url, &nginx_config.site_name)
-            .iter()
-            .for_each(|line| err!("{line}"));
-        return Err(());
+        let lines =
+            update_setup_failure_lines(&error, failed, &plan, setup, &url, &nginx_config.site_name);
+        report_setup_failure(&lines, setup_failure_lines(&error, setup.php).len());
+        return Err(setup_failure(&error.source, failed));
     }
+    // Only without `--json`: WordPress is installed, but nobody has the login.
     print_setup_summary(setup, &url)
+        .map_err(|()| (ErrorCode::WordpressSetupFailed, SiteState::Partial))
+}
+
+/// Prints the report of a failed setup step. Only the cause is recorded for the
+/// error: the rest may hold a generated password, which must never get there.
+///
+/// # Arguments
+///
+/// * `lines` - From [`update_setup_failure_lines`].
+/// * `cause` - How many of them, at the start, tell the cause.
+fn report_setup_failure(lines: &[String], cause: usize) {
+    let (cause, rest) = lines.split_at(cause);
+    cause.iter().for_each(|line| error_line(line));
+    rest.iter().for_each(|line| err!("{line}"));
+}
+
+/// Code and state of a failed setup step (pure).
+///
+/// # Arguments
+///
+/// * `source` - Why it failed.
+/// * `failed` - Its index in the plan; `0` is `core install`.
+///
+/// # Returns
+///
+/// `Unchanged` only if `core install` proves that it did nothing: WordPress was
+/// installed already, or it never started.
+fn setup_failure(source: &SetupFailure, failed: usize) -> (ErrorCode, SiteState) {
+    match source {
+        SetupFailure::AlreadyInstalled => {
+            (ErrorCode::WordpressAlreadyInstalled, SiteState::Unchanged)
+        }
+        SetupFailure::Command(error) if failed == 0 && never_started(error) => {
+            (ErrorCode::WordpressSetupFailed, SiteState::Unchanged)
+        }
+        _ => (ErrorCode::WordpressSetupFailed, SiteState::Partial),
+    }
+}
+
+/// Whether `error` proves that the command never ran (pure). `Spawn` does not:
+/// it is also returned when a command that ran could not be fed or waited for.
+fn never_started(error: &WpCliError) -> bool {
+    match error {
+        WpCliError::NotFound(_)
+        | WpCliError::Insecure(_)
+        | WpCliError::InsecureParent { .. }
+        | WpCliError::Io(_) => true,
+        WpCliError::Spawn(_)
+        | WpCliError::Failed { .. }
+        | WpCliError::TimedOut { .. }
+        | WpCliError::Unexpected { .. } => false,
+    }
 }
 
 /// Runs `plan` fail-fast like [`run_setup`], also reporting where it stopped.
@@ -773,6 +821,35 @@ fn skipped_setup_lines(site_name: &str, rerun: &Rerun, profile_name: &str) -> Ve
     lines
 }
 
+/// How `--setup` ended. Already reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::cli) enum SetupOutcome {
+    /// No `--setup`.
+    NotRequested,
+    /// WordPress is installed and configured.
+    Done,
+    /// Not run, because a step or the Nginx changes failed.
+    Skipped,
+    /// It was refused or failed: code, and what it left.
+    Failed(ErrorCode, SiteState),
+}
+
+impl SetupOutcome {
+    /// Code and state if it failed (pure). A skipped setup is no failure of its
+    /// own: something else has failed.
+    pub(in crate::cli) fn failure(self) -> Option<(ErrorCode, SiteState)> {
+        match self {
+            Self::Failed(code, state) => Some((code, state)),
+            Self::NotRequested | Self::Done | Self::Skipped => None,
+        }
+    }
+
+    /// `1` if a requested setup was not done, else `0` (pure).
+    pub(in crate::cli) fn exit_code(self) -> i32 {
+        i32::from(matches!(self, Self::Skipped | Self::Failed(..)))
+    }
+}
+
 /// Runs `update --setup` after the update steps, or reports why it is
 /// skipped.
 ///
@@ -784,13 +861,12 @@ fn skipped_setup_lines(site_name: &str, rerun: &Rerun, profile_name: &str) -> Ve
 ///
 /// # Returns
 ///
-/// The setup's exit status: `0` on success, `1` if skipped or failed
-/// (already reported).
+/// How it ended (already reported).
 pub(in crate::cli) fn setup_after_update(
     nginx_config: &NginxConfig,
     prepared: PreparedSetup,
     after: AfterSteps,
-) -> i32 {
+) -> SetupOutcome {
     if let Err(reason) = setup_allowed(after.any_step_failed, after.nginx_applied) {
         err!("✗ setup skipped: {reason}");
         skipped_setup_lines(
@@ -800,7 +876,7 @@ pub(in crate::cli) fn setup_after_update(
         )
         .iter()
         .for_each(|line| err!("{line}"));
-        return 1;
+        return SetupOutcome::Skipped;
     }
     let ctx = UpdateSetupContext {
         setup: prepared,
@@ -809,7 +885,10 @@ pub(in crate::cli) fn setup_after_update(
     if after.https_before == HttpsBlock::Unrecognised && ctx.scheme == Scheme::Http {
         err!("{} {}", "⚠".yellow(), http_fallback_warning(nginx_config));
     }
-    i32::from(run_update_setup(nginx_config, &ctx).is_err())
+    match run_update_setup(nginx_config, &ctx) {
+        Ok(()) => SetupOutcome::Done,
+        Err((code, state)) => SetupOutcome::Failed(code, state),
+    }
 }
 
 /// Outcome of the `--ssl` step of an update (pure).
@@ -965,6 +1044,11 @@ mod tests {
         assert!(target_check_needed(true, true));
         // `--wp` creates the config: nothing to check yet.
         assert!(!target_check_needed(true, false));
+    }
+
+    /// [`inspect_setup_target`], the reason only.
+    fn check_setup_target(runner: &impl RunStep, has_wp_config: bool) -> Result<(), String> {
+        inspect_setup_target(runner, has_wp_config).map_err(|refusal| refusal.reason)
     }
 
     #[test]
@@ -1465,6 +1549,112 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_setup_is_unchanged_only_if_core_install_did_nothing() {
+        let text = || "x".to_string();
+        let command = SetupFailure::Command;
+        let failed_with = ErrorCode::WordpressSetupFailed;
+        let insecure_parent = WpCliError::InsecureParent {
+            dir: PathBuf::from("/x"),
+            fault: crate::utils::wp_cli::ParentFault::OwnerOrMode,
+            message: text(),
+        };
+        let never_started = [
+            WpCliError::NotFound(text()),
+            WpCliError::Insecure(text()),
+            insecure_parent,
+            WpCliError::Io(text()),
+        ];
+        for error in never_started {
+            let source = command(error);
+            let unchanged = (failed_with, SiteState::Unchanged);
+            assert_eq!(setup_failure(&source, 0), unchanged, "{source:?}");
+            // `core install` ran before.
+            let partial = (failed_with, SiteState::Partial);
+            assert_eq!(setup_failure(&source, 1), partial, "{source:?}");
+        }
+        let timed_out = WpCliError::TimedOut {
+            label: text(),
+            after: std::time::Duration::from_secs(1),
+            stderr: text(),
+        };
+        let unexpected = WpCliError::Unexpected {
+            label: text(),
+            output: text(),
+        };
+        let mismatch = SetupFailure::Mismatch {
+            expected: text(),
+            actual: text(),
+        };
+        for source in [
+            command(WpCliError::Spawn(text())),
+            command(failed(1, "Error: x")),
+            command(timed_out),
+            command(unexpected),
+            SetupFailure::OutputTruncated,
+            mismatch,
+        ] {
+            for index in [0, 1] {
+                let partial = (failed_with, SiteState::Partial);
+                assert_eq!(setup_failure(&source, index), partial, "{source:?}");
+            }
+        }
+        assert_eq!(
+            setup_failure(&SetupFailure::AlreadyInstalled, 0),
+            (ErrorCode::WordpressAlreadyInstalled, SiteState::Unchanged)
+        );
+    }
+
+    /// The second check, right before the setup: here `wp-config.php` is gone.
+    #[test]
+    fn a_target_refused_at_the_last_moment_is_unchanged() {
+        let sites = TempDir::new().unwrap();
+        let path = sites.path().to_string_lossy().into_owned();
+        let config = NginxConfig::new(SITE.to_string(), path.clone(), path, false);
+        let ctx = UpdateSetupContext {
+            setup: prepared(),
+            scheme: Scheme::Http,
+        };
+        let refused = run_update_setup(&config, &ctx);
+        assert_eq!(
+            refused,
+            Err((ErrorCode::NotWordpress, SiteState::Unchanged))
+        );
+        let lines = crate::utils::diag::take_error_lines();
+        assert_eq!(lines, [format!("✗ {NOT_WORDPRESS}")]);
+    }
+
+    /// The generated password is in the printed lines only.
+    #[test]
+    fn a_failed_setup_records_its_cause_and_no_password() {
+        let setup = prepared();
+        let plan = plan_setup(&setup.resolved, &url());
+        let error = step_error(&plan, 1, SetupFailure::Command(failed(1, "Error: x")));
+        let lines = update_setup_failure_lines(&error, 1, &plan, &setup, &url(), SITE);
+        let password = setup.resolved.admin_password().expose();
+        assert!(lines.iter().any(|line| line.contains(password)));
+        let cause = setup_failure_lines(&error, setup.php);
+        report_setup_failure(&lines, cause.len());
+        let recorded = crate::utils::diag::take_error_lines();
+        assert_eq!(recorded, cause);
+        assert_eq!(recorded, lines[..cause.len()]);
+        assert!(!recorded.join("\n").contains(password));
+    }
+
+    #[test]
+    fn a_skipped_setup_fails_the_update_without_a_code_of_its_own() {
+        let failed = (ErrorCode::NotWordpress, SiteState::Unchanged);
+        for (outcome, failure, exit_code) in [
+            (SetupOutcome::NotRequested, None, 0),
+            (SetupOutcome::Done, None, 0),
+            (SetupOutcome::Skipped, None, 1),
+            (SetupOutcome::Failed(failed.0, failed.1), Some(failed), 1),
+        ] {
+            assert_eq!(outcome.failure(), failure, "{outcome:?}");
+            assert_eq!(outcome.exit_code(), exit_code, "{outcome:?}");
+        }
+    }
+
+    #[test]
     fn test_update_ssl_outcome_follows_the_ssl_step() {
         let php = || UpdateStep::Php(ver("8.3"));
         let ok = Ok(NginxChange::Changed);
@@ -1826,7 +2016,7 @@ mod tests {
         // The skip path returns before any WP-CLI call (none could run here).
         assert_eq!(
             setup_after_update(&config, PreparedSetup::for_tests(), after),
-            1
+            SetupOutcome::Skipped
         );
     }
 }

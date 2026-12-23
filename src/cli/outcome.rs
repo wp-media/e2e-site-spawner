@@ -121,6 +121,11 @@ codes! {
         WordpressSetupFailed = "wordpress_setup_failed",
         /// The database server cannot be asked, or refuses.
         DatabaseFailed = "database_failed",
+        /// `update` was asked for something the site has already, and cannot
+        /// tell that it works.
+        AlreadyEnabled = "already_enabled",
+        /// HTTPS works, but a WordPress URL was not switched to it.
+        WordpressUrlsFailed = "wordpress_urls_failed",
         /// `delete` could not remove everything.
         DeleteIncomplete = "delete_incomplete",
         /// Several things `update` was asked for failed.
@@ -183,8 +188,9 @@ codes! {
     }
 }
 
-/// What a failed run left behind (`error.state`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+/// What a failed run left behind (`error.state`). Ordered: the greatest of
+/// several states is that of all of them together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SiteState {
     /// This run changed nothing, apart from the shared, harmless WP-CLI state

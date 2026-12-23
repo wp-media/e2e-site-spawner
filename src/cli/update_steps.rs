@@ -5,6 +5,7 @@
 //! [`crate::cli::setup::update`], which plans an `update --setup` re-run
 //! from their outcomes. Keeping them here makes that dependency one-way.
 
+use crate::cli::outcome::{ErrorCode, SiteState};
 use crate::utils::download_url::DownloadUrl;
 use crate::utils::php::PhpVersion;
 
@@ -136,8 +137,71 @@ impl StepFailure {
     }
 }
 
-/// Result of one `update` sub-step: the Nginx impact on success, or how the
-/// step failed (already reported).
+/// Why a sub-step failed, and what it left. Already printed, through
+/// [`crate::utils::diag::error_line`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct StepError {
+    /// What happened to the Nginx config: drives the final restore and the
+    /// re-run hints.
+    pub(super) failure: StepFailure,
+    /// Stable code.
+    pub(super) code: ErrorCode,
+    /// What the step left behind.
+    pub(super) state: SiteState,
+}
+
+impl StepError {
+    /// The feature exists already; refused, nothing was changed.
+    pub(super) fn already_enabled() -> Self {
+        Self {
+            failure: StepFailure::AlreadyPresent,
+            code: ErrorCode::AlreadyEnabled,
+            state: SiteState::Unchanged,
+        }
+    }
+
+    /// The step failed with `code` before it changed anything.
+    pub(super) fn unchanged(code: ErrorCode) -> Self {
+        Self::undone(code, SiteState::Unchanged)
+    }
+
+    /// The step failed with `code` and left something, but not in the config.
+    pub(super) fn partial(code: ErrorCode) -> Self {
+        Self::undone(code, SiteState::Partial)
+    }
+
+    /// The step failed with `code` and the config is as before it.
+    ///
+    /// # Arguments
+    ///
+    /// * `code` - Stable code.
+    /// * `state` - What is left apart from the config.
+    pub(super) fn undone(code: ErrorCode, state: SiteState) -> Self {
+        Self {
+            failure: StepFailure::ConfigIntact,
+            code,
+            state,
+        }
+    }
+
+    /// The step failed with `code` after it wrote the config.
+    ///
+    /// # Arguments
+    ///
+    /// * `code` - Stable code.
+    /// * `restored` - Whether the config could be restored, and if so, what is
+    ///   left apart from it.
+    pub(super) fn after_restore(code: ErrorCode, restored: Result<SiteState, ()>) -> Self {
+        Self {
+            failure: StepFailure::after_restore(restored.map(|_| ())),
+            code,
+            state: restored.unwrap_or(SiteState::Partial),
+        }
+    }
+}
+
+/// Result of one `update` sub-step as far as Nginx cares: the impact on
+/// success, or how the step failed ([`StepError::failure`]).
 pub(super) type UpdateStepOutcome = Result<NginxChange, StepFailure>;
 
 /// Where `cli::update::finish_update` left Nginx.
@@ -269,6 +333,51 @@ mod tests {
             StepFailure::after_restore(Err(())),
             StepFailure::ConfigLeftModified
         );
+    }
+
+    #[test]
+    fn step_errors_say_what_is_left() {
+        let code = ErrorCode::SslFailed;
+        for (error, failure, state) in [
+            (
+                StepError::unchanged(code),
+                StepFailure::ConfigIntact,
+                SiteState::Unchanged,
+            ),
+            (
+                StepError::undone(code, SiteState::RolledBack),
+                StepFailure::ConfigIntact,
+                SiteState::RolledBack,
+            ),
+            (
+                StepError::partial(code),
+                StepFailure::ConfigIntact,
+                SiteState::Partial,
+            ),
+            (
+                StepError::after_restore(code, Ok(SiteState::RolledBack)),
+                StepFailure::ConfigIntact,
+                SiteState::RolledBack,
+            ),
+            (
+                StepError::after_restore(code, Err(())),
+                StepFailure::ConfigLeftModified,
+                SiteState::Partial,
+            ),
+        ] {
+            let expected = StepError {
+                failure,
+                code,
+                state,
+            };
+            assert_eq!(error, expected);
+        }
+        let present = StepError {
+            failure: StepFailure::AlreadyPresent,
+            code: ErrorCode::AlreadyEnabled,
+            state: SiteState::Unchanged,
+        };
+        assert_eq!(StepError::already_enabled(), present);
     }
 
     #[test]

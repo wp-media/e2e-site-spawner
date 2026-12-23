@@ -1,6 +1,6 @@
 # Plan: machine-readable output (`--json`)
 
-**Status (2026-12-22):** audited, approved for implementation. Shipped: J0.1-J0.6, J1.1-J1.3, J2.1, J2.2, J3, J4.1, J4.2. Line numbers refer to commit `453328e`; other work shifts them, so search by function name.
+**Status (2026-12-22):** audited, approved for implementation. Shipped: J0.1-J0.6, J1.1-J1.3, J2.1, J2.2, J3, J4.1, J4.2, J5.1. Line numbers refer to commit `453328e`; other work shifts them, so search by function name.
 
 ## TLDR
 
@@ -280,8 +280,8 @@ Error codes and where they come from. "Rollback" = `rolled_back` or `partial`, b
 | `database_failed` | rollback: :520 (any other `DbError`); J0.4 check cannot reach MySQL | rollback / unchanged |
 | `wordpress_setup_failed` | rollback: :631; `update --setup` | rollback / partial |
 | `delete_incomplete` | :1555, :1565 or :1569 with a failed removal | partial |
-| `already_enabled`, `wordpress_urls_failed` | `update` steps | J5.2 |
-| `update_failed` | :2507 with more than one failed entry in `steps` | J5.2 |
+| `already_enabled`, `wordpress_urls_failed` | `update` steps (`cli::update`, `cli::https_urls`) | J5.2 |
+| `update_failed` | `update` with more than one failed entry in `steps` | J5.2 |
 
 Not errors (`ok: true`): :874 nothing to delete, :1377 nothing to toggle, :1865 no update requested.
 
@@ -331,15 +331,16 @@ main() -> ExitCode
 | `src/cli/spawn.rs` | `check_spawn`, `provision`, `transact` (the one rollback) |
 | `src/cli/delete.rs` | `check_delete`, `remove_everything`, final nginx result, error and `recovery` of `delete` |
 | `src/cli/toggle.rs` | `activate`, `deactivate` |
+| `src/cli/update.rs`, `src/cli/update/*.rs` | `check_update`, `apply_update`, the steps; `failure.rs` (pure): the error of a failed run |
 | `src/cli/recovery.rs` (pure) | `state`, `recovery` and rollback report of a failed `spawn` |
 | `src/utils/term.rs` (J0.6) | `out!`, `out_part!`, `err!` macros |
-| `src/utils/diag.rs` | Thread-local warning recorder |
+| `src/utils/diag.rs` | Thread-local recorder of warnings and of error lines |
 | `src/utils/host_lock.rs`, `src/cli/locking.rs` | Host lock; its CLI side |
 
 Rules:
 
 1. `CommandError::report(code, state, text)` prints `text` to stderr where today's code prints it and returns the error (`CommandError::new` only returns it). `message` = first non-empty line without `✗ ` (or clap's `error: `), `details` = the other non-empty lines. `not_root` sets its text explicitly (`message`: "This command must run as root (use sudo)", `details: []`): its banner starts with a line of dashes. Mark the type `#[must_use]`.
-2. Commands return; only `main` ends the process. Unconverted callers of shared helpers use a shim, `or_exit(result)`, removed in J5.1.
+2. Commands return; only `main` ends the process. 
 3. `Secret` must not implement `Serialize`. Only `UserJson` calls `expose()`; its `Debug` prints `***`.
 4. In JSON mode, code that prints a password prints `Login: see the JSON result` instead.
 
@@ -369,7 +370,7 @@ Rust 2024, MSRV 1.100. `serde` 1.0.230, `colored` 3 (present); `nix` 0.32 (prese
 | J3 ✅ | Host lock and `--wait` | J2.2 | J4.1, J4.2 | M | Medium |
 | J4.1 ✅ | `activate`/`deactivate --json` | J2.2 | J3, J4.2 | S | Easy |
 | J4.2 ✅ | `delete --json` | J2.2 | J3, J4.1 | S | Medium |
-| J5.1 | `update` returns errors | J4.x, **A** | none | M | Hard |
+| J5.1 ✅ | `update` returns errors | J4.x, **A** | none | M | Hard |
 | J5.2 | `update --json`: steps and final nginx result | J5.1 | none | M | Medium |
 | J5.3 | `update --setup --json`: setup outcome | J5.2 | none | S | Medium |
 | J6 | Consumer guide, final contract test | J3, J5.3 | none | S | Easy |
@@ -450,15 +451,14 @@ Every phase: validation suite and Docker e2e green; from J0.5 on the golden file
 ### J1.3: Preflight checks return errors ✅
 
 - **Shipped:** `main.rs`: `require_acme_sh`, `require_wp_cli`, `require_config`, `require_setup_profile` and their callers `run_spawn` / `run_update` return `Result<_, CommandError>`. `setup.rs`: `prepare_setup` too; `resolve_and_check` fails with `SetupRefusal { code, lines }`. `CommandError::refusal(code, &lines)` prints a refusal and returns it as `unchanged`; use it for every check before the first change.
-- **`cli::or_exit`** ends the process for callers that cannot return errors yet (until J4 and J5.1).
-- **Codes:** `acme_unavailable`, `wp_cli_unavailable`, `config_invalid`, `profile_invalid`, `setup_preflight_failed`, `not_wordpress`, `wordpress_already_installed`. The last two come from `inspect_setup_target`; `check_setup_target`, the second check, still drops the code: J5.3 needs it.
+- **Codes:** `acme_unavailable`, `wp_cli_unavailable`, `config_invalid`, `profile_invalid`, `setup_preflight_failed`, `not_wordpress`, `wordpress_already_installed`. The last two come from `inspect_setup_target`.
 - **File or profile (decided):** `config_invalid` if the file is at fault, `profile_invalid` if the requested profile is missing or unfit, `setup_preflight_failed` if the host is. `ConfigError` (`main::config_error_code`): `Insecure`, `Unreadable`, `Parse` and `InvalidProfileNames` (any bad table name, also when another profile is requested) → `config_invalid`; `UnknownProfile`, `NoConfigFile` → `profile_invalid`. `PreflightError::code`: `UnknownTimezone` → `profile_invalid`; `StateDir`, `Cli`, `Php`, `TimezoneCheck` (could not run) → `setup_preflight_failed`. Both matches are exhaustive.
 - **Golden cases**, recorded before the change: `preflight-*` (everything broken, repaired one by one, so the order is pinned; `spawn` and `update` alike) and `{spawn,update}-setup-*` for a refused setup.
 - **Known:** the text of an unknown timezone names the profile's value, in human mode as before, so it will be in `error.message`. No other refusal shows a value from the config file.
 
 ### J2.1: `spawn` returns errors, one rollback call ✅
 
-- **Shipped:** `cli::spawn`: `check_spawn` (every check, changes nothing), `provision` (creates and records, never rolls back), `transact` (calls `revert_site_spawn` at most once, after an error or a panic, and not without a completed step). A panic in the rollback goes on to `panic_guard`: no second rollback. `revert_site_spawn` returns a `Rollback` report; order, grouping and reload logic are as before. `refuse()` and the `exit_on_*` / `exit_unless_*` helpers are `check_*` functions with codes; `update`, `delete` and the toggles call them through `or_exit`.
+- **Shipped:** `cli::spawn`: `check_spawn` (every check, changes nothing), `provision` (creates and records, never rolls back), `transact` (calls `revert_site_spawn` at most once, after an error or a panic, and not without a completed step). A panic in the rollback goes on to `panic_guard`: no second rollback. `revert_site_spawn` returns a `Rollback` report; order, grouping and reload logic are as before. `refuse()` and the `exit_on_*` / `exit_unless_*` helpers are `check_*` functions with codes.
 - **Visible changes:**
   - A panic after the first step is rolled back; before, everything stayed.
   - If the first nginx reload is killed at its time limit, the rollback reloads nginx (one more line, `Reverting: Reloading Nginx`): nginx may have got the signal at the last moment and would go on serving the site. If nginx still hangs, that takes up to 2 minutes more and the state is `partial`.
@@ -482,7 +482,6 @@ Every phase: validation suite and Docker e2e green; from J0.5 on the golden file
 - **Lost login (decided):** an error without rollback, `wordpress_setup_failed`, `partial`, no recovery. It exists in human mode only, so code and state never reach a document.
 - **Not counted as left:** acme.sh keeps key and certificate files after `--remove` (reused by the next `spawn --ssl`); an acme.sh registration from before the run (its step is `ok`).
 - **Golden cases**, recorded before the change: one per refusal and per failing step, and `spawn-rollback-fails`, in which every rollback step fails.
-- **For J4 and J5:** the checks of `delete`, the toggles and `update` already have their codes; replace `or_exit` with `?`.
 
 ### J2.2: `spawn --json` ✅
 
@@ -572,18 +571,14 @@ This is the worst case: a language download that hangs after the database exists
 - Refused leftovers → one per entry in `details`, `recovery: []`: they may belong to someone else.
 - **Tests:** human golden cases `delete-*`, recorded before the change; `tests/json_delete.rs`.
 
-### J5.1: `update` returns errors
+### J5.1: `update` returns errors ✅
 
-No visible change. First add golden human files for `--php`, `--wp`, `--ssl` (new, already enabled, resumed URL switch) and `--setup`.
-
-- Convert the checks in `update_site` (:1855) and its helpers; `exit_with_update_status` returns; delete `or_exit`.
-- A failed step returns `StepError { failure: StepFailure, code: ErrorCode, state: SiteState }`. `StepFailure` keeps its meaning (what happened to the config) and still drives the restore and the re-run hints; `code` and `state` come from the J5.2 table.
-- Step error lines go through a new `diag::error_line` (same text). Drain the recorder after each step, after the URL switch and after setup, to get each one's `messages`.
-- `UrlSwitch::finish` and `setup_after_update` return an outcome instead of an exit code; the exit code is computed from it.
-- `finish_update` returns `RunningNginx` (what nginx may run after a restore) with its `NginxApply`: J5.2 needs it for `state` and `recovery`.
-- Keep the step order, the rule that a failed PHP switch skips SSL, and the exit code calculation.
-
-**Done when:** no `process::exit` and no `#[expect(clippy::exit)]` is left in `src`.
+- **Shipped:** `cli::update` (moved out of `commands.rs`; the steps `--ssl` and `--wp` in `update/ssl.rs`, `update/wordpress.rs`): `check_update` (every check, changes nothing), `apply_update` (steps, final nginx result, URL switch, setup). `or_exit` and every `process::exit` outside tests are gone. Text, order, exit codes, restore logic and re-run hints are unchanged.
+- **Codes and states** are those of the J5.2 table, in `StepError { failure, code, state }`; `failure` alone still drives the restore and the re-run hints. `UrlSwitch::finish` returns a `UrlOutcome` (one variant per row of the URL table), `setup_after_update` a `SetupOutcome` with code and state (of J5.3). New codes: `php_undetectable`, `already_enabled`, `wordpress_urls_failed`, `update_failed`.
+- **Error text:** `diag::error_line` prints and records; `update` takes the lines after each step, the final nginx result, the URL switch and the setup. Of a failed setup only the cause is recorded: the lines after it can hold a generated password.
+- **Added to the spec:** `update/failure.rs` already combines code, `message`, `details` and `state` by the rules of J5.2, since the error would otherwise claim something untrue. `result`, step statuses, warnings and `recovery` are left to J5.2. Decided on the way, now in the tables below: an unsafe uploads path, a database that appears after the check, and the state of a failed URL switch.
+- **Tests:** human golden cases `update-*`, recorded before the change; codes and states as unit tests with hosts that fail at one part (`SslHost`, `WordpressHost`), and `update_errors_have_code_and_state_as_root`.
+- **For J5.2:** a skipped `--ssl` is an outcome `Err(ConfigIntact)` without a `Failure`, and its line is not recorded. `RunningNginx` is known in `apply_update` before `finish_update` runs. The ⚠ texts of the URL switch are printed but not recorded yet; `ssl_ownership_failed` is.
 
 ### J5.2: `update --json`: steps and final nginx result
 
@@ -601,7 +596,8 @@ No visible change. First add golden human files for `--php`, `--wp`, `--ssl` (ne
 | `php` | config cannot be rewritten (`set_php_version`) | `php_undetectable` | unchanged |
 | `php` | `nginx -t` fails after the switch | `nginx_config_failed` | rolled_back; partial if the restore failed |
 | `wordpress` | `wp-config.php` exists | `already_enabled` | unchanged |
-| `wordpress` | database exists | `database_exists` | unchanged |
+| `wordpress` | the uploads directory would be created through a symlink | `filesystem_failed` | unchanged |
+| `wordpress` | database exists | `database_exists` | unchanged; partial if it appeared after the check |
 | `wordpress` | database cannot be checked; its name is too long | `database_failed`; `invalid_site_name` | unchanged |
 | `wordpress` | download or extraction | `wordpress_download_failed` | partial: files may be there |
 | `wordpress` | database not created | `database_failed` | partial: files stay |
@@ -640,12 +636,13 @@ No visible change. First add golden human files for `--php`, `--wp`, `--ssl` (ne
 | WordPress not installed yet | `skipped` | |
 | Site or WP-CLI cannot be asked | `skipped` | warning `wordpress_urls_unknown`; exit 0 as today |
 | Postponed because the reload failed | `skipped` | |
-| HTTPS not live (expired certificate included), or any URL not switched (write failed, read-back failed, a plugin overrides it) | `failed` | `wordpress_urls_failed`, state partial if one was switched or a result is unknown, else unchanged |
+| HTTPS not live (expired certificate included), or any URL not switched (write failed, read-back failed, a plugin overrides it) | `failed` | `wordpress_urls_failed`, state unchanged only if HTTPS is not live, or every write failed and no option holds its new value; else partial (also for an overridden value: the option was written) |
 
 In a **resumed** switch and in the no-op the SSL step does not run (`UrlSwitch::replaces_ssl_step`, so it is not in `steps` of `update_site`): list `ssl` as `unchanged`, then `wordpress_urls` with what was found. If `--ssl` is refused (`UrlSwitch::Refused`), `ssl` fails with `already_enabled` and `wordpress_urls` still reports what was found; when the refusal is *because* the URLs cannot be read, the human text appears once, in `ssl`, and `wordpress_urls` is `skipped` with the `wordpress_urls_unknown` warning. Each URL is written independently, so a `failed` `wordpress_urls` may have switched one of them.
 
 **Combining:**
 - `error.code`: the code of the only `failed` entry, or `update_failed` with several. `skipped` and `undone` do not count.
+- Code, `message`, `details` and `state` are done (`update/failure.rs`, J5.1).
 - `message`: the first line of the first `failed` entry; `details`: the other error lines in order.
 - `state`: `partial` if any entry is `changed`, if a failed one is `partial`, if `ssl` was undone (its files stay), if the restore failed or with `MaybeNewPhp` after a restore; else `rolled_back` if anything was undone or rolled back; else `unchanged`.
 - `recovery`: after `ReloadFailed`, or `Restored` with `MaybeNewPhp`, `nginx -t && nginx -s reload`. After `Restored` with an undone `ssl` step, `rm -r /etc/nginx/ssl/<site>`, but only if the config no longer refers to it (`ssl_dir_referenced`). Else `[]`.

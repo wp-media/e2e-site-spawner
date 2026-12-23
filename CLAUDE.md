@@ -45,22 +45,24 @@ src/
 │   ├── http.conf.template   #   placeholders: !{{site_name}}!, !{{site_path}}!, !{{php_fpm_socket}}!
 │   ├── https.conf.template  #   + !{{ssl_path}}!
 │   └── default-index.html   #   static-site landing page (--no-wp)
-├── cli/                     # mod.rs also holds or_exit, the shim for commands that do not return errors yet
+├── cli/
 │   ├── args.rs              # CLI definition (subcommands, flags, help, styling)
 │   ├── locking.rs           # with_host_lock: runs a command when it is its turn on the host, else `busy` / `lock_failed`
 │   ├── json_output.rs       # --json I/O: StdoutGuard (stdout only for the document, all else to stderr; also completes on a non-blocking pipe), argv scan
 │   ├── outcome.rs           # what commands return (CommandOutput / CommandError, stable codes) and the --json document (pure)
 │   ├── panic_guard.rs       # panic hook (hides run-time text) and guarded(): a panic becomes `internal_error`, exit 1
-│   ├── commands.rs          # update / list, SpawnSteps, checks shared with spawn and delete
+│   ├── commands.rs          # list, SpawnSteps, checks shared by the other commands
 │   ├── delete.rs            # delete: check_delete (changes nothing) → remove_everything → final nginx -t + reload; error and recovery
 │   ├── spawn.rs             # spawn: check_spawn (changes nothing), provision (never rolls back), transact (the one rollback)
 │   ├── toggle.rs            # deactivate / activate: rename, `nginx -t` (else undo), reload, as one transaction
+│   ├── update.rs            # update: check_update (changes nothing) → apply_update: steps (--php here), final nginx result, URL switch, setup
+│   ├── update/              # ssl.rs, wordpress.rs: the steps --ssl and --wp, their undo; failure.rs: code, state and text of a failed update (pure)
 │   ├── recovery.rs          # what a failed spawn leaves: `state`, `recovery` commands, rollback report (pure)
 │   ├── https_urls.rs        # update --ssl beyond the certificate: already-on-https no-op, WordPress URLs to https, resume, messages
 │   ├── spawn_checks.rs      # spawn preflight: existing SSL dir / database, DB name length (nothing changed)
 │   ├── setup.rs             # --setup preflight, spawn setup run, summary, failure hints
 │   ├── setup/update.rs      # update --setup: context, guards, re-run plan, manual-finish commands
-│   └── update_steps.rs      # update sub-steps + outcomes (pure data shared by commands and setup/update)
+│   └── update_steps.rs      # update sub-steps, StepError (code, state) + outcomes (pure data shared by update, https_urls and setup/update)
 ├── nginx/
 │   ├── command.rs           # run_nginx: every nginx command, bounded in time and output
 │   ├── config.rs            # NginxConfig, NginxProtocol, config generation & `nginx -t`
@@ -74,7 +76,7 @@ src/
     ├── bounded_process.rs   # run a command under a wall-clock limit (own process group, SIGKILL on expiry, parent-death SIGTERM): WP-CLI, acme.sh, curl/tar, nginx
     ├── bounded_process/signals.rs # SIGINT/TERM/HUP to e2sp: SIGKILL the run's group, then die of the signal
     ├── db.rs                # MySQL create/drop/exists (DbError), bounded sessions (lock-wait + I/O limits), db-name derivation
-    ├── diag.rs              # warnings for the --json document, recorded per thread, drained once by main
+    ├── diag.rs              # per thread: warnings for the --json document (drained once by main), error lines of the current update step (never a password)
     ├── download_url.rs      # DownloadUrl: wordpress.org or [wordpress] mirror, strict https validation
     ├── fs_atomic.rs         # rename_noreplace (atomic, never overwrites)
     ├── fs_new.rs            # create/fill files and dirs, append: a failed step is undone (else FileCreationError::Leftover)
@@ -201,13 +203,11 @@ The codebase uses a deliberate two-layer strategy — follow it:
   `FileCreationError`) or `Result<_, String>` for thin system-command wrappers
   (nginx/ssl), and propagate with `?` / `map_err`. Do **not** introduce
   `unwrap`/`expect`/`panic!` here.
-- **CLI / command layer** (`main.rs`, `cli::commands`, `cli::setup`): this is the process's
+- **CLI / command layer** (`main.rs`, `cli::*`): this is the process's
   error boundary. Report a clear, user-facing message using the existing
-  `✓`/`✗` + `colored` style and return it (`CommandError::report`); only `main`
-  ends the process. Not converted yet: functions with
-  `#[expect(clippy::exit)]`, which call `process::exit(1)`; add no new ones (they
-  unwrap a converted helper with `cli::or_exit`). Panics must never reach
-  the user.
+  `✓`/`✗` + `colored` style and return it (`CommandError::report`; steps of
+  `update`: `diag::error_line` and a `StepError`); only `main` ends the process
+  (`clippy::exit` is denied). Panics must never reach the user.
 - **Existing `unwrap`/`panic!` are intentional invariants** — preserve their
   intent, don't cargo-cult more: clap guarantees a required positional arg is
   present; `generate_config(Https)` panics only on the programmer error of a
@@ -233,7 +233,7 @@ The codebase uses a deliberate two-layer strategy — follow it:
   `cli::setup`), siteurl/home → https → `utils::wp_urls` (CLI glue in
   `cli::https_urls`; HTTPS live → `nginx::https_block` + `utils::tls_probe`), any printed site/child
   output → `utils::untrusted`, host lock → `utils::host_lock` (CLI glue in `cli::locking`), `update` step types → `cli::update_steps` (no imports from
-  `cli::commands`), shared config → `constants`.
+  `cli::update`), shared config → `constants`.
 
 ### Documentation Standards
 
@@ -341,8 +341,8 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 1175 unit + 67 integration + 33 golden + 142 JSON + 29 e2e-shard
-pass; 239 are `#[ignore]`d (46 unit + 116 integration + 22 golden + 55 JSON: root / Nginx / MySQL / WP-CLI /
+**zero warnings**. `cargo test --locked`: 1207 unit + 67 integration + 33 golden + 142 JSON + 29 e2e-shard
+pass; 250 are `#[ignore]`d (47 unit + 116 integration + 32 golden + 55 JSON: root / Nginx / MySQL / WP-CLI /
 network / acme.sh), all green in the Docker e2e stack on both databases (the 10
 `test_pebble_*` ones in its Pebble leg, skipped elsewhere).
 **Keep it green — do not introduce new fmt/clippy violations, test failures, or
@@ -353,7 +353,7 @@ Notes for keeping docs warning-free:
 - Link items by full path — `` [`crate::utils::db::create_wordpress_database`] ``.
   Plain `` [`some_fn`] `` only resolves inside the defining module.
 - rustdoc **cannot** link a private item from another module (e.g.
-  `cli::commands::update_with_ssl`). Link the public entry point and mention the
+  `cli::update::ssl::update_with_ssl`). Link the public entry point and mention the
   helper in a plain code span instead.
 - Wrap bare URLs in angle brackets: `<https://example.com>`.
 
