@@ -1,6 +1,6 @@
 # Plan — Automatic WordPress setup (`--setup`) and plugin provisioning
 
-**Status (2026-12-11):** P0–P6.9, P8 and the [shipped follow-ups](#shipped-follow-ups) merged into `feat/wp-auto-setup`; P7 (plugins) waits for approval. Last E2E data point: GHA CI run on `48cd464`, 88/88 ignored tests green. Open items: [Follow-ups](#follow-ups), incl. the [QA-VM checklist](#qa-vm-checklist) and [approved items B, D, F](#approved-in-progress-go-given-2026-12-22).
+**Status (2026-12-23):** done but for P7 (plugins), which waits for approval: P0–P6.9, P8 and the [shipped follow-ups](#shipped-follow-ups), `--json` for every command included, are merged into `feat/wp-auto-setup`. Open: [Follow-ups](#follow-ups), incl. the [QA-VM checklist](#qa-vm-checklist); the merge into `develop`.
 
 ## TLDR
 
@@ -39,7 +39,7 @@
 | D8 | Option values are passed on STDIN (`wp option update <name>` with no value). | Documented: "If omitted, the value is read from STDIN". This removes argv-injection risks (e.g. a value starting with `--`). |
 | D9 | Built-in defaults: title `{site}`, user `test` (user choice), email `admin@{site}`, locale `en_US`, timezone `UTC`, permalinks `/%postname%/`, `blog_public = false`. | Sensible QA baseline: pretty permalinks work with the existing `try_files … /index.php?$args`, and QA sites must not be indexed. |
 | D10 | A setup failure in `spawn` → full revert (existing `revert_site_spawn`). Install writes only to the site dir + the DB, which rollback already removes. No `SpawnSteps` variant for setup. | Same transactional guarantee as every other spawn step. |
-| D11 | `update --setup` is allowed on any managed WP site that is **not yet installed** (`wp core is-installed` fails). It refuses installed sites. | Gives a recovery path (e.g. a site created before this feature). It never overwrites a configured site. |
+| D11 | `update --setup` is allowed on any managed WP site that is **not yet installed** (`wp core is-installed` fails). It refuses installed sites. | Gives a recovery path (e.g. a site created before this feature). It never overwrites a configured site. After an interrupted `core install` WordPress refuses its own installer: then e2sp refuses too and names the way out ([J5.3](json-output.md#j53-update---setup---json)). |
 | D12 | Config file is opened once with `O_NOFOLLOW \| O_NONBLOCK` (symlinks refused, a FIFO cannot block), checked via `fstat` on that fd and read from the same fd (≤ 1 MiB, no TOCTOU). It must be a regular root-owned file, not group/world-writable; `/etc/e2sp` and `/etc` must be root-owned and not group/world-writable. If any profile sets `admin_password`, `non_admin_password` or a non-empty `options` table (user decision: values may be license keys; an empty table does not count), or `[wordpress] download_url` is set (any value: treated as sensitive, it may reveal internal hosts/paths), it must not be group/world-readable (`mode & 0o044 == 0`). Any violation → exit 1 before any mutation. Loaded once per run (`load_config` → `LoadedConfig`: profile + download URL from one parse), only by runs that install WordPress or use `--setup`. | The file drives what a root tool executes (mirror URL; later: plugin URLs) and may hold secrets. |
 | D13 | URL scheme: `spawn` → `https` iff `--ssl` (SSL is done before WP). `update` → `https` iff e2sp's HTTPS block was active in the pre-update config (`nginx::https_block`: marker present **and** the parsed block serves the site with e2sp's certificate; no probe) or the `--ssl` step returned `Ok`; marker present but block not recognised (commented out, edited, other certificate) → `http` plus a `⚠` with the reason; and `update --setup` runs **only after** `finish_update` has validated + reloaded nginx successfully (skipped, counted failed, otherwise). Pure fn `setup_scheme(had_https_before, ssl_outcome)`. | `finish_update` can restore the pre-update config (removing a fresh HTTPS block); setup must never store an `https` siteurl the live nginx does not serve. The marker text alone did: it survives in a commented-out block. |
 | D14 | WP-CLI runs with cwd `/`, `--path=<root>`, `WP_CLI_CONFIG_PATH=/dev/null`; HOME and cache are separate subdirs of `/var/cache/e2sp/wp-cli/`. | Site root is mode 777: any local user could plant a `wp-cli.yml` (`require:`) picked up from cwd. The site root also does not exist yet at spawn preflight. |
@@ -167,7 +167,8 @@ update --setup [--wp] [--ssl] [--php] [--profile P]:
     + installed-site check (without --wp, or --wp on an existing wp-config.php) before any step
   → php → wp → ssl → finish_update → setup ONLY if every step and finish_update succeeded (D13);
     otherwise `✗ setup skipped` + a re-run command that can succeed as printed (rerun_plan), exit 1
-  is_installed: exit 0 → installed; exit 1 without an `Error:` line → not installed; else Err (fail closed)
+  is_installed: exit 0 → installed; exit 1 without an `Error:` line → not installed; else Err (fail closed;
+    an interrupted install is recognised by its tables: `wordpress_incomplete`)
 ```
 - `--setup` conflicts with `spawn --no-wp` (exit 2); `--profile` requires `--setup` (exit 2).
 - `update --setup` never reverts: a failed `core install` → re-run hint, and unless it never ran the administrator's login (it may exist) and the commands that complete it; a later failed step → the site is installed, so the tool prints the logins that exist and the exact sandboxed `wp` commands (no secrets) for the remaining steps.
@@ -325,17 +326,15 @@ Tests the **whole tool** in a throwaway all-in-one container laid out like a QA 
 
     A missing site root or a failed check also keeps. Kept → step skipped with a notice naming `e2sp delete <site> --force`, exit 0.
   - Do not negate `is_static_managed_site`: it is `false` on any doubt, which would mean "drop".
-  - `delete --json` is shipped with today's behaviour and does not wait for this: a kept resource becomes a step with `status: "kept"` and a new reason in `code` ([J4.2](json-output.md#j42-delete---json-)). The README announces that later versions may keep more, and that a repeat is then refused with `leftovers_found`; `recovery` must not name `--force` for something kept.
+  - `delete --json` is shipped with today's behaviour and does not wait for this: a kept resource becomes a step with `status: "kept"` and a new reason in `code` ([J4.2](json-output.md#j42-delete---json)). The README announces that later versions may keep more, and that a repeat is then refused with `leftovers_found`; `recovery` must not name `--force` for something kept.
   - Cost: an interrupted spawn, or certificates kept by a restored update, need the extra `--force` run.
 
-### Approved, in progress (go given 2026-12-22)
-Each one gets its own worktree, implementation, fresh audit, and merge.
-- **F. JSON output (`--json`) for automations and agents:** plan in [`json-output.md`](json-output.md), audited twice and approved for implementation (phases J0.1–J6). User requirement: with `--json`, the WordPress passwords **must** be in the document.
-- Not chosen:
-  - SHA-1 check of the WordPress download.
-  - Exact-name grants: `_` in a grant's DB name is a wildcard, so the shared `wordpress` user's grant on `wp_a_b` also matches `wpXaXb`. This was already the case before this work.
+### Not chosen
+- SHA-1 check of the WordPress download.
+- Exact-name grants: `_` in a grant's DB name is a wildcard, so the shared `wordpress` user's grant on `wp_a_b` also matches `wpXaXb`. This was already the case before this work.
 
 ### Shipped follow-ups
+- **JSON output (`--json`) for automations and agents** (was item F): every command; contract, decisions and reasons in [`json-output.md`](json-output.md). User requirement: the WordPress passwords **must** be in the document.
 - **Real acme.sh in the Docker e2e** (item D): image variant `ACME=pebble` (acme.sh 3.1.8 + Pebble 2.10.3, pinned) and CI job `E2E (nginx-pebble)`, 13 tests; design in [docker/README.md](../../docker/README.md#real-acmesh-pebble). Findings:
   - **Fixed:** since acme.sh 3.0.8 a refused validation is reported as `Verification error`, not `Verify error`, so e2sp no longer showed its DNS/port 80 checklist (`ssl::is_validation_failure` knows both; the fake had the old wording and hid it).
   - A killed `--issue` (time limit or Ctrl-C) leaves its HTTP-01 token in `<webroot>/.well-known/acme-challenge/`: acme.sh removes it only itself, and later issuances remove only their own. `spawn`'s rollback and `delete` remove it with the site; after `update --ssl` it stays. Not a secret (public by design), harmless; `error.state` ignores it ([contract](json-output.md#envelope)).

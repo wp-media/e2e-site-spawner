@@ -115,6 +115,7 @@ tests/
 ├── json_lock.rs             # host lock and --wait (+ #[ignore] root cases)
 ├── json_toggle.rs           # activate / deactivate --json: every ending (+ #[ignore] root cases)
 ├── json_update.rs           # update --json: every kind of ending, logins of --setup, recovery run as given (+ #[ignore] root cases)
+├── readme_examples.rs       # README guide for --json: its JSON and shell examples (+ #[ignore] root: every branch), all codes and commands named
 ├── golden/json/codes.txt    # every published --json code, append only
 ├── golden/json/{spawn,delete,toggle,update}/ # whole documents and their logs; regenerate like golden/human
 ├── golden/human/            # golden files; regenerate, never edit by hand (docker/README.md)
@@ -276,7 +277,9 @@ subcommand, flag, default, output format, path/credential constant, or the SSL/
 WordPress workflow changes, update in the same commit:
 
 - `src/cli/args.rs` (help text, `after_help` examples),
-- `README.md` (the command table and "What gets provisioned?" section),
+- `README.md` (the command table, "What gets provisioned?", for `--json` the guide
+  "Use from scripts and agents": a shell example there needs a name and a test in
+  `tests/readme_examples.rs`),
 - the relevant `///` doc comments and any affected tests.
 
 The **source of truth is the binary itself** — reconcile against
@@ -352,8 +355,8 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 1314 unit + 68 integration + 33 golden + 176 JSON + 29 e2e-shard
-pass; 291 are `#[ignore]`d (52 unit + 119 integration + 32 golden + 88 JSON: root / Nginx / MySQL / WP-CLI /
+**zero warnings**. `cargo test --locked`: 1315 unit + 69 integration + 33 golden + 177 JSON + 19 README + 29 e2e-shard
+pass; 297 are `#[ignore]`d (52 unit + 119 integration + 32 golden + 88 JSON + 6 README: root / Nginx / MySQL / WP-CLI /
 network / acme.sh), all green in the Docker e2e stack on both databases (the 11
 `test_pebble_*` ones in its Pebble leg, skipped elsewhere).
 **Keep it green — do not introduce new fmt/clippy violations, test failures, or

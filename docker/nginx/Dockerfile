@@ -43,6 +43,7 @@ ADD --chmod=0755 \
 
 # - systemd-standalone-tmpfiles satisfies php-fpm's `systemd | systemd-tmpfiles`
 #   so full systemd is not pulled in (nothing here uses it).
+# - jq only for the README's examples (tests/readme_examples.rs).
 # - /etc/nginx/ssl must exist even for `delete` (see README host requirements).
 # - ca-certificates first: the sury repo is HTTPS-only. `--error-on=any` makes
 #   a failed index fetch fatal instead of a warning.
@@ -62,7 +63,7 @@ RUN set -eu; \
     php_pkgs=""; \
     for v in $PHP_VERSIONS; do php_pkgs="$php_pkgs php$v-fpm php$v-cli php$v-mysql"; done; \
     apt-get install -y --no-install-recommends \
-        curl openssl nginx systemd-standalone-tmpfiles tini $php_pkgs; \
+        curl jq openssl nginx systemd-standalone-tmpfiles tini $php_pkgs; \
     rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /var/log/apt/* /var/log/dpkg.log; \
     install -d -m 0755 /etc/nginx/ssl
 
