@@ -30,8 +30,8 @@ use crate::cli::setup::update::{AfterSteps, prepare_update_setup, setup_after_up
 use crate::cli::update_steps::{
     NginxApply, Records, StepError, StepOutcome, UpdatePart, UpdateStep,
 };
-use crate::constants::NGINX_CONF_D_PATH;
-use crate::nginx::conf_scan::{config_references_path, config_site_names};
+use crate::constants::{NGINX_CONF_D_PATH, NGINX_CONF_PREFIX};
+use crate::nginx::conf_scan::{config_site_names, config_uses_path};
 use crate::nginx::config::{NginxConfig, validate_nginx_configuration};
 use crate::nginx::ensure_regular_nginx_file;
 use crate::nginx::managed::{SiteConfigs, UpdateRefusal, update_refusal};
@@ -480,8 +480,9 @@ fn ssl_dir_referenced(nginx_config: &NginxConfig) -> bool {
     let Some(ssl_root) = &nginx_config.ssl_root else {
         return false;
     };
-    fs::read_to_string(&nginx_config.nginx_config_file_path)
-        .map_or(true, |config| config_references_path(&config, ssl_root))
+    fs::read_to_string(&nginx_config.nginx_config_file_path).map_or(true, |config| {
+        config_uses_path(&config, ssl_root, NGINX_CONF_PREFIX)
+    })
 }
 
 /// Refuses unless `nginx_config` is a valid, existing site
@@ -605,6 +606,7 @@ mod tests {
     use super::*;
     use crate::cli::spawn::spawn_site;
     use crate::cli::update_steps::{FAILED, LEFT_MODIFIED, ver, wp_step};
+    use crate::nginx::conf_scan::config_references_path;
     use crate::test_support::{e2e_image_or_skip, root_test_lock};
     use crate::utils::diag;
     use tempfile::TempDir;
@@ -939,6 +941,9 @@ mod tests {
         assert!(!ssl_dir_referenced(&config));
         let https = format!("server {{ ssl_certificate {ssl_root}/fullchain.pem; }}");
         fs::write(&config.nginx_config_file_path, https).unwrap();
+        assert!(ssl_dir_referenced(&config));
+        let relative = "server { ssl_certificate ssl/example.com/fullchain.pem; }";
+        fs::write(&config.nginx_config_file_path, relative).unwrap();
         assert!(ssl_dir_referenced(&config));
         let http_only = build_spawn_config("x.com", false, ver("8.5"));
         assert!(!ssl_dir_referenced(&http_only));

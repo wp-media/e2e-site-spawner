@@ -628,8 +628,8 @@ This is the worst case: a language download that hangs after the database exists
 | `wordpress` | download or extraction | `wordpress_download_failed` | partial: files may be there |
 | `wordpress` | database not created | `database_failed` | partial: files stay |
 | `wordpress` | `wp-config.php`, uploads directory or ownership | `filesystem_failed` | partial |
-| `ssl` | HTTPS block exists but is disabled, edited, not live (expired certificate included), or the WordPress URLs cannot be read | `already_enabled` | unchanged |
-| `ssl` | SSL directory exists without an HTTPS block | `leftovers_found` | unchanged |
+| `ssl` | HTTPS block exists but is disabled, edited, not e2sp's, not live (expired certificate included), the config refers to the SSL directory (`ExistingSsl`), or the WordPress URLs cannot be read | `already_enabled` | unchanged |
+| `ssl` | SSL directory exists and the config does not refer to it | `leftovers_found` | unchanged |
 | `ssl` | registration cannot be checked | `ssl_failed` | unchanged |
 | `ssl` | SSL directory not created | `filesystem_failed` | unchanged; partial with `Leftover` |
 | `ssl` | certificate not issued or installed | `ssl_failed` | rolled_back; partial if the directory or the new registration stayed |

@@ -594,6 +594,45 @@ fn update_ssl_as_root() {
     });
 }
 
+/// An HTTPS block that somebody moved to another port still uses the
+/// certificates: `--ssl` is refused, and nothing says to remove them, which would
+/// break nginx for every site. The same for any other mention of them.
+#[test]
+#[ignore]
+fn update_ssl_never_advises_to_remove_used_certificates_as_root() {
+    let _root = root_test_lock();
+    if !may_run("update_ssl_never_advises_to_remove_used_certificates_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-port.e2sp.test");
+    spawn_static(&site);
+    let config = || std::fs::read_to_string(config_of(&site)).unwrap();
+    let write = |content: &str| std::fs::write(config_of(&site), content).unwrap();
+    let ssl_dir = format!("{}/{}", NoSslParent::PATH, site.0);
+    let http_only = config();
+    updated(&update(&site, &["--ssl"]));
+    let moved = config().replace("listen 443 ssl", "listen 8443 ssl");
+    let mentioned = format!("{http_only}# old: {ssl_dir}/fullchain.pem\n");
+    for (content, ssl) in [(moved, true), (mentioned, false)] {
+        write(&content);
+        let out = update(&site, &["--ssl"]);
+        let (error, result) = failed(&out, "already_enabled", "unchanged");
+        assert_site(&result, &format!("http://{}", site.0), "8.5", ssl);
+        assert!(error.recovery.is_empty() && !log(&out).contains("rm -r"));
+        assert_eq!(config(), content);
+        assert!(Path::new(&ssl_dir).join("fullchain.pem").exists());
+        let nginx = Command::new("nginx").arg("-t").output().unwrap();
+        assert!(nginx.status.success(), "{nginx:?}");
+    }
+    // Now nothing uses them, and the advice clears the way.
+    write(&http_only);
+    let out = update(&site, &["--ssl"]);
+    failed(&out, "leftovers_found", "unchanged");
+    assert!(log(&out).contains(&format!("sudo rm -r {ssl_dir}")));
+    std::fs::remove_dir_all(&ssl_dir).unwrap();
+    updated(&update(&site, &["--ssl"]));
+}
+
 /// `--ssl` on a site with HTTPS and an installed WordPress: a switch of its URLs
 /// is resumed, has nothing to do or fails, with the warnings of each.
 #[test]

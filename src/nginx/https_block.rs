@@ -143,6 +143,27 @@ pub fn has_server_block(config: &str) -> bool {
             .any(|pair| pair[0] == server && pair[1] == Token::Open)
 }
 
+/// Whether `config` sets up TLS itself, on any port: an active (not commented
+/// out) `listen … ssl` or `ssl_certificate`, in whatever block. Unlike
+/// [`https_block`] it does not ask whose block that is or whether it works.
+///
+/// # Arguments
+///
+/// * `config` - The site's nginx config.
+pub fn has_tls(config: &str) -> bool {
+    let ssl = Token::Word("ssl".to_string());
+    tokenize(config)
+        .split(|token| !matches!(token, Token::Word(_)))
+        .any(|directive| match directive {
+            [Token::Word(name), args @ ..] => match name.as_str() {
+                "listen" => args.contains(&ssl),
+                "ssl_certificate" => true,
+                _ => false,
+            },
+            _ => false,
+        })
+}
+
 /// The address of a `listen` directive serving TLS on port 443, if it is one
 /// that can be connected to.
 ///
@@ -328,6 +349,31 @@ mod tests {
             config.replace(SSL_ROOT, "/etc/nginx/ssl/wildcard"),
         ] {
             assert_eq!(state(&edited), HttpsBlock::Unrecognised);
+        }
+    }
+
+    #[test]
+    fn tls_is_found_on_any_port_and_in_any_block() {
+        for config in [
+            "server { listen 8443 ssl; }",
+            "server{listen [::]:443 http2 ssl;}",
+            "server { listen 443 quic; ssl_certificate /x/fullchain.pem; }",
+            "ssl_certificate /x/fullchain.pem;\nserver { listen 80; }",
+            // Braces that do not balance hide nothing.
+            "} server { listen 80; } server { listen 8443 ssl; ",
+            &generated(),
+        ] {
+            assert!(has_tls(config), "{config}");
+        }
+        for config in [
+            "",
+            "server { listen 80; server_name ssl; }",
+            "server { listen 443; }",
+            "server {\n# listen 443 ssl;\n  #ssl_certificate /x/fullchain.pem;\n}",
+            "server { location / { proxy_ssl_certificate /x/client.pem; } }",
+            "server { ssl_certificate_key /x/privkey.pem; ssl_protocols TLSv1.3; }",
+        ] {
+            assert!(!has_tls(config), "{config}");
         }
     }
 
