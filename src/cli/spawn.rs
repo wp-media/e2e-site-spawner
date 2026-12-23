@@ -8,7 +8,8 @@ use std::path::Path;
 use crate::cli::commands::{
     NewSiteAction, SpawnSteps, build_spawn_config, check_fpm_available, check_name_and_paths,
     check_name_conflict, check_nginx_configuration, check_site_name, check_spawn_obstacle,
-    database_report, deactivated_spawn_refusal, install_failure_code, leftover_hint,
+    check_way_to_site, database_report, deactivated_spawn_refusal, install_failure_code,
+    leftover_hint,
 };
 use crate::cli::outcome::{
     CommandError, CommandOutput, ErrorCode, Outcome, Report, SiteState, SpawnReport, WarningCode,
@@ -32,6 +33,7 @@ use crate::utils::db::{self, CreateFailure, DbError};
 use crate::utils::diag;
 use crate::utils::download_url::DownloadUrl;
 use crate::utils::php::PhpVersion;
+use crate::utils::safe_dir;
 use crate::utils::setup_profile::NamedProfile;
 use crate::utils::sites::{self, FileCreationError, revert_site_spawn};
 use crate::utils::ssl;
@@ -307,6 +309,7 @@ fn check_spawn(
     let config = build_spawn_config(site_name, ssl, php);
     check_name_unused(&config)?;
     check_name_and_paths(&config)?;
+    check_way_to_site(&config)?;
     let wp = wordpress.is_some();
     check_name_conflict(site_name, NewSiteAction::Spawn { wp })?;
     check_fpm_available(config.php_version)?;
@@ -470,7 +473,14 @@ impl ProvisionError {
     /// * `config` - The spawn's config.
     fn after(self, rollback: Option<Rollback>, config: &NginxConfig) -> CommandError {
         let acme = acme_path(acme_binary());
-        let after = Aftermath::new(rollback, self.left, self.panicked, config, &acme);
+        let may_remove = safe_dir::may_remove(Path::new(&config.root));
+        let checked = |left: Left| left.or_foreign(may_remove);
+        let rollback = rollback.map(|done| Rollback {
+            left: done.left.into_iter().map(checked).collect(),
+            ..done
+        });
+        let left = self.left.map(checked);
+        let after = Aftermath::new(rollback, left, self.panicked, config, &acme);
         CommandError::after_rollback(self.code, &self.text, after)
     }
 }
@@ -891,9 +901,7 @@ fn write_wp_config(
 /// served, it just has no page yet.
 fn create_default_page(config: &NginxConfig) {
     let path = default_page(&config.root);
-    let created =
-        sites::create_file_with_content_if_not_exists(&path, HTML_DEFAULT_INDEX_FILE, None);
-    if let Err(e) = created {
+    if let Err(e) = sites::create_site_file(&path, HTML_DEFAULT_INDEX_FILE) {
         warn_about_default_page(&e, &config.root);
     }
 }

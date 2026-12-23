@@ -587,6 +587,7 @@ done || { echo "not cleaned up, a person must look" >&2; exit 1; }
 | `config_name_invalid` | `list` | Its name is not a valid site name (e.g. `default.conf`), but it has a `server` block, or is a symlink: nginx may serve a site that `sites` lacks |
 | `config_not_a_site` | `list` | It has no `server` block, e.g. global settings. Harmless |
 | `conf_dir_missing` | `list` | `/etc/nginx/conf.d` does not exist; `sites` is empty |
+| `files_not_handed_over` | `spawn`, `update --wp` | Files in the site belong to root and are closed to others, e.g. a dump with mode `0600`. They stay so: somebody may have moved them there. `message` names them |
 | `index_not_created` | `spawn` | The static site works but has no page yet |
 | `php_cli_fallback` | `spawn`, `update` | WP-CLI runs with another PHP version than the site |
 | `ssl_ownership_failed` | `spawn`, `update` | The certificate directory belongs to root alone. Harmless |
@@ -887,8 +888,25 @@ checkout keeps its own ownership.
 Because the site root is world-writable, e2sp never follows a symlink inside it:
 if `wp-content` or `wp-content/uploads` is one, `update --wp` stops before
 installing anything and names it (`… is a symbolic link; refusing to follow it`);
-replace it with a real directory. The site root itself may be a symlink as long as
-`/var/www/html` is owned by root and not group/world-writable.
+replace it with a real directory.
+
+`/var/www` and `/var/www/html` may be open to all as well; e2sp then expects that
+anybody can replace or rename what is in them:
+
+- A symlink on the way to a site (`/var/www`, `/var/www/html`, the site root) is
+  followed only if it and every directory above it can be changed by root alone:
+  owned by root, not group/world-writable. Any other one above the site stops `spawn`,
+  `update` and `delete` before they change anything; at the site root, `update --wp`
+  refuses it and `delete` removes only the link. Use a real directory there; a bind
+  mount works too.
+- What belongs to root and is closed to others (a file they cannot read, a directory
+  they cannot read or enter) is not handed over to the web server, as somebody may have
+  moved it into the site: a warning names it. As a site root, `delete` refuses it.
+- Do not keep files of root there that others may read but must not change or lose:
+  a readable directory of root that is renamed to the name of a site counts as that site.
+- A command that e2sp prints for you to run (`rm -r`, `chown -R`) goes by path and has no
+  such protection: check first that `/var/www/html` and the site root are real
+  directories (`ls -ld`).
 
 Each provisioning phase validates nginx syntax via `nginx -t`; failures trigger an automatic rollback using the tracked step list defined in `SpawnSteps` (with `--ssl`, this includes unregistering the domain from acme.sh if the spawn registered it). If the spawn had already reloaded nginx, the rollback ends with `nginx -t` and a reload to stop serving the name; if one of the two fails (e.g. another config is broken), it says so and prints the command to run. Like after every reload, a problem the running nginx only finds while applying the config (e.g. a port already in use) shows up only in nginx's error log.
 

@@ -90,7 +90,8 @@ src/
     ├── leftovers.rs         # leftovers of a name without e2sp config (delete --force)
     ├── php.rs               # PhpVersion, PHP-FPM socket helpers
     ├── redact.rs            # hide_secrets: cleans what a child printed, then hides the run's passwords and option values in it (pure)
-    ├── safe_dir.rs          # root's work inside a site's 0777 tree through directory handles: never follows a planted symlink (create, read, chmod, chown tree)
+    ├── safe_dir.rs          # root's work below /var/www (all of it may be open to others) through directory handles from / on: never follows a planted symlink (create, read, chmod, chown tree); keeps root's private files out of the hand-over
+    ├── safe_dir/            # lookup.rs: path → handle, which symlinks are followed; remove.rs: remove a tree
     ├── setup_config.rs      # /etc/e2sp/config.toml (loaded once): trust checks, parsing, profiles, download_url
     ├── setup_profile.rs     # setup profile model, defaults, validation (pure)
     ├── sites.rs             # filesystem ops, WordPress install, wp-config, rollback
@@ -238,9 +239,10 @@ The codebase uses a deliberate two-layer strategy — follow it:
   `utils::bounded_process`, Nginx files → `nginx::utils`, running
   the nginx program → `nginx::command` (never `Command::new("nginx")` elsewhere), Nginx config
   model → `nginx::config`, managed/cross-site decisions → `nginx::{managed,conf_scan,dir_use}`,
-  anything root does inside a site directory → `utils::safe_dir` (never `chown`/
-  `chmod`/open by path there: any local user can swap an entry for a symlink;
-  `fs::remove_dir_all` is fine, it is handle-based),
+  anything root does below `/var/www` → `utils::safe_dir` (never `chown`/`chmod`/
+  open/create/remove by path there, `fs::remove_dir_all` included: any local user can
+  swap an entry for a symlink, on the QA server even `/var/www/html` itself; these open
+  modes are intended, never advise changing them),
   input validation → `utils::validators` (download URL → `utils::download_url`), WP-CLI → `utils::wp_cli`, setup
   profiles/plan → `utils::{setup_profile,setup_config,wp_setup}` (CLI glue in
   `cli::setup`), siteurl/home → https → `utils::wp_urls` (CLI glue in
@@ -360,8 +362,8 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 1335 unit + 71 integration + 35 golden + 189 JSON + 25 README + 31 e2e-shard
-pass; 297 are `#[ignore]`d (50 unit + 119 integration + 32 golden + 90 JSON + 6 README: root / Nginx / MySQL / WP-CLI /
+**zero warnings**. `cargo test --locked`: 1350 unit + 71 integration + 35 golden + 189 JSON + 25 README + 31 e2e-shard
+pass; 305 are `#[ignore]`d (50 unit + 127 integration + 32 golden + 90 JSON + 6 README: root / Nginx / MySQL / WP-CLI /
 network / acme.sh), all green in the Docker e2e stack on both databases (the 11
 `test_pebble_*` ones in its Pebble leg, skipped elsewhere).
 **Keep it green — do not introduce new fmt/clippy violations, test failures, or

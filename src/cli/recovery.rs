@@ -24,6 +24,9 @@ pub enum Left {
     AcmeRegistration,
     /// The site directory.
     SiteDirectory,
+    /// Something in the place of the site directory that may not be this run's,
+    /// or behind a symlink others made: no command, a person must look.
+    ForeignSiteDirectory,
     /// The SSL directory.
     SslDirectory,
     /// The private directory of the WordPress download, by path.
@@ -84,12 +87,26 @@ impl Left {
         }
     }
 
+    /// The same, but [`Self::ForeignSiteDirectory`] for a site directory that
+    /// e2sp itself would refuse to remove.
+    ///
+    /// # Arguments
+    ///
+    /// * `may_remove` - Whether it would remove it
+    ///   ([`crate::utils::safe_dir::may_remove`]).
+    pub fn or_foreign(self, may_remove: bool) -> Self {
+        match self {
+            Self::SiteDirectory if !may_remove => Self::ForeignSiteDirectory,
+            left => left,
+        }
+    }
+
     /// The rollback step that removes it. `None`: no step does.
     pub fn removed_by(&self) -> Option<StepCode> {
         match self {
             Self::Database(_) | Self::Grant(_) => Some(StepCode::Database),
             Self::AcmeRegistration => Some(StepCode::AcmeRegistration),
-            Self::SiteDirectory => Some(StepCode::SiteDirectory),
+            Self::SiteDirectory | Self::ForeignSiteDirectory => Some(StepCode::SiteDirectory),
             Self::SslDirectory => Some(StepCode::SslDirectory),
             Self::NginxConfig => Some(StepCode::NginxConfig),
             Self::NginxReload => Some(StepCode::NginxReload),
@@ -125,7 +142,7 @@ impl Left {
                     shell_quote(&config.nginx_config_file_path)
                 )]
             }
-            Self::UnknownDatabase | Self::NginxReload => Vec::new(),
+            Self::UnknownDatabase | Self::ForeignSiteDirectory | Self::NginxReload => Vec::new(),
         }
     }
 }
@@ -316,6 +333,21 @@ mod tests {
         assert_eq!(after.state, SiteState::RolledBack);
         assert_eq!(after.recovery, [""; 0]);
         assert_eq!(after.rollback, Some(steps.map(RollbackStep::done).into()));
+    }
+
+    /// `rm -r` would follow the link, or remove what is not this run's.
+    #[test]
+    fn a_foreign_site_directory_gets_no_command() {
+        let own = Left::SiteDirectory.or_foreign(true);
+        assert_eq!(own, Left::SiteDirectory);
+        assert_eq!(Left::NginxConfig.or_foreign(false), Left::NginxConfig);
+        let foreign = Left::SiteDirectory.or_foreign(false);
+        let after = judge(
+            Some(rollback(&[], &[(StepCode::SiteDirectory, foreign)])),
+            None,
+        );
+        assert_eq!(after.state, SiteState::Partial);
+        assert_eq!(after.recovery, [""; 0]);
     }
 
     /// However clean the rollback was, and also without one.

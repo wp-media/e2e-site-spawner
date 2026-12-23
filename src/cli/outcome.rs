@@ -200,6 +200,8 @@ codes! {
         MysqlSessionNotEnded = "mysql_session_not_ended",
         /// The certificate files do not belong to the user behind `sudo`.
         SslOwnershipFailed = "ssl_ownership_failed",
+        /// Files in the site stay root's, as others may not read them.
+        FilesNotHandedOver = "files_not_handed_over",
         /// A static site has no page yet.
         IndexNotCreated = "index_not_created",
         /// acme.sh cannot be asked whether it knows the domain; no trace of it

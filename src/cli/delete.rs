@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 use colored::*;
 
 use crate::cli::catch_up::catch_up;
-use crate::cli::commands::{check_case_variant, check_name_and_paths, unmanaged_refusal};
+use crate::cli::commands::{
+    check_case_variant, check_name_and_paths, check_way_to_site, unmanaged_refusal,
+};
 use crate::cli::outcome::{
     CommandError, CommandOutput, DeleteReport, ErrorCode, KeepReason, Outcome, Report, SiteState,
     StepCode, StepReport, StepStatus,
@@ -69,6 +71,7 @@ pub fn delete_site(site_name: &str, force: bool) -> Outcome {
     );
     check_nginx_before_delete()?;
     check_name_and_paths(&nginx_config)?;
+    check_way_to_site(&nginx_config)?;
     let site = Site::inspect(nginx_config);
     let (existed, steps, lost) = match check_delete(&site, force)? {
         Checked::Remove(approved) => {

@@ -30,11 +30,11 @@ const MAX_WP_CONFIG_BYTES: u64 = 1024 * 1024;
 ///
 /// Sorted lines for people: the path, plus the reason if it could not be read.
 pub fn wp_configs_naming_db(sites_path: &str, db_name: &str) -> Vec<String> {
-    let entries = std::fs::read_dir(sites_path).and_then(Iterator::collect::<Result<Vec<_>, _>>);
-    let mut found: Vec<String> = match entries {
-        Ok(entries) => entries
+    let sites = Path::new(sites_path);
+    let mut found: Vec<String> = match SafeDir::open(sites).and_then(|dir| dir.names()) {
+        Ok(names) => names
             .iter()
-            .filter_map(|entry| check_site(&entry.path(), db_name))
+            .filter_map(|name| check_site(&sites.join(name), db_name))
             .collect(),
         Err(e) => vec![format!("{sites_path} (cannot be read: {e})")],
     };
