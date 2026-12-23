@@ -660,7 +660,7 @@ This is the worst case: a language download that hangs after the database exists
 
 | Outcome | Status | Also |
 |---|---|---|
-| Not requested, static site, `ssl` failed or undone, WordPress added in this run | no entry | |
+| Not requested, static site, `ssl` failed or undone, WordPress added in this run (also by a `wordpress` step that failed after it wrote `wp-config.php`) | no entry | |
 | All switchable URLs switched | `changed` | warning `wordpress_url_kept` per URL left on purpose |
 | Nothing to switch | `unchanged` | same warnings |
 | Multisite | `unchanged` | warning `wordpress_multisite` |

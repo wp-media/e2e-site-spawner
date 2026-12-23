@@ -420,6 +420,15 @@ fn update_wordpress_as_root() {
         (error.rollback, installed(&result)),
         (None, Some(Some(false)))
     );
+    // Its files are of this run, so nobody is told about their URLs.
+    respawn_static(&site);
+    let uploads = Stubs::new().wordpress(&["index.php", "wp-config-sample.php", "wp-content"], "");
+    let both = uploads.e2sp(&update_args(&site, &["--wp", "--ssl"]));
+    let (_, result) = failed(&both, "filesystem_failed", "partial");
+    let expected = [("wordpress", "failed"), ("ssl", "changed")];
+    assert_eq!(endings(&result), expected);
+    assert_eq!(document(&both).warnings, vec![]);
+    assert_eq!(installed(&result), Some(Some(false)));
 
     respawn_static(&site);
     golden_test(&golden_dir(), E2SP, |golden| {

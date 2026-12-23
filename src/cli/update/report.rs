@@ -7,7 +7,7 @@ use std::path::Path;
 
 use crate::cli::commands::{database_report, detect_site_php_version};
 use crate::cli::outcome::{
-    CommandOutput, Report, SiteState, StepCode, StepReport, UpdateReport, WordpressReport,
+    CommandOutput, Report, StepCode, StepReport, UpdateReport, WordpressReport,
 };
 use crate::cli::setup::login_url;
 use crate::cli::setup::update::has_wp_config;
@@ -85,16 +85,11 @@ fn wordpress_report(
 ///
 /// # Returns
 ///
-/// `Some(false)` if this run made the file: also if a later part of the step
-/// failed, as it does nothing before it knows that there is none. `None` if it
-/// was there before: nobody asked WordPress.
+/// `Some(false)` if this run made the file
+/// ([`StepOutcome::may_have_added_wordpress`]). `None` if it was there before:
+/// nobody asked WordPress.
 fn is_wordpress_installed(step: StepOutcome) -> Option<bool> {
-    let made_by_this_run = match step {
-        StepOutcome::Changed => true,
-        StepOutcome::Failed(error) => error.state == SiteState::Partial,
-        StepOutcome::Unchanged | StepOutcome::Undone | StepOutcome::Skipped => false,
-    };
-    made_by_this_run.then_some(false)
+    step.may_have_added_wordpress().then_some(false)
 }
 
 /// The entry of one part in `result.steps` (pure).
