@@ -3,7 +3,7 @@
 //!
 //! The lock is `flock` on an open file, never the file itself or its content:
 //! the kernel frees it when the owner ends, however that happens (return,
-//! panic, `process::exit`, signal, `kill -9`). std opens files close-on-exec,
+//! panic, signal, `kill -9`). std opens files close-on-exec,
 //! so no child process holds on to it either.
 //!
 //! The file is never deleted: a run that waits on a deleted one and a run that

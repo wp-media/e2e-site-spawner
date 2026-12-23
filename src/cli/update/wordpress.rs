@@ -483,6 +483,11 @@ mod tests {
 
         fn write_wp_config(&self, _: &str, _: &str) -> Result<(), FileCreationError> {
             self.part("config", Part::WpConfig)
+                .map_err(|cause| FileCreationError::Leftover {
+                    cause: Box::new(cause),
+                    path: "/x/wp-config.php".into(),
+                    reason: "injected".into(),
+                })
         }
 
         fn create_uploads_directory(&self, _: &str) -> Result<(), FileCreationError> {
@@ -548,6 +553,8 @@ mod tests {
             lines.contains("WARNING: Failed to remove database 'wp_x_com': "),
             "{lines}"
         );
+        // What the failed write itself left is named too.
+        assert!(lines.contains("\n  Remove '/x/wp-config.php'"), "{lines}");
     }
 
     #[test]

@@ -55,15 +55,15 @@ src/
 │   ├── delete.rs            # delete: check_delete (changes nothing) → remove_everything → final nginx -t + reload; error and recovery
 │   ├── spawn.rs             # spawn: check_spawn (changes nothing), provision (never rolls back), transact (the one rollback)
 │   ├── toggle.rs            # deactivate / activate: rename, `nginx -t` (else undo), reload, as one transaction
-│   ├── update.rs            # update: check_update (changes nothing) → apply_update: steps (--php here), final nginx result, URL switch, setup
-│   ├── update/              # ssl.rs, wordpress.rs: the steps --ssl and --wp, their undo; failure.rs: code, state and text of a failed update (pure)
+│   ├── update.rs            # update: check_update (changes nothing) → run_parts: steps, final nginx result, URL switch, setup; a record per part
+│   ├── update/              # php.rs, ssl.rs, wordpress.rs: the steps and their undo; nginx.rs: final check, reload or restore; failure.rs: the error made from the records (pure)
 │   ├── catch_up.rs          # nothing to change on the disk: check and reload nginx before saying so (delete, toggles)
 │   ├── recovery.rs          # what a failed spawn leaves: `state`, `recovery` commands, rollback report (pure)
 │   ├── https_urls.rs        # update --ssl beyond the certificate: already-on-https no-op, WordPress URLs to https, resume, messages
 │   ├── spawn_checks.rs      # spawn preflight: existing SSL dir / database, DB name length (nothing changed)
 │   ├── setup.rs             # --setup preflight, spawn setup run, summary, failure hints
 │   ├── setup/update.rs      # update --setup: context, guards, re-run plan, manual-finish commands
-│   └── update_steps.rs      # update sub-steps, StepError (code, state) + outcomes (pure data shared by update, https_urls and setup/update)
+│   └── update_steps.rs      # update sub-steps and Records: outcome, code, state, lines of every part (pure data shared by update, https_urls and setup/update)
 ├── nginx/
 │   ├── command.rs           # run_nginx: every nginx command, bounded in time and output
 │   ├── config.rs            # NginxConfig, NginxProtocol, config generation & `nginx -t`
@@ -207,7 +207,7 @@ The codebase uses a deliberate two-layer strategy — follow it:
 - **CLI / command layer** (`main.rs`, `cli::*`): this is the process's
   error boundary. Report a clear, user-facing message using the existing
   `✓`/`✗` + `colored` style and return it (`CommandError::report`; steps of
-  `update`: `diag::error_line` and a `StepError`); only `main` ends the process
+  `update`: `diag::error_line` and a `StepError` in the step's record); only `main` ends the process
   (`clippy::exit` is denied). Panics must never reach the user.
 - **Existing `unwrap`/`panic!` are intentional invariants** — preserve their
   intent, don't cargo-cult more: clap guarantees a required positional arg is

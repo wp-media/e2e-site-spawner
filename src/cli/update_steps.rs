@@ -1,29 +1,18 @@
-//! The sub-steps `update` can run and how they left Nginx (pure data).
+//! The sub-steps `update` can run, and the records of what became of each part
+//! of the run (pure data).
 //!
-//! Shared by [`crate::cli::update::update_site`], which runs the steps
-//! (`UpdateStep::run` lives there, next to the I/O it calls), and
-//! [`crate::cli::setup::update`], which plans an `update --setup` re-run
-//! from their outcomes. Keeping them here makes that dependency one-way.
+//! Shared by [`crate::cli::update::update_site`], which runs the parts and
+//! records them, and the two parts that depend on what happened before them:
+//! [`crate::cli::https_urls`] and [`crate::cli::setup::update`]. Keeping them
+//! here makes that dependency one-way.
 
 use crate::cli::outcome::{ErrorCode, SiteState};
 use crate::utils::download_url::DownloadUrl;
 use crate::utils::php::PhpVersion;
 
-/// Whether a successful `update` sub-step modified the site's Nginx config.
-///
-/// Lets [`crate::cli::update::update_site`] decide if Nginx must be
-/// validated and reloaded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum NginxChange {
-    /// The step left the Nginx config untouched (e.g. WordPress install).
-    Unchanged,
-    /// The step rewrote the Nginx config; a reload is needed to apply it.
-    Changed,
-}
-
 /// One sub-step `update` can run, with what it needs to run.
 ///
-/// Adding a step means adding a variant, its [`UpdateStep::nginx_change`] arm,
+/// Adding a step means adding a variant, its [`UpdateStep::changes_config`] arm,
 /// its `UpdateStep::run` arm (in `cli::update`), and its place in
 /// [`UpdateStep::requested`]; the compiler flags every match to update.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,29 +76,25 @@ impl UpdateStep {
         php_failed && *self == Self::Ssl
     }
 
-    /// How a successful run of this step affects the Nginx config.
-    ///
-    /// # Returns
-    ///
-    /// [`NginxChange::Changed`] for steps that rewrite the site's config (a
-    /// PHP switch to the version already in use is reported as unchanged by
-    /// `UpdateStep::run` in `cli::update`).
-    pub(super) fn nginx_change(&self) -> NginxChange {
+    /// Whether this step can change the site's Nginx config; Nginx must then be
+    /// validated and reloaded.
+    pub(super) fn changes_config(&self) -> bool {
         match self {
-            Self::Php(_) | Self::Ssl => NginxChange::Changed,
-            Self::WordPress(_) => NginxChange::Unchanged,
+            Self::Php(_) | Self::Ssl => true,
+            Self::WordPress(_) => false,
         }
     }
 }
+
 /// How a failed `update` sub-step left the site's Nginx config. The failure
 /// itself has always been reported already.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StepFailure {
     /// The config holds what it held before the step (never written, or
-    /// restored), or the step was skipped.
+    /// restored).
     ConfigIntact,
     /// The step wrote the config and could not restore it;
-    /// `cli::update::finish_update` must retry restoring the pre-update
+    /// `cli::update::nginx::finish_update` must retry restoring the pre-update
     /// config.
     ConfigLeftModified,
     /// The step's feature already exists (refused before any change, so the
@@ -122,7 +107,7 @@ impl StepFailure {
     ///
     /// # Arguments
     ///
-    /// * `restored` - Result of `cli::update::restore_nginx_config` (or a
+    /// * `restored` - Result of `cli::update::nginx::restore_nginx_config` (or a
     ///   rollback built on it).
     ///
     /// # Returns
@@ -137,7 +122,7 @@ impl StepFailure {
     }
 }
 
-/// Why a sub-step failed, and what it left. Already printed, through
+/// Why a part of `update` failed, and what it left. Already printed, through
 /// [`crate::utils::diag::error_line`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct StepError {
@@ -200,11 +185,188 @@ impl StepError {
     }
 }
 
-/// Result of one `update` sub-step as far as Nginx cares: the impact on
-/// success, or how the step failed ([`StepError::failure`]).
-pub(super) type UpdateStepOutcome = Result<NginxChange, StepFailure>;
+/// How one part of an `update` ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StepOutcome {
+    /// It changed something, and the change is still there.
+    Changed,
+    /// Nothing had to be changed.
+    Unchanged,
+    /// It worked, but its change of the config was taken back at the end.
+    Undone,
+    /// Wanted, but not done. No failure of its own.
+    Skipped,
+    /// It failed.
+    Failed(StepError),
+}
 
-/// Where `cli::update::finish_update` left Nginx.
+impl StepOutcome {
+    /// Its error, if it failed.
+    pub(super) fn error(self) -> Option<StepError> {
+        match self {
+            Self::Failed(error) => Some(error),
+            _ => None,
+        }
+    }
+
+    /// Whether it failed or was not done.
+    pub(super) fn is_missing(self) -> bool {
+        matches!(self, Self::Failed(_) | Self::Skipped)
+    }
+}
+
+/// A part of an `update` that has a record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum UpdatePart {
+    /// A requested step.
+    Step(UpdateStep),
+    /// The final check and reload of Nginx; recorded only if it failed.
+    NginxReload,
+    /// The switch of the WordPress URLs to `https://`.
+    WordpressUrls,
+    /// `--setup`.
+    Setup,
+}
+
+/// What became of one part of an `update`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct StepRecord {
+    /// Which part.
+    pub(super) part: UpdatePart,
+    /// How it ended.
+    pub(super) outcome: StepOutcome,
+    /// The error lines printed meanwhile
+    /// ([`crate::utils::diag::take_error_lines`]): why it failed or was
+    /// skipped. Never a password.
+    pub(super) lines: Vec<String>,
+}
+
+impl StepRecord {
+    /// What this part has left.
+    ///
+    /// Files stay whatever happens to the config: WordPress, and the
+    /// certificates of an HTTPS block that was taken back.
+    pub(super) fn state(&self) -> SiteState {
+        match self.outcome {
+            StepOutcome::Failed(error) => error.state,
+            StepOutcome::Unchanged | StepOutcome::Skipped => SiteState::Unchanged,
+            StepOutcome::Undone if self.part == UpdatePart::Step(UpdateStep::Ssl) => {
+                SiteState::Partial
+            }
+            StepOutcome::Undone => SiteState::RolledBack,
+            StepOutcome::Changed => SiteState::Partial,
+        }
+    }
+
+    /// Whether its change of the site's config is on the disk.
+    fn changed_config(&self) -> bool {
+        self.outcome == StepOutcome::Changed
+            && matches!(&self.part, UpdatePart::Step(step) if step.changes_config())
+    }
+}
+
+/// Everything an `update` did, in execution order: the only source for the
+/// final Nginx action, the re-run hints, the exit code and the error.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Records(Vec<StepRecord>);
+
+impl Records {
+    /// Adds the record of the part that ended last.
+    pub(super) fn push(&mut self, part: UpdatePart, outcome: StepOutcome, lines: Vec<String>) {
+        self.0.push(StepRecord {
+            part,
+            outcome,
+            lines,
+        });
+    }
+
+    /// All records, in order.
+    pub(super) fn iter(&self) -> impl Iterator<Item = &StepRecord> {
+        self.0.iter()
+    }
+
+    /// The records of what failed, with the errors.
+    pub(super) fn failures(&self) -> impl Iterator<Item = (&StepRecord, StepError)> {
+        self.iter()
+            .filter_map(|record| Some((record, record.outcome.error()?)))
+    }
+
+    /// The requested steps and how they ended.
+    pub(super) fn steps(&self) -> impl Iterator<Item = (&UpdateStep, StepOutcome)> {
+        self.iter().filter_map(|record| match &record.part {
+            UpdatePart::Step(step) => Some((step, record.outcome)),
+            _ => None,
+        })
+    }
+
+    /// How the `--php` step ended, if there was one.
+    pub(super) fn php(&self) -> Option<StepOutcome> {
+        self.outcome_of(|step| matches!(step, UpdateStep::Php(_)))
+    }
+
+    /// How the `--wp` step ended, if there was one.
+    pub(super) fn wordpress(&self) -> Option<StepOutcome> {
+        self.outcome_of(|step| matches!(step, UpdateStep::WordPress(_)))
+    }
+
+    /// How the `--ssl` step ended, if there was one.
+    pub(super) fn ssl(&self) -> Option<StepOutcome> {
+        self.outcome_of(|step| *step == UpdateStep::Ssl)
+    }
+
+    /// How the step chosen by `is_it` ended.
+    fn outcome_of(&self, is_it: impl Fn(&UpdateStep) -> bool) -> Option<StepOutcome> {
+        self.steps()
+            .find(|(step, _)| is_it(step))
+            .map(|(_, outcome)| outcome)
+    }
+
+    /// Whether a requested step changed the site's config, and the change is
+    /// still there.
+    pub(super) fn config_changed(&self) -> bool {
+        self.iter().any(StepRecord::changed_config)
+    }
+
+    /// The step that left the config modified, if any
+    /// ([`StepFailure::ConfigLeftModified`]). At most one can: `--ssl` does not
+    /// run after a failed `--php`.
+    pub(super) fn left_modified(&mut self) -> Option<(&mut StepError, &mut Vec<String>)> {
+        self.0
+            .iter_mut()
+            .find_map(|record| match &mut record.outcome {
+                StepOutcome::Failed(error) if error.failure == StepFailure::ConfigLeftModified => {
+                    Some((error, &mut record.lines))
+                }
+                _ => None,
+            })
+    }
+
+    /// Marks every change of the config as undone, once the pre-update config
+    /// is back.
+    pub(super) fn undo_config_changes(&mut self) {
+        let changed = self.0.iter_mut().filter(|record| record.changed_config());
+        changed.for_each(|record| record.outcome = StepOutcome::Undone);
+    }
+
+    /// What the whole run has left: the worst of all parts.
+    pub(super) fn state(&self) -> SiteState {
+        let states = self.iter().map(StepRecord::state);
+        states.max().unwrap_or(SiteState::Unchanged)
+    }
+
+    /// Records of `steps` that ended with `outcomes`, without lines, for tests.
+    #[cfg(test)]
+    pub(super) fn of(steps: &[UpdateStep], outcomes: &[StepOutcome]) -> Self {
+        assert_eq!(steps.len(), outcomes.len());
+        let mut records = Self::default();
+        for (step, outcome) in steps.iter().zip(outcomes) {
+            records.push(UpdatePart::Step(step.clone()), *outcome, vec![]);
+        }
+        records
+    }
+}
+
+/// Where `cli::update::nginx::finish_update` left Nginx.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum NginxApply {
     /// No step changed the config; Nginx was left alone.
@@ -217,7 +379,7 @@ pub(super) enum NginxApply {
     /// The pre-update config was written back (not reloaded): every change of
     /// this update to the config file is undone; files the successful steps
     /// created are kept. After `--php` with `--ssl` Nginx may still run the
-    /// new PHP version (`cli::update::RunningNginx`).
+    /// new PHP version (`cli::update::nginx::RunningNginx`).
     Restored,
     /// Writing the pre-update config back failed (reported as CRITICAL).
     RestoreFailed,
@@ -233,7 +395,7 @@ impl NginxApply {
     ///
     /// # Arguments
     ///
-    /// * `restored` - Result of `cli::update::restore_pre_update_config`.
+    /// * `restored` - Result of `cli::update::nginx::restore_pre_update_config`.
     pub(super) fn after_restore(restored: Result<(), ()>) -> Self {
         match restored {
             Ok(()) => Self::Restored,
@@ -241,6 +403,30 @@ impl NginxApply {
         }
     }
 }
+
+/// A step that failed with an intact config, for tests.
+#[cfg(test)]
+pub(super) const FAILED: StepOutcome = StepOutcome::Failed(StepError {
+    failure: StepFailure::ConfigIntact,
+    code: ErrorCode::FilesystemFailed,
+    state: SiteState::Unchanged,
+});
+
+/// A step that could not restore the config, for tests.
+#[cfg(test)]
+pub(super) const LEFT_MODIFIED: StepOutcome = StepOutcome::Failed(StepError {
+    failure: StepFailure::ConfigLeftModified,
+    code: ErrorCode::NginxConfigFailed,
+    state: SiteState::Partial,
+});
+
+/// A step whose feature exists already, for tests.
+#[cfg(test)]
+pub(super) const PRESENT: StepOutcome = StepOutcome::Failed(StepError {
+    failure: StepFailure::AlreadyPresent,
+    code: ErrorCode::AlreadyEnabled,
+    state: SiteState::Unchanged,
+});
 
 /// Parses a known-good version literal for tests.
 #[cfg(test)]
@@ -260,8 +446,8 @@ mod tests {
 
     #[test]
     fn test_update_step_nginx_change_mapping() {
-        assert_eq!(wp_step().nginx_change(), NginxChange::Unchanged);
-        assert_eq!(UpdateStep::Ssl.nginx_change(), NginxChange::Changed);
+        assert!(!wp_step().changes_config());
+        assert!(UpdateStep::Ssl.changes_config());
     }
 
     #[test]
@@ -283,10 +469,7 @@ mod tests {
 
     #[test]
     fn test_php_step_nginx_change_is_changed() {
-        assert_eq!(
-            UpdateStep::Php(ver("8.3")).nginx_change(),
-            NginxChange::Changed
-        );
+        assert!(UpdateStep::Php(ver("8.3")).changes_config());
     }
 
     #[test]
@@ -385,6 +568,93 @@ mod tests {
         let steps = [UpdateStep::Php(ver("8.5")), wp_step(), UpdateStep::Ssl];
         let flags: Vec<String> = steps.iter().map(|s| s.flag()).collect();
         assert_eq!(flags, ["--php 8.5", "--wp", "--ssl"]);
+    }
+
+    /// `--php 8.3 --wp --ssl` that ended with `outcomes`.
+    fn records(outcomes: [StepOutcome; 3]) -> Records {
+        let steps = [UpdateStep::Php(ver("8.3")), wp_step(), UpdateStep::Ssl];
+        Records::of(&steps, &outcomes)
+    }
+
+    #[test]
+    fn records_find_each_step_and_every_failure() {
+        use StepOutcome::*;
+        let mut all = records([Changed, FAILED, Skipped]);
+        all.push(UpdatePart::NginxReload, FAILED, vec!["x".into()]);
+        assert_eq!(all.php(), Some(Changed));
+        assert_eq!(all.wordpress(), Some(FAILED));
+        assert_eq!(all.ssl(), Some(Skipped));
+        assert_eq!(all.steps().count(), 3);
+        let failed: Vec<&UpdatePart> = all.failures().map(|(record, _)| &record.part).collect();
+        let wordpress = UpdatePart::Step(wp_step());
+        assert_eq!(failed, [&wordpress, &UpdatePart::NginxReload]);
+        let none = Records::default();
+        assert_eq!(
+            (none.php(), none.wordpress(), none.ssl()),
+            (None, None, None)
+        );
+    }
+
+    #[test]
+    fn only_a_failed_or_skipped_part_is_missing() {
+        use StepOutcome::*;
+        assert!(FAILED.is_missing() && Skipped.is_missing());
+        for there in [Changed, Unchanged, Undone] {
+            assert!(!there.is_missing(), "{there:?}");
+            assert_eq!(there.error(), None);
+        }
+        assert_eq!(Skipped.error(), None);
+    }
+
+    /// WordPress changes no config, so nothing of it is ever undone.
+    #[test]
+    fn a_restore_undoes_only_changes_of_the_config() {
+        use StepOutcome::*;
+        let mut all = records([Changed; 3]);
+        assert!(all.config_changed());
+        all.undo_config_changes();
+        assert_eq!(all, records([Undone, Changed, Undone]));
+        assert!(!all.config_changed());
+        for others in [[Unchanged, Changed, Skipped], [FAILED, Changed, PRESENT]] {
+            let mut all = records(others);
+            assert!(!all.config_changed(), "{others:?}");
+            all.undo_config_changes();
+            assert_eq!(all, records(others));
+        }
+    }
+
+    #[test]
+    fn the_step_that_left_the_config_modified_is_found() {
+        use StepOutcome::*;
+        assert!(
+            records([FAILED, Changed, PRESENT])
+                .left_modified()
+                .is_none()
+        );
+        let mut all = records([LEFT_MODIFIED, FAILED, Skipped]);
+        all.left_modified().unwrap().1.push("more".into());
+        let lines: Vec<usize> = all.iter().map(|record| record.lines.len()).collect();
+        assert_eq!(lines, [1, 0, 0]);
+    }
+
+    #[test]
+    fn the_state_is_the_worst_of_all_parts() {
+        use SiteState::{Partial, RolledBack, Unchanged as Nothing};
+        use StepOutcome::*;
+        let rolled_back = Failed(StepError::undone(ErrorCode::SslFailed, RolledBack));
+        for (outcomes, state) in [
+            ([Changed, FAILED, FAILED], Partial),
+            ([Undone, FAILED, FAILED], RolledBack),
+            ([Unchanged, FAILED, Skipped], Nothing),
+            // Files stay after a restore.
+            ([FAILED, Changed, FAILED], Partial),
+            ([Undone, FAILED, Undone], Partial),
+            ([Unchanged, FAILED, rolled_back], RolledBack),
+            ([LEFT_MODIFIED, FAILED, Skipped], Partial),
+        ] {
+            assert_eq!(records(outcomes).state(), state, "{outcomes:?}");
+        }
+        assert_eq!(Records::default().state(), Nothing);
     }
 
     #[test]

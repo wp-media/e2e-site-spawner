@@ -19,7 +19,7 @@ use colored::Colorize;
 
 use crate::cli::outcome::{CommandError, ErrorCode, SiteState};
 use crate::cli::update_steps::{
-    NginxApply, NginxChange, StepFailure, UpdateStep, UpdateStepOutcome,
+    NginxApply, Records, StepError, StepFailure, StepOutcome, UpdateStep,
 };
 use crate::constants::{NGINX_CONF_D_PATH, SITES_SSL_PATH};
 use crate::nginx::config::NginxConfig;
@@ -250,17 +250,40 @@ pub fn run_update_setup(
         },
     )?;
     let url = SiteUrl::new(ctx.scheme, &nginx_config.site_name);
-    let plan = plan_setup(&setup.resolved, &url);
+    apply_setup(&setup.cli, setup, &url, &nginx_config.site_name, || {
+        print_setup_summary(setup, &url)
+    })
+}
+
+/// Runs the plan of a setup, then shows the login.
+///
+/// # Arguments
+///
+/// * `runner` - Runs the steps ([`PreparedSetup`]'s own in production).
+/// * `setup` - The setup.
+/// * `url` - Site URL to install with.
+/// * `site_name` - For the re-run hint.
+/// * `show_login` - Prints the summary; fails if a generated password is lost.
+///
+/// # Errors
+///
+/// See [`run_update_setup`].
+fn apply_setup(
+    runner: &impl RunStep,
+    setup: &PreparedSetup,
+    url: &SiteUrl,
+    site_name: &str,
+    show_login: impl FnOnce() -> Result<(), ()>,
+) -> Result<(), (ErrorCode, SiteState)> {
+    let plan = plan_setup(&setup.resolved, url);
     announce_setup(&setup.profile_name);
-    if let Err((failed, error)) = run_plan_tracking(&setup.cli, &plan) {
-        let lines =
-            update_setup_failure_lines(&error, failed, &plan, setup, &url, &nginx_config.site_name);
+    if let Err((failed, error)) = run_plan_tracking(runner, &plan) {
+        let lines = update_setup_failure_lines(&error, failed, &plan, setup, url, site_name);
         report_setup_failure(&lines, setup_failure_lines(&error, setup.php).len());
         return Err(setup_failure(&error.source, failed));
     }
     // Only without `--json`: WordPress is installed, but nobody has the login.
-    print_setup_summary(setup, &url)
-        .map_err(|()| (ErrorCode::WordpressSetupFailed, SiteState::Partial))
+    show_login().map_err(|()| (ErrorCode::WordpressSetupFailed, SiteState::Partial))
 }
 
 /// Prints the report of a failed setup step. Only the cause is recorded for the
@@ -613,24 +636,22 @@ impl AfterSteps {
     ///
     /// # Arguments
     ///
-    /// * `steps` - The requested steps.
-    /// * `outcomes` - Their outcomes, in the same order.
-    /// * `apply` - Result of `cli::update::finish_update`.
+    /// * `records` - Of the steps.
+    /// * `apply` - Result of `cli::update::nginx::finish_update`.
     /// * `https_before` - e2sp's HTTPS block before any step ran.
     /// * `ssl_dir_referenced` - From `cli::update::ssl_dir_referenced`.
     pub(in crate::cli) fn collect(
-        steps: &[UpdateStep],
-        outcomes: &[UpdateStepOutcome],
+        records: &Records,
         apply: NginxApply,
         https_before: HttpsBlock,
         ssl_dir_referenced: bool,
     ) -> Self {
         Self {
-            any_step_failed: outcomes.iter().any(Result::is_err),
+            any_step_failed: records.steps().any(|(_, outcome)| outcome.is_missing()),
             nginx_applied: apply.succeeded(),
             https_before,
-            ssl: update_ssl_outcome(steps, outcomes),
-            rerun: rerun_plan(steps, outcomes, apply, ssl_dir_referenced),
+            ssl: update_ssl_outcome(records),
+            rerun: rerun_plan(records, apply, ssl_dir_referenced),
         }
     }
 }
@@ -708,29 +729,26 @@ struct Rerun {
 ///
 /// # Arguments
 ///
-/// * `steps` - The requested steps.
-/// * `outcomes` - Their outcomes, in the same order.
-/// * `apply` - Result of `cli::update::finish_update`.
+/// * `records` - Of the steps.
+/// * `apply` - Result of `cli::update::nginx::finish_update`.
 /// * `ssl_dir_referenced` - The config on disk references the site's SSL
 ///   directory (see `cli::update::ssl_dir_referenced`).
-fn rerun_plan(
-    steps: &[UpdateStep],
-    outcomes: &[UpdateStepOutcome],
-    apply: NginxApply,
-    ssl_dir_referenced: bool,
-) -> Rerun {
+fn rerun_plan(records: &Records, apply: NginxApply, ssl_dir_referenced: bool) -> Rerun {
     let restored = matches!(apply, NginxApply::Restored | NginxApply::RestoreFailed);
     let mut rerun = Rerun::default();
-    for (step, outcome) in steps.iter().zip(outcomes) {
-        if *outcome == Err(StepFailure::AlreadyPresent) {
+    for (step, outcome) in records.steps() {
+        let failure = outcome.error().map(|error| error.failure);
+        if failure == Some(StepFailure::AlreadyPresent) {
             rerun.already_present.push(step.clone());
             continue;
         }
-        let undone = restored && *outcome == Ok(NginxChange::Changed);
-        if outcome.is_err() || undone {
+        // After a failed restore the change is still on disk, but broken.
+        let undone = outcome == StepOutcome::Undone
+            || restored && outcome == StepOutcome::Changed && step.changes_config();
+        if outcome.is_missing() || undone {
             rerun.flags.push(step.flag());
         }
-        let certs_kept = undone || *outcome == Err(StepFailure::ConfigLeftModified);
+        let certs_kept = undone || failure == Some(StepFailure::ConfigLeftModified);
         if *step == UpdateStep::Ssl && restored && certs_kept {
             rerun.prerequisites.push(if ssl_dir_referenced {
                 RerunPrerequisite::RemoveSslDirectoryOnceUnreferenced
@@ -821,35 +839,6 @@ fn skipped_setup_lines(site_name: &str, rerun: &Rerun, profile_name: &str) -> Ve
     lines
 }
 
-/// How `--setup` ended. Already reported.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::cli) enum SetupOutcome {
-    /// No `--setup`.
-    NotRequested,
-    /// WordPress is installed and configured.
-    Done,
-    /// Not run, because a step or the Nginx changes failed.
-    Skipped,
-    /// It was refused or failed: code, and what it left.
-    Failed(ErrorCode, SiteState),
-}
-
-impl SetupOutcome {
-    /// Code and state if it failed (pure). A skipped setup is no failure of its
-    /// own: something else has failed.
-    pub(in crate::cli) fn failure(self) -> Option<(ErrorCode, SiteState)> {
-        match self {
-            Self::Failed(code, state) => Some((code, state)),
-            Self::NotRequested | Self::Done | Self::Skipped => None,
-        }
-    }
-
-    /// `1` if a requested setup was not done, else `0` (pure).
-    pub(in crate::cli) fn exit_code(self) -> i32 {
-        i32::from(matches!(self, Self::Skipped | Self::Failed(..)))
-    }
-}
-
 /// Runs `update --setup` after the update steps, or reports why it is
 /// skipped.
 ///
@@ -861,22 +850,23 @@ impl SetupOutcome {
 ///
 /// # Returns
 ///
-/// How it ended (already reported).
+/// How it ended (already reported): `Skipped` if a step or the Nginx changes
+/// failed.
 pub(in crate::cli) fn setup_after_update(
     nginx_config: &NginxConfig,
     prepared: PreparedSetup,
     after: AfterSteps,
-) -> SetupOutcome {
+) -> StepOutcome {
     if let Err(reason) = setup_allowed(after.any_step_failed, after.nginx_applied) {
-        err!("✗ setup skipped: {reason}");
+        error_line(&format!("✗ setup skipped: {reason}"));
         skipped_setup_lines(
             &nginx_config.site_name,
             &after.rerun,
             prepared.profile_name(),
         )
         .iter()
-        .for_each(|line| err!("{line}"));
-        return SetupOutcome::Skipped;
+        .for_each(|line| error_line(line));
+        return StepOutcome::Skipped;
     }
     let ctx = UpdateSetupContext {
         setup: prepared,
@@ -886,8 +876,8 @@ pub(in crate::cli) fn setup_after_update(
         err!("{} {}", "⚠".yellow(), http_fallback_warning(nginx_config));
     }
     match run_update_setup(nginx_config, &ctx) {
-        Ok(()) => SetupOutcome::Done,
-        Err((code, state)) => SetupOutcome::Failed(code, state),
+        Ok(()) => StepOutcome::Changed,
+        Err((code, state)) => StepOutcome::Failed(StepError::undone(code, state)),
     }
 }
 
@@ -895,34 +885,24 @@ pub(in crate::cli) fn setup_after_update(
 ///
 /// # Arguments
 ///
-/// * `steps` - The requested steps.
-/// * `outcomes` - Their outcomes, in the same order.
+/// * `records` - Of the steps.
 ///
 /// # Returns
 ///
-/// [`SslOutcome::NotRequested`] without an SSL step, else whether it
-/// returned `Ok`.
-pub(in crate::cli) fn update_ssl_outcome(
-    steps: &[UpdateStep],
-    outcomes: &[UpdateStepOutcome],
-) -> SslOutcome {
-    steps
-        .iter()
-        .zip(outcomes)
-        .find(|(step, _)| **step == UpdateStep::Ssl)
-        .map_or(SslOutcome::NotRequested, |(_, outcome)| {
-            if outcome.is_ok() {
-                SslOutcome::Succeeded
-            } else {
-                SslOutcome::Failed
-            }
-        })
+/// [`SslOutcome::NotRequested`] without an SSL step, or if HTTPS was there
+/// before; else whether the step itself worked.
+pub(in crate::cli) fn update_ssl_outcome(records: &Records) -> SslOutcome {
+    match records.ssl() {
+        None | Some(StepOutcome::Unchanged) => SslOutcome::NotRequested,
+        Some(StepOutcome::Changed | StepOutcome::Undone) => SslOutcome::Succeeded,
+        Some(StepOutcome::Failed(_) | StepOutcome::Skipped) => SslOutcome::Failed,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::update_steps::{ver, wp_step};
+    use crate::cli::update_steps::{FAILED, LEFT_MODIFIED, PRESENT, ver, wp_step};
     use crate::constants::SITES_PATH;
     use crate::utils::setup_profile::{OptionValue, ResolvedSetup, Secret, resolve};
     use crate::utils::wp_cli::{PhpCliChoice, WpCliError, WpCliStep};
@@ -1000,6 +980,8 @@ mod tests {
     struct FailAt {
         /// Index of the failing call.
         fail_at: usize,
+        /// Its error.
+        error: WpCliError,
         /// Number of calls.
         calls: RefCell<usize>,
     }
@@ -1010,7 +992,7 @@ mod tests {
             let n = *self.calls.borrow();
             *self.calls.borrow_mut() += 1;
             if n == self.fail_at {
-                return Err(failed(1, "Error: boom"));
+                return Err(self.error.clone());
             }
             Ok("UTC\n".to_string())
         }
@@ -1179,6 +1161,7 @@ mod tests {
         for fail_at in [0, 2, plan.len() - 1] {
             let runner = FailAt {
                 fail_at,
+                error: failed(1, "Error: boom"),
                 calls: RefCell::new(0),
             };
             let (index, error) = run_plan_tracking(&runner, &plan).expect_err("fails");
@@ -1197,6 +1180,7 @@ mod tests {
         let (_, plan) = plan();
         let runner = FailAt {
             fail_at: usize::MAX,
+            error: failed(1, "never"),
             calls: RefCell::new(0),
         };
         assert_eq!(run_plan_tracking(&runner, &plan), Ok(()));
@@ -1640,50 +1624,94 @@ mod tests {
         assert!(!recorded.join("\n").contains(password));
     }
 
+    /// Runs [`apply_setup`] for a setup with generated passwords; `fail_at`
+    /// breaks that step. Returns the setup, its result and what was recorded.
+    fn apply_failing_at(
+        fail_at: usize,
+        error: WpCliError,
+        login: Result<(), ()>,
+    ) -> (PreparedSetup, Result<(), (ErrorCode, SiteState)>, String) {
+        let setup = prepared();
+        let runner = FailAt {
+            fail_at,
+            error,
+            calls: RefCell::new(0),
+        };
+        let result = apply_setup(&runner, &setup, &url(), SITE, || login);
+        let recorded = crate::utils::diag::take_error_lines().join("\n");
+        (setup, result, recorded)
+    }
+
+    /// Whatever fails after `core install`, the printed login never gets into
+    /// the error.
     #[test]
-    fn a_skipped_setup_fails_the_update_without_a_code_of_its_own() {
-        let failed = (ErrorCode::NotWordpress, SiteState::Unchanged);
-        for (outcome, failure, exit_code) in [
-            (SetupOutcome::NotRequested, None, 0),
-            (SetupOutcome::Done, None, 0),
-            (SetupOutcome::Skipped, None, 1),
-            (SetupOutcome::Failed(failed.0, failed.1), Some(failed), 1),
-        ] {
-            assert_eq!(outcome.failure(), failure, "{outcome:?}");
-            assert_eq!(outcome.exit_code(), exit_code, "{outcome:?}");
+    fn a_failed_step_records_its_cause_and_never_a_password() {
+        let (_, plan) = plan();
+        for (failed_step, step) in plan.iter().enumerate().skip(1) {
+            let error = failed(1, "Error: boom");
+            let (setup, result, recorded) = apply_failing_at(failed_step, error, Ok(()));
+            let partial = (ErrorCode::WordpressSetupFailed, SiteState::Partial);
+            assert_eq!(result, Err(partial), "{}", step.cli.label);
+            assert!(recorded.contains(&step.cli.label), "{recorded}");
+            assert!(recorded.contains("Error: boom"), "{recorded}");
+            let admin = setup.resolved.admin_password().expose();
+            for password in [admin, non_admin_password(&setup)] {
+                assert!(!recorded.contains(password), "{}", step.cli.label);
+            }
         }
     }
 
     #[test]
+    fn a_core_install_that_never_started_changed_nothing() {
+        let missing = WpCliError::NotFound("runuser".to_string());
+        let (_, first, _) = apply_failing_at(0, missing.clone(), Ok(()));
+        let code = ErrorCode::WordpressSetupFailed;
+        assert_eq!(first, Err((code, SiteState::Unchanged)));
+        let (_, later, _) = apply_failing_at(1, missing, Ok(()));
+        assert_eq!(later, Err((code, SiteState::Partial)));
+    }
+
+    /// WordPress stays installed, but its password is gone.
+    #[test]
+    fn a_lost_login_fails_a_setup_that_worked() {
+        let none = || failed(1, "never");
+        let (_, shown, _) = apply_failing_at(usize::MAX, none(), Ok(()));
+        assert_eq!(shown, Ok(()));
+        let (_, lost, _) = apply_failing_at(usize::MAX, none(), Err(()));
+        let partial = (ErrorCode::WordpressSetupFailed, SiteState::Partial);
+        assert_eq!(lost, Err(partial));
+    }
+
+    #[test]
     fn test_update_ssl_outcome_follows_the_ssl_step() {
+        use StepOutcome::*;
         let php = || UpdateStep::Php(ver("8.3"));
-        let ok = Ok(NginxChange::Changed);
-        let failed = Err(StepFailure::ConfigIntact);
-        assert_eq!(update_ssl_outcome(&[], &[]), SslOutcome::NotRequested);
+        let outcome = |steps: &[UpdateStep], outcomes: &[StepOutcome]| {
+            update_ssl_outcome(&Records::of(steps, outcomes))
+        };
+        assert_eq!(outcome(&[], &[]), SslOutcome::NotRequested);
         assert_eq!(
-            update_ssl_outcome(&[php(), wp_step()], &[ok, failed]),
+            outcome(&[php(), wp_step()], &[Changed, FAILED]),
             SslOutcome::NotRequested
         );
-        assert_eq!(
-            update_ssl_outcome(&[php(), UpdateStep::Ssl], &[failed, ok]),
-            SslOutcome::Succeeded
-        );
-        assert_eq!(
-            update_ssl_outcome(&[php(), UpdateStep::Ssl], &[ok, failed]),
-            SslOutcome::Failed
-        );
-        assert_eq!(
-            update_ssl_outcome(&[UpdateStep::Ssl], &[Err(StepFailure::ConfigLeftModified)]),
-            SslOutcome::Failed
-        );
+        let both = [php(), UpdateStep::Ssl];
+        for (ssl, expected) in [
+            (Changed, SslOutcome::Succeeded),
+            (Undone, SslOutcome::Succeeded),
+            (FAILED, SslOutcome::Failed),
+            (LEFT_MODIFIED, SslOutcome::Failed),
+            (Skipped, SslOutcome::Failed),
+            // HTTPS was there before.
+            (Unchanged, SslOutcome::NotRequested),
+        ] {
+            assert_eq!(outcome(&both, &[FAILED, ssl]), expected, "{ssl:?}");
+        }
     }
 
     #[test]
     fn test_after_steps_collects_update_state() {
-        let ok = Ok(NginxChange::Changed);
         let after = AfterSteps::collect(
-            &[UpdateStep::Ssl],
-            &[ok],
+            &Records::of(&[UpdateStep::Ssl], &[RAN_CHANGED]),
             NginxApply::Reloaded,
             HttpsBlock::Missing,
             false,
@@ -1699,8 +1727,7 @@ mod tests {
             }
         );
         let after = AfterSteps::collect(
-            &[wp_step()],
-            &[Err(StepFailure::ConfigIntact)],
+            &Records::of(&[wp_step()], &[FAILED]),
             NginxApply::ReloadFailed,
             HttpsBlock::Unrecognised,
             false,
@@ -1719,7 +1746,12 @@ mod tests {
                 },
             }
         );
-        let none = AfterSteps::collect(&[], &[], NginxApply::NotNeeded, HttpsBlock::Missing, false);
+        let none = AfterSteps::collect(
+            &Records::default(),
+            NginxApply::NotNeeded,
+            HttpsBlock::Missing,
+            false,
+        );
         assert!(!none.any_step_failed && none.nginx_applied);
     }
 
@@ -1732,9 +1764,14 @@ mod tests {
             (&[], &[], HttpsBlock::Unrecognised, Scheme::Http),
             (&[], &[], HttpsBlock::Missing, Scheme::Http),
             (&ssl, &[RAN_CHANGED], HttpsBlock::Missing, Scheme::Https),
-            (&ssl, &[FAILED_INTACT], HttpsBlock::Missing, Scheme::Http),
+            (&ssl, &[FAILED], HttpsBlock::Missing, Scheme::Http),
         ] {
-            let after = AfterSteps::collect(steps, outcomes, NginxApply::Reloaded, block, false);
+            let after = AfterSteps::collect(
+                &Records::of(steps, outcomes),
+                NginxApply::Reloaded,
+                block,
+                false,
+            );
             assert_eq!(after.scheme(), want, "{after:?}");
         }
     }
@@ -1759,31 +1796,42 @@ mod tests {
     }
 
     /// Outcomes used by the `rerun_plan` tests.
-    const RAN_CHANGED: UpdateStepOutcome = Ok(NginxChange::Changed);
-    const RAN_UNCHANGED: UpdateStepOutcome = Ok(NginxChange::Unchanged);
-    const FAILED_INTACT: UpdateStepOutcome = Err(StepFailure::ConfigIntact);
-    const FAILED_LEFT_MODIFIED: UpdateStepOutcome = Err(StepFailure::ConfigLeftModified);
-    const PRESENT: UpdateStepOutcome = Err(StepFailure::AlreadyPresent);
+    const RAN_CHANGED: StepOutcome = StepOutcome::Changed;
 
     /// `--php 8.5 --wp --ssl`, in step order.
     fn all_steps() -> [UpdateStep; 3] {
         [UpdateStep::Php(ver("8.5")), wp_step(), UpdateStep::Ssl]
     }
 
+    /// The re-run plan of `steps` that ended with `outcomes`; like the real
+    /// records, with the changes of the config undone after a restore.
+    fn plan_after(
+        steps: &[UpdateStep],
+        outcomes: &[StepOutcome],
+        apply: NginxApply,
+        ssl_dir_referenced: bool,
+    ) -> Rerun {
+        let mut records = Records::of(steps, outcomes);
+        if apply == NginxApply::Restored {
+            records.undo_config_changes();
+        }
+        rerun_plan(&records, apply, ssl_dir_referenced)
+    }
+
     /// The re-run plan's flags.
-    fn rerun_flags(outcomes: &[UpdateStepOutcome], apply: NginxApply) -> Vec<String> {
-        rerun_plan(&all_steps(), outcomes, apply, false).flags
+    fn rerun_flags(outcomes: &[StepOutcome], apply: NginxApply) -> Vec<String> {
+        plan_after(&all_steps(), outcomes, apply, false).flags
     }
 
     #[test]
     fn test_rerun_plan_is_empty_when_everything_succeeded() {
-        let ok = [RAN_CHANGED, RAN_UNCHANGED, RAN_CHANGED];
+        let ok = [RAN_CHANGED, RAN_CHANGED, RAN_CHANGED];
         assert_eq!(
-            rerun_plan(&all_steps(), &ok, NginxApply::Reloaded, false),
+            plan_after(&all_steps(), &ok, NginxApply::Reloaded, false),
             Rerun::default()
         );
         assert_eq!(
-            rerun_plan(&[wp_step()], &[RAN_UNCHANGED], NginxApply::NotNeeded, false),
+            plan_after(&[wp_step()], &[RAN_CHANGED], NginxApply::NotNeeded, false),
             Rerun::default()
         );
     }
@@ -1791,11 +1839,11 @@ mod tests {
     #[test]
     fn test_rerun_plan_repeats_failed_and_skipped_steps() {
         // A failed (or skipped) --ssl is repeated, so the URL becomes https.
-        let outcomes = [RAN_CHANGED, RAN_UNCHANGED, FAILED_INTACT];
+        let outcomes = [RAN_CHANGED, RAN_CHANGED, FAILED];
         assert_eq!(rerun_flags(&outcomes, NginxApply::Reloaded), ["--ssl"]);
-        let outcomes = [RAN_CHANGED, FAILED_INTACT, RAN_CHANGED];
+        let outcomes = [RAN_CHANGED, FAILED, RAN_CHANGED];
         assert_eq!(rerun_flags(&outcomes, NginxApply::Reloaded), ["--wp"]);
-        let outcomes = [FAILED_INTACT, RAN_UNCHANGED, FAILED_INTACT];
+        let outcomes = [FAILED, RAN_CHANGED, StepOutcome::Skipped];
         assert_eq!(
             rerun_flags(&outcomes, NginxApply::NotNeeded),
             ["--php 8.5", "--ssl"]
@@ -1806,9 +1854,9 @@ mod tests {
     fn test_rerun_plan_never_repeats_a_step_left_live_after_a_failed_reload() {
         // The config is valid and on disk: reloading makes --php/--ssl live,
         // and `update --ssl` would refuse the HTTPS block it finds.
-        let plan = rerun_plan(
+        let plan = plan_after(
             &all_steps(),
-            &[RAN_CHANGED, RAN_UNCHANGED, RAN_CHANGED],
+            &[RAN_CHANGED, RAN_CHANGED, RAN_CHANGED],
             NginxApply::ReloadFailed,
             false,
         );
@@ -1827,18 +1875,18 @@ mod tests {
         // Restore after a failed final validation: --php and --ssl are
         // undone, --wp files remain; the certificates were kept, so they
         // must go before `--ssl` can run again.
-        let plan = rerun_plan(
+        let plan = plan_after(
             &all_steps(),
-            &[RAN_CHANGED, RAN_UNCHANGED, RAN_CHANGED],
+            &[RAN_CHANGED, RAN_CHANGED, RAN_CHANGED],
             NginxApply::Restored,
             false,
         );
         assert_eq!(plan.flags, ["--php 8.5", "--ssl"]);
         assert_eq!(plan.prerequisites, [RerunPrerequisite::RemoveSslDirectory]);
         // An unchanged (no-op) --php needs no repeat.
-        let plan = rerun_plan(
+        let plan = plan_after(
             &all_steps(),
-            &[RAN_UNCHANGED, RAN_UNCHANGED, RAN_CHANGED],
+            &[StepOutcome::Unchanged, RAN_CHANGED, RAN_CHANGED],
             NginxApply::Restored,
             false,
         );
@@ -1849,18 +1897,18 @@ mod tests {
     fn test_rerun_plan_after_a_step_left_the_config_modified() {
         // --ssl left the config modified (certs kept); the pre-update
         // restore also undid the successful --php.
-        let outcomes = [RAN_CHANGED, RAN_UNCHANGED, FAILED_LEFT_MODIFIED];
-        let plan = rerun_plan(&all_steps(), &outcomes, NginxApply::Restored, false);
+        let outcomes = [RAN_CHANGED, RAN_CHANGED, LEFT_MODIFIED];
+        let plan = plan_after(&all_steps(), &outcomes, NginxApply::Restored, false);
         assert_eq!(plan.flags, ["--php 8.5", "--ssl"]);
         assert_eq!(plan.prerequisites, [RerunPrerequisite::RemoveSslDirectory]);
         // A failed --php restore keeps no certificates.
-        let outcomes = [FAILED_LEFT_MODIFIED, RAN_UNCHANGED, FAILED_INTACT];
-        let plan = rerun_plan(&all_steps(), &outcomes, NginxApply::Restored, false);
+        let outcomes = [LEFT_MODIFIED, RAN_CHANGED, StepOutcome::Skipped];
+        let plan = plan_after(&all_steps(), &outcomes, NginxApply::Restored, false);
         assert_eq!(plan.flags, ["--php 8.5", "--ssl"]);
         assert!(plan.prerequisites.is_empty());
         // The retry failed too: repair first, then remove the certificates.
-        let outcomes = [RAN_CHANGED, RAN_UNCHANGED, FAILED_LEFT_MODIFIED];
-        let plan = rerun_plan(&all_steps(), &outcomes, NginxApply::RestoreFailed, false);
+        let outcomes = [RAN_CHANGED, RAN_CHANGED, LEFT_MODIFIED];
+        let plan = plan_after(&all_steps(), &outcomes, NginxApply::RestoreFailed, false);
         assert_eq!(
             plan.prerequisites,
             [
@@ -1873,8 +1921,8 @@ mod tests {
     #[test]
     fn test_rerun_plan_never_suggests_removing_referenced_certificates() {
         // A failed restore may leave the HTTPS block pointing at the certs.
-        let outcomes = [RAN_CHANGED, RAN_UNCHANGED, FAILED_LEFT_MODIFIED];
-        let plan = rerun_plan(&all_steps(), &outcomes, NginxApply::RestoreFailed, true);
+        let outcomes = [RAN_CHANGED, RAN_CHANGED, LEFT_MODIFIED];
+        let plan = plan_after(&all_steps(), &outcomes, NginxApply::RestoreFailed, true);
         assert_eq!(
             plan.prerequisites,
             [
@@ -1882,8 +1930,8 @@ mod tests {
                 RerunPrerequisite::RemoveSslDirectoryOnceUnreferenced
             ]
         );
-        let ok = [RAN_CHANGED, RAN_UNCHANGED, RAN_CHANGED];
-        let plan = rerun_plan(&all_steps(), &ok, NginxApply::Restored, true);
+        let ok = [RAN_CHANGED, RAN_CHANGED, RAN_CHANGED];
+        let plan = plan_after(&all_steps(), &ok, NginxApply::Restored, true);
         assert_eq!(
             plan.prerequisites,
             [RerunPrerequisite::RemoveSslDirectoryOnceUnreferenced]
@@ -1899,7 +1947,7 @@ mod tests {
         assert!(!text.contains("rm -r"), "{text}");
         // Without a restore nothing was kept, referenced or not.
         assert!(
-            rerun_plan(&all_steps(), &ok, NginxApply::Reloaded, true)
+            plan_after(&all_steps(), &ok, NginxApply::Reloaded, true)
                 .prerequisites
                 .is_empty()
         );
@@ -1907,7 +1955,7 @@ mod tests {
 
     #[test]
     fn test_rerun_plan_omits_features_that_already_exist() {
-        let plan = rerun_plan(
+        let plan = plan_after(
             &[wp_step(), UpdateStep::Ssl],
             &[PRESENT, PRESENT],
             NginxApply::NotNeeded,
@@ -1916,9 +1964,9 @@ mod tests {
         assert!(plan.flags.is_empty() && plan.prerequisites.is_empty());
         assert_eq!(plan.already_present, [wp_step(), UpdateStep::Ssl]);
         // Mixed with a failure that can be retried.
-        let plan = rerun_plan(
+        let plan = plan_after(
             &all_steps(),
-            &[FAILED_INTACT, PRESENT, FAILED_INTACT],
+            &[FAILED, PRESENT, FAILED],
             NginxApply::NotNeeded,
             false,
         );
@@ -1998,8 +2046,7 @@ mod tests {
     #[test]
     fn test_setup_after_update_skips_when_ssl_ok_but_nginx_apply_failed() {
         let after = AfterSteps::collect(
-            &[UpdateStep::Ssl],
-            &[Ok(NginxChange::Changed)],
+            &Records::of(&[UpdateStep::Ssl], &[StepOutcome::Undone]),
             NginxApply::Restored,
             HttpsBlock::Missing,
             false,
@@ -2016,7 +2063,9 @@ mod tests {
         // The skip path returns before any WP-CLI call (none could run here).
         assert_eq!(
             setup_after_update(&config, PreparedSetup::for_tests(), after),
-            SetupOutcome::Skipped
+            StepOutcome::Skipped
         );
+        let lines = crate::utils::diag::take_error_lines();
+        assert!(lines[0].starts_with("✗ setup skipped: "), "{lines:?}");
     }
 }

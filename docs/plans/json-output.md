@@ -331,7 +331,8 @@ main() -> ExitCode
 | `src/cli/spawn.rs` | `check_spawn`, `provision`, `transact` (the one rollback) |
 | `src/cli/delete.rs` | `check_delete`, `remove_everything`, final nginx result, error and `recovery` of `delete` |
 | `src/cli/toggle.rs` | `activate`, `deactivate` |
-| `src/cli/update.rs`, `src/cli/update/*.rs` | `check_update`, `apply_update`, the steps; `failure.rs` (pure): the error of a failed run |
+| `src/cli/update.rs`, `src/cli/update/*.rs` | `check_update`, `run_parts`; `php.rs`, `ssl.rs`, `wordpress.rs`: the steps; `nginx.rs`: the final nginx result; `failure.rs` (pure): the error of a failed run |
+| `src/cli/update_steps.rs` (pure) | `Records`: outcome, code, state and lines of every part of an `update` |
 | `src/cli/catch_up.rs` | Check and reload of nginx when nothing had to be changed on the disk |
 | `src/cli/recovery.rs` (pure) | `state`, `recovery` and rollback report of a failed `spawn` |
 | `src/utils/term.rs` (J0.6) | `out!`, `out_part!`, `err!` macros |
@@ -505,7 +506,7 @@ Every phase: validation suite and Docker e2e green; from J0.5 on the golden file
 - **Lock:** `flock` on `/run/e2sp.lock` (0600), `File::try_lock` every 500 ms, monotonic clock. Only `WouldBlock` means "held". The file is opened anew for each attempt, with `O_NOFOLLOW`, and must be a regular file of root. A mode with group or other bits (e.g. after `sudo touch`) is tightened to 0600 through the descriptor: whoever can open the file, even only to read, can lock it. **Remaining gap:** a descriptor opened before that still can, until its process ends. The file holds pid, start and command for messages only: untrusted text, never a basis for a decision. Creating it does not count as a change (`unchanged`).
 - **Hard to misuse:** the lock itself is private to `utils::host_lock`; a command runs as a closure inside `with_lock`, so no caller can drop it too early (`let _ = …`).
 - **Order:** before it only root, acme.sh, WP-CLI phar and config file; after it everything about the site. Do not move a check out. A new command locks unless `run_command` exempts it. Freed before `spawn`'s login summary and before the document.
-- **Frees itself:** return, panic, `process::exit` (`update`), signals, `kill -9`. Checked: during `acme.sh --issue` only e2sp has the file open (close-on-exec), and after `kill -9` the lock is free at once. acme.sh itself then gets SIGTERM, but its current child (e.g. `curl`) lives on **until it ends by itself**, not just a moment; WP-CLI's PHP was gone within a second.
+- **Frees itself:** return, panic, signals, `kill -9`. Checked: during `acme.sh --issue` only e2sp has the file open (close-on-exec), and after `kill -9` the lock is free at once. acme.sh itself then gets SIGTERM, but its current child (e.g. `curl`) lives on **until it ends by itself**, not just a moment; WP-CLI's PHP was gone within a second.
 
 **Why 2400 s:** a run that hangs in its longest step and then hits every limit of the rollback still ends in time (rows checked against the code; `constants.rs` breaks the build if a limit outgrows the wait):
 

@@ -4,7 +4,8 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use super::{Host, read_nginx_config_backup, restore_nginx_config};
+use super::Host;
+use super::nginx::{read_nginx_config_backup, restore_nginx_config};
 use crate::cli::commands::leftover_hint;
 use crate::cli::outcome::{ErrorCode, SiteState, WarningCode};
 use crate::cli::update_steps::StepError;
@@ -75,7 +76,7 @@ impl SslHost for Host {
 /// certificate; `filesystem_failed` if the directory or the config cannot be
 /// changed; `nginx_config_failed` if `nginx -t` rejects the HTTPS block. If the
 /// block could not be taken out again the failure is `ConfigLeftModified`, and
-/// [`super::finish_update`] retries the restore.
+/// [`super::nginx::finish_update`] retries the restore.
 ///
 /// # Process Flow
 ///
@@ -843,7 +844,11 @@ mod tests {
             ..working()
         };
         let expected = StepError::after_restore(ErrorCode::NginxConfigFailed, Err(()));
-        assert_eq!(ssl_step(&host, &tmp), Err(expected));
+        let config = http_site(&tmp);
+        assert_eq!(update_with_ssl(&host, &config), Err(expected));
+        let lines = diag::take_error_lines();
+        let kept = format!("  SSL files kept in '{}'.", config.ssl_root.unwrap());
+        assert!(lines.contains(&kept), "{lines:?}");
         assert!(tmp.path().join("ssl/fullchain.pem").exists());
         assert_eq!(host.unregistered.get(), 0);
     }
