@@ -362,35 +362,6 @@ fn assert_secrets_are_nowhere(
     }
 }
 
-/// Runs WP-CLI on `site` as the web server user.
-fn wp(site: &Site, args: &[&str]) -> Output {
-    let mut command = Command::new("/usr/sbin/runuser");
-    command.args(["-u", "www-data", "--", "env", "-i", "PATH=/usr/bin:/bin"]);
-    command.args(["/usr/bin/php8.5", WP_CLI, "--skip-packages"]);
-    command.arg(format!("--path=/var/www/html/{}", site.0));
-    command.args(args).current_dir("/").output().unwrap()
-}
-
-/// Whether the login form at `url` accepts `user` with `password`.
-fn can_log_in(site: &Site, url: &str, user: &str, password: &str) -> bool {
-    let mut curl = Command::new("curl");
-    for port in [80, 443] {
-        curl.args(["--resolve", &format!("{}:{port}:127.0.0.1", site.0)]);
-    }
-    let out = curl
-        .args(["-ksS", "-o", "/dev/null", "-w", "%{http_code}"])
-        .args(["--data-urlencode", &format!("log={user}")])
-        .args(["--data-urlencode", &format!("pwd={password}")])
-        .arg(format!("{url}/wp-login.php"))
-        .output()
-        .unwrap();
-    match String::from_utf8_lossy(&out.stdout).as_ref() {
-        "302" => true,
-        "200" => false,
-        other => panic!("wp-login.php answered {other}: {out:?}"),
-    }
-}
-
 /// Asserts that `user` can log in with the returned password, and only with
 /// that, and has the returned role and address.
 fn assert_login_works(site: &Site, url: &str, user: &User) {
