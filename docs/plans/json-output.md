@@ -596,8 +596,8 @@ This is the worst case: a language download that hangs after the database exists
 - **One list:** `Records` (`cli::update_steps`), one `StepRecord { part, outcome, lines }` per part in execution order. `UpdatePart` is a requested step, `NginxReload` (only if it failed), `WordpressUrls` or `Setup`; `StepOutcome` is `Changed`, `Unchanged`, `Undone`, `Skipped` or `Failed(StepError)`. The final nginx action, re-run hints, exit code and error (`failure::update_error`) come only from it.
 - `run_parts` runs the parts through the trait `UpdateParts`; the real ones are `SiteUpdate`. nginx is behind `NginxHost`. `update/php.rs` and `update/nginx.rs` are new.
 - A retried restore belongs to the step that left the config modified. A replaced `--ssl` step has a record, in front of the others: it is decided before them.
-- **Reload without a change:** see "`ok: true` needs a reload" in J5.2.
-- **Secrets:** every secret of the run is hidden in WP-CLI output, not only the step's own (`wp_setup::secrets_of`; `spawn` too).
+- **Reload without a change:** see "nginx always gets a reload" in J5.2.
+- **Secrets:** every secret of the run is hidden in WP-CLI output, not only the step's own (`wp_setup::secrets_of`; `spawn` too), and in the "installed?" checks before the steps and the setup (`is_installed_before`).
 - **Tests:** each of the 13 mutations that survived J5.1's tests is now caught by a unit test; `test_repeat_of_a_killed_*_as_root` kills e2sp at its reload and repeats the command.
 - **For J5.2:**
   - Status and step code follow from `outcome` and `part`, `messages` from `lines` (a skipped part has its reason there; not a `--ssl` skipped after a failed reload, which is explained by the `nginx_reload` record).

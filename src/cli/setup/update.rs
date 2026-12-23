@@ -31,7 +31,7 @@ use crate::utils::term::err;
 use crate::utils::wp_cli::{RunStep, WpCli, WpCliError};
 use crate::utils::wp_setup::{
     Expectation, NonAdminState, Scheme, SetupFailure, SetupStep, SiteUrl, SslOutcome, StepKind,
-    WpSetupError, is_installed, non_admin_state, plan_setup, run_plan_tracking,
+    WpSetupError, is_installed_before, non_admin_state, plan_setup, run_plan_tracking,
     set_non_admin_role_step, setup_scheme,
 };
 
@@ -99,7 +99,9 @@ pub fn prepare_update_setup(
     let prepared = prepare_setup(profile, profile_name, site_name, site_root, php, command)?;
     let has_config = has_wp_config(site_root);
     if target_check_needed(wp_requested, has_config) {
-        inspect_setup_target(&prepared.cli, has_config)
+        // Only its secrets matter here, so any URL will do
+        let plan = plan_setup(&prepared.resolved, &SiteUrl::new(Scheme::Http, site_name));
+        inspect_setup_target(&prepared.cli, has_config, &plan)
             .map_err(|refusal| refusal.into_error(command))?;
     }
     Ok(prepared)
@@ -181,18 +183,24 @@ pub fn setup_precondition(has_wp_config: bool, installed: bool) -> Result<(), St
 ///
 /// * `runner` - Runs `wp core is-installed`.
 /// * `has_wp_config` - The site root holds `wp-config.php`.
+/// * `plan` - The setup about to run, for its secrets
+///   ([`is_installed_before`]).
 ///
 /// # Errors
 ///
 /// Why setup must not run: `not_wordpress`, `wordpress_already_installed`, or
 /// `setup_preflight_failed` if the installed-check failed (fail closed: an
 /// unknown state is never treated as "not installed").
-fn inspect_setup_target(runner: &impl RunStep, has_wp_config: bool) -> Result<(), TargetRefusal> {
+fn inspect_setup_target(
+    runner: &impl RunStep,
+    has_wp_config: bool,
+    plan: &[SetupStep],
+) -> Result<(), TargetRefusal> {
     let refusal = |code| move |reason| TargetRefusal { code, reason };
     if !has_wp_config {
         return setup_precondition(false, false).map_err(refusal(ErrorCode::NotWordpress));
     }
-    let installed = is_installed(runner)
+    let installed = is_installed_before(runner, plan)
         .map_err(|e| format!("cannot tell whether WordPress is installed: {e}"))
         .map_err(refusal(ErrorCode::SetupPreflightFailed))?;
     setup_precondition(true, installed).map_err(refusal(ErrorCode::WordpressAlreadyInstalled))
@@ -243,13 +251,13 @@ pub fn run_update_setup(
     ctx: &UpdateSetupContext,
 ) -> Result<(), (ErrorCode, SiteState)> {
     let setup = &ctx.setup;
-    inspect_setup_target(&setup.cli, has_wp_config(Path::new(&nginx_config.root))).map_err(
-        |refusal| {
-            error_line(&format!("✗ {}", refusal.reason));
-            (refusal.code, SiteState::Unchanged)
-        },
-    )?;
     let url = SiteUrl::new(ctx.scheme, &nginx_config.site_name);
+    let has_config = has_wp_config(Path::new(&nginx_config.root));
+    let plan = plan_setup(&setup.resolved, &url);
+    inspect_setup_target(&setup.cli, has_config, &plan).map_err(|refusal| {
+        error_line(&format!("✗ {}", refusal.reason));
+        (refusal.code, SiteState::Unchanged)
+    })?;
     apply_setup(&setup.cli, setup, &url, &nginx_config.site_name, || {
         print_setup_summary(setup, &url)
     })
@@ -1009,7 +1017,7 @@ mod tests {
 
     /// [`inspect_setup_target`], the reason only.
     fn check_setup_target(runner: &impl RunStep, has_wp_config: bool) -> Result<(), String> {
-        inspect_setup_target(runner, has_wp_config).map_err(|refusal| refusal.reason)
+        inspect_setup_target(runner, has_wp_config, &plan().1).map_err(|refusal| refusal.reason)
     }
 
     #[test]
@@ -1050,10 +1058,22 @@ mod tests {
         }
     }
 
+    /// Code of the site that knows a secret of the profile prints it as soon as
+    /// WordPress is loaded, which is before the first step.
+    #[test]
+    fn the_installed_check_shows_no_secret_of_the_setup() {
+        let (setup, plan) = plan();
+        let admin = setup.admin_password().expose();
+        let leak = failed(255, &format!("Error: {admin} TOP-SECRET-KEY boom"));
+        let refused = inspect_setup_target(&FixedRunner::new(Err(leak)), true, &plan);
+        let reason = refused.expect_err("fail closed").reason;
+        assert!(reason.contains("Error: *** *** boom"), "{reason}");
+    }
+
     #[test]
     fn inspect_setup_target_names_each_cause() {
         let code = |result, has_wp_config| {
-            inspect_setup_target(&FixedRunner::new(result), has_wp_config)
+            inspect_setup_target(&FixedRunner::new(result), has_wp_config, &[])
                 .map_err(|refusal| refusal.code)
         };
         let installed = || Ok(String::new());
