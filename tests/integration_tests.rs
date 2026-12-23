@@ -5390,6 +5390,13 @@ admin_user = "Non-Admin"
         assert!(missing.is_empty(), "{missing:?}");
     }
 
+    /// The same for the root tests in `json_lock.rs`.
+    #[test]
+    fn test_every_ignored_json_lock_test_takes_the_root_lock() {
+        let missing = ignored_tests_without_root_lock(include_str!("json_lock.rs"));
+        assert!(missing.is_empty(), "{missing:?}");
+    }
+
     /// The same for the root tests in `json_toggle.rs`.
     #[test]
     fn test_every_ignored_json_toggle_test_takes_the_root_lock() {
@@ -6628,6 +6635,27 @@ fi
 exec /usr/sbin/nginx "$@"
 "#;
 
+    /// The host lock of e2sp.
+    const HOST_LOCK: &str = "/run/e2sp.lock";
+
+    /// Lets e2sp runs overlap although each has the host lock: waits until
+    /// `run` holds it, then deletes the lock file. `run` goes on with its lock
+    /// on the deleted file, and the next one locks a new file.
+    ///
+    /// Only for tests of the 60 s nginx limit, whose hangs would else add up,
+    /// and only for runs that work on different sites. This is why nobody else
+    /// may delete that file.
+    fn let_the_next_run_overlap(run: &std::process::Child) {
+        let owner = format!("{} ", run.id());
+        let holds =
+            || std::fs::read_to_string(HOST_LOCK).is_ok_and(|text| text.starts_with(&owner));
+        assert!(poll_for(30, holds), "e2sp {owner}never took the host lock");
+        std::fs::remove_file(HOST_LOCK).unwrap();
+    }
+
+    /// Serializes the starts of overlapping runs: one lock file, one owner.
+    static OVERLAPPING_START: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// Runs `e2sp <args>` with [`HANGING_NGINX`] first on `PATH`. Asserts that
     /// e2sp exits 1 because of the 60 s limit and that the hung group is dead.
     ///
@@ -6642,14 +6670,20 @@ exec /usr/sbin/nginx "$@"
     fn e2sp_with_hanging_nginx(args: &[&str], hang: (&str, u32)) -> String {
         let (dir, path) = urls_path_shim("nginx", HANGING_NGINX);
 
+        let start = OVERLAPPING_START.lock().unwrap();
         let started = std::time::Instant::now();
-        let out = cmd!()
+        let child = std::process::Command::new(env!("CARGO_BIN_EXE_e2sp"))
             .args(args)
             .env("PATH", path)
             .env("HANG_ARGS", hang.0)
             .env("HANG_CALL", hang.1.to_string())
-            .output()
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
             .unwrap();
+        let_the_next_run_overlap(&child);
+        drop(start);
+        let out = child.wait_with_output().unwrap();
         let elapsed = started.elapsed().as_secs();
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
         assert_eq!(out.status.code(), Some(1), "{args:?}: {stderr}");
@@ -6667,7 +6701,8 @@ exec /usr/sbin/nginx "$@"
     /// config was written; the final reload, with a database) leaves nothing,
     /// `update` restores the config, `delete` refuses before any change
     /// (`nginx -T`) or reports the missing check or reload. The running nginx survives.
-    /// The commands run at the same time, so their limits do not add up.
+    /// The commands run at the same time ([`let_the_next_run_overlap`]), so
+    /// their limits do not add up.
     #[test]
     #[ignore]
     fn test_hanging_nginx_ends_at_the_limit_and_undoes_as_root() {
@@ -7064,6 +7099,7 @@ exec /usr/local/bin/acme.sh "$@""#
 
         let check = PlannedSpawn::start(HANG_CHECK, "-t3:hang");
         let hanging = check.wait_until_hanging();
+        let_the_next_run_overlap(&check.child);
         let reload = PlannedSpawn::start(HANG_RELOAD, "-sreload3:hang");
         let (check, reload) = (check.finish(), reload.finish());
         assert!(hanging, "nginx -t did not hang within 30 s");

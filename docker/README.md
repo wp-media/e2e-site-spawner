@@ -39,7 +39,7 @@ docker run --rm -v "$PWD:$PWD" -v "$target:$target" -w "$PWD" e2sp-e2e:nginx \
 ```
 
 - Filter tests: append `-- <name filter>` (passed to every binary; with `--acme pebble` it selects from `tests.txt`), e.g. `-- qa_`.
-- Threads: the runner passes `--test-threads=1` (readable output). Every root test also holds a per-binary lock (`tests/support/mod.rs`; `test_every_ignored_{,golden_,json_,json_spawn_,json_toggle_}test_takes_the_root_lock` enforce it for each file in `tests/`), so running a binary with more threads is safe too.
+- Threads: the runner passes `--test-threads=1` (readable output). Every root test also holds a per-binary lock (`tests/support/mod.rs`; `test_every_ignored_{,golden_,json_,json_spawn_,json_lock_,json_toggle_}test_takes_the_root_lock` enforce it for each file in `tests/`), so running a binary with more threads is safe too.
 - Explore interactively: `docker run --rm -it -v "$PWD:$PWD" -w "$PWD" e2sp-e2e:nginx` (then e.g. `target/debug/e2sp spawn a.test`, `curl -H 'Host: a.test' http://127.0.0.1`).
 - PHP versions: `--build-arg PHP_VERSIONS="…"` (default `8.1 8.3 8.5`). Keep all three for the test suite: `test_spawn_with_php_as_root` uses 8.3, `test_update_php_as_root` switches 8.1 → 8.5, and the `qa_*` tests use the default 8.5. Without 8.1 or 8.3 the two `--php` tests still pass, but only through their "not available" branch.
 - Needs internet: the fixture and every WordPress spawn download `wordpress.org/latest.tar.gz` (the `test_mirror_*` tests a pinned `wordpress.org/wordpress-<ver>.tar.gz`, set through `[wordpress] download_url`).
@@ -138,7 +138,7 @@ Not covered: public DNS, Let's Encrypt's own limits and wording, IPv6 validation
 
 `test_p69_*_as_root` (block `P6.9`; domains `p69-*.e2sp.test`, need `openssl`): `delete` (± `--force`) refused while another config loads the site's SSL dir (managed site; a `<site>-custom.conf` for a name without e2sp config; a `sites-enabled` file, an `include`d snippet, a path relative to `/etc/nginx`, `./ssl/…`, `//` and `/./` spellings), `nginx -t` still passing; a legacy case variant gives no hint for an already deactivated site; `delete --force` removes a dangling site-root symlink; a static namesake never keeps a WP site's DB (the static site's delete keeps it); a managed `.conf.deactivated` blocks `spawn`.
 
-`test_hanging_nginx_ends_at_the_limit_and_undoes_as_root` (a stub on `PATH` hangs one nginx call of six parallel commands; takes the real 60 s limit) and `test_delete_reads_large_nginx_dumps_and_refuses_cut_ones_as_root` (3 MiB and 65 MiB `nginx -T`) use `nginx-*.e2sp.test` domains.
+`test_hanging_nginx_ends_at_the_limit_and_undoes_as_root` (a stub on `PATH` hangs one nginx call of six parallel commands; takes the real 60 s limit; to overlap although e2sp has a host lock, each run's lock file is deleted once the run has it, `let_the_next_run_overlap`) and `test_delete_reads_large_nginx_dumps_and_refuses_cut_ones_as_root` (3 MiB and 65 MiB `nginx -T`) use `nginx-*.e2sp.test` domains.
 
 `test_unload_*_as_root` (domains `unload-*.e2sp.test`; the first two need the fake acme.sh): after a reverted `spawn`, nginx answers the name like an unknown host. Also after a first reload that reaches nginx but is killed at the real 60 s limit. If another config broke meanwhile, or nginx fails or hangs (same limit) in the rollback, everything is still removed and one line names the cause and the command to run.
 
@@ -187,6 +187,10 @@ Not covered: public DNS, Let's Encrypt's own limits and wording, IPv6 validation
 `*_as_root` in `tests/json_spawn.rs` (domains `json-*.e2sp.test`, `E2SP_E2E=1` only, those with SSL need the fake acme.sh): how each `spawn --json` ends. Failures are made as in the golden tests below (`tests/support/spawn_env.rs`). Some documents and logs are golden files too, in `tests/golden/json/spawn/`. A script in place of the phar records what WP-CLI gets, so the tests know the passwords and look for them in the log, in every process of the container and in its files. The `--setup` tests download wordpress.org; `first_reload_killed_at_its_limit` waits 60 s.
 
 `*_as_root` in `tests/json_toggle.rs` (domains `toggle*.e2sp.test`, `E2SP_E2E=1` only): how each `activate --json` and `deactivate --json` ends, offline; golden files in `tests/golden/json/toggle/`. A rename that breaks the configuration is made with the real nginx, also in the way only `nginx -t` notices, and must be undone; `recovery` is run as given, and nginx must then serve the site or not.
+
+## Host lock tests
+
+`*_as_root` in `tests/json_lock.rs` (domains `lock-*.e2sp.test`, `E2SP_E2E=1` only, three need the fake acme.sh): the test itself or a slowed-down run has `/run/e2sp.lock`. A `spawn` waits, changes nothing and goes on after the release; two spawns of one name; `--wait 0` and an expired wait for every command; Ctrl-C while waiting; `kill -9` during `acme.sh --issue` (only e2sp has the file open, the lock is free while a grandchild lives on); the rollback has the lock, writing the login or the document does not; a symlink, a directory, a file open to others or of another user as lock file. `every_command_works_under_the_lock` runs `spawn`, `deactivate`, `activate`, `update` and `delete`, the first four also with a failure to undo: stubs of nginx, acme.sh and curl note for each call whether the lock is held, and a process that waits for the lock records the site's files and database at the release, which must be the final state.
 
 ## Golden output tests
 

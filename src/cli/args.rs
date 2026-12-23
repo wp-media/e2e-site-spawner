@@ -20,10 +20,15 @@
 //! - `update` - Switch the PHP-FPM version, add WordPress and/or SSL to an existing site
 //! - `list` - Show every site configured on the server
 
+use std::time::Duration;
+
 use clap::builder::styling::{AnsiColor, Effects, Styles};
 use clap::{Arg, ArgMatches, ColorChoice, Command};
 
-use crate::constants::{DEFAULT_PHP_VERSION, DEFAULT_SETUP_PROFILE, E2SP_CONFIG_PATH, WP_CLI_PATH};
+use crate::constants::{
+    DEFAULT_PHP_VERSION, DEFAULT_SETUP_PROFILE, E2SP_CONFIG_PATH, HOST_LOCK_MAX_WAIT,
+    HOST_LOCK_WAIT, WP_CLI_PATH,
+};
 use crate::utils::php::PhpVersion;
 use crate::utils::setup_profile::validate_profile_name;
 
@@ -47,6 +52,9 @@ const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "\n", env!("CARGO_PKG_A
 
 /// Id and long name of the `--json` flag.
 const JSON_ARG: &str = "json";
+
+/// Id and long name of the `--wait` flag.
+const WAIT_ARG: &str = "wait";
 
 // TODO: Add aliases to commands where appropriate
 
@@ -93,6 +101,9 @@ const JSON_ARG: &str = "json";
 ///     [`crate::constants::E2SP_CONFIG_PATH`] (default `default`); requires
 ///     `--setup`; names are checked by [`parse_profile_name`] (exit 2)
 ///   - `--json`: the result, logins included, as one JSON document
+///
+/// Every command but `list` also has `--wait <SECONDS>`: how long it waits for
+/// another run ([`crate::utils::host_lock`]).
 ///
 /// #### `delete`
 /// Completely removes sites:
@@ -250,7 +261,8 @@ pub fn build_cli() -> Command {
                         .value_parser(PhpVersion::parse_cli)
                         .default_value(DEFAULT_PHP_VERSION),
                 )
-                .arg(json_arg().help("Print the result, WordPress logins with passwords included, as one JSON document on stdout; all other output goes to stderr, without passwords (see below)")),
+                .arg(json_arg().help("Print the result, WordPress logins with passwords included, as one JSON document on stdout; all other output goes to stderr, without passwords (see below)"))
+                .arg(wait_arg()),
         )
         .subcommand(
             Command::new("delete")
@@ -265,7 +277,8 @@ pub fn build_cli() -> Command {
                         .long("force")
                         .help("Only when the site has no e2sp Nginx config: remove its leftovers (site dir, SSL dir, database, acme.sh registration) instead of refusing. Never overrides the refusal of a config not managed by e2sp (or differing only in letter case) and never drops a database another configured site maps to (unless that site is a static e2sp site), nor a directory another Nginx config uses")
                         .action(clap::ArgAction::SetTrue),
-                ),
+                )
+                .arg(wait_arg()),
         )
         .subcommand(
             Command::new("deactivate")
@@ -278,7 +291,8 @@ pub fn build_cli() -> Command {
                 .arg(
                     site_name_arg("The name of the site to deactivate"),
                 )
-                .arg(json_arg()),
+                .arg(json_arg())
+                .arg(wait_arg()),
         )
         .subcommand(
             Command::new("activate")
@@ -291,7 +305,8 @@ pub fn build_cli() -> Command {
                 .arg(
                     site_name_arg("The name of the site to activate"),
                 )
-                .arg(json_arg()),
+                .arg(json_arg())
+                .arg(wait_arg()),
         )
         .subcommand(
             Command::new("update")
@@ -336,7 +351,8 @@ pub fn build_cli() -> Command {
                 )
                 // `update --setup` conflicts with nothing, so `requires`
                 // alone always applies (unlike spawn's `--no-wp`).
-                .arg(profile_arg()),
+                .arg(profile_arg())
+                .arg(wait_arg()),
         )
         .subcommand(
             Command::new("list")
@@ -422,6 +438,36 @@ fn parse_profile_name(name: &str) -> Result<String, String> {
         .map_err(|e| e.to_string())
 }
 
+/// The `SITE_NAME` of a command that has one.
+///
+/// # Arguments
+///
+/// * `matches` - The matches of any subcommand but `list`.
+pub fn site_name(matches: &ArgMatches) -> &str {
+    // Invariant: clap requires it.
+    matches.get_one::<String>("site_name").unwrap()
+}
+
+/// `--wait <SECONDS>`, for every command that takes the host lock.
+fn wait_arg() -> Arg {
+    Arg::new(WAIT_ARG)
+        .long(WAIT_ARG)
+        .help(format!("Seconds to wait for another running e2sp command to end before giving up (exit 1, nothing changed); {} unless given, 0 = do not wait", HOST_LOCK_WAIT.as_secs()))
+        .value_name("SECONDS")
+        .value_parser(clap::value_parser!(u64).range(0..=HOST_LOCK_MAX_WAIT.as_secs()))
+}
+
+/// How long the command may wait for the host lock: `--wait`, else
+/// [`HOST_LOCK_WAIT`].
+///
+/// # Arguments
+///
+/// * `matches` - The matches of a command with [`wait_arg`].
+pub fn lock_wait(matches: &ArgMatches) -> Duration {
+    let seconds = matches.get_one::<u64>(WAIT_ARG);
+    seconds.map_or(HOST_LOCK_WAIT, |&seconds| Duration::from_secs(seconds))
+}
+
 /// `--json`, for every command that supports it.
 fn json_arg() -> Arg {
     Arg::new(JSON_ARG)
@@ -457,6 +503,40 @@ mod tests {
     /// Parses `args` (without the binary name) through [`build_cli`].
     fn parse(args: &[&str]) -> Result<ArgMatches, clap::Error> {
         build_cli().try_get_matches_from(std::iter::once("e2sp").chain(args.iter().copied()))
+    }
+
+    /// Every subcommand with `--wait` waits 2400 s unless told otherwise, and
+    /// takes 0 to 86400 s.
+    #[test]
+    fn wait_has_a_default_and_limits_on_every_locking_command() {
+        for command in ["spawn", "delete", "deactivate", "activate", "update"] {
+            let wait = |value: &[&str]| {
+                let matches = parse(&[&[command, "x.com"], value].concat())?;
+                let (_, args) = matches.subcommand().expect("subcommand");
+                assert_eq!(site_name(args), "x.com");
+                Ok::<_, clap::Error>(lock_wait(args).as_secs())
+            };
+            assert_eq!(wait(&[]).unwrap(), 2400, "{command}");
+            assert_eq!(wait(&["--wait", "0"]).unwrap(), 0);
+            assert_eq!(wait(&["--wait=86400"]).unwrap(), 86_400);
+            for bad in ["86401", "-1", "1.5", "5s", "", "99999999999999999999"] {
+                let error = wait(&[&format!("--wait={bad}")]).expect_err(bad);
+                assert_eq!(error.kind(), ErrorKind::ValueValidation, "{bad}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_command_but_list_can_wait() {
+        for command in build_cli().get_subcommands() {
+            let waits = command.get_arguments().any(|arg| arg.get_id() == WAIT_ARG);
+            assert_eq!(
+                waits,
+                command.get_name() != "list",
+                "{}",
+                command.get_name()
+            );
+        }
     }
 
     /// Returns the `--php` value of a successfully parsed `spawn` invocation.

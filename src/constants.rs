@@ -606,6 +606,41 @@ pub const TLS_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// asynchronous, but takes well under a second even with many sites.
 pub const HTTPS_LIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Lock file that keeps e2sp runs apart ([`crate::utils::host_lock`]). `/run`
+/// belongs to root and is emptied at boot; the file itself is never deleted.
+pub const HOST_LOCK_PATH: &str = "/run/e2sp.lock";
+
+/// How long a run waits for the host lock unless `--wait` says otherwise.
+///
+/// Covers a run that hangs in its longest step and then hits every limit of
+/// the rollback (2220 s, checked below), plus 180 s for what ran normally. A
+/// run in which every step hangs needs about two hours: not worth waiting for.
+pub const HOST_LOCK_WAIT: Duration = Duration::from_secs(2400);
+
+/// Longest `--wait`: a day.
+pub const HOST_LOCK_MAX_WAIT: Duration = Duration::from_secs(86_400);
+
+/// The longer of two limits, in seconds (`Ord::max` is not `const`).
+const fn longer_secs(a: Duration, b: Duration) -> u64 {
+    if a.as_secs() > b.as_secs() {
+        a.as_secs()
+    } else {
+        b.as_secs()
+    }
+}
+
+// A limit that outgrows the wait must not go unnoticed. The rollback runs
+// acme.sh twice (`--info`, `--remove`), waits for MySQL at most five times
+// (connect, `DROP`, `REVOKE`, then connect and `KILL`) and runs nginx twice
+// (`-t`, reload).
+const _: () = assert!(
+    HOST_LOCK_WAIT.as_secs()
+        >= longer_secs(ACME_ISSUE_TIMEOUT, WP_CLI_NETWORK_TIMEOUT)
+            + 2 * ACME_LOCAL_TIMEOUT.as_secs()
+            + 5 * DB_IO_TIMEOUT.as_secs()
+            + 2 * NGINX_TIMEOUT.as_secs()
+);
+
 // ===== WordPress setup profile defaults (`--setup`, built-in `default` profile) =====
 //
 // Used by `crate::utils::setup_profile::resolve` for every field a profile
