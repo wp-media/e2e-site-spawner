@@ -48,7 +48,8 @@ pub(super) fn read_again(
 }
 
 /// Marks each site that nginx did not serve because its certificate is also for a site
-/// that this run has moved only later: a repeat is all it needs. Call it after
+/// that this run has moved only later: a repeat is all it needs. Not if the certificate
+/// is for a site that failed, too: that one needs a person first. Call it after
 /// [`read_again`], whose arguments it takes.
 pub(super) fn note_waiting(
     ended: &mut [(MigrationReport, SiteState)],
@@ -56,19 +57,22 @@ pub(super) fn note_waiting(
     root_of: impl Fn(&str) -> String,
 ) {
     for at in 0..ended.len() {
-        let (waiting, later) = ended[at..].split_at_mut(1);
-        let report = &mut waiting[0].0;
-        if report.code != Some(ErrorCode::ChallengeNotServed) {
+        let site = &ended[at].0;
+        if site.code != Some(ErrorCode::ChallengeNotServed) {
             continue;
         }
-        let dirs = AcmeDir::both(cert_home, &report.site);
+        let dirs = AcmeDir::both(cert_home, &site.site);
         let registered = dirs.iter().filter(|dir| dir.is_registered());
         let confs = registered.map(AcmeDir::conf).collect();
-        let names = Registered::read(confs, &root_of(&report.site)).names;
-        let moved = |(other, _): &(MigrationReport, SiteState)| {
-            other.status == StepStatus::Changed && names.contains(&other.site)
+        let names = Registered::read(confs, &root_of(&site.site)).names;
+        let any = |sites: &[(MigrationReport, SiteState)], status| {
+            let mut sites = sites.iter().map(|(other, _)| other);
+            sites.any(|other| other.status == status && names.contains(&other.site))
         };
-        report.needs_repeat = later.iter().any(moved);
+        let (earlier, later) = (&ended[..at], &ended[at + 1..]);
+        let is_blocked = any(earlier, StepStatus::Failed) || any(later, StepStatus::Failed);
+        let needs_repeat = any(later, StepStatus::Changed) && !is_blocked;
+        ended[at].0.needs_repeat = needs_repeat;
     }
 }
 
@@ -291,6 +295,33 @@ mod tests {
                 let is_waiting = expected && report.site == "a.test";
                 assert_eq!(report.needs_repeat, is_waiting, "{order:?} {status:?}");
             }
+        }
+    }
+
+    /// As long as one of the others needs a person, a repeat ends in the same way.
+    #[test]
+    fn a_site_that_also_waits_for_a_failed_one_needs_more_than_a_repeat() {
+        use StepStatus::{Changed, Failed, Unchanged};
+        let line = webroot(&root_of("b.test"));
+        let three = format!("{line}\nLe_Alt='a.test,c.test'");
+        let home = home(&[("b.test_ecc", "b.test", &three)]);
+        for (a, c, expected) in [
+            (Unchanged, Changed, true),
+            (Changed, Changed, true),
+            (Failed, Changed, false),
+            (Changed, Failed, false),
+        ] {
+            let not_served = Some(ErrorCode::ChallengeNotServed);
+            let waits = MigrationReport::new("b.test", Failed, not_served, "why");
+            let mut sites = [
+                ended("a.test", a, SiteState::Unchanged),
+                (waits, SiteState::RolledBack),
+                ended("c.test", c, SiteState::Unchanged),
+                // Not a name of the certificate.
+                ended("d.test", Failed, SiteState::Unchanged),
+            ];
+            note_waiting(&mut sites, home.path(), root_of);
+            assert_eq!(sites[1].0.needs_repeat, expected, "{a:?} {c:?}");
         }
     }
 
