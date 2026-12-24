@@ -9,12 +9,17 @@
 //!
 //! The open sockets of Nginx would not tell: it opens only `0.0.0.0:80` if any
 //! block has `listen 80`, and tells the other addresses apart itself (nginx 1.26).
+//!
+//! Which blocks are the site's only the config tells
+//! ([`crate::nginx::listen::SiteTie`]), never an answer: any local user can make
+//! Debian's default block (`root /var/www/html`) serve the files of a site, by a
+//! symlink.
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::RangeInclusive;
 
-use crate::nginx::conf_scan::dump_sections;
+use crate::nginx::conf_scan::{config_references_path, dump_sections};
 use crate::nginx::https_block::{Token, loopback_for, tokenize};
 
 /// Port of a `listen` without one, and of a `server` block without `listen`.
@@ -23,11 +28,32 @@ const HTTP_PORT: u16 = 80;
 /// The ports that the CA uses.
 const WEB_PORTS: [u16; 2] = [HTTP_PORT, 443];
 
+/// Variables with the name that was asked for.
+const HOST_VARIABLES: [&str; 4] = ["$host", "${host}", "$http_host", "${http_host}"];
+
+/// What the `server` blocks of an address have to do with a site, by their text. The
+/// closest tie of them counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SiteTie {
+    /// Nothing. Not seen: a symlink above the site, and a program behind
+    /// `proxy_pass` or PHP that reads its files.
+    #[default]
+    None,
+    /// A block may look for files in the site directory: `root`, `alias`,
+    /// `try_files`, `rewrite` or `set` has the site's name in a path, or a variable
+    /// that may stand for it (`root /srv/$host`).
+    MayServe,
+    /// A `server_name` is the site, exactly.
+    Names,
+}
+
 /// Where to connect to reach what listens on [`WEB_PORTS`], each address with
-/// whether a block there names the site (`server_name`, exactly).
+/// what the blocks there have to do with the site.
 ///
 /// Every `listen` counts wherever it is, so also one in an `include`d file (whose
-/// block is not known then) or a `stream` block. A wildcard is an address of the
+/// block is not known then) or a `stream` block. In the same way
+/// [`SiteTie::MayServe`] of a directive outside of `server` blocks counts for all
+/// addresses: any of them may include or inherit it. A wildcard is an address of the
 /// loopback that no other `listen` has, so that its own blocks answer (for IPv6
 /// there is only `::1`). Host names and short forms like `127.1` take one, too, so
 /// they are looked up first.
@@ -46,31 +72,43 @@ pub fn web_addresses(
     dump: &str,
     site: &str,
     look_up: impl Fn(&str) -> Result<Vec<IpAddr>, String>,
-) -> Result<BTreeMap<IpAddr, bool>, String> {
-    let mut found: BTreeMap<IpAddr, bool> = BTreeMap::new();
+) -> Result<BTreeMap<IpAddr, SiteTie>, String> {
+    let mut found: BTreeMap<IpAddr, SiteTie> = BTreeMap::new();
+    let mut everywhere = SiteTie::None;
     for (_, text) in dump_sections(dump) {
-        for (host, names_site) in listen_hosts(text, site) {
+        let listening = listening_blocks(text, site);
+        everywhere = everywhere.max(listening.everywhere);
+        for (host, tie) in listening.hosts {
             let addresses = host
                 .parse()
                 .map_or_else(|_| look_up(&host), |ip| Ok(vec![ip]))?;
             for address in addresses {
-                *found.entry(address).or_default() |= names_site;
+                join(&mut found, address, tie);
             }
         }
     }
     let (wildcards, mut found): (BTreeMap<_, _>, BTreeMap<_, _>) =
         found.into_iter().partition(|(ip, _)| ip.is_unspecified());
-    for (wildcard, names_site) in wildcards {
+    for (wildcard, tie) in wildcards {
         if let Some(ip) = reach_wildcard(wildcard, &found) {
-            *found.entry(ip).or_default() |= names_site;
+            join(&mut found, ip, tie);
         }
     }
+    found
+        .values_mut()
+        .for_each(|tie| *tie = everywhere.max(*tie));
     Ok(found)
+}
+
+/// Notes a block with this `tie` at `address`.
+fn join(found: &mut BTreeMap<IpAddr, SiteTie>, address: IpAddr, tie: SiteTie) {
+    let known = found.entry(address).or_default();
+    *known = tie.max(*known);
 }
 
 /// An address on which the blocks of `wildcard` answer, as it is none of `taken`.
 /// All of `127.0.0.0/8` is this host.
-fn reach_wildcard(wildcard: IpAddr, taken: &BTreeMap<IpAddr, bool>) -> Option<IpAddr> {
+fn reach_wildcard(wildcard: IpAddr, taken: &BTreeMap<IpAddr, SiteTie>) -> Option<IpAddr> {
     let mut loopback = (1..=u8::MAX).map(|last| IpAddr::from([127, 0, 0, last]));
     match wildcard {
         IpAddr::V4(_) => loopback.find(|ip| !taken.contains_key(ip)),
@@ -87,14 +125,24 @@ struct Block {
     listens: bool,
     /// [`web_host`] of each.
     hosts: Vec<String>,
-    /// It names the site.
-    names_site: bool,
+    /// What it has to do with the site, the blocks inside of it included.
+    tie: SiteTie,
 }
 
-/// The host part of every TCP `listen` on one of [`WEB_PORTS`] in a config file, a
-/// wildcard as `0.0.0.0` or `::`, with whether its block names `site`.
-fn listen_hosts(config: &str, site: &str) -> Vec<(String, bool)> {
-    let mut found = Vec::new();
+/// What [`listening_blocks`] finds in a config file.
+#[derive(Default)]
+struct Listening {
+    /// The host part of every TCP `listen` on one of [`WEB_PORTS`], a wildcard as
+    /// `0.0.0.0` or `::`, with the tie of its block.
+    hosts: Vec<(String, SiteTie)>,
+    /// The tie of what is outside of all `server` blocks; never
+    /// [`SiteTie::Names`].
+    everywhere: SiteTie,
+}
+
+/// Reads the blocks of a config file.
+fn listening_blocks(config: &str, site: &str) -> Listening {
+    let mut found = Listening::default();
     let mut words: Vec<String> = Vec::new();
     // The first one is the file itself: an included one may begin inside a block.
     let mut open = vec![Block::default()];
@@ -111,8 +159,16 @@ fn listen_hosts(config: &str, site: &str) -> Vec<(String, bool)> {
                 if block.is_server && !block.listens {
                     block.hosts.push(Ipv4Addr::UNSPECIFIED.to_string());
                 }
-                let names_site = block.names_site;
-                found.extend(block.hosts.into_iter().map(|host| (host, names_site)));
+                // A name counts for its own block only. Where that is unknown, it is
+                // one more thing that may lead to the site.
+                let inherited = block.tie.min(SiteTie::MayServe);
+                match open.last_mut() {
+                    _ if block.is_server => {}
+                    Some(outer) => outer.tie = outer.tie.max(inherited),
+                    None => found.everywhere = found.everywhere.max(inherited),
+                }
+                let hosts = block.hosts.into_iter().map(|host| (host, block.tie));
+                found.hosts.extend(hosts);
             }
             Token::End => {
                 let directive = std::mem::take(&mut words);
@@ -134,10 +190,31 @@ impl Block {
                 self.hosts.extend(web_host(address, parameters));
             }
             [name, names @ ..] if name == "server_name" => {
-                self.names_site |= names.iter().any(|name| name.eq_ignore_ascii_case(site));
+                if names.iter().any(|name| name.eq_ignore_ascii_case(site)) {
+                    self.tie = SiteTie::Names;
+                }
+            }
+            [name, arguments @ ..] if may_lead_to(name, arguments, site) => {
+                self.tie = self.tie.max(SiteTie::MayServe);
             }
             _ => {}
         }
+    }
+}
+
+/// Whether the directive `name` may make a block look for files in the directory of
+/// `site` ([`SiteTie::MayServe`]).
+fn may_lead_to(name: &str, arguments: &[String], site: &str) -> bool {
+    let in_site = format!("/{site}");
+    let any = |matches: &dyn Fn(&str) -> bool| arguments.iter().any(|word| matches(word));
+    let names_it = || any(&|word| word == site || config_references_path(word, &in_site));
+    match name {
+        "root" | "alias" => names_it() || any(&|word| word.contains('$')),
+        // `$uri` and the like are everywhere, and say nothing.
+        "try_files" | "rewrite" | "set" => {
+            names_it() || any(&|word| HOST_VARIABLES.iter().any(|host| word.contains(host)))
+        }
+        _ => false,
     }
 }
 
@@ -207,7 +284,7 @@ mod tests {
         let found = web_addresses(&dump, "a.test", look_up).unwrap();
         found
             .iter()
-            .map(|(ip, named)| (ip.to_string(), *named))
+            .map(|(ip, tie)| (ip.to_string(), *tie == SiteTie::Names))
             .collect()
     }
 
@@ -245,6 +322,61 @@ mod tests {
         // The names of another block do not count.
         let nested = "http { server_name a.test; server { listen 80; } }";
         assert_eq!(marked(nested), [mark("127.0.0.1", false)]);
+    }
+
+    /// The [`SiteTie`] of `[::]:80` to `a.test`, next to the site's own block.
+    fn tie_of(block: &str) -> SiteTie {
+        let site = "server { listen 80; server_name a.test; root /var/www/html/a.test; }";
+        let dump = format!("# configuration file /x:\n{site}\n{block}\n");
+        let found = web_addresses(&dump, "a.test", look_up).unwrap();
+        assert_eq!(found[&IpAddr::from([127, 0, 0, 1])], SiteTie::Names);
+        found[&IpAddr::from(Ipv6Addr::LOCALHOST)]
+    }
+
+    #[test]
+    fn a_block_that_may_look_into_the_site_directory_is_told_from_others() {
+        let block = |text: &str| format!("server {{ listen [::]:80; {text} }}");
+        for text in [
+            "server_name *.test; root /var/www/html/a.test;",
+            "location / { if ($x) { root '/var/www/html/a.test/public'; } }",
+            "location /x/ { alias /var/www/html/a.test/; }",
+            "root /var/www/html/$host;",
+            "root /srv/${site};",
+            "root /var/www/html; try_files /a.test$uri =404;",
+            "root /var/www/html; try_files /$http_host$uri =404;",
+            "root /var/www/html; rewrite ^(.*)$ /${host}$1 last;",
+            "set $site a.test; root /var/www/html; try_files /$site$uri =404;",
+        ] {
+            assert_eq!(tie_of(&block(text)), SiteTie::MayServe, "{text}");
+        }
+        for text in [
+            // Debian's default block.
+            "server_name _; root /var/www/html; location / { try_files $uri $uri/ =404; }",
+            "server_name b.test; root /var/www/html/b.test; index a.test;",
+            "root /var/www/html/a.test.old; # root /var/www/html/a.test;",
+            "root /var/www/html/xa.test;",
+            "return 301 https://$host$request_uri;",
+        ] {
+            assert_eq!(tie_of(&block(text)), SiteTie::None, "{text}");
+        }
+        assert_eq!(tie_of(&block("server_name a.test;")), SiteTie::Names);
+    }
+
+    /// Its blocks are not known: it may be inherited, or included in any of them.
+    #[test]
+    fn what_is_outside_of_a_server_block_counts_everywhere() {
+        let other = "server { listen [::]:80; include x.conf; }";
+        for outside in [
+            format!("http {{ root /var/www/html/a.test; {other} }}"),
+            format!("{other}\n# configuration file /x.conf:\nserver_name a.test;"),
+            format!("{other}\n# configuration file /x.conf:\nroot /srv/$host;"),
+            format!("{other}\n# configuration file /x.conf:\nlocation / {{ alias /srv/a.test/; }}"),
+        ] {
+            assert_eq!(tie_of(&outside), SiteTie::MayServe, "{outside}");
+        }
+        let harmless =
+            format!("http {{ map $host $x {{ a.test 1; }} include /etc/a.test; {other} }}");
+        assert_eq!(tie_of(&harmless), SiteTie::None);
     }
 
     /// Else only the block with the name would be asked, and never the wildcard's.

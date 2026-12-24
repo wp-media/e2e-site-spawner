@@ -1248,6 +1248,58 @@ fn only_an_address_of_the_site_can_refuse_it_as_root() {
     assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
 }
 
+/// A default block whose directory is open to everybody, as Debian's, serves the
+/// site's files once any local user has made a symlink there: a warning. Not so a
+/// block whose own text leads into the site: the CA may be sent there.
+#[test]
+#[ignore]
+fn a_symlink_of_somebody_else_cannot_refuse_a_site_as_root() {
+    let _root = root_test_lock();
+    if !may_run("a_symlink_of_somebody_else_cannot_refuse_a_site_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-linked.e2sp.test");
+    let ssl = update_args(&site, &["--ssl"]);
+    let root = format!("/var/www/html/{}", site.0);
+    respawn_legacy(&site);
+    register_with_site_directory(&site, &[]);
+    for block in [
+        format!("server_name *.e2sp.test; root {root};"),
+        "root /var/www/html/$host;".to_string(),
+    ] {
+        let _other = OtherConfig::load(&format!("server {{ listen 127.0.0.8:80; {block} }}\n"));
+        let (error, _) = failed(&e2sp(&ssl), "challenge_not_served", "rolled_back");
+        assert!(error.message.contains("on 127.0.0.8"), "{block}: {error:?}");
+        assert_eq!(webroot_of(&site).as_ref(), Some(&root));
+    }
+
+    let open = tempfile::tempdir().unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o777);
+    std::fs::set_permissions(open.path(), mode).unwrap();
+    std::fs::create_dir(open.path().join(".well-known")).unwrap();
+    let in_site = format!("{root}/.well-known/acme-challenge");
+    let link = open.path().join(".well-known/acme-challenge");
+    std::os::unix::fs::symlink(in_site, link).unwrap();
+    let default = format!(
+        "server {{ listen 127.0.0.8:80; server_name _; root {}; }}\n",
+        open.path().display()
+    );
+    let _other = OtherConfig::load(&default);
+    let document = document(&e2sp(&ssl));
+    assert_eq!(document.error, None);
+    assert_eq!(document.result.expect("result").ssl, Some(true));
+    let warnings = document.warnings;
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0].code, "challenge_not_served");
+    let text = &warnings[0].message;
+    assert!(
+        text.contains("on 127.0.0.8") && text.contains("symbolic link"),
+        "{text}"
+    );
+    // Else the attacker could go on redirecting what root writes into the site.
+    assert_eq!(webroot_of(&site).as_deref(), Some(CHALLENGE_ROOT));
+}
+
 /// An edited config is never changed: refused with the lines to add, and once a
 /// person has added them it works.
 #[test]
