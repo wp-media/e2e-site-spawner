@@ -19,10 +19,11 @@
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::RangeInclusive;
+use std::path::Path;
 
 use crate::nginx::https_block::loopback_for;
 use crate::nginx::includes::{ConfigFiles, Directive};
-use crate::nginx::site_tie::{SiteTie, may_lead_to};
+use crate::nginx::site_tie::{DirTie, SitePath, SiteTie, UriTie};
 
 /// Port of a `listen` without one, and of a `server` block without `listen`.
 const HTTP_PORT: u16 = 80;
@@ -36,8 +37,8 @@ const WEB_PORTS: [u16; 2] = [HTTP_PORT, HTTPS_PORT];
 /// The `server` blocks on [`WEB_PORTS`].
 #[derive(Debug, Default)]
 pub struct WebServers {
-    /// The name of the site.
-    site: String,
+    /// The site.
+    site: SitePath,
     /// In the order in which Nginx reads them.
     servers: Vec<Server>,
     /// What they listen on, in the same order.
@@ -76,6 +77,7 @@ impl WebServers {
     ///
     /// * `dump` - From [`crate::nginx::config::dump_nginx_configuration`].
     /// * `site` - Validated site name.
+    /// * `site_root` - The site directory.
     /// * `look_up` - The addresses of a host name, as Nginx gets them when it loads
     ///   the config. Also gets short forms like `127.1`.
     ///
@@ -85,12 +87,16 @@ impl WebServers {
     pub fn of(
         dump: &str,
         site: &str,
+        site_root: &Path,
         look_up: impl Fn(&str) -> Result<Vec<IpAddr>, String>,
     ) -> Result<Self, String> {
-        let (blocks, outside) = read_blocks(&ConfigFiles::of(dump), site)?;
-        let any_behind = blocks.iter().any(Block::is_behind_for_site);
+        let site = SitePath::new(site, site_root);
+        let (blocks, outside) = read_blocks(&ConfigFiles::of(dump), &site)?;
+        let any_behind = blocks
+            .iter()
+            .any(|block| block.is_behind && block.direct_tie(&outside) > SiteTie::None);
         let mut found = Self {
-            site: site.to_string(),
+            site,
             ..Self::default()
         };
         for (server, block) in blocks.into_iter().enumerate() {
@@ -132,7 +138,7 @@ impl WebServers {
     /// * `url` - What is asked for, e.g. after a redirect; if empty, the site over
     ///   HTTP. Untrusted.
     pub fn tie(&self, address: IpAddr, url: &str) -> SiteTie {
-        let (host, port) = host_and_port(url).unwrap_or((&self.site, HTTP_PORT));
+        let (host, port) = host_and_port(url).unwrap_or((&self.site.name, HTTP_PORT));
         let answering = self.answering(address, port, host).into_iter();
         answering.map(|server| server.tie).max().unwrap_or_default()
     }
@@ -232,7 +238,7 @@ fn reach_wildcard(wildcard: IpAddr, taken: &BTreeSet<IpAddr>) -> Option<IpAddr> 
 /// # Errors
 ///
 /// See [`ConfigFiles::included`].
-fn read_blocks(files: &ConfigFiles, site: &str) -> Result<(Vec<Block>, Block), String> {
+fn read_blocks(files: &ConfigFiles, site: &SitePath) -> Result<(Vec<Block>, Block), String> {
     let mut reader = Reader {
         files,
         site,
@@ -255,8 +261,8 @@ fn read_blocks(files: &ConfigFiles, site: &str) -> Result<(Vec<Block>, Block), S
 struct Reader<'a> {
     /// All files.
     files: &'a ConfigFiles,
-    /// The name of the site.
-    site: &'a str,
+    /// The site.
+    site: &'a SitePath,
     /// The blocks so far.
     servers: Vec<Block>,
 }
@@ -326,10 +332,15 @@ struct Block {
     is_proxy: bool,
     /// Its `server_name`s.
     names: Vec<String>,
-    /// The tie of its own `root`, which replaces an inherited one.
-    root: Option<SiteTie>,
-    /// Its tie by everything else, the blocks inside of it included.
-    tie: SiteTie,
+    /// Its own `root`, which replaces an inherited one.
+    root: Option<DirTie>,
+    /// The closest of every other `root` and `alias`: those of the blocks inside of it
+    /// and its own `alias`.
+    inner_dirs: Option<DirTie>,
+    /// The closest URI, the blocks inside of it included.
+    uris: UriTie,
+    /// It has the name of the site, or may have it.
+    named: SiteTie,
 }
 
 /// A TCP `listen` on one of [`WEB_PORTS`].
@@ -394,7 +405,7 @@ impl Listen {
 
 impl Block {
     /// Notes what the simple directive `words` of this block says.
-    fn read(&mut self, words: &[&str], site: &str) {
+    fn read(&mut self, words: &[&str], site: &SitePath) {
         match words {
             ["listen", address, parameters @ ..] => {
                 self.listens = true;
@@ -407,13 +418,14 @@ impl Block {
             }
             ["server_name", names @ ..] => {
                 self.names.extend(names.iter().map(ToString::to_string));
-                if names.iter().any(|name| is_exactly(name, site)) {
-                    self.tie = SiteTie::Names;
+                if names.iter().any(|name| is_exactly(name, &site.name)) {
+                    self.named = SiteTie::Names;
                 }
             }
-            ["root", arguments @ ..] => self.root = Some(may_lead_to("root", arguments, site)),
+            ["root", dir] => self.root = Some(site.dir_tie(dir)),
+            ["alias", dir] => self.inner_dirs = self.inner_dirs.max(Some(site.dir_tie(dir))),
             ["proxy_pass", ..] => self.is_proxy = true,
-            [name, arguments @ ..] => self.tie = self.tie.max(may_lead_to(name, arguments, site)),
+            [name, arguments @ ..] => self.uris = self.uris.max(site.uri_tie(name, arguments)),
             [] => {}
         }
     }
@@ -421,37 +433,54 @@ impl Block {
     /// Adds what a block inside of this one says.
     fn contain(&mut self, inner: &Self) {
         self.is_proxy |= inner.is_proxy;
-        let tie = inner.tie.max(inner.root.unwrap_or_default());
-        self.tie = self.tie.max(tie.min(SiteTie::MayServe));
+        self.inner_dirs = self.inner_dirs.max(inner.root).max(inner.inner_dirs);
+        self.uris = self.uris.max(inner.uris);
+        self.named = self.named.max(inner.named.min(SiteTie::MayServe));
     }
 
     /// Adds what a file says outside of its `server` blocks.
     fn inherit(&mut self, file: &Self) {
         self.root = self.root.max(file.root);
+        self.inner_dirs = self.inner_dirs.max(file.inner_dirs);
+        self.uris = self.uris.max(file.uris);
         // A name counts for its own block only. Where that is unknown, it is one more
         // thing that may lead to the site.
-        self.tie = self.tie.max(file.tie.min(SiteTie::MayServe));
+        self.named = self.named.max(file.named.min(SiteTie::MayServe));
     }
 
-    /// Whether a proxy may lead to the site through this block.
-    fn is_behind_for_site(&self) -> bool {
-        self.is_behind && self.tie.max(self.root.unwrap_or_default()) > SiteTie::None
+    /// The tie of this `server` block with all that it inherits, but without what a
+    /// proxy in it may lead to.
+    ///
+    /// # Arguments
+    ///
+    /// * `outside` - What is around it.
+    fn direct_tie(&self, outside: &Self) -> SiteTie {
+        let root = self.root.or(outside.root);
+        let dirs = root.max(self.inner_dirs).max(outside.inner_dirs);
+        // Nginx has a directory for a block without any, but the text does not name it.
+        let dirs = dirs.unwrap_or(DirTie::MayHold);
+        let by_path = match (dirs, self.uris.max(outside.uris)) {
+            (DirTie::MayServe, _) | (_, UriTie::MayServe) | (DirTie::MayHold, UriTie::BelowDir) => {
+                SiteTie::MayServe
+            }
+            _ => SiteTie::None,
+        };
+        self.named.max(outside.named).max(by_path)
     }
 
-    /// The tie of this `server` block with all that it inherits.
+    /// [`Self::direct_tie`], or that of a proxy.
     ///
     /// # Arguments
     ///
     /// * `outside` - What is around it.
     /// * `any_behind` - Whether a proxy may lead to the site.
     fn whole_tie(&self, outside: &Self, any_behind: bool) -> SiteTie {
-        let root = self.root.or(outside.root).unwrap_or_default();
         let by_proxy = if self.is_proxy && any_behind {
             SiteTie::MayServe
         } else {
             SiteTie::None
         };
-        self.tie.max(root).max(outside.tie).max(by_proxy)
+        self.direct_tie(outside).max(by_proxy)
     }
 }
 
@@ -490,9 +519,14 @@ mod tests {
         Ok(addresses.iter().map(|ip| ip.parse().unwrap()).collect())
     }
 
+    /// Where e2sp puts `a.test`.
+    fn site_root() -> &'static Path {
+        Path::new("/var/www/html/a.test")
+    }
+
     /// The blocks of a dump, for `a.test`.
     fn servers(dump: &str) -> WebServers {
-        WebServers::of(dump, "a.test", look_up).unwrap()
+        WebServers::of(dump, "a.test", site_root(), look_up).unwrap()
     }
 
     /// The addresses in one file, and whether `a.test` belongs to a block that names
@@ -558,7 +592,7 @@ mod tests {
             "location / { if ($x) { root '/var/www/html/a.test/public'; } }",
             "location /x/ { alias /var/www/html/a.test/; }",
             "root /var/www/html/$host;",
-            "root /srv/${site};",
+            "root /var/www/html/${site};",
             "root /var/www/html; try_files /a.test$uri =404;",
             "root /var/www/html; try_files /$http_host$uri =404;",
             "root /var/www/html; rewrite ^(.*)$ /${host}$1 last;",
@@ -572,6 +606,8 @@ mod tests {
             "server_name b.test; root /var/www/html/b.test; index a.test;",
             "root /var/www/html/a.test.old; # root /var/www/html/a.test;",
             "root /var/www/html/xa.test;",
+            // Leads to the site only through a symlink.
+            "root /srv/${site};",
             "return 301 https://$host$request_uri;",
         ] {
             assert_eq!(tie_of(&block(text)), SiteTie::None, "{text}");
@@ -585,7 +621,7 @@ mod tests {
         let other = "server { listen [::]:80; include x.conf; }";
         for outside in [
             format!("http {{ root /var/www/html/a.test; {other} }}"),
-            format!("{other}\n# configuration file /x.conf:\nroot /srv/$host;"),
+            format!("{other}\n# configuration file /x.conf:\nroot /var/www/html/$host;"),
             format!("{other}\n# configuration file /x.conf:\nlocation / {{ alias /srv/a.test/; }}"),
         ] {
             assert_eq!(tie_of(&outside), SiteTie::MayServe, "{outside}");
@@ -595,6 +631,171 @@ mod tests {
         let harmless =
             format!("http {{ map $host $x {{ a.test 1; }} include /etc/a.test; {other} }}");
         assert_eq!(tie_of(&harmless), SiteTie::None);
+    }
+
+    /// Rows of (what, text of a block on `[::]:80`), next to the site's own.
+    #[track_caller]
+    fn assert_ties(rows: &[(&str, &str)], expected: SiteTie) {
+        for (what, text) in rows {
+            let block = format!("server {{ listen 80; listen [::]:80; {text} }}");
+            assert_eq!(tie_of(&block), expected, "{what}");
+        }
+    }
+
+    /// Goal: a symlink cannot refuse a site through the block of a neighbour whose
+    /// paths have variables, as its directories do not hold the site.
+    #[test]
+    fn variables_below_the_directory_of_a_neighbour_do_not_count() {
+        assert_ties(
+            &[
+                (
+                    "WP Super Cache",
+                    r"server_name b.test; root /var/www/html/b.test; set $cache_uri $request_uri;
+                    location / { try_files /wp-content/cache/supercache/$http_host/$cache_uri/index.html $uri $uri/ /index.php?$args; }
+                    location ~ \.php$ { try_files $fastcgi_script_name =404; fastcgi_pass unix:/run/php.sock; }",
+                ),
+                (
+                    "rocket-nginx, also in maintenance",
+                    r#"server_name b.test; root /var/www/html/b.test; set $rocket_bypass 1;
+                    set $rocket_end "/wp-content/cache/wp-rocket/$http_host/$rocket_uri_path";
+                    set $rocket_url "$rocket_end/index.html"; set $rocket_file "$document_root$rocket_url";
+                    if ($rocket_bypass = 0) { rewrite .* "$rocket_url" last; } return 503;"#,
+                ),
+                (
+                    "phpMyAdmin next to an open directory",
+                    r"server_name _; root /var/www/html; location / { try_files $uri $uri/ =404; }
+                    location ~ ^/phpmyadmin/(.*)$ { alias /usr/share/phpmyadmin/$1; }",
+                ),
+                (
+                    "directories of users",
+                    r"server_name _; root /var/www/html;
+                    location ~ ^/~(.+?)(/.*)?$ { alias /home/$1/public_html$2; }",
+                ),
+                (
+                    "error pages by status",
+                    "server_name _; root /var/www/html; error_page 404 500 /errors/$status.html;",
+                ),
+                (
+                    "multisite in directories",
+                    r"server_name b.test; root /var/www/html/b.test; if (!-e $request_filename) {
+                    rewrite /wp-admin$ $scheme://$host$uri/ permanent; rewrite ^(/[^/]+)?(/wp-.*) $2 last;
+                    rewrite ^(/[^/]+)?(/.*\.php) $2 last; }",
+                ),
+                (
+                    "files of a multisite",
+                    r"server_name b.test; root /var/www/html/b.test; location ~ ^/files/(.*)$ {
+                    try_files /wp-content/blogs.dir/$blogid/$uri /wp-includes/ms-files.php?file=$1; }",
+                ),
+                (
+                    "WebP next to the picture",
+                    r"server_name b.test; root /var/www/html/b.test;
+                    location ~* ^(/wp-content/.+)\.(png|jpe?g)$ { try_files $1$webp $uri =404; }",
+                ),
+                (
+                    "no root of its own, but in every location",
+                    "location / { root /srv/app; try_files /$lang$uri =404; }",
+                ),
+            ],
+            SiteTie::None,
+        );
+    }
+
+    /// Goal: a block that serves the site through a variable still can refuse it,
+    /// wherever in the block the directory is.
+    #[test]
+    fn variables_below_a_directory_that_may_hold_the_site_count() {
+        assert_ties(
+            &[
+                (
+                    "in the open directory",
+                    "root /var/www/html; location / { try_files /$d$uri =404; }",
+                ),
+                (
+                    "far above the site",
+                    "root /var; rewrite ^ /www/html/$d$uri last;",
+                ),
+                (
+                    "a location has the directory",
+                    "root /srv; error_page 404 /$d$uri; location /x { root /var/www/html; }",
+                ),
+                (
+                    "a location has the directory as alias",
+                    "root /srv; location / { alias /var/www/html/; try_files /$d$uri =404; }",
+                ),
+                (
+                    "a redirect to a path",
+                    "root /var/www/html; location / { return 302 /$d$uri; }",
+                ),
+                ("no directory at all", "try_files /$d$uri =404;"),
+                ("a relative one", "root html; try_files /$d$uri =404;"),
+                ("an unknown one", "root $r; location = /x { root /srv; }"),
+                ("one with a start on the way", "root /var/www/html/a$x;"),
+                (
+                    "a capture in an alias",
+                    r"root /srv; location ~ ^/(.*)$ { alias /var/www/html/$d/$1; }",
+                ),
+                (
+                    "the name of the site, wherever that is",
+                    "root /srv; location / { try_files /a.test$uri =404; }",
+                ),
+                (
+                    "out of the directory of a neighbour",
+                    "root /var/www/html/b.test; try_files /../$host$uri =404;",
+                ),
+            ],
+            SiteTie::MayServe,
+        );
+    }
+
+    /// The directory and the variable can be on different sides of the `server` block.
+    #[test]
+    fn what_is_inherited_counts_with_the_directory_of_the_block() {
+        let tie = |outside: &str, inside: &str| {
+            tie_of(&format!(
+                "http {{ {outside} server {{ listen [::]:80; {inside} }} }}"
+            ))
+        };
+        let page = "error_page 404 /$lang.html;";
+        for (outside, inside, expected) in [
+            (page, "root /var/www/html;", SiteTie::MayServe),
+            (page, "root /var/www/html/b.test;", SiteTie::None),
+            ("root /var/www/html;", page, SiteTie::MayServe),
+            ("root /srv;", page, SiteTie::None),
+            // Its own one replaces that.
+            (
+                "root /var/www/html;",
+                "root /srv; try_files /$x =404;",
+                SiteTie::None,
+            ),
+        ] {
+            assert_eq!(tie(outside, inside), expected, "{outside} {inside}");
+        }
+    }
+
+    /// The block behind a proxy, too, with all that it inherits.
+    #[test]
+    fn a_block_behind_a_proxy_counts_by_its_directories() {
+        let proxy = "server { listen [::]:80; location / { proxy_pass http://127.0.0.1:8080; } }";
+        let tie = |outside: &str, behind: &str| {
+            tie_of(&format!(
+                "http {{ {outside} {proxy} server {{ listen 8080; {behind} }} }}"
+            ))
+        };
+        let paths = "location / { try_files /$http_host$uri =404; }";
+        for (outside, root, expected) in [
+            ("", "root /var/www/html;", SiteTie::MayServe),
+            ("root /var/www/html;", "", SiteTie::MayServe),
+            (
+                "root /var/www/html;",
+                "location /x { root /srv; }",
+                SiteTie::MayServe,
+            ),
+            ("", "root /var/www/html/b.test;", SiteTie::None),
+            ("root /srv;", "", SiteTie::None),
+        ] {
+            let behind = format!("{root} {paths}");
+            assert_eq!(tie(outside, &behind), expected, "{outside} {behind}");
+        }
     }
 
     /// Else only the block with the name would be asked, and never the wildcard's.
@@ -614,7 +815,7 @@ mod tests {
         // Also a wildcard.
         assert_eq!(found("server { listen 0:80; }"), ["127.0.0.1"]);
         let unknown = "# configuration file /x:\nserver { listen no.test; }\n";
-        let error = WebServers::of(unknown, "a.test", look_up).unwrap_err();
+        let error = WebServers::of(unknown, "a.test", site_root(), look_up).unwrap_err();
         assert_eq!(error, "no.test is unknown");
     }
 
@@ -1034,7 +1235,7 @@ listen 10.0.0.5:80; # for a.test
     #[test]
     fn files_without_an_end_are_an_error() {
         let endless = "# configuration file /x:\ninclude /x;\n";
-        let error = WebServers::of(endless, "a.test", look_up).unwrap_err();
+        let error = WebServers::of(endless, "a.test", site_root(), look_up).unwrap_err();
         assert!(error.contains("include each other"), "{error}");
     }
 }

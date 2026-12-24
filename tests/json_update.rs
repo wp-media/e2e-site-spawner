@@ -1417,6 +1417,56 @@ fn common_texts_do_not_let_a_symlink_refuse_a_site_as_root() {
     }
 }
 
+/// A neighbour with the rules of WP Super Cache, which also has the IPv6 address: its
+/// path has `$http_host`, but its directory cannot lead to the site. So neither a
+/// symlink of the site nor one of the neighbour is more than a warning.
+#[test]
+#[ignore]
+fn a_neighbour_with_a_cache_plugin_cannot_refuse_a_site_as_root() {
+    let _root = root_test_lock();
+    if !may_run("a_neighbour_with_a_cache_plugin_cannot_refuse_a_site_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-cache.e2sp.test");
+    let well_known = format!("/var/www/html/{}/.well-known", site.0);
+    let load = |root: &Path| {
+        OtherConfig::load(&format!(
+            // By its wildcard it answers for the site, else Debian's default block would.
+            "server {{ listen 80; listen [::]:80; server_name other.e2sp.test *.e2sp.test; root {};
+                 location / {{ try_files /wp-content/cache/supercache/$http_host/$uri/index.html
+                     $uri $uri/ =404; }} }}\n",
+            root.display()
+        ))
+    };
+    let is_warned = |expected: &str| {
+        let document = document(&e2sp(&update_args(&site, &["--ssl"])));
+        assert_eq!(document.error, None);
+        assert_eq!(document.result.expect("result").ssl, Some(true));
+        let warnings = document.warnings;
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].code, "challenge_not_served");
+        let text = &warnings[0].message;
+        assert!(text.contains("on ::1") && text.contains(expected), "{text}");
+        assert_eq!(webroot_of(&site).as_deref(), Some(CHALLENGE_ROOT));
+    };
+    {
+        // Nobody can tell what is served.
+        respawn_legacy(&site);
+        register_with_site_directory(&site, &[]);
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), &well_known).unwrap();
+        let neighbour = tempfile::tempdir_in("/var/www/html").unwrap();
+        let _other = load(neighbour.path());
+        is_warned("nobody can tell");
+    }
+    // The site's files are served, by a symlink in the neighbour.
+    respawn_legacy(&site);
+    register_with_site_directory(&site, &[]);
+    let open = open_directory_linked_to(&site);
+    let _other = load(open.path());
+    is_warned("symbolic link");
+}
+
 /// nginx whose last reload of an `--ssl` on an old site fails: after that for the
 /// challenge locations, and acme.sh's.
 fn last_reload_fails() -> Stubs {

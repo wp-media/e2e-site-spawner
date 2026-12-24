@@ -96,19 +96,20 @@ pub fn check_served_to_ca(
         name,
         site_root,
         outside,
-        servers: servers_of_nginx(name).map_err(NotServed::Unknown)?,
+        servers: servers_of_nginx(name, site_root).map_err(NotServed::Unknown)?,
         began: Instant::now(),
     };
     check(&host, patience)
 }
 
-/// The `server` blocks that Nginx loads, their host names looked up.
+/// The `server` blocks that Nginx loads, their host names looked up. For the
+/// arguments see [`check_served_to_ca`].
 ///
 /// # Errors
 ///
 /// `nginx -T` failed, a host name is unknown, or see [`WebServers::of`].
-fn servers_of_nginx(site: &str) -> Result<WebServers, String> {
-    WebServers::of(&dump_nginx_configuration()?, site, |host| {
+fn servers_of_nginx(name: &str, site_root: &Path) -> Result<WebServers, String> {
+    WebServers::of(&dump_nginx_configuration()?, name, site_root, |host| {
         // `nginx -T` has just looked it up, within its own time limit.
         let resolved = (host, 0)
             .to_socket_addrs()
