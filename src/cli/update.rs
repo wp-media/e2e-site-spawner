@@ -9,6 +9,7 @@
 //! ([`crate::cli::update_steps::StepFailure`]); `nginx::finish_update` undoes all
 //! of them if the result is not valid. Files that successful steps created stay.
 
+mod challenge;
 mod failure;
 mod nginx;
 mod php;
@@ -26,6 +27,7 @@ use crate::cli::commands::{
 use crate::cli::https_urls::{UpdateRun, UrlSwitch};
 use crate::cli::outcome::{CommandError, CommandOutput, ErrorCode, Outcome, SiteState};
 use crate::cli::recovery::{Left, recovery_commands};
+use crate::cli::renewal::settle_renewals;
 use crate::cli::setup::end::EndedSetup;
 use crate::cli::setup::update::{AfterSteps, prepare_update_setup, setup_after_update};
 use crate::cli::setup::{LoginOutput, PreparedSetup};
@@ -45,6 +47,7 @@ use crate::utils::download_url::DownloadUrl;
 use crate::utils::php::PhpVersion;
 use crate::utils::setup_profile::NamedProfile;
 use crate::utils::term::{err, out};
+use challenge::{AddedLocations, serve_challenges};
 use failure::{left_behind, update_error};
 use nginx::{finish_update, load_config, read_nginx_config_backup};
 use php::{resolve_update_php, update_with_php};
@@ -86,7 +89,8 @@ use wordpress::{WpNextSteps, refuse_existing_wordpress, update_with_wordpress};
 /// - `wp` → [`update_with_wordpress`] installs WordPress into the existing site
 ///   (failing safely if WordPress or its database already exist). It does not
 ///   touch the Nginx config.
-/// - `ssl` → [`update_with_ssl`] issues Let's Encrypt certificates and appends
+/// - `ssl` → [`serve_challenges`] has Nginx serve the directory for ACME
+///   challenges, then [`update_with_ssl`] issues Let's Encrypt certificates and appends
 ///   the HTTPS server block using the resolved PHP version, so both blocks
 ///   agree; it reverts the Nginx config on failure. It is skipped (and counts
 ///   as failed) when the PHP step failed, since its block would then disagree
@@ -97,7 +101,8 @@ use wordpress::{WpNextSteps, refuse_existing_wordpress, update_with_wordpress};
 /// result is validated (`nginx -t`) and Nginx is reloaded so the change takes
 /// effect — even when another step failed. If that final validation fails,
 /// or a failed step could not restore its own change, the config is restored
-/// to the backup taken before any step ran, and Nginx is not reloaded. After
+/// to the backup taken before any step ran (plus the challenge locations that a
+/// registration may need, [`AddedLocations::fallback`]), and Nginx is not reloaded. After
 /// `php` and `ssl` together it may then still run the new PHP version, until
 /// its next reload: acme.sh reloads Nginx when it installs the certificate.
 /// The output says so. If no step changed the config, Nginx is reloaded
@@ -294,7 +299,8 @@ fn apply_update(
         setup,
         login,
         ended_setup: None,
-        new_registration: false,
+        registered_before: None,
+        locations: AddedLocations::default(),
     };
     run_parts(&mut parts, &steps, &mut records);
     let setup = parts.ended_setup;
@@ -302,7 +308,7 @@ fn apply_update(
     let Err(error) = update_outcome(&config.site_name, &records) else {
         return Ok(with_lost_logins(report::updated(report), setup.as_ref()));
     };
-    let left = left_behind(&records, removable(&config, parts.new_registration));
+    let left = left_behind(&records, removable(&config, parts.registered_before));
     let acme = acme_path(acme_binary());
     let mut recovery = recovery_commands(&left, &config, &acme);
     recovery.extend_from_slice(setup.as_ref().map_or(&[], EndedSetup::recovery));
@@ -411,8 +417,11 @@ struct SiteUpdate<'a> {
     login: LoginOutput,
     /// The setup once it ended, for the report.
     ended_setup: Option<EndedSetup>,
-    /// acme.sh did not track the site before the `Ssl` step ran it.
-    new_registration: bool,
+    /// Whether acme.sh tracked the site before the `Ssl` step ran it; `None`: it did
+    /// not run.
+    registered_before: Option<bool>,
+    /// The challenge locations that the `Ssl` step added.
+    locations: AddedLocations,
 }
 
 impl UpdateParts for SiteUpdate<'_> {
@@ -433,7 +442,14 @@ impl UpdateParts for SiteUpdate<'_> {
 
     fn finish_nginx(&mut self, records: &mut Records) -> NginxApply {
         let reload = self.url_switch.reload();
-        finish_update(&Host, self.config, self.pre_update_config, reload, records)
+        let site_root = &self.config.root;
+        let fallback = self.locations.fallback(self.pre_update_config, site_root);
+        let apply = finish_update(&Host, self.config, &fallback, reload, records);
+        // From here on nothing takes the config back.
+        if apply == NginxApply::Reloaded && records.ssl() == Some(StepOutcome::Changed) {
+            settle_renewals(self.config);
+        }
+        apply
     }
 
     fn switch_urls(&mut self, records: &Records, apply: NginxApply) -> Option<StepOutcome> {
@@ -468,12 +484,14 @@ impl SiteUpdate<'_> {
     /// # Errors
     ///
     /// Already reported: [`UrlSwitch::allow_ssl_step`], [`check_ssl_fits`],
-    /// [`update_with_ssl`].
+    /// [`serve_challenges`], [`update_with_ssl`].
     fn add_ssl(&mut self) -> Result<(), StepError> {
         self.url_switch.allow_ssl_step(self.config)?;
         let registered_before = check_ssl_fits(&Host, self.config)?;
-        self.new_registration = !registered_before;
-        update_with_ssl(&Host, self.config, registered_before)
+        let locations = &mut self.locations;
+        serve_challenges(&Host, self.config, locations)?;
+        self.registered_before = Some(registered_before);
+        update_with_ssl(&Host, self.config, registered_before, locations)
     }
 }
 
@@ -555,17 +573,20 @@ fn ssl_dir_referenced(nginx_config: &NginxConfig) -> bool {
 /// # Arguments
 ///
 /// * `nginx_config` - The updated site.
-/// * `new_registration` - acme.sh did not track the site before this run.
+/// * `registered_before` - Whether acme.sh tracked the site before this run asked
+///   it for a certificate; `None`: it did not.
 ///
 /// # Returns
 ///
 /// The certificate is left out while the config refers to it: acme.sh must go
 /// on renewing it then.
-fn removable(nginx_config: &NginxConfig, new_registration: bool) -> Vec<Left> {
+fn removable(nginx_config: &NginxConfig, registered_before: Option<bool>) -> Vec<Left> {
     let mut removable = vec![Left::Database(create_db_name(&nginx_config.site_name))];
-    if !ssl_dir_referenced(nginx_config) {
+    if let Some(registered_before) = registered_before
+        && !ssl_dir_referenced(nginx_config)
+    {
         removable.push(Left::SslDirectory);
-        removable.extend(new_registration.then_some(Left::AcmeRegistration));
+        removable.extend((!registered_before).then_some(Left::AcmeRegistration));
     }
     removable
 }
@@ -1099,14 +1120,16 @@ mod tests {
         let write = |text: &str| fs::write(&config.nginx_config_file_path, text).unwrap();
         let database = || Left::Database("wp_example_com".into());
         // Unreadable: nobody knows.
-        assert_eq!(removable(&config, true), [database()]);
+        assert_eq!(removable(&config, Some(false)), [database()]);
         write("# /etc/nginx/ssl/example.com/fullchain.pem");
-        assert_eq!(removable(&config, true), [database()]);
+        assert_eq!(removable(&config, Some(false)), [database()]);
         write(ORIGINAL_CONFIG);
+        // acme.sh was not asked for one.
+        assert_eq!(removable(&config, None), [database()]);
         let directory = || Left::SslDirectory;
-        assert_eq!(removable(&config, false), [database(), directory()]);
+        assert_eq!(removable(&config, Some(true)), [database(), directory()]);
         let all = [database(), directory(), Left::AcmeRegistration];
-        assert_eq!(removable(&config, true), all);
+        assert_eq!(removable(&config, Some(false)), all);
     }
 
     #[test]

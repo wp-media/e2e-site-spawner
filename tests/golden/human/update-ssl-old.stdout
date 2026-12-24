@@ -1,0 +1,23 @@
+Preparing to update site: golden-up-old.e2sp.test
+Attempting to enable SSL for this site...
+✓ The Nginx config serves ACME challenges from '/var/lib/e2sp/acme' now
+✓ SSL directory created successfully
+
+🔐 Generating SSL certificate for 'golden-up-old.e2sp.test'
+────────────────────────────────────────────────────────────
+  1. Requesting certificate from Let's Encrypt...
+  ✓ Certificate issued successfully
+  2. Installing certificate to nginx directories...
+────────────────────────────────────────────────────────────
+🎉 SSL certificate generated and installed successfully!
+
+📋 Certificate details:
+  • Domain: golden-up-old.e2sp.test
+  • Private key: /etc/nginx/ssl/golden-up-old.e2sp.test/privkey.pem
+  • Certificate: /etc/nginx/ssl/golden-up-old.e2sp.test/fullchain.pem
+  • Auto-renewal: Enabled via acme.sh cron
+✓ SSL certificates generated and installed successfully
+✓ Nginx configuration file updated for HTTPS successfully
+✓ SSL successfully enabled for site 'golden-up-old.e2sp.test'
+✓ Nginx reloaded successfully
+✓ Site 'golden-up-old.e2sp.test' updated successfully

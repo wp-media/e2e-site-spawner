@@ -1,0 +1,3 @@
+✗ No certificate was requested: Nginx configuration validation failed:
+    | nginx: injected
+✗ Update of site 'golden-up-old.e2sp.test' finished with errors.

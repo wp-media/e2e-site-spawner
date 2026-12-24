@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use nix::sys::signal::{SigHandler, Signal, kill, signal};
 
-use crate::support::{db_client, wait_for_pending_reloads, write_executable};
+use crate::support::{db_client, reload_completely, wait_for_pending_reloads, write_executable};
 
 /// The e2sp binary under test.
 pub const E2SP: &str = env!("CARGO_BIN_EXE_e2sp");
@@ -756,6 +756,34 @@ pub fn respawn_static(site: &Site) {
     drop(Site(site.0));
     Site::assert_absent(site.0);
     spawn_static(site);
+}
+
+/// The config that e2sp 0.1.x wrote for the static `site`, with PHP-FPM `php`.
+pub fn legacy_config_of(site: &Site, php: &str) -> String {
+    include_str!("legacy/http.conf.template")
+        .replace("!{{site_name}}!", site.0)
+        .replace("!{{site_path}}!", &format!("/var/www/html/{}", site.0))
+        .replace(
+            "!{{php_fpm_socket}}!",
+            &format!("/var/run/php/php{php}-fpm.sock"),
+        )
+}
+
+/// [`respawn_static`] with the config of e2sp 0.1.x and PHP 8.5, which nginx has
+/// loaded. Returns the config.
+pub fn respawn_legacy(site: &Site) -> String {
+    respawn_static(site);
+    let config = legacy_config_of(site, "8.5");
+    load_config(site, &config);
+    config
+}
+
+/// Gives `site` this config and waits until nginx runs it.
+pub fn load_config(site: &Site, config: &str) {
+    reload_completely(|| {
+        std::fs::write(config_of(site), config).unwrap();
+        reload_nginx();
+    });
 }
 
 /// [`respawn_static`] with a WordPress, which is not installed yet.

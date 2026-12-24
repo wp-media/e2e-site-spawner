@@ -54,8 +54,8 @@ pub(super) fn update_error(records: &Records) -> Option<CommandError> {
 /// The certificate of an HTTPS block that was taken back: `update --ssl` refuses
 /// to run while its files exist, and acme.sh would renew it. What a step
 /// tried to remove in vain. The reload, if Nginx did not load the config, or may
-/// run a PHP version that was taken back. Nothing if the config could not be
-/// restored: a person must repair it first.
+/// run a PHP version or challenge locations that were taken back. Nothing if the
+/// config could not be restored: a person must repair it first.
 pub(super) fn left_behind(records: &Records, removable: Vec<Left>) -> BTreeSet<Left> {
     if records.config_is_broken() {
         return BTreeSet::new();
@@ -68,7 +68,10 @@ pub(super) fn left_behind(records: &Records, removable: Vec<Left>) -> BTreeSet<L
     let not_reloaded = records
         .failures()
         .any(|(_, error)| error.code == ErrorCode::NginxReloadFailed);
-    let reload = not_reloaded || early_reload_failed(records) || may_run_undone_php(records);
+    let reload = not_reloaded
+        || early_reload_failed(records)
+        || may_run_undone_php(records)
+        || removal_failed(records, &Left::NginxReload);
     removable
         .into_iter()
         .filter(is_there)

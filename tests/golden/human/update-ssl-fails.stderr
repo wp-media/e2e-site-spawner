@@ -3,7 +3,7 @@ Please ensure:
 • The domain is pointing to this server's IP
 • DNS has propagated (can take up to 48 hours)
 • Port 80 is accessible from the internet
-• The webroot path /var/www/html/golden-ssl-update.e2sp.test exists and is accessible
+• The webroot path /var/lib/e2sp/acme exists and is accessible
 
 Error output:
     | [e2sp-fake-acme] golden-ssl-update.e2sp.test: Invalid status. Verification

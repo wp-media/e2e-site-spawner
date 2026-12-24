@@ -32,7 +32,8 @@ pub mod panic_guard;
 /// What a failed `spawn` leaves behind, and the commands that remove it (pure).
 pub mod recovery;
 
-/// Last step of `spawn --ssl`: renewals work, and without the site directory.
+/// After `spawn --ssl` and `update --ssl`: renewals work, and without the site
+/// directory.
 mod renewal;
 
 /// `spawn`: checks, creation, and the one rollback.

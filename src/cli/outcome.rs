@@ -120,6 +120,9 @@ codes! {
         NginxReloadFailed = "nginx_reload_failed",
         /// No certificate was issued or installed.
         SslFailed = "ssl_failed",
+        /// Nginx does not serve the directory in which acme.sh would put the
+        /// challenge files, so no certificate was asked for.
+        ChallengeNotServed = "challenge_not_served",
         /// WordPress was not downloaded or not extracted.
         WordpressDownloadFailed = "wordpress_download_failed",
         /// A step of `--setup` failed.
@@ -232,11 +235,11 @@ codes! {
 /// - the shared WP-CLI state directory ([`crate::constants::WP_CLI_STATE_DIR`]),
 ///   which `--setup` creates on first use and nothing removes;
 /// - the directory for HTTP-01 tokens ([`crate::constants::ACME_CHALLENGE_ROOT`]),
-///   which `spawn --ssl` creates on first use and nothing removes; and in it (for
-///   `update --ssl`: in the site) the public token of an acme.sh that was killed at
-///   its time limit;
-/// - the updated settings (install paths, reload command) of an acme.sh
-///   registration from before the run;
+///   which `--ssl` creates on first use and nothing removes; and in it the public
+///   token of an acme.sh that was killed at its time limit;
+/// - an acme.sh registration from before the run: its updated settings (install
+///   paths, reload command), and the locations for challenges that `update --ssl`
+///   has added to an old config, as its renewals may need them;
 /// - what acme.sh keeps under `/root/.acme.sh` once a failed `--ssl` has
 ///   unregistered the domain: `<site>_ecc/` (key, certificates,
 ///   `<site>.conf.removed`), which a later `--ssl` reuses or replaces, and its

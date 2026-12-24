@@ -1,0 +1,10 @@
+✗ Nginx configuration validation failed after updating; not reloading.
+Nginx error: 
+Nginx configuration validation failed:
+    | nginx: injected
+✗ CRITICAL: Failed to revert Nginx configuration file: Failed to write file: '/etc/nginx/conf.d/golden-up-old.e2sp.test.conf': Permission denied (os error 13)
+  The Nginx configuration may be in an invalid state.
+  Manual intervention required to fix '/etc/nginx/conf.d/golden-up-old.e2sp.test.conf'.
+  Nginx has already been reloaded with the new PHP version and new lines for ACME challenges; the rest of this update is not live.
+  Do not reload Nginx until `sudo nginx -t` passes again.
+✗ Update of site 'golden-up-old.e2sp.test' finished with errors.

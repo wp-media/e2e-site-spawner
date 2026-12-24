@@ -145,11 +145,10 @@ impl AcmeCertificateState {
 ///
 /// * `nginx_config` - The nginx configuration containing site details and paths
 /// * `webroot` - Where acme.sh puts the HTTP-01 token of a new certificate, and
-///   of its renewals: [`ACME_CHALLENGE_ROOT`] only if the site's config serves
-///   it, now and later, and the directory exists
-///   ([`crate::utils::challenge_dir::ensure_challenge_dir`]); else the site
-///   directory. A reused registration keeps its own, except that it never keeps
-///   [`ACME_CHALLENGE_ROOT`] if the site directory is wanted.
+///   of its renewals: [`ACME_CHALLENGE_ROOT`], except in tests. The site's config
+///   must serve it, now and later, and the directory must exist
+///   ([`crate::utils::challenge_dir::ensure_challenge_dir`]). A reused registration
+///   keeps its own.
 ///
 /// # Returns
 ///
@@ -284,8 +283,7 @@ fn ensure_certificate_issued(
     );
 
     let (state, cert_dir) = classify_acme_certificate(site_name, site_root)?;
-    if let (AcmeCertificateState::Ready, Some(dir)) = (state, &cert_dir) {
-        keep_out_of_unserved_directory(&dir.join(format!("{site_name}.conf")), webroot)?;
+    if state == AcmeCertificateState::Ready {
         out!(
             "  {} Valid certificate already issued by acme.sh, skipping issuance",
             "ℹ️".bright_yellow()
@@ -293,9 +291,6 @@ fn ensure_certificate_issued(
         return Ok(());
     }
     if let (AcmeCertificateState::Restorable, Some(dir)) = (state, cert_dir) {
-        // Before it counts again: a run killed in between leaves nothing wrong.
-        let removed = dir.join(format!("{site_name}.conf.removed"));
-        keep_out_of_unserved_directory(&removed, webroot)?;
         restore_acme_registration(&dir, site_name)?;
         out!(
             "  {} Valid certificate found, restored its acme.sh registration, skipping issuance",
@@ -319,36 +314,6 @@ fn ensure_certificate_issued(
 
     out!("  {} Certificate issued successfully", "✓".bright_green());
     Ok(())
-}
-
-/// Gives a registration that is about to be reused the site directory again, if
-/// that is wanted but the registration has [`ACME_CHALLENGE_ROOT`]: the site's
-/// config may not look there, and its renewals would fail weeks later. Any other
-/// webroot stays.
-///
-/// # Arguments
-///
-/// * `conf` - The domain conf.
-/// * `webroot` - The one that is wanted, see [`generate_ssl`].
-///
-/// # Errors
-///
-/// The conf cannot be read or changed.
-fn keep_out_of_unserved_directory(conf: &Path, webroot: &str) -> Result<(), String> {
-    if webroot == ACME_CHALLENGE_ROOT {
-        return Ok(());
-    }
-    let failed = |e: io::Error| {
-        format!(
-            "The webroot in acme.sh's '{}' cannot be changed to '{webroot}': {e}",
-            conf.display()
-        )
-    };
-    let text = fs::read(conf).map_err(failed)?;
-    if acme_conf::webroot(&String::from_utf8_lossy(&text)) != Some(ACME_CHALLENGE_ROOT) {
-        return Ok(());
-    }
-    acme_conf::change_webroot(conf, ACME_CHALLENGE_ROOT, webroot).map_err(failed)
 }
 
 /// Installs the issued certificate into the site's nginx SSL directory.
@@ -2255,41 +2220,6 @@ mod tests {
             decide_cert_dir_state(&facts, "example.com", TEST_WEBROOT),
             AcmeCertificateState::Restorable
         );
-    }
-
-    /// Only the directory outside the sites is replaced, and only if the site
-    /// directory is wanted.
-    #[test]
-    fn test_reused_registration_never_keeps_an_unserved_directory() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("example.com.conf");
-        let conf = |webroot| REMOVED_CONF.replace(TEST_WEBROOT, webroot);
-        for (stored, wanted, expected) in [
-            (ACME_CHALLENGE_ROOT, TEST_WEBROOT, TEST_WEBROOT),
-            (
-                ACME_CHALLENGE_ROOT,
-                ACME_CHALLENGE_ROOT,
-                ACME_CHALLENGE_ROOT,
-            ),
-            (TEST_WEBROOT, ACME_CHALLENGE_ROOT, TEST_WEBROOT),
-            (TEST_WEBROOT, TEST_WEBROOT, TEST_WEBROOT),
-            ("/srv/x", TEST_WEBROOT, "/srv/x"),
-            ("dns_cf", TEST_WEBROOT, "dns_cf"),
-        ] {
-            fs::write(&path, conf(stored)).unwrap();
-            assert_eq!(keep_out_of_unserved_directory(&path, wanted), Ok(()));
-            assert_eq!(
-                fs::read_to_string(&path).unwrap(),
-                conf(expected),
-                "{stored}"
-            );
-        }
-        // Not changed safely: refused, as it would be a silent failure later.
-        fs::write(&path, conf(ACME_CHALLENGE_ROOT) + "  Le_Webroot='/x'\n").unwrap();
-        let error = keep_out_of_unserved_directory(&path, TEST_WEBROOT).unwrap_err();
-        assert!(error.contains("example.com.conf"), "{error}");
-        fs::remove_file(&path).unwrap();
-        assert!(keep_out_of_unserved_directory(&path, TEST_WEBROOT).is_err());
     }
 
     #[test]

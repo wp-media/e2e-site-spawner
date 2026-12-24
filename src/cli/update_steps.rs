@@ -91,7 +91,8 @@ impl UpdateStep {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StepFailure {
     /// The config holds what it held before the step (never written, or
-    /// restored).
+    /// restored), but for new locations for ACME challenges, which Nginx has loaded
+    /// and which stay if a registration may need them.
     ConfigIntact,
     /// The step wrote the config and could not restore it;
     /// `cli::update::nginx::finish_update` must retry restoring the pre-update

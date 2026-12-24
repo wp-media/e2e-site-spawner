@@ -119,8 +119,9 @@ pub const ACME_SH_FALLBACK_PATH: &str = "/root/.acme.sh/acme.sh";
 /// works without this directory.
 ///
 /// Site roots are writable by any local user, who could redirect what acme.sh
-/// writes there as root. So `spawn --ssl` gives acme.sh this directory as webroot;
-/// `update --ssl` does not yet: see `docs/plans/acme-challenge-dir.md` (P4).
+/// writes there as root. So `spawn --ssl` and `update --ssl` give acme.sh this
+/// directory as webroot. Sites that got HTTPS from an older e2sp are not moved yet:
+/// see `docs/plans/acme-challenge-dir.md` (P5).
 pub const ACME_CHALLENGE_ROOT: &str = "/var/lib/e2sp/acme";
 
 /// Directory for Nginx site configuration files.
@@ -666,6 +667,20 @@ const _: () = assert!(
             + 2 * ACME_LOCAL_TIMEOUT.as_secs()
             + 5 * DB_IO_TIMEOUT.as_secs()
             + 2 * NGINX_TIMEOUT.as_secs()
+            + CHALLENGE_CHECK_TIMEOUT.as_secs()
+            + 30
+);
+
+// The same for `update --ssl`, whose nginx has more to do. Every command of the
+// checks for challenges is counted at its limit, too: before the certificate `-t`,
+// reload and the check itself (`-T`, names looked up once more, all addresses),
+// then the hanging `--issue`, then the undo: `--info`, `--remove`, `-t`, reload, and
+// both again at the end of the update.
+const _: () = assert!(
+    HOST_LOCK_WAIT.as_secs()
+        >= ACME_ISSUE_TIMEOUT.as_secs()
+            + 2 * ACME_LOCAL_TIMEOUT.as_secs()
+            + 8 * NGINX_TIMEOUT.as_secs()
             + CHALLENGE_CHECK_TIMEOUT.as_secs()
             + 30
 );

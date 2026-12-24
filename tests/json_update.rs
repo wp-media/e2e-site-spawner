@@ -31,7 +31,8 @@ use golden::{directory_problems, golden_test};
 use json::{Document, ErrorObject, PasswordSource, Step, UpdateResult, User, Wordpress};
 use spawn_env::*;
 use support::{
-    INSTALLED_ACME, e2e_image_or_skip, fake_acme_or_skip, pebble_acme_or_skip, root_test_lock,
+    CHALLENGE_PARENT, CHALLENGE_ROOT, INSTALLED_ACME, WithoutChallengeDir, e2e_image_or_skip,
+    fake_acme_or_skip, pebble_acme_or_skip, root_test_lock,
 };
 
 /// Reloads nginx, as `recovery` says it.
@@ -56,6 +57,14 @@ const CHECK_2_AND_RELOADS_FAIL: &str = "echo \"$*\" >> \"$dir/runs\"\n\
      -t:2|-s:*) echo 'nginx: injected' >&2; exit 1 ;;\n\
      esac\n\
      exec /usr/sbin/nginx \"$@\"";
+
+/// acme.sh that cannot install the certificate nor, before the file
+/// `$dir/repaired` exists, remove the registration.
+const ACME_KEEPS_REGISTRATION: &str = "case \"$1\" in\n\
+     --install-cert) echo 'acme.sh: injected' >&2; exit 1 ;;\n\
+     --remove) [ -e \"$dir/repaired\" ] || { echo 'acme.sh: injected' >&2; exit 1; } ;;\n\
+     esac\n\
+     exec /usr/local/bin/acme.sh \"$@\"";
 
 /// The password e2sp writes into `wp-config.php`; the document leaves it out.
 const DB_PASSWORD: &str = "pleaseadvise";
@@ -764,6 +773,544 @@ fn update_ssl_as_root() {
         assert_eq!(rollback(&error), [("nginx_config", false)]);
         assert!(error.recovery.is_empty() && Path::new(&ssl_dir).exists());
     });
+}
+
+// ===== --ssl on a site of e2sp 0.1.x (docs/plans/acme-challenge-dir.md, P4) =====
+
+/// acme.sh's record of `site`, if it tracks the site.
+fn registration_of(site: &Site) -> Option<String> {
+    let conf = format!("{}/{}.conf", Site::acme_dir(site.0), site.0);
+    std::fs::read_to_string(conf).ok()
+}
+
+/// Where acme.sh puts the challenge files of `site`, if it tracks the site.
+fn webroot_of(site: &Site) -> Option<String> {
+    let conf = registration_of(site)?;
+    let line = conf.lines().find_map(|l| l.strip_prefix("Le_Webroot="))?;
+    Some(line.trim_matches('\'').to_string())
+}
+
+/// Issues a certificate for `site` as an older e2sp did, with the site directory;
+/// `env` can make it fail, which leaves the registration.
+fn register_with_site_directory(site: &Site, env: &[(&str, &str)]) {
+    let root = format!("/var/www/html/{}", site.0);
+    let issue = ["--issue", "-d", site.0, "--webroot", &root];
+    let mut acme = Command::new("acme.sh");
+    acme.args(issue).args(["--server", "letsencrypt"]);
+    acme.envs(env.iter().copied()).output().unwrap();
+    assert_eq!(webroot_of(site), Some(root));
+}
+
+/// What e2sp writes for the port 80 block of `site` today, with PHP 8.5.
+fn current_config_of(site: &Site) -> String {
+    respawn_static(site);
+    std::fs::read_to_string(config_of(site)).unwrap()
+}
+
+/// Asserts that nothing for challenges was left anywhere.
+fn assert_no_challenge_files(site: &Site) {
+    let in_site = format!("/var/www/html/{}/.well-known", site.0);
+    assert!(!Path::new(&in_site).exists(), "{in_site}");
+    let tokens = support::challenge_tokens(CHALLENGE_ROOT);
+    assert_eq!(tokens, Vec::<String>::new());
+}
+
+/// The config serves the directory outside the site before acme.sh uses it. A
+/// registration from before keeps the site directory until the end, then moves.
+#[test]
+#[ignore]
+fn update_ssl_moves_challenges_of_an_old_site_as_root() {
+    let _root = root_test_lock();
+    if !may_run("update_ssl_moves_challenges_of_an_old_site_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-old.e2sp.test");
+    let new = current_config_of(&site);
+    let https = format!("https://{}", site.0);
+    // Notes where nginx looks for challenges when acme.sh begins.
+    let noting = || {
+        let config = config_of(&site);
+        let script = format!(
+            "[ \"$1\" != --issue ] || cp '{config}' \"$dir/config\"\n\
+             exec /usr/local/bin/acme.sh \"$@\""
+        );
+        Stubs::new().with("acme.sh", &script)
+    };
+    for (flags, php, steps) in [
+        (&["--ssl"][..], "8.5", vec![("ssl", "changed")]),
+        (
+            &["--ssl", "--php", "8.3"],
+            "8.3",
+            vec![("php", "changed"), ("ssl", "changed")],
+        ),
+    ] {
+        respawn_legacy(&site);
+        let stubs = noting();
+        let out = stubs.e2sp(&update_args(&site, flags));
+        let result = updated(&out);
+        assert_site(&result, &https, php, true);
+        assert_eq!(endings(&result), steps);
+        assert_eq!(document(&out).warnings, []);
+        let new = new.replace("php8.5", &format!("php{php}"));
+        let at_issue = std::fs::read_to_string(stubs.0.path().join("config")).unwrap();
+        assert_eq!(at_issue, new);
+        let now = std::fs::read_to_string(config_of(&site)).unwrap();
+        assert!(now.starts_with(&new) && now.len() > new.len(), "{now}");
+        assert_eq!(webroot_of(&site).as_deref(), Some(CHALLENGE_ROOT));
+        assert_no_challenge_files(&site);
+    }
+
+    respawn_legacy(&site);
+    register_with_site_directory(&site, &[]);
+    let stubs = noting();
+    let out = stubs.e2sp(&update_args(&site, &["--ssl"]));
+    assert_site(&updated(&out), &https, "8.5", true);
+    assert!(
+        !stubs.0.path().join("config").exists(),
+        "asked the CA again"
+    );
+    assert!(log(&out).contains("not through the site directory"));
+    assert_eq!(webroot_of(&site).as_deref(), Some(CHALLENGE_ROOT));
+}
+
+/// How an `--ssl` that failed on an old site ends.
+struct Undone {
+    /// `error.code` and `error.state`.
+    error: (&'static str, &'static str),
+    /// `error.rollback`.
+    rollback: Vec<(&'static str, bool)>,
+    /// Whether the port 80 block keeps the new locations.
+    keeps_locations: bool,
+    /// Whether acme.sh tracks the site.
+    registered: bool,
+}
+
+/// Every end of a failed `--ssl` on an old site: never the old config together
+/// with a registration that needs the new one, and `recovery` leaves nothing
+/// broken: a repeat works.
+#[test]
+#[ignore]
+fn a_failed_ssl_never_leaves_an_old_config_with_a_registration_as_root() {
+    let _root = root_test_lock();
+    if !may_run("a_failed_ssl_never_leaves_an_old_config_with_a_registration_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-undo.e2sp.test");
+    let new = current_config_of(&site);
+    let certificate = [("ssl_directory", true), ("acme_registration", true)];
+    let locations = [("nginx_config", true), ("nginx_reload", true)];
+    let stuck = || Stubs::new().with("acme.sh", ACME_KEEPS_REGISTRATION);
+    let (nothing, refuses) = ([].as_slice(), [ACME_REFUSES].as_slice());
+
+    // Before the run: `earlier` registers the site. Then `stubs` or `env` make it
+    // fail.
+    for (case, earlier, stubs, env, end) in [
+        (
+            "refused",
+            None,
+            Stubs::new(),
+            refuses,
+            Undone {
+                error: ("ssl_failed", "rolled_back"),
+                rollback: [certificate, locations].concat(),
+                keeps_locations: false,
+                registered: false,
+            },
+        ),
+        (
+            "refused, but registered before",
+            Some(refuses),
+            Stubs::new(),
+            refuses,
+            Undone {
+                error: ("ssl_failed", "rolled_back"),
+                rollback: vec![("ssl_directory", true)],
+                keeps_locations: true,
+                registered: true,
+            },
+        ),
+        (
+            "the registration cannot be removed",
+            None,
+            stuck(),
+            nothing,
+            Undone {
+                error: ("ssl_failed", "partial"),
+                rollback: vec![("ssl_directory", true), ("acme_registration", false)],
+                keeps_locations: true,
+                registered: true,
+            },
+        ),
+        (
+            "nginx rejects the HTTPS block",
+            None,
+            Stubs::nginx("-t", 3, NGINX_FAILS),
+            nothing,
+            Undone {
+                error: ("nginx_config_failed", "rolled_back"),
+                rollback: [&locations[..1], &certificate, &locations].concat(),
+                keeps_locations: false,
+                registered: false,
+            },
+        ),
+        (
+            "nginx rejects the locations",
+            None,
+            Stubs::nginx("-t", 2, NGINX_FAILS),
+            nothing,
+            Undone {
+                error: ("nginx_config_failed", "rolled_back"),
+                rollback: locations[..1].to_vec(),
+                keeps_locations: false,
+                registered: false,
+            },
+        ),
+        (
+            "nginx cannot be reloaded for the locations",
+            None,
+            Stubs::nginx("-s reload", 1, NGINX_FAILS),
+            nothing,
+            Undone {
+                error: ("nginx_reload_failed", "rolled_back"),
+                rollback: locations.to_vec(),
+                keeps_locations: false,
+                registered: false,
+            },
+        ),
+        (
+            "nginx may go on with the locations",
+            None,
+            Stubs::nginx("-s reload", 2, NGINX_FAILS),
+            refuses,
+            Undone {
+                error: ("ssl_failed", "partial"),
+                rollback: [&certificate, &locations[..1], &[("nginx_reload", false)]].concat(),
+                keeps_locations: false,
+                registered: false,
+            },
+        ),
+        (
+            "the last check fails",
+            None,
+            Stubs::nginx("-t", 4, NGINX_FAILS),
+            nothing,
+            Undone {
+                error: ("nginx_config_failed", "partial"),
+                rollback: locations[..1].to_vec(),
+                keeps_locations: true,
+                registered: true,
+            },
+        ),
+    ] {
+        let old = respawn_legacy(&site);
+        if let Some(env) = earlier {
+            register_with_site_directory(&site, env);
+        }
+        let path = stubs.path();
+        let env = [env, &[("PATH", &*path)]].concat();
+        let out = e2sp_with(&update_args(&site, &["--ssl"]), &env);
+        let (error, result) = failed(&out, end.error.0, end.error.1);
+        assert_eq!(rollback(&error), end.rollback, "{case}");
+        let config = std::fs::read_to_string(config_of(&site)).unwrap();
+        let expected = if end.keeps_locations { &new } else { &old };
+        assert_eq!(config, *expected, "{case}");
+        let webroot = end.registered.then_some(CHALLENGE_ROOT);
+        assert_eq!(webroot_of(&site).as_deref(), webroot, "{case}");
+        assert_site(&result, &format!("http://{}", site.0), "8.5", false);
+        assert_no_challenge_files(&site);
+
+        std::fs::write(stubs.0.path().join("repaired"), "").unwrap();
+        recover(&error);
+        if earlier.is_none() {
+            assert_eq!(webroot_of(&site), None, "{case}");
+        }
+        assert_eq!(std::fs::read_to_string(config_of(&site)).unwrap(), config);
+        let result = updated(&update(&site, &["--ssl"]));
+        assert_site(&result, &format!("https://{}", site.0), "8.5", true);
+        assert_eq!(webroot_of(&site).as_deref(), Some(CHALLENGE_ROOT), "{case}");
+    }
+}
+
+/// The same together with `--php`, which keeps or loses its change on its own.
+#[test]
+#[ignore]
+fn a_failed_ssl_of_an_old_site_with_php_as_root() {
+    let _root = root_test_lock();
+    if !may_run("a_failed_ssl_of_an_old_site_with_php_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-undo-php.e2sp.test");
+    let new = current_config_of(&site);
+    let both = update_args(&site, &["--php", "8.3", "--ssl"]);
+    let config = || std::fs::read_to_string(config_of(&site)).unwrap();
+
+    // Undone, but for the switch.
+    respawn_legacy(&site);
+    let out = e2sp_with(&both, &[ACME_REFUSES]);
+    let (error, result) = failed(&out, "ssl_failed", "partial");
+    assert_eq!(endings(&result), [("php", "changed"), ("ssl", "failed")]);
+    assert_eq!(config(), legacy_config_of(&site, "8.3"));
+    assert_eq!((webroot_of(&site), error.recovery), (None, vec![]));
+
+    // The last check fails: the switch is taken back, too, but nginx runs it.
+    respawn_legacy(&site);
+    let out = Stubs::nginx("-t", 5, NGINX_FAILS).e2sp(&both);
+    let (error, result) = failed(&out, "nginx_config_failed", "partial");
+    let ends = [
+        ("php", "undone"),
+        ("ssl", "undone"),
+        ("nginx_reload", "failed"),
+    ];
+    assert_eq!(endings(&result), ends);
+    assert_eq!(config(), new);
+    assert_eq!(webroot_of(&site).as_deref(), Some(CHALLENGE_ROOT));
+    assert_eq!(error.recovery.len(), 3, "{error:?}");
+    recover(&error);
+    assert_eq!((config(), webroot_of(&site)), (new.clone(), None));
+
+    // `--ssl` has failed and its registration is older; then the last check fails.
+    respawn_legacy(&site);
+    register_with_site_directory(&site, &[ACME_REFUSES]);
+    let stubs = Stubs::nginx("-t", 4, NGINX_FAILS);
+    let env = [ACME_REFUSES, ("PATH", &stubs.path())];
+    let (_, result) = failed(&e2sp_with(&both, &env), "update_failed", "partial");
+    let ends = [
+        ("php", "undone"),
+        ("ssl", "failed"),
+        ("nginx_reload", "failed"),
+    ];
+    assert_eq!(endings(&result), ends);
+    assert_eq!(config(), new);
+    assert_eq!(webroot_of(&site).as_deref(), Some(CHALLENGE_ROOT));
+
+    // Nothing can be written back: the config with everything stays.
+    respawn_legacy(&site);
+    let out = e2sp_with_modes(&nginx_blocking_restore(5), &both);
+    let (error, result) = failed(&out, "nginx_config_failed", "partial");
+    assert_site(&result, &format!("https://{}", site.0), "8.3", true);
+    assert_eq!(error.recovery, [""; 0]);
+    assert!(config().starts_with(&new.replace("php8.5", "php8.3")));
+    assert_eq!(webroot_of(&site).as_deref(), Some(CHALLENGE_ROOT));
+}
+
+/// What stops `--ssl` on an old site before the certificate.
+#[test]
+#[ignore]
+fn an_old_site_without_certificate_is_as_before_as_root() {
+    let _root = root_test_lock();
+    if !may_run("an_old_site_without_certificate_is_as_before_as_root") {
+        return;
+    }
+    let _dir = WithoutChallengeDir::new();
+    let site = Site::fresh("json-up-early.e2sp.test");
+    let ssl = update_args(&site, &["--ssl"]);
+    let old = respawn_legacy(&site);
+    let config = || std::fs::read_to_string(config_of(&site)).unwrap();
+
+    std::fs::create_dir(CHALLENGE_PARENT).unwrap();
+    let open = std::os::unix::fs::PermissionsExt::from_mode(0o777);
+    std::fs::set_permissions(CHALLENGE_PARENT, open).unwrap();
+    let (error, _) = failed(&e2sp(&ssl), "filesystem_failed", "unchanged");
+    assert!(error.message.contains(CHALLENGE_PARENT), "{error:?}");
+    std::fs::remove_dir(CHALLENGE_PARENT).unwrap();
+    assert_eq!((config(), webroot_of(&site)), (old.clone(), None));
+
+    // Rejected by nginx, and it cannot be taken back, nor at the end.
+    let out = e2sp_with_modes(&nginx_blocking_restore(2), &ssl);
+    let (error, _) = failed(&out, "nginx_config_failed", "partial");
+    let twice = [("nginx_config", false), ("nginx_config", false)];
+    assert_eq!(rollback(&error), twice);
+    assert_eq!((error.recovery, webroot_of(&site)), (vec![], None));
+
+    // Somebody else creates the SSL directory meanwhile.
+    let old = respawn_legacy(&site);
+    let ssl_dir = format!("{}/{}", NoSslParent::PATH, site.0);
+    let stubs = Stubs::nginx("-s reload", 1, &format!("mkdir {ssl_dir}"));
+    let (error, _) = failed(&stubs.e2sp(&ssl), "filesystem_failed", "rolled_back");
+    let locations = [("nginx_config", true), ("nginx_reload", true)];
+    assert_eq!(rollback(&error), locations);
+    assert_eq!((config(), webroot_of(&site)), (old, None));
+    assert!(error.recovery.is_empty() && Path::new(&ssl_dir).exists());
+}
+
+/// Another config of the host, which nginx has loaded; gone on drop.
+struct OtherConfig(Option<TestFile>);
+
+impl OtherConfig {
+    /// Loads it.
+    fn load(text: &str) -> Self {
+        let path = format!("{CONF_D}/e2sp-test-other.conf");
+        let mut file = None;
+        support::reload_completely(|| {
+            file = Some(TestFile::create(path, text));
+            reload_nginx();
+        });
+        Self(file)
+    }
+}
+
+impl Drop for OtherConfig {
+    /// Has nginx forget it.
+    fn drop(&mut self) {
+        self.0.take();
+        reload_nginx();
+    }
+}
+
+/// Every address on which nginx serves the site must serve the challenges; what
+/// answers elsewhere does not matter.
+#[test]
+#[ignore]
+fn every_address_of_an_old_site_must_serve_challenges_as_root() {
+    let _root = root_test_lock();
+    if !may_run("every_address_of_an_old_site_must_serve_challenges_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-where.e2sp.test");
+    let ssl = update_args(&site, &["--ssl"]);
+    let config = || std::fs::read_to_string(config_of(&site)).unwrap();
+    let old = respawn_legacy(&site);
+    let block = |listen: &str| {
+        let root = format!("/var/www/html/{}", site.0);
+        format!(
+            "server {{ listen {listen}; server_name {}; root {root}; }}\n",
+            site.0
+        )
+    };
+    let refused = |address: &str| {
+        let out = e2sp(&ssl);
+        let (error, _) = failed(&out, "challenge_not_served", "rolled_back");
+        let locations = [("nginx_config", true), ("nginx_reload", true)];
+        assert_eq!(rollback(&error), locations);
+        assert!(error.message.contains(address), "{error:?}");
+        let details = error.details.join("\n");
+        assert!(
+            details.contains(&format!("root {CHALLENGE_ROOT};")),
+            "{details}"
+        );
+        assert_eq!((config(), registration_of(&site)), (old.clone(), None));
+        assert_no_challenge_files(&site);
+    };
+    {
+        // The same site once more, on an address of its own.
+        let _other = OtherConfig::load(&block("127.0.0.7:80"));
+        refused("on 127.0.0.7, where files in the site directory are served");
+    }
+    {
+        // nginx cannot open the port, says so only in its log, and goes on with the
+        // old configuration.
+        support::wait_for_pending_reloads();
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = taken.local_addr().unwrap().port();
+        let path = format!("{CONF_D}/e2sp-test-other.conf");
+        let text = format!("server {{ listen 127.0.0.1:{port}; return 404; }}\n");
+        let _other = TestFile::create(path, &text);
+        refused("on 127.0.0.1, where files in the site directory are served");
+    }
+    reload_nginx();
+    // Something else on addresses of its own, also on the first one of the host. The
+    // fake CA would ask there, so there is a certificate already.
+    register_with_site_directory(&site, &[]);
+    let status = "server { listen 127.0.0.1:80; listen localhost:8088; return 404; }\n\
+                  server { listen 127.0.0.3; server_name status.e2sp.test; return 410; }\n";
+    let _other = OtherConfig::load(status);
+    let out = e2sp(&ssl);
+    assert_eq!(updated(&out).ssl, Some(true));
+    assert_eq!(document(&out).warnings, []);
+    assert_eq!(webroot_of(&site).as_deref(), Some(CHALLENGE_ROOT));
+}
+
+/// An edited config is never changed: refused with the lines to add, and once a
+/// person has added them it works.
+#[test]
+#[ignore]
+fn an_edited_config_is_only_used_if_it_serves_challenges_as_root() {
+    let _root = root_test_lock();
+    if !may_run("an_edited_config_is_only_used_if_it_serves_challenges_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-edited.e2sp.test");
+    let ssl = update_args(&site, &["--ssl"]);
+    let config = || std::fs::read_to_string(config_of(&site)).unwrap();
+    let old = respawn_legacy(&site);
+    let edited = old.replace("# Serve ACME challenges", "# Challenges, do not touch");
+    assert_ne!(edited, old);
+    load_config(&site, &edited);
+    let out = e2sp(&ssl);
+    let (error, _) = failed(&out, "challenge_not_served", "unchanged");
+    assert_eq!((error.rollback, error.recovery), (None, vec![]));
+    assert_eq!((config(), registration_of(&site)), (edited.clone(), None));
+    assert_no_challenge_files(&site);
+
+    // As told: the lines in the place of the location that is there. Nginx is
+    // not reloaded by hand.
+    let lines: Vec<String> = error
+        .details
+        .iter()
+        .skip_while(|line| !line.starts_with("# Serve ACME"))
+        .take_while(|line| !line.starts_with("Add them"))
+        .cloned()
+        .collect();
+    let start = edited.find("   # Challenges, do not touch").unwrap();
+    let end = start + edited[start..].find("}\n").unwrap() + 2;
+    let by_hand = format!(
+        "{}{}\n{}",
+        &edited[..start],
+        lines.join("\n"),
+        &edited[end..]
+    );
+    std::fs::write(config_of(&site), &by_hand).unwrap();
+    // It stays as it is also after a failure.
+    let out = Stubs::nginx("-t", 4, NGINX_FAILS).e2sp(&ssl);
+    let (error, _) = failed(&out, "nginx_config_failed", "partial");
+    assert_eq!(config(), by_hand);
+    assert_eq!(webroot_of(&site).as_deref(), Some(CHALLENGE_ROOT));
+    recover(&error);
+
+    let out = e2sp(&ssl);
+    assert_eq!(updated(&out).ssl, Some(true));
+    assert_eq!(document(&out).warnings, []);
+    assert!(config().starts_with(&by_hand));
+    assert_eq!(webroot_of(&site).as_deref(), Some(CHALLENGE_ROOT));
+}
+
+/// Killed while nginx loads the locations, or while acme.sh waits for the CA:
+/// config and registration fit together, and a repeat works.
+#[test]
+#[ignore]
+fn a_killed_ssl_of_an_old_site_can_be_repeated_as_root() {
+    let _root = root_test_lock();
+    if !may_run("a_killed_ssl_of_an_old_site_can_be_repeated_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-old-killed.e2sp.test");
+    let new = current_config_of(&site);
+    let ssl = update_args(&site, &["--ssl"]);
+    let ssl_dir = format!("{}/{}", NoSslParent::PATH, site.0);
+    let hang = format!("{}/hang.pid", Site::acme_dir(site.0));
+    for (stubs, env, hangs, webroot) in [
+        (Stubs::hanging_reload(), ("X", ""), None, None),
+        (
+            Stubs::new(),
+            ("E2SP_FAKE_ACME_FAIL", "hang"),
+            Some(&hang),
+            Some(CHALLENGE_ROOT),
+        ),
+    ] {
+        respawn_legacy(&site);
+        let mut killed = Command::new(E2SP);
+        killed.args(&ssl).env("PATH", stubs.path()).envs([env]);
+        let hangs = hangs.map_or(stubs.0.path().join("hangs"), PathBuf::from);
+        let (status, _) = interrupt_when(killed, &hangs);
+        assert_eq!(status.signal(), Some(Signal::SIGINT as i32));
+        assert_eq!(std::fs::read_to_string(config_of(&site)).unwrap(), new);
+        assert_eq!(webroot_of(&site).as_deref(), webroot);
+        // As the refusal of the repeat would say.
+        let _ = std::fs::remove_dir(&ssl_dir);
+        assert!(!Path::new(&ssl_dir).exists());
+        assert_eq!(updated(&e2sp(&ssl)).ssl, Some(true));
+        assert_eq!(webroot_of(&site).as_deref(), Some(CHALLENGE_ROOT));
+    }
 }
 
 /// `recovery` after a certificate that was taken back, with the real acme.sh: the

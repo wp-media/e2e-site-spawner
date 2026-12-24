@@ -2694,8 +2694,7 @@ posts_per_page = 7
     /// Asserts the certificate is installed and acme.sh's domain conf is a
     /// renewable one for this site (`--install-cert` alone would leave a bare
     /// conf without `Le_Webroot`, which acme.sh can never renew), with its tokens
-    /// in `webroot`: [`CHALLENGE_ROOT`] after `spawn`, the site directory after
-    /// `update --ssl` (docs/plans/acme-challenge-dir.md, P4).
+    /// in `webroot`.
     fn assert_renewable_registration(site: &SslTestSite, webroot: &str) {
         assert_ssl_installed(site);
         let conf = std::fs::read_to_string(site.acme_conf()).unwrap();
@@ -2868,7 +2867,7 @@ posts_per_page = 7
         assert!(!stdout.contains("re-issuing"), "{stdout}");
         let calls = log.calls();
         assert!(!calls.contains("'--issue'"), "{calls}");
-        assert_renewable_registration(&site, &site.root());
+        assert_renewable_registration(&site, CHALLENGE_ROOT);
         let response = https_get(&site, 200);
         assert!(response.contains(STATIC_INDEX_MARKER), "{response}");
     }
@@ -6471,7 +6470,7 @@ admin_user = "Non-Admin"
 
         drop(dns);
         pebble_ok(&mut cleanup, &["update", site.0, "--ssl"]);
-        assert_renewable_registration(&site, &site.root());
+        assert_renewable_registration(&site, CHALLENGE_ROOT);
     }
 
     /// The certificate is issued but its reload command fails: the spawn is
@@ -6600,8 +6599,8 @@ admin_user = "Non-Admin"
     /// its `curl` die with e2sp. Being killed, acme.sh leaves its HTTP-01 token
     /// in the webroot (no secret: it was about to be public) and the
     /// registration. Once the SSL directory e2sp names is removed (no rollback
-    /// on Ctrl-C), `update --ssl` succeeds, but nothing removes that token
-    /// except `delete`.
+    /// on Ctrl-C), `update --ssl` succeeds, but nothing removes that token, not even
+    /// `delete`: it is outside the site.
     #[test]
     #[ignore]
     fn test_pebble_interrupted_issue_leaves_token_as_root() {
@@ -6609,10 +6608,12 @@ admin_user = "Non-Admin"
         if !pebble_acme_or_skip("test_pebble_interrupted_issue_leaves_token_as_root") {
             return;
         }
+        let _dir = WithoutChallengeDir::new();
         let mut cleanup = x67_guard("pebble-sigint.e2sp.test");
         let site = SslTestSite(cleanup.site.0);
         spawn_static_http_site(&site, &mut cleanup);
-        let tokens = interrupt_stalled_issue(&["update", site.0, "--ssl"], &site.root());
+        let tokens = interrupt_stalled_issue(&["update", site.0, "--ssl"], CHALLENGE_ROOT);
+        assert_no_challenges_in(&site);
         assert!(std::path::Path::new(&site.acme_conf()).is_file());
 
         let (code, out) = pebble_e2sp(&mut cleanup, &["update", site.0, "--ssl"], &[]);
@@ -6621,11 +6622,12 @@ admin_user = "Non-Admin"
         assert!(out.contains(&advice), "{out}");
         std::fs::remove_dir(site.ssl_root()).unwrap();
         pebble_ok(&mut cleanup, &["update", site.0, "--ssl"]);
-        assert_renewable_registration(&site, &site.root());
-        assert_eq!(challenge_tokens(&site.root()), tokens);
+        assert_renewable_registration(&site, CHALLENGE_ROOT);
+        assert_no_challenges_in(&site);
         pebble_ok(&mut cleanup, &["delete", site.0]);
         cleanup.delete_site = false;
         assert_eq!(site.site_leftovers(), Vec::<String>::new());
+        assert_eq!(challenge_tokens(CHALLENGE_ROOT), tokens);
     }
 
     /// Pid of a live process whose command line contains every one of `parts`.
@@ -6868,8 +6870,8 @@ admin_user = "Non-Admin"
             )
     }
 
-    /// The commands keep working on a config of an earlier e2sp, and leave its
-    /// old challenge location as it is.
+    /// The commands keep working on a config of an earlier e2sp. Only `update --ssl`
+    /// of a site without HTTPS changes its old challenge location.
     #[test]
     #[ignore]
     fn test_challenge_legacy_site_keeps_working_as_root() {
@@ -6888,18 +6890,18 @@ admin_user = "Non-Admin"
                 reload_nginx_checked();
             });
         };
+        let new_http = config().replace("php8.5", "php8.1");
         load(http("8.1"));
 
-        // Only the new HTTPS block has the new locations.
         e2sp_ok(&["update", site.0, "--ssl"]);
-        assert_renewable_registration(&site, &site.root());
+        assert_renewable_registration(&site, CHALLENGE_ROOT);
         https_get(&site, 200);
         let (before, https) = {
             let config = config();
             let start = config.find(HTTPS_CONFIG_MARKER).unwrap();
             (config[..start].to_string(), config[start..].to_string())
         };
-        assert_eq!(before, format!("{}\n", http("8.1")));
+        assert_eq!(before, format!("{new_http}\n"));
         assert!(https.contains(CHALLENGE_ROOT), "{https}");
 
         let both = |php| {
@@ -7027,41 +7029,127 @@ admin_user = "Non-Admin"
         }
     }
 
-    /// `update --ssl` never reuses a registration as it is that has the directory
-    /// outside the sites: an old config does not serve that, and every renewal
-    /// would fail. It gets the site directory, without a new certificate.
+    /// Gives `site` the port 80 block of e2sp 0.1.x, which nginx then runs. Returns
+    /// it.
+    fn load_legacy_http(site: &SslTestSite) -> String {
+        let old = legacy_config(LEGACY_HTTP, site, "8.5");
+        reload_completely(|| {
+            std::fs::write(site.conf(), &old).unwrap();
+            reload_nginx_checked();
+        });
+        old
+    }
+
+    /// The port 80 block in the config of `site`.
+    fn http_block(site: &SslTestSite) -> String {
+        let config = std::fs::read_to_string(site.conf()).unwrap();
+        let end = config.find(HTTPS_CONFIG_MARKER).unwrap_or(config.len());
+        config[..end].trim_end().to_string()
+    }
+
+    /// `update --ssl` reuses the certificate of a site with an old config, whichever
+    /// directory its registration names, and whether it was removed or not. The
+    /// config serves the directory outside the sites from then on, and renewals use
+    /// it.
     #[test]
     #[ignore]
-    fn test_challenge_update_of_old_config_uses_the_site_as_root() {
+    fn test_challenge_update_of_old_config_moves_it_as_root() {
         let _root = root_test_lock();
-        if !fake_or_pebble_acme_or_skip("test_challenge_update_of_old_config_uses_the_site_as_root")
-        {
+        if !fake_or_pebble_acme_or_skip("test_challenge_update_of_old_config_moves_it_as_root") {
             return;
         }
         let mut cleanup = x67_guard("challenge-update.e2sp.test");
         let site = SslTestSite(cleanup.site.0);
         e2sp_ok(&["spawn", site.0, "--ssl", "--no-wp"]);
         cleanup.delete_site = true;
+        let new = http_block(&site);
         let mut certificate = installed_serial(&site);
-        for active in [false, true] {
-            leave_registration(&site, &mut cleanup, CHALLENGE_ROOT, active);
+        for (webroot, active) in [
+            (CHALLENGE_ROOT, false),
+            (CHALLENGE_ROOT, true),
+            (&*site.root(), false),
+            (&*site.root(), true),
+        ] {
+            leave_registration(&site, &mut cleanup, webroot, active);
             spawn_static_http_site(&site, &mut cleanup);
-            reload_completely(|| {
-                let old = legacy_config(LEGACY_HTTP, &site, "8.5");
-                std::fs::write(site.conf(), old).unwrap();
-                reload_nginx_checked();
-            });
+            load_legacy_http(&site);
 
             let out = e2sp_ok(&["update", site.0, "--ssl"]);
 
             assert!(out.contains("skipping issuance"), "{out}");
             assert_eq!(installed_serial(&site), certificate);
-            assert_renewable_registration(&site, &site.root());
+            assert_eq!(http_block(&site), new);
+            assert_renewable_registration(&site, CHALLENGE_ROOT);
+            assert_no_challenges_in(&site);
             if in_pebble_image() {
-                assert_renews(&site, &site.root());
+                assert_renews(&site, CHALLENGE_ROOT);
                 certificate = installed_serial(&site);
             }
         }
+    }
+
+    /// With the real acme.sh, whenever a failed `update --ssl` of an old site leaves
+    /// a registration, a renewal works: after a CA that refused the domain, if there
+    /// was one before, and after the last `nginx -t` failed. Without one, the old
+    /// config is back.
+    #[test]
+    #[ignore]
+    fn test_pebble_failed_update_of_old_config_can_renew_as_root() {
+        let _root = root_test_lock();
+        if !pebble_acme_or_skip("test_pebble_failed_update_of_old_config_can_renew_as_root") {
+            return;
+        }
+        let mut cleanup = x67_guard("pebble-old.e2sp.test");
+        let site = SslTestSite(cleanup.site.0);
+        let update = ["update", site.0, "--ssl"];
+        spawn_static_http_site(&site, &mut cleanup);
+        let new = http_block(&site);
+        let old = load_legacy_http(&site);
+        let renews = || {
+            assert_eq!(http_block(&site), new);
+            let conf = std::fs::read_to_string(site.acme_conf()).unwrap();
+            assert!(conf.contains(&webroot_line(CHALLENGE_ROOT)), "{conf}");
+            let (code, out) = real_acme(&["--renew", "-d", site.0, "--force"]);
+            assert!(out.contains("Cert success"), "{code:?}: {out}");
+            assert_no_challenges_in(&site);
+        };
+
+        let dns = BrokenDns::new(site.0);
+        let (code, out) = pebble_e2sp(&mut cleanup, &update, &[]);
+        assert_eq!(code, Some(1), "{out}");
+        assert!(out.contains("Domain verification failed"), "{out}");
+        assert_eq!(std::fs::read_to_string(site.conf()).unwrap(), old);
+        assert!(!std::path::Path::new(&site.acme_conf()).exists());
+
+        let root = site.root();
+        let issue = ["--issue", "-d", site.0, "--webroot", &root, "--force"];
+        let (code, out) = real_acme(&[&issue[..], &["--server", "letsencrypt"]].concat());
+        assert_eq!(code, Some(1), "{out}");
+        let (code, out) = pebble_e2sp(&mut cleanup, &update, &[]);
+        assert_eq!(code, Some(1), "{out}");
+        assert!(out.contains("stay in the Nginx config"), "{out}");
+        drop(dns);
+        renews();
+
+        e2sp_ok(&["delete", site.0]);
+        spawn_static_http_site(&site, &mut cleanup);
+        load_legacy_http(&site);
+        let calls = tempfile::NamedTempFile::new().unwrap();
+        let calls = calls.path().display();
+        // The fourth check is the one after all steps.
+        let script = format!(
+            "if [ \"$1\" = -t ]; then echo >>'{calls}'; \
+             [ \"$(wc -l <'{calls}')\" -ne 4 ] || exit 1; fi\n\
+             exec /usr/sbin/nginx \"$@\""
+        );
+        let (_shims, path) = urls_path_shim("nginx", &script);
+        let (code, out) = pebble_e2sp(&mut cleanup, &update, &[("PATH", &path)]);
+        assert_eq!(code, Some(1), "{out}");
+        assert!(
+            out.contains("except the lines for ACME challenges"),
+            "{out}"
+        );
+        renews();
     }
 
     /// With the real acme.sh: a registration from before the move is reused

@@ -1,0 +1,11 @@
+Preparing to update site: golden-up-old.e2sp.test
+Attempting to enable SSL for this site...
+✓ The Nginx config serves ACME challenges from '/var/lib/e2sp/acme' now
+✓ SSL directory created successfully
+
+🔐 Generating SSL certificate for 'golden-up-old.e2sp.test'
+────────────────────────────────────────────────────────────
+  1. Requesting certificate from Let's Encrypt...
+  ℹ️ Valid certificate already issued by acme.sh, skipping issuance
+  2. Installing certificate to nginx directories...
+✓ SSL directory '/etc/nginx/ssl/golden-up-old.e2sp.test' removed
