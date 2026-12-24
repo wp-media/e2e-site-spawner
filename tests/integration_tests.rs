@@ -7388,6 +7388,49 @@ admin_user = "Non-Admin"
         }
     }
 
+    /// acme.sh ends the renewals of one certificate, but not of the other, whichever it
+    /// is: `delete` still ends those it can, says that it failed, and finishes later.
+    #[test]
+    #[ignore]
+    fn test_two_keys_delete_goes_on_after_a_failed_removal_as_root() {
+        let _root = root_test_lock();
+        let test = "test_two_keys_delete_goes_on_after_a_failed_removal_as_root";
+        if !fake_or_pebble_acme_or_skip(test) {
+            return;
+        }
+        let (mut cleanup, _rsa) = two_keys_guard("two-keys-stuck.e2sp.test");
+        let site = SslTestSite(cleanup.site.0);
+        let acme = if in_pebble_image() {
+            INSTALLED_ACME
+        } else {
+            "/usr/local/bin/acme.sh"
+        };
+        for (stuck, left) in [
+            (format!("--remove -d {}", site.0), [true, false]),
+            (format!("--remove -d {} --ecc", site.0), [false, true]),
+        ] {
+            let script = format!(
+                "[ \"$*\" = '{stuck}' ] && {{ echo injected >&2; exit 1; }}\nexec {acme} \"$@\""
+            );
+            let (_shims, path) = urls_path_shim("acme.sh", &script);
+            pebble_ok(&mut cleanup, &["spawn", site.0, "--no-wp"]);
+            let dirs = [rsa_dir(&site), site.acme_dir()];
+            for (dir, conf) in dirs.iter().zip(domain_confs(&site)) {
+                put_certificate(&site, dir, &conf, "/srv/x", true);
+            }
+
+            let (code, out) = pebble_e2sp(&mut cleanup, &["delete", site.0], &[("PATH", &path)]);
+
+            cleanup.delete_site = false;
+            assert_eq!(code, Some(1), "{out}");
+            assert!(out.contains("Failed to remove site from acme"), "{out}");
+            assert!(out.contains("injected"), "{out}");
+            assert_eq!(registered(&site), left, "{out}");
+            pebble_ok(&mut cleanup, &["delete", site.0, "--force"]);
+            assert_eq!(registered(&site), [false, false]);
+        }
+    }
+
     /// Of two valid certificates the site gets the one that it can renew, removed or
     /// active; one with a foreign webroot only if there is no other. The CA is never
     /// asked.
