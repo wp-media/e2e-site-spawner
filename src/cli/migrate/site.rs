@@ -16,7 +16,7 @@ use crate::cli::update::nginx::{NginxHost, restore_nginx_config};
 use crate::constants::{ACME_CHALLENGE_ROOT, MIGRATION_SITE_TIMEOUT};
 use crate::nginx::challenge::{ChallengeLocations, LocationText};
 use crate::nginx::challenge_proof::{
-    Unproven, any_tls_block_lacks_locations, prove_challenges_served,
+    Unproven, any_tls_block_lacks_locations, every_block_has_locations, prove_challenges_served,
 };
 use crate::nginx::config::{ConfigCheckError, NginxConfig};
 use crate::nginx::https_block::has_tls;
@@ -160,7 +160,7 @@ pub(super) fn move_site(
     let run = SiteRun::new(host, site, found, before, began);
     let ended = run.finish();
     if ended.result.is_ok() {
-        warn_about_unknown_tls(site);
+        warn_about_tls_without_locations(site);
         warn_about_second_config(site);
     }
     ended
@@ -504,15 +504,16 @@ fn meaning(config: &str, site_root: &str) -> &'static str {
     let locations = ChallengeLocations::of(config, site_root);
     if locations.http != LocationText::New {
         "  The site's Nginx config was edited, so e2sp does not change it."
-    } else if has_unknown_tls(config, site_root) {
+    } else if has_edited_tls(config, site_root) {
         "  The site has an HTTPS block that was written or edited by hand, which e2sp does not change."
     } else {
         "  The lines for that in the site's own config do not help: another `server` block answers for the site."
     }
 }
 
-/// Whether `config` serves HTTPS in a way that is not e2sp's current text (pure).
-fn has_unknown_tls(config: &str, site_root: &str) -> bool {
+/// Whether `config` serves HTTPS in a way that is not e2sp's current text, even if that
+/// has the lines for ACME challenges (pure).
+fn has_edited_tls(config: &str, site_root: &str) -> bool {
     let https = ChallengeLocations::of(config, site_root).https;
     let is_new = https == Some(LocationText::New);
     has_tls(config) && (!is_new || any_tls_block_lacks_locations(config, site_root))
@@ -531,8 +532,7 @@ fn warn_about_second_config(site: &NginxConfig) {
     let Ok(second) = fs::read_to_string(&path) else {
         return;
     };
-    let is_current = with_new_locations(&second, &site.root).is_some_and(|new| new == second);
-    if is_current && !has_unknown_tls(&second, &site.root) {
+    if every_block_has_locations(&second, &site.root) {
         return;
     }
     let name = &site.site_name;
@@ -548,14 +548,14 @@ fn warn_about_second_config(site: &NginxConfig) {
 
 /// Warns if the site has an HTTPS block without the locations, as far as its text says:
 /// a redirect that somebody adds later makes the renewals fail without a word.
-fn warn_about_unknown_tls(site: &NginxConfig) {
+fn warn_about_tls_without_locations(site: &NginxConfig) {
     let path = Path::new(&site.nginx_config_file_path);
     let config = fs::read_to_string(path).unwrap_or_default();
-    if !has_unknown_tls(&config, &site.root) {
+    if !any_tls_block_lacks_locations(&config, &site.root) {
         return;
     }
     let text = format!(
-        "⚠ Site '{}' has an HTTPS block that was written or edited by hand. Renewals of its certificate fail once port 80 redirects to it, unless it serves ACME challenges.\n{}",
+        "⚠ Site '{}' has an HTTPS block, written or edited by hand, without e2sp's lines for ACME challenges. Renewals of its certificate fail once port 80 redirects to it, unless it serves them in another way.\n{}",
         site.site_name,
         how_to_add_locations(&site.root)[..2].join("\n")
     );
@@ -1007,6 +1007,39 @@ pub(super) mod tests {
         assert_eq!(ended, failed(ChallengeNotServed, Unchanged));
         assert!(lines.contains("written or edited by hand"), "{lines}");
         assert_eq!(host.webroot(0), ROOT);
+    }
+
+    /// Nobody is told to add what is there.
+    #[test]
+    fn an_https_block_by_hand_with_the_lines_is_in_order() {
+        let lines = crate::nginx::challenge::lines_to_add(ROOT);
+        let with_lines = by_hand().replace("ssl; ", &format!("ssl;\n{lines}"));
+        let other = "location = /.well-known/assetlinks.json { return 404; }\n";
+        let with_another = with_lines.replace("ssl;\n", &format!("ssl;\n{other}"));
+        let edited = new_config().replace("SSL certs installed", "certs installed");
+        let edited = edited.replace("    # Your original locations\n", "");
+        for config in [with_lines.clone(), with_another, edited] {
+            assert_ne!(config, by_hand());
+            for registrations in [IN_SITE, OUTSIDE] {
+                let host = FakeHost::new(&config, registrations);
+                assert!(host.run().0.result.is_ok());
+                assert_eq!(take(), [], "{config}");
+            }
+            // Nor is it told of a second config, unless that has a block without them.
+            let host = FakeHost::new(&old_config(), IN_SITE);
+            let path = deactivated_config_path(&host.site.nginx_config_file_path);
+            fs::write(&path, &config).unwrap();
+            assert_eq!(host.run().0, changed());
+            assert_eq!(take(), [], "{config}");
+        }
+        // Twice, or another location for the tokens, is as good as none.
+        let rival = "location = /.well-known/acme-challenge/x { return 404; }\n";
+        let rival = with_lines.replace("ssl;\n", &format!("ssl;\n{rival}"));
+        for config in [rival, with_lines.replace(&*lines, "")] {
+            let host = FakeHost::new(&config, IN_SITE);
+            assert_eq!(host.run().0, changed());
+            assert_eq!(take().len(), 1, "{config}");
+        }
     }
 
     #[test]

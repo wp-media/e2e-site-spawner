@@ -18,6 +18,9 @@ use crate::utils::untrusted::inline;
 /// The files that e2sp's templates include: for PHP only.
 const TEMPLATE_INCLUDES: [&str; 2] = ["snippets/fastcgi-php.conf", "fastcgi_params"];
 
+/// The path of all tokens.
+const CHALLENGE_PATH: &str = "/.well-known/acme-challenge/";
+
 /// Why the text proves nothing. [`fmt::Display`] is a sentence without its full stop,
 /// clean for people.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,7 +110,8 @@ pub fn prove_challenges_served<'a>(
 }
 
 /// Whether a `server` block with TLS in `config` does not have e2sp's locations for
-/// challenges, also one next to e2sp's own.
+/// challenges, or has another one for some of them; also a block next to e2sp's own.
+/// Whether they are all it takes only the proof knows.
 ///
 /// # Arguments
 ///
@@ -117,7 +121,19 @@ pub fn any_tls_block_lacks_locations(config: &str, site_root: &str) -> bool {
     let servers = Server::all_in(&config);
     servers
         .iter()
-        .any(|server| server.has_tls() && !server.has_locations(site_root))
+        .any(|server| server.has_tls() && !server.has_lines(site_root))
+}
+
+/// Whether `config` has `server` blocks, and each of them e2sp's locations for challenges,
+/// as [`any_tls_block_lacks_locations`] sees it.
+///
+/// # Arguments
+///
+/// See [`prove_challenges_served`].
+pub fn every_block_has_locations(config: &str, site_root: &str) -> bool {
+    let config = parse(config);
+    let servers = Server::all_in(&config);
+    !servers.is_empty() && servers.iter().all(|server| server.has_lines(site_root))
 }
 
 /// The first directive that `is_it` accepts, at any depth.
@@ -177,11 +193,23 @@ impl<'a> Server<'a> {
         names.any(|own| own.eq_ignore_ascii_case(name))
     }
 
-    /// Whether it has each of e2sp's locations for challenges once, and nothing else in
-    /// it, at any depth, is about that path or that location.
-    fn has_locations(&self, site_root: &str) -> bool {
+    /// Whether it has each of e2sp's locations for challenges once, and no other one for a
+    /// path in that directory, which Nginx would pick instead.
+    fn has_lines(&self, site_root: &str) -> bool {
         let wanted = parse(&lines_to_add(site_root));
         let count = |location| self.0.iter().filter(|own| *own == location).count();
+        let is_other = |own: &Directive| {
+            let is_location = own.words.first().is_some_and(|name| name == "location");
+            let path = own.words.last().filter(|_| is_location);
+            path.is_some_and(|path| path.starts_with(CHALLENGE_PATH)) && !wanted.contains(own)
+        };
+        wanted.iter().all(|location| count(location) == 1) && !self.0.iter().any(is_other)
+    }
+
+    /// [`Self::has_lines`], and nothing else in it, at any depth, is about that path or
+    /// that location: stricter than Nginx, for the proof.
+    fn has_locations(&self, site_root: &str) -> bool {
+        let wanted = parse(&lines_to_add(site_root));
         let is_other = |directive: &Directive| {
             let mut words = directive.words.iter();
             let is_about = words.any(|word| {
@@ -192,7 +220,7 @@ impl<'a> Server<'a> {
             is_about && !wanted.contains(directive)
         };
         let mut rest = self.0.iter().filter(|own| !wanted.contains(own));
-        wanted.iter().all(|location| count(location) == 1)
+        self.has_lines(site_root)
             && !rest.any(|directive| find(std::slice::from_ref(directive), &is_other).is_some())
     }
 
@@ -447,7 +475,28 @@ mod tests {
         assert!(lacks(&(current() + "\n" + &by_hand(""))));
         assert!(!lacks(&(current() + "\n" + &by_hand(&lines_to_add(ROOT)))));
         assert!(!lacks("server { listen 80; }"));
+        // Twice, or next to one that Nginx picks instead: not next to any other.
+        let lines = lines_to_add(ROOT);
+        let one_token = "location = /.well-known/acme-challenge/x { }";
+        assert!(lacks(&by_hand(&lines.repeat(2))));
+        assert!(lacks(&by_hand(&format!("{lines}{one_token}"))));
+        for other in ["location ^~ /.well-known/ { }", "location ~ well-known { }"] {
+            assert!(!lacks(&by_hand(&format!("{lines}{other}"))), "{other}");
+        }
         assert!(lacks("server { ssl_certificate x; }"));
+    }
+
+    #[test]
+    fn every_block_is_looked_at() {
+        let has = |config: &str| every_block_has_locations(config, ROOT);
+        let lines = lines_to_add(ROOT);
+        assert!(has(&current()));
+        assert!(has(&(current() + "\n" + &by_hand(&lines))));
+        assert!(!has(&(current() + "\n" + &by_hand(""))));
+        assert!(!has(&outdated(&current())));
+        let plain = by_hand("").replace("443 ssl", "80");
+        assert!(!has(&(plain + &by_hand(&lines))));
+        assert!(!has("x"));
     }
 
     #[test]

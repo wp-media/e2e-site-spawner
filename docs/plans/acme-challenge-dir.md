@@ -216,7 +216,7 @@ Every site that e2sp manages, or the named one, sorted, under the host lock. At 
 3. `check_served_to_ca` for every name of the certificates, without patience: after the proof no old worker answers.
 4. Rewrite `Le_Webroot`, always last.
 
-`unchanged` for a moved site needs a successful step 3. **Warned** whenever `has_tls` is true and HTTPS is not `New`, also if the site works.
+`unchanged` for a moved site needs a successful step 3. **Warned** whenever a `server` block with TLS does not have the lines (`any_tls_block_lacks_locations`), also if the site works.
 
 What each end leaves (unit test each, root test or real acme.sh where marked *; the model test `no_path_breaks_a_renewal` checks every combination of failures and a kill between any two steps):
 
