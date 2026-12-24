@@ -104,9 +104,25 @@ sudo chown root:root /usr/local/bin/e2sp
 sudo chmod 755 /usr/local/bin/e2sp
 ```
 
+#### Once per server: `migrate-acme`
+
+Sites that got HTTPS from e2sp 0.1.x or an early 0.2.0 have a security hole: at every certificate renewal, root writes a file into the site directory, and any local user, or PHP of the site, can redirect that write to files of root. **Installing the new version does not close it for sites that are there already.** So after the installation, once on every server:
+
+1. Run `sudo e2sp migrate-acme`. It asks for no certificate, takes a few seconds per site, and renewals work all the time.
+2. Read the output. Each site has a line:
+   - `✓ …`: in order. Nothing is left to do for it.
+   - `✗ …`: **still exposed, or its renewals are not certain.** The lines below say why and what to do, e.g. which lines to add to a config that was edited by hand, or that a deactivated site must be activated first.
+   - `⚠ …`: something that e2sp leaves alone, e.g. a certificate for a domain that is none of its sites. Read it once; it does not change the exit code.
+3. Do what the `✗` lines say and run the command again, **until its exit code is 0** (`echo $?`). A repeat is harmless: sites in order are only checked.
+
+- **Until then the sites with `✗` stay as exposed as before.** They go on working, and so do their renewals. `update <site> --ssl` and `activate` name the command as long as such a site needs it.
+- **No way back to an older e2sp afterwards.** Do not install one on this server again: it does not know the new directory. It writes nginx configs without it, and can combine one with an acme.sh record that already names it. That site's certificate is then not renewed, and nobody notices until it expires. If it has happened, install this version again and run `sudo e2sp migrate-acme`, which repairs it. The same helps after you restored an old nginx config from a backup.
+
+Details: [`migrate-acme`](#migrate-acme). For scripts: [`migrate-acme --json`](#migrate-acme---json).
+
 #### What changed since 0.1.2
 
-Sites made by 0.1.2 work on without a change, unless their name has uppercase letters (below). Messages have changed: scripts should use [`--json`](#use-from-scripts-and-agents). Without it, this is different:
+Sites made by 0.1.2 work on without a change (with HTTPS they need [`migrate-acme`](#once-per-server-migrate-acme) to be safe), unless their name has uppercase letters (below). Messages have changed: scripts should use [`--json`](#use-from-scripts-and-agents). Without it, this is different:
 
 | Situation | 0.1.2 | Now |
 | --- | --- | --- |
@@ -167,6 +183,7 @@ Database names fold `.` and `-` to `_` (`wp_<site>`), so `a-b.example.com` and `
 | `deactivate <site> [--json]` | Renames the nginx config to `.conf.deactivated` to take the site offline without deleting assets. Refuses sites not managed by e2sp. `--json`: [for programs](#activate---json-and-deactivate---json). |
 | `activate <site> [--json]` | Reverts the `.deactivated` config back to `.conf` and reloads nginx. Refuses sites not managed by e2sp. `--json`: [for programs](#activate---json-and-deactivate---json). |
 | `update <site> [--wp] [--ssl] [--php X.Y] [--setup [--profile NAME]] [--json]` | Switches an existing site's PHP-FPM version, adds WordPress to a static site and/or enables SSL on an HTTP-only deployment (an installed WordPress is switched to `https` URLs). `--php` has no default (omitted = keep the current version). `--setup` then finishes a not-yet-installed WordPress (no wizard), with values from a [setup profile](#setup-profiles). `--json`: [for programs](#update---json), with `--setup` including the passwords. |
+| `migrate-acme [<site>] [--json]` | Has acme.sh put the challenge files for renewals outside the site directory, for sites that got HTTPS from an older e2sp: one, or all that e2sp manages. Run it [once per server after the upgrade](#once-per-server-migrate-acme). `--json`: [for programs](#migrate-acme---json). |
 | `list [--json]` | Displays all configured sites with their status, features, and management information. `--json`: [for programs](#list---json). |
 
 Every command but `list` also takes `--wait <SECONDS>`, see [Several runs at once](#several-runs-at-once).
@@ -325,6 +342,8 @@ nginx must accept the configuration after the rename (`nginx -t`): if not, e.g. 
 
 **Killed between the rename and its undo** (`kill -9`, Ctrl-C), such a rename leaves a configuration that nginx rejects, and every e2sp command but `list` then refuses with `nginx_invalid`. Rename the file back by hand, here after a `deactivate`: `sudo mv -nT /etc/nginx/conf.d/<site>.conf.deactivated /etc/nginx/conf.d/<site>.conf`, then check with `sudo nginx -t`.
 
+`activate` warns (exit 0) if acme.sh writes the site's challenge files into an open directory, or if the config does not prove that its renewals work: [`migrate-acme <site>`](#migrate-acme) checks and repairs that. It knows this from acme.sh's records in `/root/.acme.sh` (or the certificate home saved in `account.conf` there) and does not run acme.sh. nginx is not asked, so a config with a line that e2sp cannot judge, e.g. an `include` of your own, gets this warning every time: if `migrate-acme <site>` exits 0, ignore it.
+
 #### `update`
 
 Extends an existing site in-place. Only active sites managed by e2sp: a hand-written config exits 1 (`not managed by e2sp`), a deactivated site exits 1 asking to `e2sp activate <site>` first. Without any option only this is checked. Options:
@@ -336,7 +355,7 @@ Extends an existing site in-place. Only active sites managed by e2sp: a hand-wri
   - `core install` interrupted before WordPress had its address, or by a setup with another administrator → `--setup` is refused with `WordPress is only half installed`: in the first case WordPress would refuse its own installer, in the second the site would get two administrators. The message says how to go on: in the first case with the command that empties the database (`wp db reset`), unless another site may use it, in the second with the `admin_user` that a profile needs. If it says that a person must look first, do that before you run it: it deletes everything in the database.
   - a later step failed → WordPress **is** installed, so a re-run is refused. The tool prints the login of each user that exists (a generated password is not shown again: save it) and the exact sandboxed `wp` command for each step that did not complete (run them as root from `/`; a failed timezone read-back is listed from its write). Public values (timezone, `blog_public`) are piped in literally; custom option values are shown reading `$VALUE` (set it to the profile's value) and are never printed. The command that creates the second user reads its password from `$VALUE` the same way: the profile's `non_admin_password`, or a new one of your choice. If creating it is what failed, the user may exist without its role: its password and the command that sets the role are printed too.
 - `--ssl` – refuses a site whose config already has an HTTPS block on any port (unless it is e2sp's and live, see below) or refers to `/etc/nginx/ssl/<site>` (comments count), or whose `/etc/nginx/ssl/<site>` exists (the message says whether another nginx config uses it; only if none does, it has the command that removes it). Otherwise it generates certificates, backs up the nginx config, appends the HTTPS block, validates nginx, and reverts on failure (restoring the config and removing the new SSL directory; new challenge lines stay if acme.sh still has the domain). The HTTPS block uses the site's current PHP version (or the `--php` target), so both blocks always match; if the version cannot be detected, `--ssl` exits 1 before issuing a certificate or changing anything (fail closed): pass `--php X.Y` when the `fastcgi_pass` lines name different versions, or fix them by hand when they are missing or not a managed socket (e.g. `127.0.0.1:9000`). Like `--php` (but not `--wp`, which never writes the nginx config), it also refuses a site config that is a symlink or not a regular file, since a failed change could not be rolled back through it. That revert also unregisters the domain from acme.sh (`acme.sh --remove`, so it stops renewing it) when this run registered it; a registration that existed before is kept (acme.sh still tracks it: re-run `update --ssl` to reuse it, or `e2sp delete` / the printed `acme.sh --remove` command to stop renewals). acme.sh's certificate files are kept either way.
-  - **Site already on HTTPS**: when e2sp's HTTPS block is active in the config and nginx answers a local TLS handshake with the installed, unexpired certificate, `--ssl` is a no-op (exit 0, `✓ SSL is already enabled …; nothing to change`), also combined with other flags, which then run normally. A block that is commented out, edited beyond recognition (e.g. a certificate other than `/etc/nginx/ssl/<site>/fullchain.pem`) or not live is refused with the cause (exit 1). nginx is reloaded before that is decided, so a repeat also finishes an `--ssl` that was killed before its reload, or before it had moved the challenge files of the renewals out of the site (not on a site with the challenge lines of e2sp 0.1.x). An expired certificate counts as not live: the message shows the `acme.sh --renew` command for each registration of the site. Use it as printed: a certificate with an ECC key (in `/root/.acme.sh/<site>_ecc`, the default of acme.sh 3.0.7 and later) needs `--ecc`, one with an RSA key (in `/root/.acme.sh/<site>`) must not have it. Without `--ecc`, acme.sh looks into `/root/.acme.sh/<site>` if that exists, even if it is empty, and then renews nothing.
+  - **Site already on HTTPS**: when e2sp's HTTPS block is active in the config and nginx answers a local TLS handshake with the installed, unexpired certificate, `--ssl` is a no-op (exit 0, `✓ SSL is already enabled …; nothing to change`), also combined with other flags, which then run normally. A block that is commented out, edited beyond recognition (e.g. a certificate other than `/etc/nginx/ssl/<site>/fullchain.pem`) or not live is refused with the cause (exit 1). nginx is reloaded before that is decided, so a repeat also finishes an `--ssl` that was killed before its reload, or before it had moved the challenge files of the renewals out of the site (not on a site whose challenge lines are those of e2sp 0.1.x or edited: that is for [`migrate-acme`](#migrate-acme), which a `⚠` names if acme.sh still writes into the site or renewals would fail). An expired certificate counts as not live: the message shows the `acme.sh --renew` command for each registration of the site. Use it as printed: a certificate with an ECC key (in `/root/.acme.sh/<site>_ecc`, the default of acme.sh 3.0.7 and later) needs `--ecc`, one with an RSA key (in `/root/.acme.sh/<site>`) must not have it. Without `--ecc`, acme.sh looks into `/root/.acme.sh/<site>` if that exists, even if it is empty, and then renews nothing.
   - **Installed WordPress**: once nginx really serves HTTPS (checked the same way), e2sp switches `siteurl` and `home` from `http://<site>[:80][/path]` to `https://<site>[/path]` with WP-CLI, then reads them back (`✓ WordPress home: http://… -> https://…`). Links stored in posts, widgets or other options are **not** rewritten (use `wp search-replace` for those). A not-yet-installed WordPress and static sites have nothing to switch; with `--setup`, setup writes the `https` URL itself.
   - Left unchanged, with a `⚠` naming the reason: a URL on another host or a custom port; a URL set by `WP_HOME`/`WP_SITEURL` (the option would be ignored: the message names the constant, plus the `define()` to set when the current value shows it); a multisite; a site whose URLs cannot be read (no usable WP-CLI or `php<X.Y>-cli`/`-mysql`, broken site or database). None of these fails a new `--ssl`; WP-CLI is **not** required for it.
   - If HTTPS is not live, or a URL could not be switched, the update exits 1 with the cause per option and how to finish; SSL stays enabled and the other URL is still switched.
@@ -359,6 +378,25 @@ Nginx serves a site while e2sp adds WordPress, and whoever opens a new WordPress
 - No file named `wp-config.php` in the archive of a [mirror](#wordpress-download-mirror) is unpacked, at whatever depth (wordpress.org has none).
 - To open it without e2sp, delete the lines from `/* e2sp: closed until WordPress is installed (begin) */` to `(end) */` in its `wp-config.php`. If WordPress is not installed yet, it then belongs to the next visitor.
 - **Without `--setup` the site is open from the start:** the first visitor installs it, so do that at once. A later `update <site> --setup` does not close it before: if somebody was faster, it refuses (`WordPress is already installed`), or its installation fails: look at the users then.
+
+#### `migrate-acme`
+
+acme.sh runs as root, and for a site that got HTTPS from e2sp 0.1.x or an early 0.2.0 it writes the challenge file of every renewal into the site directory. Local users and the site's PHP can redirect that, e.g. to make a root-only file readable for everybody. `sudo e2sp migrate-acme` moves these files to `/var/lib/e2sp/acme`, for every site that e2sp manages, in order of their names; `sudo e2sp migrate-acme <site>` for one. No certificate is requested. **Until it has run for a site, that site stays exposed.**
+
+For each site: the challenge lines in its nginx config are replaced, nginx must accept and load it, every name of the certificate must be served from the new directory, on every address where nginx serves the site ([as for `--ssl`](#ssl-requirements)), and only then acme.sh's record is changed. So renewals work at every moment, also after `kill -9`; a repeat finishes the site. If a step fails, the config is taken back.
+
+- One line per site: `✓ … acme.sh renews the certificate through '/var/lib/e2sp/acme' now`, `✓ … nothing to change` (also for a site without a certificate, or whose acme.sh record names a DNS API or a directory outside `/var/www`) or `✗ …` with the cause. A failure does not stop the others. Exit 0 only if no site failed or was skipped.
+- **Edited config:** never changed. If nginx does not serve the new directory with it, the lines to add are printed; add them and run the command again. An HTTPS block written by hand without these lines is a warning even if the site is moved: once port 80 redirects to it, renewals fail.
+- **Deactivated site:** nginx cannot be asked about it, so it moves only if its config proves that renewals will work: every `server` block in it has the challenge lines and every name of the certificate, no other file is included, no redirect leads elsewhere, every other line of the block is known to do no harm, and no other nginx config uses the site directory or answers for the site. Harmful is e.g. `deny`, `auth_basic` or `limit_req` for the whole block, also if `location /` lifts it, as the challenge lines would inherit it; an `if` that looks for a file; or a directive that e2sp does not know. The same goes for such a rule for all sites (in `nginx.conf`) that a location of the site lifts. Else the site stays as it is (✗, with the line or the reason), and acme.sh still writes into its directory: activate it, then run the command again.
+- **Certificate that is also for another site of e2sp:** it moves once that site has moved. The message says so; run the command again.
+- **Another directory below `/var/www`** in the record of a site, e.g. `/var/www/html` itself: just as open to local users, but e2sp does not know what it is for. The site is a failure, with the line to set in acme.sh's record.
+- **At the end** acme.sh's records are read once more. If acme.sh renewed a site at the same moment and wrote its old record back, the site is a failure: run the command again. Without `<site>`, a warning also names every other domain for which acme.sh writes below `/var/www`, e.g. that of a hand-written config; e2sp leaves it as it is, and the exit code does not change.
+- **`Nginx is not seen to have loaded its configuration`:** its error log says why, e.g. a port that another program uses. `nginx -t` and `systemctl reload nginx` do not notice that.
+- It begins with no further site 20 minutes after its start; those are `skipped`. Run it again.
+- **`--json`** – for programs: one JSON document on stdout, everything else on stderr, see [`migrate-acme --json`](#migrate-acme---json).
+- **If you add an HTTPS block by hand later** and redirect port 80 to it, give it the challenge lines, too (the command prints them for a config that lacks them): without them renewals fail, and only this command notices.
+- **A file with a long random name in `/var/lib/e2sp/acme/.well-known/acme-challenge/`** is what an acme.sh or e2sp that was killed has left: tiny, public by design and harmless. Nothing removes it; you may, while neither runs. Do not remove the directories.
+- Safe to repeat at any time, e.g. after an old config was restored from a backup, whose renewals would fail: it repairs that.
 
 #### `list`
 
@@ -423,7 +461,7 @@ sudo e2sp list
 
 ## Use from scripts and agents
 
-Every command takes `--json`. What holds for all of them comes first, then what is special about [`list`](#list---json), [`spawn`](#spawn---json), [`activate` and `deactivate`](#activate---json-and-deactivate---json), [`delete`](#delete---json) and [`update`](#update---json). The examples need `jq`.
+Every command takes `--json`. What holds for all of them comes first, then what is special about [`list`](#list---json), [`spawn`](#spawn---json), [`activate` and `deactivate`](#activate---json-and-deactivate---json), [`delete`](#delete---json), [`update`](#update---json) and [`migrate-acme`](#migrate-acme---json). The examples need `jq`.
 
 ### Calling it
 
@@ -506,7 +544,7 @@ The site is called `site` in every `result` but that of `list`, where it is `nam
 
 **No complete document, and neither exit 1 nor 2: the outcome is unknown.** Look at the log and `list --json`, then:
 
-- **`activate`, `deactivate`, `delete`, `update`: run the same command again**, for `delete` only if nobody can have used the name since. It finishes the job, nginx's reload included, or says what is wrong: see [`delete`](#delete---json) and [`update`](#update---json) for what a repeat can answer.
+- **`activate`, `deactivate`, `delete`, `update`, `migrate-acme`: run the same command again**, for `delete` only if nobody can have used the name since. It finishes the job, nginx's reload included, or says what is wrong: see [`delete`](#delete---json) and [`update`](#update---json) for what a repeat can answer.
 - **`spawn`:** the site may exist, half or complete; a repeat is then refused with `site_exists`. Clean up automatically only if the name was free before the run: `list --json` had neither the site nor a warning about its config, and `/var/www/html/<site>` and `/etc/nginx/ssl/<site>` did not exist, and if nobody else can have used it since (your run may have been killed while it waited for theirs). Then `sudo -n e2sp delete <site>` removes what the run created (and an older acme.sh registration of the name). It never asks. Do not add `--force`: if `delete` refuses, a person must look. Only the WordPress download stays: a killed `spawn` can leave a root-only `/tmp/e2sp-wp-download-*` (the archive alone is about 40 MB); remove such directories while no e2sp runs.
 
 ### Errors
@@ -540,9 +578,9 @@ The site is called `site` in every `result` but that of `list`, where it is `nam
 
 | `state` | Meaning | Next |
 | --- | --- | --- |
-| `unchanged` | This run changed nothing. | Fix the cause, run again. Only [`wordpress_incomplete`](#update---json) can have commands in `recovery` here: they fix the cause. |
+| `unchanged` | This run changed nothing. | Fix the cause, run again. Only [`wordpress_incomplete`](#update---json) and [`migration_incomplete`](#migrate-acme---json) can have commands in `recovery` here: they fix the cause. |
 | `rolled_back` | It changed something and undid all of it. | Fix the cause, run again. |
-| `partial` | Something remains (wanted or not), or e2sp cannot prove otherwise. | Run the commands in `recovery` **at once, as root, in this order**. If it is `[]`, a person must look: `message`, `details` and the log say what remains. Only an `update` is often `partial` just because one part worked and another did not: see [repeating it](#repeating-an-update). |
+| `partial` | Something remains (wanted or not), or e2sp cannot prove otherwise. | Run the commands in `recovery` **at once, as root, in this order**. If it is `[]`, a person must look: `message`, `details` and the log say what remains. Only an `update` is often `partial` just because one part worked and another did not: see [repeating it](#repeating-an-update). Likewise [`migrate-acme`](#migrate-acme---json), once it has moved a site. |
 
 <!-- example: recover -->
 ```bash
@@ -555,10 +593,10 @@ done || { echo "not cleaned up, a person must look" >&2; exit 1; }
 - **`recovery` is for now only: never run it later from a stored document.** By then the same path or database can belong to a new site, or hold data. It finishes or undoes only what this run touched (after `wordpress_incomplete`: what an interrupted run before it left). After a `spawn` it removes what that run created, e.g. `rm -r /etc/nginx/ssl/shop.example.com` (never a site directory that others than root can replace, as in an open `/var/www/html`: a person must look): if all commands work, nothing is left and you can `spawn` again. If one fails (e.g. MySQL is down), fix the cause and go on with that command, but only while nobody has used the name again. `nginx -t && nginx -s reload` fails while nginx is stopped: starting nginx is enough then.
 - **`rollback`** lists what was taken back, in order; `null` if nothing was. `step` is `nginx_config`, `site_directory`, `ssl_directory`, `acme_registration`, `database` or `nginx_reload`.
 - **A `message` that ends with a colon** goes on in `details`.
-- **Retry automatically** only after `busy`, `wordpress_download_failed` and `database_failed`, a few times with a pause, and never while the state is `partial` (except [an `update`](#repeating-an-update)); and once after `wordpress_incomplete`, if its `recovery` worked. Do not loop on `ssl_failed`: Let's Encrypt limits failed attempts.
+- **Retry automatically** only after `busy`, `wordpress_download_failed` and `database_failed`, a few times with a pause, and never while the state is `partial` (except [an `update`](#repeating-an-update)); once after `wordpress_incomplete`, if its `recovery` worked; and once after `migration_incomplete`, if it has a `recovery`, which is the retry. Do not loop on `ssl_failed`: Let's Encrypt limits failed attempts.
 - **Five harmless leftovers never count as a change**, so `unchanged` and `rolled_back` are said in spite of them: the shared WP-CLI state directory, which `--setup` creates on first use; the directory for challenge files, `/var/lib/e2sp/acme`, which `--ssl` creates on first use, and the public file in its `.well-known/acme-challenge/` after an acme.sh that was killed at its time limit; an acme.sh registration that existed before, with updated settings (install paths, reload command) and, after `update --ssl` on a site of e2sp 0.1.x, the new challenge lines in the nginx config that its renewals may need; its challenge directory, if an `update --ssl` on a site with HTTPS has moved that from the site to `/var/lib/e2sp/acme` (wanted) before another part failed; and what acme.sh keeps under `/root/.acme.sh` when a failed `--ssl` has unregistered the domain: `<site>_ecc/` (key, certificates, `<site>.conf.removed`; no renewals), which a later `--ssl` reuses or replaces, and its account at the CA.
 
-`error.code` names the step or check that failed. Two rules where several can fail: a failed removal in `delete` is always `delete_incomplete`; one failed entry in the `steps` of `update` gives its own code, several give `update_failed`. The causes are in [`steps`](#steps-of-delete-and-update). A time limit has no code of its own: `message` says so.
+`error.code` names the step or check that failed. Two rules where several can fail: a failed removal in `delete` is always `delete_incomplete`; one failed entry in the `steps` of `update` gives its own code, several give `update_failed`. The causes are in [`steps`](#steps-of-delete-and-update). `migrate-acme` always ends with `migration_incomplete` if a site is not in order, also with one site; the causes are in `result.sites`. A time limit has no code of its own: `message` says so.
 
 | `error.code` | From | Cause |
 | --- | --- | --- |
@@ -573,16 +611,16 @@ done || { echo "not cleaned up, a person must look" >&2; exit 1; }
 | `invalid_site_name` | all but `list` | No valid domain name, or too long for a database name |
 | `name_conflict` | all but `list` | Another site's name differs only in letter case, or (`spawn`, `update --wp`) has the same database name |
 | `site_exists` | `spawn` | The name has an active config |
-| `site_deactivated` | `spawn`, `update` | The site is deactivated, by e2sp: `activate` serves it again |
-| `site_not_found` | `activate`, `update` | The name has no config, even if its site directory exists |
+| `site_deactivated` | `spawn`, `update`, `migrate-acme` | The site is deactivated, by e2sp: `activate` serves it again. `migrate-acme`: of a site whose config does not prove that its renewals would work |
+| `site_not_found` | `activate`, `update`, `migrate-acme` | The name has no config, even if its site directory exists |
 | `site_not_managed` | all but `list` | The config is not e2sp's, or a symlink. `spawn`: that is so for a `.conf.deactivated` (an active config is `site_exists`) |
 | `target_exists` | `activate`, `deactivate` | Both config names exist |
 | `leftovers_found` | `spawn`, `update --ssl`, `delete` | Something of the name is there already. `spawn`: the site directory, without a config. `--ssl`: the SSL directory, which no nginx config uses. `delete`: the things that `details` lists, without an e2sp config |
 | `database_exists` | `spawn`, `update --wp` | The database of that name exists already |
 | `files_in_use` | `delete`, `spawn --ssl`, `update --ssl` | Another nginx config uses the site's files (`--ssl`: the SSL directory, which is there already), or that cannot be checked. Do not remove them |
 | `config_invalid`, `profile_invalid` | `spawn`, `update` | `/etc/e2sp/config.toml` is unusable; the requested profile is missing or one of its values is |
-| `acme_unavailable` | `--ssl`, `delete` | No acme.sh that root can use. `delete`: acme.sh has the domain, but cannot be run to remove it |
-| `challenge_not_served` | `update --ssl` | nginx does not serve `/var/lib/e2sp/acme` for the site (or that cannot be checked), so no certificate was requested. The config is as before; `details` has the lines to add |
+| `acme_unavailable` | `--ssl`, `delete`, `migrate-acme` | No acme.sh that root can use. `delete`: acme.sh has the domain, but cannot be run to remove it |
+| `challenge_not_served` | `update --ssl`, `migrate-acme` | nginx does not serve `/var/lib/e2sp/acme` for the site (or that cannot be checked), so no certificate was requested, or, for `migrate-acme`, the site was not moved. The config is as before; `details` (`messages`) has the lines to add |
 | `php_unavailable`, `php_undetectable` | `spawn`, `update`; `update` | That PHP-FPM version does not run, or, with `--setup`, one still runs an old `wp-config.php` ([restart it](#closed-until-installed)) or cannot open the new one; the config has no `fastcgi_pass` e2sp can rewrite, or `--ssl` or `--setup` cannot tell the PHP version (`details` or `message` say what helps) |
 | `wp_cli_unavailable`, `setup_preflight_failed` | `--setup` | WP-CLI is missing or unsafe; it, or PHP for it, does not work, or `update` cannot tell whether WordPress is installed |
 | `not_wordpress`, `wordpress_already_installed` | `update --setup` | There is no `wp-config.php` (add `--wp`); WordPress is installed already |
@@ -590,6 +628,8 @@ done || { echo "not cleaned up, a person must look" >&2; exit 1; }
 | `update_failed` | `update` | Several parts failed, each with its code in `steps` |
 | `ssl_failed`, `wordpress_setup_failed`, `database_failed` | `spawn`, `update` | That step failed |
 | `wordpress_download_failed` | `spawn`, `update --wp` | WordPress could not be downloaded, or the archive is damaged; also if `curl`, `tar` or `runuser` is missing, where a retry does not help |
+| `challenge_dir_exposed` | `migrate-acme` | Of a site: acme.sh writes into another directory below `/var/www` (`messages` say what to do), or it has written the site directory into its record again (`recovery` repeats the command) |
+| `migration_incomplete` | `migrate-acme` | A site failed or was skipped: [`result.sites`](#migrate-acme---json) says which and why |
 | `delete_incomplete` | `delete` | At least one part is left |
 
 ### Warnings
@@ -608,8 +648,8 @@ done || { echo "not cleaned up, a person must look" >&2; exit 1; }
 | `ssl_ownership_failed` | `spawn`, `update` | The certificate directory belongs to root alone. Harmless |
 | `grant_not_revoked` | `spawn`, `update`, `delete` | The database is gone, but the MySQL user keeps its grant on the name; `message` has the statement |
 | `mysql_session_not_ended` | `spawn`, `update`, `delete` | A MySQL statement that e2sp gave up on may still take effect |
-| `challenge_dir_exposed` | `spawn --ssl`, `update --ssl` | HTTPS works, and nothing speaks against its renewal, but acme.sh still writes the challenge files into the site directory, where local users can redirect them. `message` says why; `path` is acme.sh's record of the domain, `null` if acme.sh did not answer |
-| `challenge_not_served` | `spawn --ssl`, `update --ssl` | HTTPS works, but **its renewal may fail**: on some address nginx does not serve the challenge files for the site, or e2sp could not check it, or the certificate that acme.sh had is from somebody else's setup: with another webroot, or with none at all (`Le_Webroot` missing or empty), where every renewal fails. `message` says what it answered; `path` as above |
+| `challenge_dir_exposed` | `spawn --ssl`, `update --ssl`, `activate`, `migrate-acme` | acme.sh still writes the challenge files of a certificate into the site directory or another one below `/var/www`, where **local users can redirect what root writes**. `message` has the command that ends it or, where a person must change the record, says what to do: [`migrate-acme`](#migrate-acme). From `migrate-acme` itself: the domain is no site of e2sp, so a person must decide; or a record could not be read (one warning for each), so nobody knows. `path` is acme.sh's record of the domain, or the directory of all records if that cannot be read; `null` if acme.sh did not answer |
+| `challenge_not_served` | `spawn --ssl`, `update --ssl`, `activate`, `migrate-acme` | **The renewal of the certificate may fail**: on some address nginx does not serve the challenge files for the site, or e2sp could not check it, or the certificate that acme.sh had is from somebody else's setup: with another webroot, or with none at all (`Le_Webroot` missing or empty), where every renewal fails; or it is also for a name that nginx cannot be asked for, e.g. `*.example.com`; or the nginx config has not the lines for it, or another line of which e2sp cannot tell whether it stands in the way (`activate`, `update --ssl`; `migrate-acme`: an HTTPS block written by hand, or a second config of the site). `message` says which; `path` as above, or the nginx config |
 | `acme_unusable` | `delete` | acme.sh cannot be asked, but nothing on the disk says that it knows the domain |
 | `wordpress_url_kept` | `update --ssl` | One per WordPress URL that was left alone: another host, a custom port, or set by a constant; `message` says which |
 | `wordpress_multisite` | `update --ssl` | The URLs of a multisite are never changed |
@@ -884,13 +924,72 @@ site_wp role reset --all &&
 
 These are the values of the built-in profile. With [your own](#setup-profiles), use its users, time zone, permalinks and `blog_public`, and set what else it has: the language (`site_wp language core install <locale> --activate`) and each option (`site_wp option update <name> <value>`). stdout is dropped because WP-CLI prints the passwords there.
 
+### `migrate-acme --json`
+
+After the [upgrade](#once-per-server-migrate-acme), for a script that may run at any time: it repeats the run if that is all it takes, and else says what a person must do.
+
+<!-- example: migrate -->
+```bash
+run() { sudo -n e2sp migrate-acme --json >result.json 2>e2sp.log; }
+if ! run && jq -e '.error.recovery[0]' result.json >/dev/null 2>&1; then
+  run || true
+fi
+jq -e . result.json >/dev/null 2>&1 || { echo "no result, see e2sp.log" >&2; exit 1; }
+jq -r '.result.sites[]? | select(.status == "failed" or .status == "skipped") | "\(.site): \(.code // .status)", .messages[]' result.json >&2
+jq -r '.warnings[] | "\(.code): \(.message)"' result.json >&2
+jq -e .ok result.json >/dev/null || { jq -r '"not done: \(.error.code)"' result.json >&2; exit 1; }
+```
+
+`messages` shortened:
+
+```json
+{
+  "schema_version": 1,
+  "e2sp_version": "0.2.0",
+  "command": "migrate-acme",
+  "ok": false,
+  "result": {
+    "sites": [
+      {"site": "blog.example.com", "status": "failed", "code": "challenge_not_served", "state": "unchanged", "messages": ["Site 'blog.example.com': Nginx does not serve ACME challenges for 'blog.example.com' from '/var/lib/e2sp/acme': …", "The site's Nginx config was edited, so e2sp does not change it.", "…"]},
+      {"site": "old.example.com", "status": "unchanged", "code": null, "state": null, "messages": []},
+      {"site": "shop.example.com", "status": "changed", "code": null, "state": null, "messages": []},
+      {"site": "www.example.com", "status": "skipped", "code": null, "state": null, "messages": ["No time left: run the command again."]}
+    ]
+  },
+  "error": {
+    "code": "migration_incomplete",
+    "message": "Not in order: blog.example.com. The cause is given for each site: solve it, then run this again.",
+    "details": ["Not begun, as there was no time left: www.example.com. Run this again."],
+    "state": "partial",
+    "recovery": ["e2sp migrate-acme"],
+    "rollback": null
+  },
+  "warnings": []
+}
+```
+
+- **Exit 0 (`ok: true`): every site of e2sp is in order.** It can come with warnings, e.g. a domain that is no site of e2sp but writes below `/var/www`: show them to a person.
+- `sites` is sorted by name, and empty if e2sp manages none. With a name it has that site only.
+
+  | `status` | Meaning |
+  | --- | --- |
+  | `changed` | In order since this run |
+  | `unchanged` | In order before, also a site without a certificate |
+  | `failed` | **Not in order.** `code` says why, `messages` say what to do |
+  | `skipped` | Not looked at, as the run had no time left (20 minutes) |
+
+- `code` and `state` are `null` unless the site `failed`. `state` is about this site: `unchanged` and `rolled_back`: it is as before this run, and renews as before. `partial`: some of the change stays, on purpose (`messages`: the config keeps the new lines, and renewals work), or acme.sh has written its old record back (`challenge_dir_exposed`; `recovery` repeats the run), or it could not be undone. Without `recovery` a person must look.
+- `error.state` is about all sites together, so it is `partial` as soon as one was moved. That is wanted, and there is nothing to undo. `rollback` is always `null`: see `state` of each site.
+- `error.recovery` is the same command, or empty. It is there if a repeat brings at least one more site in order without a person: one that was `skipped`, whose record acme.sh had written back, or whose certificate is also for a site that was moved only after it. Its exit code tells whether all are in order then. Repeat once: if the same sites are not in order again, `skipped` ones included, a person must look. With `<site>` it never names another site: if the certificate is also for one that has not been moved, it is empty, and `messages` have the commands. Empty: a person must do something for each site that `failed`.
+- `result` is `null` if no site was begun (`state` is `unchanged`): `nginx_reload_failed`, for example, if nginx does not take over the configuration that is on the disk now.
+
 ## What gets provisioned?
 
 | Resource | Location | Notes |
 | --- | --- | --- |
 | Site root | `/var/www/html/<site>` | chmod `0777` for compatibility with existing workflows. Owned by `www-data:www-data`, applied recursively once every file has been written. |
 | Uploads directory | `/var/www/html/<site>/wp-content/uploads` | WordPress does not ship this directory, so it is created up front (`0777`, `www-data:www-data`). WordPress sites only. |
-| Nginx config | `/etc/nginx/conf.d/<site>.conf` | HTTP block is always present; HTTPS block is appended when SSL is enabled. Both serve ACME challenges from `/var/lib/e2sp/acme`, or else from the site root, which older acme.sh registrations use. |
+| Nginx config | `/etc/nginx/conf.d/<site>.conf` | HTTP block is always present; HTTPS block is appended when SSL is enabled. Both serve ACME challenges from `/var/lib/e2sp/acme`, or else from the site root, which older acme.sh registrations use ([`migrate-acme`](#migrate-acme) moves those). |
 | PHP-FPM socket | `/var/run/php/php<X.Y>-fpm.sock` | Referenced by every `fastcgi_pass` in the site config (HTTP and HTTPS). `X.Y` is `--php` (default `8.5`); the socket must exist before spawning. `update --php X.Y` switches it later. |
 | SSL material | `/etc/nginx/ssl/<site>/` | Contains `privkey.pem` and `fullchain.pem`. Created only when SSL is requested. |
 | Database | `wp_<site>` | Created through the MySQL root account and granted to the `wordpress` user with password `pleaseadvise` (see `src/constants.rs`). Dropping it (`delete`, rollback) also revokes that grant. |

@@ -69,3 +69,5 @@ warning files_not_handed_over
 warning challenge_dir_exposed
 warning challenge_not_served
 error challenge_not_served
+error migration_incomplete
+error challenge_dir_exposed

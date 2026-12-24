@@ -10,16 +10,63 @@
 //! acme.sh has no lock: what e2sp writes while acme.sh renews the same domain may
 //! be overwritten.
 
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+use crate::constants::SITES_PATH;
+use crate::nginx::conf_scan::normalize_config_path;
 use crate::nginx::temp_files::temp_file_name;
 use crate::utils::fs_atomic::replace_contents;
 use crate::utils::untrusted::inline;
 
 /// The setting with the webroot.
 const WEBROOT: &str = "Le_Webroot";
+
+/// The largest file of acme.sh that is read. Real ones have a few KB.
+const MAX_CONF_BYTES: u64 = 1024 * 1024;
+
+/// Reads a settings file of acme.sh as text; bytes that are not UTF-8 are replaced. See
+/// [`read_bytes`].
+///
+/// # Errors
+///
+/// See [`read_bytes`].
+pub fn read(path: &Path) -> io::Result<String> {
+    read_bytes(path).map(|content| String::from_utf8_lossy(&content).into_owned())
+}
+
+/// Reads a settings file of acme.sh, never waiting for anything. Follows symlinks, as
+/// acme.sh does.
+///
+/// Opened once, without blocking, and judged by what was opened: a FIFO put there, also
+/// at the last moment, would hold up e2sp, and with it the lock of the host.
+///
+/// # Arguments
+///
+/// * `path` - A domain conf, or `account.conf`.
+///
+/// # Errors
+///
+/// It cannot be read, is no regular file, or is larger than [`MAX_CONF_BYTES`].
+fn read_bytes(path: &Path) -> io::Result<Vec<u8>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("it is no regular file"));
+    }
+    let mut content = Vec::new();
+    // One byte more tells "too large" from "exactly at the limit".
+    file.take(MAX_CONF_BYTES + 1).read_to_end(&mut content)?;
+    if content.len() as u64 > MAX_CONF_BYTES {
+        let why = format!("it is larger than {MAX_CONF_BYTES} bytes");
+        return Err(io::Error::other(why));
+    }
+    Ok(content)
+}
 
 /// Reads `key` from an acme.sh domain conf without sourcing or evaluating it.
 ///
@@ -55,8 +102,48 @@ pub fn webroot(conf: &str) -> Option<&str> {
 }
 
 /// Whether `line` mentions the setting with the webroot, in whatever form.
-pub fn is_about_webroot(line: &str) -> bool {
+fn is_about_webroot(line: &str) -> bool {
     line.contains(WEBROOT)
+}
+
+/// The lines of `conf` about the webroot, in whatever form, that are no comments (pure).
+pub fn active_webroot_lines(conf: &str) -> impl Iterator<Item = &str> {
+    conf.lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .filter(|line| is_about_webroot(line))
+}
+
+/// Every directory that the lines about the webroot name, in whatever form, as it is
+/// written there (pure).
+pub fn webroot_dirs_as_written(conf: &str) -> impl Iterator<Item = &str> {
+    active_webroot_lines(conf)
+        .flat_map(|line| line.split([',', '=', '\'', '"', ' ', '\t']))
+        .filter(|word| word.starts_with('/'))
+}
+
+/// [`webroot_dirs_as_written`], each in its shortest spelling (pure): no `//`, `.` or
+/// `..`. Symlinks are not looked up.
+pub fn webroot_dirs(conf: &str) -> impl Iterator<Item = String> {
+    webroot_dirs_as_written(conf).filter_map(|dir| normalize_config_path(dir, "/"))
+}
+
+/// `/var/www`: it and what is below it may be open to every local user.
+pub fn open_dir() -> &'static Path {
+    let sites = Path::new(SITES_PATH);
+    sites.parent().unwrap_or(sites)
+}
+
+/// Whether a domain conf names a webroot in [`open_dir`], in whatever form (pure).
+pub fn writes_into_open_dir(conf: &str) -> bool {
+    webroot_dirs(conf).any(|dir| Path::new(&dir).starts_with(open_dir()))
+}
+
+/// Whether `path` is `dir` (absolute, in its shortest spelling), maybe with `//`, `/./`
+/// or a `/` at the end (pure). Not with `..`, which a symlink can lead elsewhere.
+pub fn is_spelling_of(path: &str, dir: &str) -> bool {
+    path.starts_with('/')
+        && !path.split('/').any(|level| level == "..")
+        && normalize_config_path(path, "/").as_deref() == Some(dir)
 }
 
 /// Whether acme.sh has nothing to validate the domain with (pure): no
@@ -71,13 +158,32 @@ pub fn lacks_validation(conf: &str) -> bool {
         let value = line.split_once('=').map(|(_, value)| value);
         value.is_some_and(|value| value.trim_matches(['\'', '"', ' ', '\t', '\r']).is_empty())
     };
-    conf.lines()
-        .filter(|line| !line.trim_start().starts_with('#'))
-        .filter(|line| is_about_webroot(line))
-        .all(is_empty)
+    active_webroot_lines(conf).all(is_empty)
 }
 
-/// Replaces the webroot `from` by `to` in the file `conf`, atomically.
+/// The names of the certificate (pure): the domain, then the others.
+///
+/// # Arguments
+///
+/// * `conf` - The domain conf.
+///
+/// # Returns
+///
+/// `None` if [`value`] does not know the domain, or knows no value of a `Le_Alt` that
+/// is there. Without other names acme.sh writes `no`.
+pub fn names(conf: &str) -> Option<Vec<&str>> {
+    let domain = value(conf, "Le_Domain").filter(|domain| !domain.is_empty())?;
+    let others = match value(conf, "Le_Alt") {
+        None if conf.contains("Le_Alt") => return None,
+        None | Some("" | "no") => "",
+        Some(others) => others,
+    };
+    let others = others.split(',').filter(|name| !name.is_empty());
+    Some(std::iter::once(domain).chain(others).collect())
+}
+
+/// Replaces the webroot `from` by `to` in the file `conf`, atomically. The caller has
+/// just read it by [`read`], and so knows that it is a regular file.
 ///
 /// # Arguments
 ///
@@ -191,7 +297,7 @@ impl SavedWebroot {
     ///
     /// It cannot be read.
     pub fn read(conf: PathBuf) -> io::Result<Self> {
-        let lines = webroot_lines(&fs::read(&conf)?);
+        let lines = webroot_lines(&read_bytes(&conf)?);
         Ok(Self { conf, lines })
     }
 
@@ -218,7 +324,7 @@ impl SavedWebroot {
 
     /// [`Self::put_back`] with the bare error.
     fn try_put_back(&self) -> io::Result<bool> {
-        let now = fs::read(&self.conf)?;
+        let now = read_bytes(&self.conf)?;
         if webroot_lines(&now) == self.lines {
             return Ok(false);
         }
@@ -246,12 +352,97 @@ mod tests {
         [head, webroot.as_bytes(), tail].concat()
     }
 
+    #[test]
+    fn only_a_regular_file_of_a_sane_size_is_read() {
+        let dir = TempDir::new().unwrap();
+        let path = file(&dir, "Le_Webroot='/x'");
+        let link = dir.path().join("link");
+        symlink(&path, &link).unwrap();
+        for path in [&path, &link] {
+            let text = read(path).unwrap();
+            assert_eq!(webroot(&text), Some("/x"));
+            assert!(text.contains('\u{fffd}'), "{text}");
+        }
+
+        let set_size = |size| {
+            let file = OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_len(size).unwrap();
+        };
+        set_size(MAX_CONF_BYTES);
+        assert!(read(&path).is_ok());
+        set_size(MAX_CONF_BYTES + 1);
+        let refused = |path: &Path| read(path).unwrap_err().to_string();
+        assert!(refused(&path).contains("larger than"));
+
+        // Nor is it remembered.
+        assert!(SavedWebroot::read(path.clone()).is_err());
+
+        // Both would never end.
+        let fifo = dir.path().join("fifo");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        for path in [&*fifo, Path::new("/dev/zero"), dir.path()] {
+            assert!(refused(path).contains("no regular file"), "{path:?}");
+        }
+        assert!(read(&dir.path().join("none")).is_err());
+    }
+
     /// A file with [`conf`] of `webroot`, mode `0600`.
     fn file(dir: &TempDir, webroot: &str) -> PathBuf {
         let path = dir.path().join("a.test.conf");
         fs::write(&path, conf(webroot)).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         path
+    }
+
+    #[test]
+    fn every_directory_of_a_webroot_is_found() {
+        for (line, expected) in [
+            ("Le_Webroot='/a//b/./c/'", &["/a/b/c"][..]),
+            ("export Le_Webroot=\"/a,dns_cf,/b/../c\"", &["/a", "/c"]),
+            ("Le_Webroot=/a", &["/a"]),
+            ("Le_Webroot='dns_cf'", &[]),
+            ("# Le_Webroot='/a'", &[]),
+            ("Le_Other='/a'", &[]),
+        ] {
+            assert!(webroot_dirs(line).eq(expected.iter().copied()), "{line}");
+        }
+    }
+
+    #[test]
+    fn another_spelling_is_the_same_directory() {
+        for path in [SITE, "/var/www/html/a.test/", "//var/./www//html/a.test/."] {
+            assert!(is_spelling_of(path, SITE), "{path}");
+        }
+        for path in [
+            "",
+            "var/www/html/a.test",
+            "/var/www/html/x/../a.test",
+            "/var/www/html/a.test/x",
+            "/var/www/html/a.tes",
+            "/var/www/html/A.test",
+        ] {
+            assert!(!is_spelling_of(path, SITE), "{path}");
+        }
+    }
+
+    #[test]
+    fn names_are_the_domain_and_all_others() {
+        for (conf, expected) in [
+            ("Le_Domain='a.test'\nLe_Alt='no'\n", Some(vec!["a.test"])),
+            ("Le_Domain='a.test'\nLe_Alt=''\n", Some(vec!["a.test"])),
+            ("Le_Domain='a.test'\n", Some(vec!["a.test"])),
+            (
+                "Le_Domain='a.test'\nLe_Alt='b.test,*.a.test'\n",
+                Some(vec!["a.test", "b.test", "*.a.test"]),
+            ),
+            // Not known, so nobody may take it for one name.
+            ("Le_Domain='a.test'\nLe_Alt=b.test\n", None),
+            ("Le_Domain='a.test'\nLe_Alt='no'\nLe_Alt='b.test'\n", None),
+            ("Le_Domain=''\nLe_Alt='no'\n", None),
+            ("Le_Alt='no'\n", None),
+        ] {
+            assert_eq!(names(conf), expected, "{conf}");
+        }
     }
 
     #[test]

@@ -1,0 +1,23 @@
+✗ Site 'json-move-back-a.e2sp.test': Nginx does not serve ACME challenges for 'json-move-back-b.e2sp.test' from '/var/lib/e2sp/acme': on 127.0.0.1, 'http://json-move-back-b.e2sp.test/.well-known/acme-challenge/<FILE>' answers with HTTP status 404
+  'json-move-back-b.e2sp.test' is another site of e2sp, which has not been moved yet. Move it first, then this one: sudo e2sp migrate-acme json-move-back-b.e2sp.test && sudo e2sp migrate-acme json-move-back-a.e2sp.test
+  Only if that one needs this one first, too, add the lines by hand.
+  Every `server` block that answers for the site needs these lines, in place of any other location for '/.well-known/acme-challenge/':
+    # Serve ACME challenges
+    location ^~ /.well-known/acme-challenge/ {
+        default_type "text/plain";
+        root /var/lib/e2sp/acme;
+        try_files $uri @e2sp_site_challenge;
+    }
+    # For a certificate registered with the site directory, and tools of the site itself
+    location @e2sp_site_challenge {
+        default_type "text/plain";
+        root /var/www/html/json-move-back-a.e2sp.test;
+    }
+  Add them, run `sudo nginx -t && sudo systemctl reload nginx`, then retry.
+Attempting to revert Nginx configuration...
+✓ Successfully reverted Nginx configuration to original state
+✓ Site 'json-move-back-b.e2sp.test': acme.sh renews the certificate through '/var/lib/e2sp/acme' now, not through the site directory
+✓ Site 'qa-fixture.e2sp.test': nothing to change
+
+Sites: 3 (1 changed, 1 unchanged, 1 failed, 0 skipped)
+✗ Not in order: json-move-back-a.e2sp.test. The cause is given for each site: solve it, then run this again.

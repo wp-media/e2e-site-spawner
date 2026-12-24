@@ -668,7 +668,7 @@ fn renews_for_site(state: AcmeCertificateState, dir: &AcmeDir, site_root: &str) 
         // Else it would not be restorable.
         AcmeCertificateState::Restorable => true,
         AcmeCertificateState::Ready => {
-            fs::read_to_string(dir.conf()).is_ok_and(|conf| is_webroot_of_site(&conf, site_root))
+            acme_conf::read(&dir.conf()).is_ok_and(|conf| is_webroot_of_site(&conf, site_root))
         }
         _ => false,
     }
@@ -720,7 +720,7 @@ fn classify_acme_cert_dir(
         expiring,
         matches_key: has_cert_and_key && !expiring && certificate_matches_key(&fullchain, &key),
         registered: cert_dir.join(format!("{}.conf", site_name)).is_file(),
-        removed_conf: fs::read_to_string(cert_dir.join(format!("{}.conf.removed", site_name))).ok(),
+        removed_conf: acme_conf::read(&cert_dir.join(format!("{}.conf.removed", site_name))).ok(),
     };
     decide_cert_dir_state(&facts, site_name, site_root)
 }
@@ -788,11 +788,15 @@ fn removed_registration_matches(conf: &str, site_name: &str, site_root: &str) ->
 }
 
 /// Whether the domain conf `conf` has, as `Le_Webroot`, one of the two directories
-/// in which a config of e2sp's looks for tokens: the site's own or
+/// in which a config of e2sp's looks for tokens, however it is spelled: the site's own or
 /// [`ACME_CHALLENGE_ROOT`]. Any other belongs to somebody else's setup (pure).
 fn is_webroot_of_site(conf: &str, site_root: &str) -> bool {
-    acme_conf::webroot(conf)
-        .is_some_and(|webroot| webroot == site_root || webroot == ACME_CHALLENGE_ROOT)
+    let is_served = |webroot| {
+        [site_root, ACME_CHALLENGE_ROOT]
+            .iter()
+            .any(|dir| acme_conf::is_spelling_of(webroot, dir))
+    };
+    acme_conf::webroot(conf).is_some_and(is_served)
 }
 
 /// Restores a removed acme.sh registration: `<domain>.conf.removed` becomes
@@ -829,7 +833,7 @@ fn restore_acme_registration(dir: &AcmeDir) -> Result<(), String> {
 /// # Errors
 ///
 /// acme.sh could not be executed at all.
-fn acme_dirs(site_name: &str) -> Result<[AcmeDir; 2], String> {
+pub fn acme_dirs(site_name: &str) -> Result<[AcmeDir; 2], String> {
     let info = acme_info(site_name)?;
     Ok(dirs_from_info(
         &info,
@@ -1235,6 +1239,26 @@ pub fn registrations_if_installed(site_name: &str) -> Result<Vec<AcmeDir>, Strin
         diag::warn(WarningCode::AcmeUnusable, None, &text);
     }
     Ok(Vec::new())
+}
+
+/// [`registrations`] by the files alone, for a hint that must cost nothing: acme.sh is
+/// not run and need not be there. Knows the certificate home that acme.sh has saved in
+/// its `account.conf`, not one that is only in the environment of its cron job.
+///
+/// # Arguments
+///
+/// * `site_name` - Domain (certificate name) to look up
+pub fn registrations_on_disk(site_name: &str) -> Vec<AcmeDir> {
+    let home = saved_cert_home(Path::new(ACME_CONFIG_HOME));
+    registered(AcmeDir::both(&home, site_name))
+}
+
+/// The certificate home in the `account.conf` of `config_home`, else that itself, as
+/// in acme.sh. Also if the file cannot be read ([`acme_conf::read`]).
+fn saved_cert_home(config_home: &Path) -> PathBuf {
+    let account = acme_conf::read(&config_home.join("account.conf")).unwrap_or_default();
+    let saved = acme_conf::value(&account, "CERT_HOME").filter(|home| home.starts_with('/'));
+    saved.map_or(config_home.to_path_buf(), PathBuf::from)
 }
 
 /// Why acme.sh cannot be asked about a registration.
@@ -1950,6 +1974,43 @@ mod tests {
         assert!(note.contains(both), "{note}");
     }
 
+    #[test]
+    fn test_saved_cert_home_is_that_of_account_conf() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = |account: Option<&str>| {
+            let path = dir.path().join("account.conf");
+            let _ = fs::remove_file(&path);
+            if let Some(account) = account {
+                fs::write(path, account).unwrap();
+            }
+            saved_cert_home(dir.path())
+        };
+        let saved = "LOG_FILE='/x'\nCERT_HOME='/srv/certs'\n";
+        assert_eq!(home(Some(saved)), Path::new("/srv/certs"));
+        // As acme.sh: without one it is the config home.
+        for account in [
+            None,
+            Some(""),
+            Some("CERT_HOME=''"),
+            Some("#CERT_HOME='/x'"),
+        ] {
+            assert_eq!(home(account), dir.path(), "{account:?}");
+        }
+    }
+
+    /// `activate` would wait for a writer for ever, and every other command for it.
+    #[test]
+    fn test_saved_cert_home_never_waits() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let account = dir.path().join("account.conf");
+        nix::unistd::mkfifo(&account, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let (done, home) = std::sync::mpsc::channel();
+        let config_home = dir.path().to_path_buf();
+        std::thread::spawn(move || done.send(saved_cert_home(&config_home)));
+        let home = home.recv_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(home.as_deref(), Ok(dir.path()));
+    }
+
     /// Whichever of the two directories `--info` names, and wherever.
     #[test]
     fn test_dirs_from_info_uses_the_home_of_the_reported_conf() {
@@ -2248,6 +2309,32 @@ mod tests {
         );
     }
 
+    /// Neither one in use nor a removed one, and a FIFO holds up nobody.
+    #[test]
+    fn test_a_record_that_acme_sh_cannot_have_written_is_not_read() {
+        let temp_dir = TempDir::new().unwrap();
+        let dir = AcmeDir::both(temp_dir.path(), "example.com")[1].clone();
+        fs::create_dir(&dir.path).unwrap();
+        let renews = |dir| renews_for_site(AcmeCertificateState::Ready, dir, TEST_WEBROOT);
+        let conf = format!("Le_Webroot='{TEST_WEBROOT}'\n");
+        fs::write(dir.conf(), &conf).unwrap();
+        assert!(renews(&dir));
+        fs::write(dir.conf(), conf + &"#".repeat(2 * 1024 * 1024)).unwrap();
+        assert!(!renews(&dir));
+
+        nix::unistd::mkfifo(&dir.removed_conf(), nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let (done, state) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            done.send(classify_acme_cert_dir(
+                &dir.path,
+                "example.com",
+                TEST_WEBROOT,
+            ))
+        });
+        let state = state.recv_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(state, Ok(AcmeCertificateState::Incomplete));
+    }
+
     // ===== Removed-registration restore Tests =====
 
     /// Webroot the classifier tests pass as the site's expected webroot.
@@ -2290,6 +2377,18 @@ mod tests {
             decide_cert_dir_state(&facts, "example.com", TEST_WEBROOT),
             AcmeCertificateState::Restorable
         );
+    }
+
+    /// acme.sh writes into the same directory.
+    #[test]
+    fn test_decide_cert_dir_state_restores_registration_in_another_spelling() {
+        let outside = format!("{ACME_CHALLENGE_ROOT}/");
+        for webroot in [&*outside, &TEST_WEBROOT.replacen('/', "//", 1)] {
+            let conf = REMOVED_CONF.replace(TEST_WEBROOT, webroot);
+            let facts = unregistered_facts(Some(&conf));
+            let state = decide_cert_dir_state(&facts, "example.com", TEST_WEBROOT);
+            assert_eq!(state, AcmeCertificateState::Restorable, "{webroot}");
+        }
     }
 
     #[test]

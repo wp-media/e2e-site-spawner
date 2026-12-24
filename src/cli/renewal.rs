@@ -8,24 +8,27 @@
 //! of the domain. So Nginx is asked for a file in the directory outside the sites.
 //!
 //! - A reused registration that names the site directory gets the one outside,
-//!   **only once Nginx is seen to serve that**. Until then the site directory goes
-//!   on working, as the config looks there, too.
+//!   **only once Nginx is proven to have loaded the config, and seen to serve that**.
+//!   Until then the site directory goes on working, as the config looks there, too.
 //! - What is not as it should be is a warning: the site works, and nothing is
 //!   reverted.
 //! - A registration with any other webroot belongs to somebody else's setup and is
-//!   left alone. That is a warning if it names the site directory in another form;
-//!   also if it is a directory, or empty, and no other registration renews the
-//!   certificate.
+//!   left alone. That is a warning if it names the site directory in another form, or
+//!   another directory that is open to local users; also if it is any other directory,
+//!   or empty, and no other registration renews the certificate.
 
 use std::cell::LazyCell;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use crate::cli::migrate::hint::{misplaced, warn_if_left_to_migration};
 use crate::cli::outcome::WarningCode;
 use crate::constants::{ACME_CHALLENGE_ROOT, CHALLENGE_LIVE_TIMEOUT};
-use crate::nginx::challenge::ChallengeLocations;
+use crate::nginx::challenge::{ChallengeLocations, lines_to_add};
 use crate::nginx::conf_scan::config_references_path;
 use crate::nginx::config::NginxConfig;
+use crate::nginx::reload_proof::reload_nginx_proven;
 use crate::utils::acme_conf;
 use crate::utils::challenge_check::{NotServed, Served, check_served_to_ca};
 use crate::utils::diag;
@@ -46,6 +49,9 @@ enum Concern {
     /// They write into a directory of somebody else's setup (its webroot). Whether
     /// Nginx serves that for this site was not checked.
     Foreign(String),
+    /// They write into another open directory than that of the site, which e2sp does not
+    /// change: it does not know what it is for.
+    Misplaced,
     /// They fail: acme.sh knows no way to prove the domain
     /// ([`acme_conf::lacks_validation`]).
     NoValidation,
@@ -65,13 +71,13 @@ impl Concern {
     /// * `site_name` - The site.
     /// * `conf` - The registration, if known. There can be two.
     fn warning(&self, site_name: &str, conf: Option<&Path>) -> (WarningCode, String) {
-        let conf = conf.map_or(String::new(), |conf| format!(" ('{}')", conf.display()));
-        let renewals = format!("⚠ Renewals of the certificate of '{site_name}'{conf}");
+        let file = conf.map_or(String::new(), |conf| format!(" ('{}')", conf.display()));
+        let renewals = format!("⚠ Renewals of the certificate of '{site_name}'{file}");
         match self {
             Self::Exposed(why) => (
                 WarningCode::ChallengeDirExposed,
                 format!(
-                    "{renewals} work, but acme.sh still writes their challenge files into the site directory, where local users can redirect them: {why}"
+                    "{renewals} work, but acme.sh still writes their challenge files into the site directory, where local users can redirect them: {why}. Once that is solved, run: sudo e2sp migrate-acme {site_name}"
                 ),
             ),
             Self::NotServed(why) => (
@@ -91,6 +97,7 @@ impl Concern {
                     inline(webroot)
                 ),
             ),
+            Self::Misplaced => (WarningCode::ChallengeDirExposed, misplaced(site_name, conf)),
             Self::NoValidation => (
                 WarningCode::ChallengeNotServed,
                 format!(
@@ -171,20 +178,18 @@ pub(super) fn settle_renewals(config: &NginxConfig) {
 /// Only if the text of the config has the locations for [`ACME_CHALLENGE_ROOT`] in
 /// both blocks. An answer of Nginx is no proof here: any PHP of a site with an older
 /// config can give it, by a symlink, and take it back later. Such a site is left as
-/// it is.
-///
-/// Known gap: that Nginx has *loaded* that text is not proven. A reload can exit 0 and
-/// keep an older config (a port in use), and then such a symlink moves the registration
-/// all the same (`docs/plans/acme-challenge-dir.md`, P4; P5 closes it).
+/// it is, for `e2sp migrate-acme`, which a warning names if there is something to do.
 ///
 /// # Arguments
 ///
-/// * `config` - The site. Nginx must have been told to load its config.
+/// * `config` - The site.
 pub(super) fn settle_left_over(config: &NginxConfig) {
     let is_current = fs::read_to_string(&config.nginx_config_file_path)
         .is_ok_and(|text| ChallengeLocations::of(&text, &config.root).are_current());
     if is_current {
         settle_each(config, Extent::LeftOver);
+    } else {
+        warn_if_left_to_migration(config);
     }
 }
 
@@ -213,15 +218,24 @@ fn settle_each(config: &NginxConfig, extent: Extent) {
         Ok(registrations) => registrations,
         Err(e) => return warn(None, Concern::Unknown(e)),
     };
-    // Nginx is asked at most once: the answer is the same for all.
-    let served = LazyCell::new(|| {
-        check_served_to_ca(site_name, Path::new(&config.root), CHALLENGE_LIVE_TIMEOUT)
+    // Each is asked at most once: the answer is the same for all.
+    let ask = |patience| check_served_to_ca(site_name, Path::new(&config.root), patience);
+    let served = LazyCell::new(|| ask(CHALLENGE_LIVE_TIMEOUT));
+    let served_for_good = LazyCell::new(|| {
+        // A reload can exit 0 and keep an older config (a port in use). A site can make
+        // that one look right, by a symlink.
+        reload_nginx_proven().map_err(|e| NotServed::Unknown(e.to_string()))?;
+        ask(Duration::ZERO)
     });
+    let probe = |proof| match proof {
+        Proof::Answer => (*served).clone(),
+        Proof::Loaded => (*served_for_good).clone(),
+    };
     // None: acme.sh renews nothing.
     let confs = registrations.iter().map(|registration| registration.conf());
     let settled: Vec<_> = confs
         .map(|conf| {
-            let result = settle(&conf, &config.root, extent, || (*served).clone());
+            let result = settle(&conf, &config.root, extent, probe);
             (conf, result.unwrap_or_else(Settled::left_alone))
         })
         .collect();
@@ -251,6 +265,58 @@ fn concerns(settled: Vec<(PathBuf, Settled)>) -> Vec<(PathBuf, Concern)> {
         .collect()
 }
 
+/// What must be known before a registration may be relied on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Proof {
+    /// Nginx serves the directory now.
+    Answer,
+    /// Also that it has loaded the config on the disk: before a registration moves.
+    Loaded,
+}
+
+/// Where acme.sh puts the challenge files of a registration, seen from its site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Webroot<'a> {
+    /// [`ACME_CHALLENGE_ROOT`], maybe in another spelling, which works as well.
+    Outside,
+    /// The site directory, in the form that e2sp can change; its value, which may be
+    /// another spelling of the path.
+    InSite(&'a str),
+    /// The site directory in any other form: in a list, with other quotes, twice.
+    InSiteOtherwise,
+    /// Another directory that is open to local users, also as one of several
+    /// ([`acme_conf::writes_into_open_dir`]).
+    OpenDirectory,
+    /// Nowhere: every renewal fails ([`acme_conf::lacks_validation`]).
+    Missing,
+    /// Any other directory, of somebody else's setup.
+    Foreign(&'a str),
+    /// No directory, e.g. a DNS API.
+    NoDirectory,
+}
+
+impl<'a> Webroot<'a> {
+    /// Reads it from a domain conf (pure).
+    ///
+    /// # Arguments
+    ///
+    /// * `conf` - Content of the domain conf.
+    /// * `site_root` - The site directory.
+    pub(super) fn of(conf: &'a str, site_root: &str) -> Self {
+        match acme_conf::webroot(conf) {
+            Some(webroot) if acme_conf::is_spelling_of(webroot, ACME_CHALLENGE_ROOT) => {
+                Self::Outside
+            }
+            Some(webroot) if acme_conf::is_spelling_of(webroot, site_root) => Self::InSite(webroot),
+            _ if names_site_directory(conf, site_root) => Self::InSiteOtherwise,
+            _ if acme_conf::writes_into_open_dir(conf) => Self::OpenDirectory,
+            _ if acme_conf::lacks_validation(conf) => Self::Missing,
+            Some(webroot) if webroot.starts_with('/') => Self::Foreign(webroot),
+            _ => Self::NoDirectory,
+        }
+    }
+}
+
 /// [`settle_renewals`] on the file `conf`.
 ///
 /// # Arguments
@@ -258,7 +324,7 @@ fn concerns(settled: Vec<(PathBuf, Settled)>) -> Vec<(PathBuf, Concern)> {
 /// * `conf` - The domain conf of acme.sh.
 /// * `site_root` - The site directory.
 /// * `extent` - Whether it is checked if it has [`ACME_CHALLENGE_ROOT`] already.
-/// * `probe` - See [`check_served_to_ca`].
+/// * `probe` - See [`check_served_to_ca`]; also gets the proof as asked.
 ///
 /// # Errors
 ///
@@ -267,41 +333,36 @@ fn settle(
     conf: &Path,
     site_root: &str,
     extent: Extent,
-    probe: impl FnOnce() -> Result<Served, NotServed>,
+    probe: impl FnOnce(Proof) -> Result<Served, NotServed>,
 ) -> Result<Settled, Concern> {
-    let text = fs::read(conf)
+    let text = acme_conf::read(conf)
         .map_err(|e| Concern::Unknown(format!("'{}' cannot be read: {e}", conf.display())))?;
-    let text = String::from_utf8_lossy(&text);
-    match acme_conf::webroot(&text) {
-        Some(ACME_CHALLENGE_ROOT) if extent == Extent::LeftOver => Ok(Settled::default()),
-        Some(ACME_CHALLENGE_ROOT) => probe()
+    match Webroot::of(&text, site_root) {
+        Webroot::Outside if extent == Extent::LeftOver => Ok(Settled::default()),
+        Webroot::Outside => probe(Proof::Answer)
             .map(|served| Settled::of(served, false))
             .map_err(Concern::of_outside_directory),
-        Some(webroot) if webroot.trim_end_matches('/') == site_root => {
+        Webroot::InSite(webroot) => {
             check_single_name(&text).map_err(Concern::Exposed)?;
-            let served = probe().map_err(Concern::of_site_directory)?;
+            let served = probe(Proof::Loaded).map_err(Concern::of_site_directory)?;
             move_out(conf, webroot).map_err(Concern::Exposed)?;
             Ok(Settled::of(served, true))
         }
-        _ if names_site_directory(&text, site_root) => Err(Concern::Exposed(
-            "its webroot is not written the way e2sp can change it".to_string(),
-        )),
-        _ if acme_conf::lacks_validation(&text) => Ok(Settled::left_alone(Concern::NoValidation)),
-        // Anything else is no directory, e.g. a DNS API.
-        Some(webroot) if webroot.starts_with('/') => {
-            Ok(Settled::left_alone(Concern::Foreign(webroot.to_string())))
-        }
-        _ => Ok(Settled::default()),
+        Webroot::InSiteOtherwise => Err(Concern::Exposed(OTHER_FORM.to_string())),
+        Webroot::OpenDirectory => Err(Concern::Misplaced),
+        Webroot::Missing => Ok(Settled::left_alone(Concern::NoValidation)),
+        Webroot::Foreign(webroot) => Ok(Settled::left_alone(Concern::Foreign(webroot.into()))),
+        Webroot::NoDirectory => Ok(Settled::default()),
     }
 }
+
+/// Why a registration with [`Webroot::InSiteOtherwise`] stays as it is.
+pub(super) const OTHER_FORM: &str = "its webroot is not written the way e2sp can change it";
 
 /// Whether a line about the webroot, in whatever form, names the site directory
 /// (pure): in a list, with other quotes or none, exported, or one of several.
 fn names_site_directory(conf: &str, site_root: &str) -> bool {
-    conf.lines()
-        .filter(|line| !line.trim_start().starts_with('#'))
-        .filter(|line| acme_conf::is_about_webroot(line))
-        .any(|line| config_references_path(line, site_root))
+    acme_conf::active_webroot_lines(conf).any(|line| config_references_path(line, site_root))
 }
 
 /// Checks that the certificate is for the site alone (pure): whether the directory
@@ -326,9 +387,23 @@ fn check_single_name(conf: &str) -> Result<(), String> {
 /// # Errors
 ///
 /// Why it is as before.
-fn move_out(conf: &Path, webroot: &str) -> Result<(), String> {
+pub(super) fn move_out(conf: &Path, webroot: &str) -> Result<(), String> {
     acme_conf::change_webroot(conf, webroot, ACME_CHALLENGE_ROOT)
         .map_err(|e| format!("'{}' cannot be changed: {e}", conf.display()))
+}
+
+/// What to tell somebody whose `server` blocks lack the locations for
+/// [`ACME_CHALLENGE_ROOT`].
+///
+/// # Arguments
+///
+/// * `site_root` - The site directory.
+pub(super) fn how_to_add_locations(site_root: &str) -> [String; 3] {
+    [
+        "  Every `server` block that answers for the site needs these lines, in place of any other location for '/.well-known/acme-challenge/':".to_string(),
+        lines_to_add(site_root).trim_end().to_string(),
+        "  Add them, run `sudo nginx -t && sudo systemctl reload nginx`, then retry.".to_string(),
+    ]
 }
 
 #[cfg(test)]
@@ -352,7 +427,7 @@ mod tests {
         site_root: &str,
         probe: impl FnOnce() -> Result<Served, NotServed>,
     ) -> Result<Settled, Concern> {
-        super::settle(conf, site_root, Extent::Every, probe)
+        super::settle(conf, site_root, Extent::Every, |_| probe())
     }
 
     /// A probe that must not run.
@@ -432,6 +507,53 @@ mod tests {
         }
     }
 
+    /// A site can make an answer look right, but not that Nginx has loaded the config.
+    #[test]
+    fn only_a_move_needs_the_proof_that_the_config_is_loaded() {
+        for (webroot, expected) in [(SITE, Proof::Loaded), (ACME_CHALLENGE_ROOT, Proof::Answer)] {
+            let dir = TempDir::new().unwrap();
+            let (path, _) = conf(&dir, webroot, "no");
+            let probe = |proof| {
+                assert_eq!(proof, expected);
+                served()
+            };
+            assert!(super::settle(&path, SITE, Extent::Every, probe).is_ok());
+        }
+    }
+
+    #[test]
+    fn every_kind_of_webroot_is_known() {
+        let inside = format!("{SITE}/");
+        for (value, expected) in [
+            (ACME_CHALLENGE_ROOT, Webroot::Outside),
+            ("/var/lib/e2sp/acme/", Webroot::Outside),
+            ("/var/lib//e2sp/./acme", Webroot::Outside),
+            (
+                "/var/lib/e2sp/x/../acme",
+                Webroot::Foreign("/var/lib/e2sp/x/../acme"),
+            ),
+            (
+                "/var/lib/e2sp/acme/x",
+                Webroot::Foreign("/var/lib/e2sp/acme/x"),
+            ),
+            (&*inside, Webroot::InSite(&inside)),
+            (
+                "/var/www//html/./a.test",
+                Webroot::InSite("/var/www//html/./a.test"),
+            ),
+            (&*format!("/srv/x,{SITE}"), Webroot::InSiteOtherwise),
+            ("/var/www/html/x/../a.test", Webroot::OpenDirectory),
+            ("/var/www/html", Webroot::OpenDirectory),
+            ("/srv/x,/var/www", Webroot::OpenDirectory),
+            ("", Webroot::Missing),
+            ("/srv/x", Webroot::Foreign("/srv/x")),
+            ("dns_cf", Webroot::NoDirectory),
+        ] {
+            let conf = format!("Le_Webroot='{value}'\n");
+            assert_eq!(Webroot::of(&conf, SITE), expected);
+        }
+    }
+
     #[test]
     fn it_stays_if_the_certificate_has_other_names() {
         let dir = TempDir::new().unwrap();
@@ -456,6 +578,12 @@ mod tests {
         assert!(why.contains("cannot be changed"), "{why}");
         assert_eq!(fs::read_to_string(&moved).unwrap(), before);
 
+        // Nor is a record read that acme.sh cannot have written.
+        let padding = "#".repeat(2 * 1024 * 1024);
+        fs::write(&moved, before + &padding).unwrap();
+        let unreadable = settle(&path, SITE, no_probe);
+        assert!(matches!(unreadable, Err(Concern::Unknown(_))));
+
         fs::remove_file(&path).unwrap();
         let unreadable = settle(&path, SITE, no_probe);
         assert!(matches!(unreadable, Err(Concern::Unknown(_))));
@@ -474,7 +602,7 @@ mod tests {
     fn somebody_elses_webroot_is_left_alone() {
         for (webroot, is_directory) in [
             ("/srv/x", true),
-            ("/var/www/html/a.test.old,/srv/x", true),
+            ("/srv/a.test.old,/srv/x", true),
             ("dns_cf", false),
             ("no", false),
         ] {
@@ -488,6 +616,38 @@ mod tests {
             assert_eq!(settled, Ok(expected), "{webroot}");
             assert_eq!(fs::read_to_string(&path).unwrap(), before);
         }
+    }
+
+    /// Local users can redirect what acme.sh writes there as well. `activate` says the
+    /// same (`cli::migrate::hint`).
+    #[test]
+    fn another_open_directory_is_told_as_exposed() {
+        for lines in [
+            "Le_Webroot='/var/www/html'",
+            "Le_Webroot='/var/www/html/a.test.old,/srv/x'",
+            "Le_Webroot=\"/var/www/html/b.test\"",
+        ] {
+            for extent in [Extent::Every, Extent::LeftOver] {
+                let dir = TempDir::new().unwrap();
+                let path = dir.path().join("a.test.conf");
+                fs::write(&path, lines).unwrap();
+                let settled = super::settle(&path, SITE, extent, |_| no_probe());
+                assert_eq!(settled, Err(Concern::Misplaced), "{lines}");
+                assert_eq!(fs::read_to_string(&path).unwrap(), lines);
+            }
+        }
+        let conf = Path::new("/acme/a.conf");
+        let (code, text) = Concern::Misplaced.warning("a.test", Some(conf));
+        assert_eq!(code, WarningCode::ChallengeDirExposed);
+        assert!(text.contains("('/acme/a.conf')"), "{text}");
+        assert!(
+            text.ends_with("run: sudo e2sp migrate-acme a.test"),
+            "{text}"
+        );
+        // Also next to one that is in order: acme.sh goes on writing.
+        let settled = [Settled::left_alone(Concern::Misplaced), Settled::default()];
+        let settled = settled.map(|s| (conf.to_path_buf(), s)).into();
+        assert_eq!(concerns(settled).len(), 1);
     }
 
     /// acme.sh cannot renew it, and only its log says so.
@@ -515,7 +675,7 @@ mod tests {
         let left_over = |webroot: &str, probe: fn() -> _| {
             let dir = TempDir::new().unwrap();
             let (path, _) = conf(&dir, webroot, "no");
-            let settled = super::settle(&path, SITE, Extent::LeftOver, probe);
+            let settled = super::settle(&path, SITE, Extent::LeftOver, |_| probe());
             (settled, fs::read_to_string(&path).unwrap())
         };
         let (settled, _) = left_over(ACME_CHALLENGE_ROOT, no_probe);
@@ -597,10 +757,14 @@ mod tests {
             assert!(text.contains("('/acme/a.conf')"), "{text}");
             assert!(text.contains(says), "{text}");
             assert_eq!(text.contains(" work"), found == ChallengeDirExposed);
-            assert!(
-                text.contains("'a.test'") && text.ends_with(": why"),
-                "{text}"
-            );
+            // The way out only where nothing speaks against that they work.
+            let end = match code {
+                ChallengeDirExposed => {
+                    ": why. Once that is solved, run: sudo e2sp migrate-acme a.test"
+                }
+                _ => ": why",
+            };
+            assert!(text.contains("'a.test'") && text.ends_with(end), "{text}");
         }
         let (code, text) = Concern::NoValidation.warning("a.test", None);
         assert_eq!(code, ChallengeNotServed);

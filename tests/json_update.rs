@@ -741,30 +741,6 @@ fn update_ssl_as_root() {
 
 // ===== --ssl on a site of e2sp 0.1.x (docs/plans/acme-challenge-dir.md, P4) =====
 
-/// acme.sh's record of `site`, if it tracks the site.
-fn registration_of(site: &Site) -> Option<String> {
-    let conf = format!("{}/{}.conf", Site::acme_dir(site.0), site.0);
-    std::fs::read_to_string(conf).ok()
-}
-
-/// Where acme.sh puts the challenge files of `site`, if it tracks the site.
-fn webroot_of(site: &Site) -> Option<String> {
-    let conf = registration_of(site)?;
-    let line = conf.lines().find_map(|l| l.strip_prefix("Le_Webroot="))?;
-    Some(line.trim_matches('\'').to_string())
-}
-
-/// Issues a certificate for `site` as an older e2sp did, with the site directory;
-/// `env` can make it fail, which leaves the registration.
-fn register_with_site_directory(site: &Site, env: &[(&str, &str)]) {
-    let root = format!("/var/www/html/{}", site.0);
-    let issue = ["--issue", "-d", site.0, "--webroot", &root];
-    let mut acme = Command::new("acme.sh");
-    acme.args(issue).args(["--server", "letsencrypt"]);
-    acme.envs(env.iter().copied()).output().unwrap();
-    assert_eq!(webroot_of(site), Some(root));
-}
-
 /// What e2sp writes for the port 80 block of `site` today, with PHP 8.5.
 fn current_config_of(site: &Site) -> String {
     respawn_static(site);
@@ -1095,30 +1071,6 @@ fn an_old_site_without_certificate_is_as_before_as_root() {
     assert_eq!(rollback(&error), locations);
     assert_eq!((config(), webroot_of(&site)), (old, None));
     assert!(error.recovery.is_empty() && Path::new(&ssl_dir).exists());
-}
-
-/// Another config of the host, which nginx has loaded; gone on drop.
-struct OtherConfig(Option<TestFile>);
-
-impl OtherConfig {
-    /// Loads it.
-    fn load(text: &str) -> Self {
-        let path = format!("{CONF_D}/e2sp-test-other.conf");
-        let mut file = None;
-        support::reload_completely(|| {
-            file = Some(TestFile::create(path, text));
-            reload_nginx();
-        });
-        Self(file)
-    }
-}
-
-impl Drop for OtherConfig {
-    /// Has nginx forget it.
-    fn drop(&mut self) {
-        self.0.take();
-        reload_nginx();
-    }
 }
 
 /// Every address on which nginx serves the site must serve the challenges; what
@@ -1473,14 +1425,6 @@ fn last_reload_fails() -> Stubs {
     Stubs::nginx("-s reload", 3, NGINX_FAILS)
 }
 
-/// Gives the registration of `site` another line for the webroot.
-fn set_webroot_line(site: &Site, line: &str) {
-    let now = format!("Le_Webroot='{}'", webroot_of(site).unwrap());
-    let conf = registration_of(site).unwrap();
-    let path = format!("{}/{}.conf", Site::acme_dir(site.0), site.0);
-    std::fs::write(path, conf.replace(&now, line)).unwrap();
-}
-
 /// An `--ssl` that ended before it could move the registration out of the site: the
 /// next one does it, although it has nothing else to do. It asks nginx for nothing
 /// once that is done.
@@ -1532,9 +1476,91 @@ fn a_repeated_ssl_settles_what_is_left_of_the_renewals_as_root() {
     let outside = format!("{CHALLENGE_ROOT}/.well-known/acme-challenge");
     let link = format!("{root}/.well-known/acme-challenge");
     std::os::unix::fs::symlink(outside, link).unwrap();
-    updated(&e2sp(&ssl));
+    let document = document(&e2sp(&ssl));
+    assert_eq!(document.error, None);
+    assert_left_to_migration(&site, &document.warnings, "challenge_dir_exposed");
     assert_eq!(webroot_of(&site).as_ref(), Some(&root));
     assert_eq!(std::fs::read_to_string(config_of(&site)).unwrap(), mixed);
+}
+
+/// Asserts that the only warning is `code`, about the registration of `site`, and that
+/// it names `migrate-acme`.
+fn assert_left_to_migration(site: &Site, warnings: &[json::Warning], code: &str) {
+    let [warning] = warnings else {
+        panic!("{warnings:?}");
+    };
+    let conf = format!("{}/{}.conf", Site::acme_dir(site.0), site.0);
+    assert_eq!((&*warning.code, &warning.path), (code, &Some(conf)));
+    let command = format!("run: sudo e2sp migrate-acme {}", site.0);
+    assert!(warning.message.ends_with(&command), "{warning:?}");
+}
+
+/// `--ssl` on a site with HTTPS from an older e2sp, or with an edited config: still
+/// "nothing to change" and exit 0, but the command that is needed is named. As told, it
+/// brings the site in order, and then there is no word.
+#[test]
+#[ignore]
+fn a_repeated_ssl_names_the_migration_that_a_site_needs_as_root() {
+    let _root = root_test_lock();
+    if !may_run("a_repeated_ssl_names_the_migration_that_a_site_needs_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-migrate.e2sp.test");
+    let ssl = update_args(&site, &["--ssl"]);
+    let ssl_of = |code: Option<&str>| {
+        let before = (
+            std::fs::read(config_of(&site)).unwrap(),
+            registration_of(&site),
+        );
+        let out = e2sp(&ssl);
+        let document = document(&out);
+        assert_eq!(document.error, None);
+        assert_eq!(endings(&document.result.unwrap()), [("ssl", "unchanged")]);
+        match code {
+            Some(code) => assert_left_to_migration(&site, &document.warnings, code),
+            None => assert_eq!(document.warnings, []),
+        }
+        let after = (
+            std::fs::read(config_of(&site)).unwrap(),
+            registration_of(&site),
+        );
+        assert_eq!(after, before);
+        out
+    };
+    respawn_legacy_https(&site);
+    golden_test(&golden_dir(), E2SP, |golden| {
+        let out = ssl_of(Some("challenge_dir_exposed"));
+        golden.check("ssl-needs-migration", 0, &out);
+    });
+    let old = legacy_https_config_of(&site);
+    let edited = old.replace("# Serve ACME challenges", "# mine");
+    load_config(&site, &edited);
+    ssl_of(Some("challenge_dir_exposed"));
+
+    // An old config from a backup: its renewals fail.
+    load_config(&site, &old);
+    assert!(e2sp(&["migrate-acme", site.0]).status.success());
+    ssl_of(None);
+    load_config(&site, &old);
+    ssl_of(Some("challenge_not_served"));
+    // An edited one that nginx serves was moved after nginx had been asked.
+    let current = legacy_https_to_current(&site);
+    load_config(&site, &current.replace("# Serve ACME challenges", "# mine"));
+    ssl_of(None);
+
+    // Another open directory, with the current config: the same words as `activate`.
+    load_config(&site, &current);
+    set_webroot_line(&site, "Le_Webroot='/var/www/html'");
+    let told = document(&ssl_of(Some("challenge_dir_exposed"))).warnings;
+    let activate = e2sp(&["activate", site.0, "--json"]);
+    let activate: serde_json::Value = serde_json::from_slice(&activate.stdout).unwrap();
+    assert_eq!(activate["warnings"][0]["message"], *told[0].message);
+}
+
+/// Has e2sp bring the config of `site` up to date; its text.
+fn legacy_https_to_current(site: &Site) -> String {
+    assert!(e2sp(&["migrate-acme", site.0]).status.success());
+    std::fs::read_to_string(config_of(site)).unwrap()
 }
 
 /// What is told after a last reload that failed is enough, in that order.

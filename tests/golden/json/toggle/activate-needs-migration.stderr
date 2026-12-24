@@ -1,0 +1,5 @@
+Attempting to activate site: toggle-acme.e2sp.test
+<DATE> [warn] <PID>: the "listen ... http2" directive is deprecated, use the "http2" directive instead in /etc/nginx/conf.d/toggle-acme.e2sp.test.conf:34
+<DATE> [notice] <PID>: signal process started
+✓ Site 'toggle-acme.e2sp.test' activated successfully.
+⚠ At every renewal of the certificate of 'toggle-acme.e2sp.test' acme.sh writes into a directory where local users can redirect it ('/root/.acme.sh/toggle-acme.e2sp.test_ecc/toggle-acme.e2sp.test.conf'). To end that, run: sudo e2sp migrate-acme toggle-acme.e2sp.test

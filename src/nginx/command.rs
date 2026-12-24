@@ -62,6 +62,9 @@ pub enum ReloadError {
         /// What nginx said, as a [`quoted_block`]; already printed.
         output: String,
     },
+    /// The signal was sent, but Nginx is not seen to have loaded its configuration
+    /// ([`crate::nginx::reload_proof`], the only one that looks).
+    NotLoaded(String),
 }
 
 impl ReloadError {
@@ -83,7 +86,7 @@ impl ReloadError {
     pub fn with_output(&self) -> String {
         match self {
             Self::Refused { message, output } => format!("{message}{output}"),
-            Self::TimedOut(_) | Self::Failed(_) => self.to_string(),
+            Self::TimedOut(_) | Self::Failed(_) | Self::NotLoaded(_) => self.to_string(),
         }
     }
 }
@@ -92,9 +95,10 @@ impl fmt::Display for ReloadError {
     /// The message alone; it says which case it is.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::TimedOut(message) | Self::Failed(message) | Self::Refused { message, .. } => {
-                f.write_str(message)
-            }
+            Self::TimedOut(message)
+            | Self::Failed(message)
+            | Self::NotLoaded(message)
+            | Self::Refused { message, .. } => f.write_str(message),
         }
     }
 }

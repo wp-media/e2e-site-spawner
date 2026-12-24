@@ -7,6 +7,10 @@
 /// exact text.
 pub mod challenge;
 
+/// Whether the text of a site config proves that renewals work, for a site that Nginx
+/// does not serve.
+pub mod challenge_proof;
+
 /// Runs the `nginx` program under a time limit.
 mod command;
 
@@ -19,6 +23,9 @@ pub mod conf_scan;
 
 /// Which configs use a directory that is to be removed.
 pub mod dir_use;
+
+/// Which directives do not change what e2sp's locations for ACME challenges answer.
+mod harmless;
 
 /// Whether e2sp's HTTPS block in a site config is active (parsed, not
 /// searched).
@@ -37,6 +44,9 @@ pub mod managed;
 
 /// Detection and rewriting of the PHP-FPM version in existing site configs.
 pub mod php_fpm;
+
+/// A reload after which Nginx is known to run the configuration on the disk.
+pub mod reload_proof;
 
 /// Whether the text of a `server` block has to do with a site.
 pub mod site_tie;

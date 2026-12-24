@@ -5,7 +5,7 @@ use std::path::Path;
 
 use clap::ArgMatches;
 
-use crate::cli::args::{lock_wait, site_name};
+use crate::cli::args::{lock_wait, optional_site_name};
 use crate::cli::outcome::{CommandError, ErrorCode};
 use crate::constants::HOST_LOCK_PATH;
 use crate::utils::host_lock::{LockError, with_lock};
@@ -29,7 +29,8 @@ pub fn with_host_lock<T>(
     args: &ArgMatches,
     work: impl FnOnce() -> Result<T, CommandError>,
 ) -> Result<T, CommandError> {
-    let task = format!("{command} {}", site_name(args));
+    let words = std::iter::once(command).chain(optional_site_name(args));
+    let task = words.collect::<Vec<_>>().join(" ");
     let path = Path::new(HOST_LOCK_PATH);
     with_lock(path, &task, lock_wait(args), work).unwrap_or_else(|e| Err(refusal(&e)))
 }

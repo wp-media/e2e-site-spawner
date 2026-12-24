@@ -77,6 +77,48 @@ impl ConfigFiles {
         Ok(())
     }
 
+    /// What counts for every site: the directives of `http`, from whichever file, blocks
+    /// like `server` included, but not what is in those (pure).
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::included`].
+    pub(super) fn for_all_sites(&self) -> Result<Vec<&Directive>, String> {
+        let mut found = Vec::new();
+        self.each_top_file(|content| self.add_for_all_sites(content, false, 0, &mut found))?;
+        Ok(found)
+    }
+
+    /// [`Self::for_all_sites`] in `content`.
+    ///
+    /// # Arguments
+    ///
+    /// * `in_http` - `content` is in the `http` block.
+    /// * `depth` - See [`Self::included`].
+    fn add_for_all_sites<'a>(
+        &'a self,
+        content: &'a [Directive],
+        in_http: bool,
+        depth: usize,
+        found: &mut Vec<&'a Directive>,
+    ) -> Result<(), String> {
+        for directive in content {
+            match (directive.words.as_slice(), &directive.block) {
+                ([name, mask], None) if name == "include" => {
+                    for file in self.included(mask, depth)? {
+                        self.add_for_all_sites(file, in_http, depth + 1, found)?;
+                    }
+                }
+                ([name], Some(inner)) if name == "http" => {
+                    self.add_for_all_sites(inner, true, depth, found)?;
+                }
+                _ if in_http => found.push(directive),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// The files of an `include`.
     ///
     /// # Arguments
@@ -120,7 +162,7 @@ fn matches_mask(path: &str, mask: &str) -> bool {
 
 /// The directives of a file. Half a file is read as if the braces that are missing
 /// were there.
-fn parse(text: &str) -> Vec<Directive> {
+pub(super) fn parse(text: &str) -> Vec<Directive> {
     let mut words = Vec::new();
     let mut current = Vec::new();
     // The blocks around `current`: the directives before each, and its words.
@@ -249,6 +291,25 @@ mod tests {
         ]);
         assert_eq!(read(&files).unwrap(), "a{c}|dxe");
         assert_eq!(read(&dump(&[])).unwrap(), "");
+    }
+
+    #[test]
+    fn what_counts_for_all_sites_is_found_in_every_file() {
+        let main = "user x; events { a; } stream { b; } http { c; include d/*; server { x; } }";
+        let files = dump(&[
+            ("/n/nginx.conf", main),
+            ("/n/d/1", "d; server { x; include y; } map $a $b { x y; }"),
+            ("/n/d/2", "e; include y;"),
+            ("/n/y", "y;"),
+        ]);
+        let found = files.for_all_sites().unwrap();
+        let names: Vec<_> = found.iter().map(|d| d.words[0].as_str()).collect();
+        assert_eq!(names, ["c", "d", "server", "map", "e", "y", "server"]);
+        let itself = dump(&[
+            ("/n/nginx.conf", "http { include x; }"),
+            ("/n/x", "include x;"),
+        ]);
+        assert!(itself.for_all_sites().is_err());
     }
 
     /// Nginx loads no such config; this must end all the same.

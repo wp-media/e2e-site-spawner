@@ -18,6 +18,7 @@
 //! - `deactivate` - Temporarily disable site access
 //! - `activate` - Re-enable deactivated sites
 //! - `update` - Switch the PHP-FPM version, add WordPress and/or SSL to an existing site
+//! - `migrate-acme` - Move the ACME challenges of older sites out of their directories
 //! - `list` - Show every site configured on the server
 
 use std::time::Duration;
@@ -26,8 +27,8 @@ use clap::builder::styling::{AnsiColor, Effects, Styles};
 use clap::{Arg, ArgMatches, ColorChoice, Command};
 
 use crate::constants::{
-    DEFAULT_PHP_VERSION, DEFAULT_SETUP_PROFILE, E2SP_CONFIG_PATH, HOST_LOCK_MAX_WAIT,
-    HOST_LOCK_WAIT, WP_CLI_PATH,
+    ACME_CHALLENGE_ROOT, DEFAULT_PHP_VERSION, DEFAULT_SETUP_PROFILE, E2SP_CONFIG_PATH,
+    HOST_LOCK_MAX_WAIT, HOST_LOCK_WAIT, MIGRATION_TIMEOUT, WP_CLI_PATH,
 };
 use crate::utils::php::PhpVersion;
 use crate::utils::setup_profile::validate_profile_name;
@@ -137,6 +138,12 @@ const WAIT_ARG: &str = "wait";
 ///   update on its own), `--profile <NAME>` (setup
 ///   profile, same rules as on `spawn`; requires `--setup`), `--json`
 ///   (machine-readable)
+///
+/// #### `migrate-acme`
+/// Has acme.sh put its challenge files outside the site directory, for sites that got
+/// HTTPS from an older e2sp:
+/// - **Optional**: Site name; without it every site that e2sp manages
+/// - **Options**: `--json` (machine-readable)
 ///
 /// #### `list`
 /// Shows every configured site with its status, SSL, WordPress, PHP version
@@ -386,6 +393,27 @@ pub fn build_cli() -> Command {
                 .arg(wait_arg()),
         )
         .subcommand(
+            Command::new("migrate-acme")
+                .about("Moves the ACME challenges of older sites out of their directories")
+                .long_about(format!("Has acme.sh put the challenge files for certificate renewals into {ACME_CHALLENGE_ROOT} instead of the site directory, where local users can redirect what it writes as root. Only sites that got HTTPS from an older e2sp need it: run it once after the upgrade. Changes the site's Nginx config, checks that Nginx serves the new directory, and only then changes acme.sh's record. No certificate is requested, and renewals work at every moment. An edited Nginx config is never changed: the lines to add are printed unless it serves the directory already. A deactivated site moves only if its config proves that renewals will work; else activate it first. At the end acme.sh's records are read again, and other domains for which acme.sh writes below /var/www are named (not with a site name). One failure does not stop the other sites (exit 1 at the end). Safe to repeat: a site that is in order is only checked. Begins with no further site after {} minutes; run it again for the rest", MIGRATION_TIMEOUT.as_secs() / 60))
+                .after_help("EXAMPLES:\n    \
+                    e2sp migrate-acme                                 # Every site that e2sp manages\n    \
+                    e2sp migrate-acme example.e2e.rocketlabsqa.ovh    # Only this one\n    \
+                    e2sp migrate-acme --json                          # For scripts: one JSON document on stdout\n\n\
+                    OUTPUT FORMAT:\n    \
+                    One line per site: moved, nothing to change, or what is wrong; then how many ended how\n\n\
+                    JSON OUTPUT (--json):\n    \
+                    result.sites    site, status (changed, unchanged, failed, skipped), code, state, messages of each\n    \
+                    error.recovery  the command to run again, if that is all it takes; else a person must look at the failed sites\n    \
+                    warnings        renewals that may fail, and other domains for which acme.sh writes below /var/www; ok can be true\n    \
+                    Full reference: README, \"Use from scripts and agents\"")
+                .arg(
+                    site_name_arg("The only site to move; all sites if it is not given").required(false),
+                )
+                .arg(json_arg())
+                .arg(wait_arg()),
+        )
+        .subcommand(
             Command::new("list")
                 .about("Lists all configured sites on the server")
                 .long_about("Displays a comprehensive list of all sites configured on this server, showing their status, \
@@ -477,10 +505,19 @@ fn parse_profile_name(name: &str) -> Result<String, String> {
 ///
 /// # Arguments
 ///
-/// * `matches` - The matches of any subcommand but `list`.
+/// * `matches` - The matches of any subcommand but `list` and `migrate-acme`.
 pub fn site_name(matches: &ArgMatches) -> &str {
     // Invariant: clap requires it.
     matches.get_one::<String>("site_name").unwrap()
+}
+
+/// The `SITE_NAME` of any command, if it was given.
+///
+/// # Arguments
+///
+/// * `matches` - The matches of a subcommand that can have one.
+pub fn optional_site_name(matches: &ArgMatches) -> Option<&str> {
+    matches.get_one::<String>("site_name").map(String::as_str)
 }
 
 /// `--wait <SECONDS>`, for every command that takes the host lock.
@@ -559,6 +596,21 @@ mod tests {
                 assert_eq!(error.kind(), ErrorKind::ValueValidation, "{bad}");
             }
         }
+    }
+
+    #[test]
+    fn migrate_acme_takes_one_site_or_none() {
+        for (args, expected) in [
+            (&["migrate-acme"][..], None),
+            (&["migrate-acme", "X.com", "--wait", "5"], Some("x.com")),
+        ] {
+            let matches = parse(args).expect("valid");
+            let (_, args) = matches.subcommand().expect("subcommand");
+            assert_eq!(optional_site_name(args), expected);
+            let wait = if expected.is_some() { 5 } else { 2470 };
+            assert_eq!(lock_wait(args).as_secs(), wait);
+        }
+        assert!(parse(&["migrate-acme", "a.com", "b.com"]).is_err());
     }
 
     #[test]

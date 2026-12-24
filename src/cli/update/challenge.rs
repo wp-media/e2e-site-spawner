@@ -13,9 +13,10 @@ use std::path::Path;
 use super::Host;
 use super::nginx::{Fallback, NginxHost, read_nginx_config_backup, restore_nginx_config};
 use crate::cli::outcome::{ErrorCode, RollbackStep, SiteState, StepCode};
+use crate::cli::renewal::how_to_add_locations;
 use crate::cli::update_steps::StepError;
 use crate::constants::{ACME_CHALLENGE_ROOT, CHALLENGE_LIVE_TIMEOUT};
-use crate::nginx::challenge::{ChallengeLocations, LocationText, lines_to_add, with_locations};
+use crate::nginx::challenge::{ChallengeLocations, LocationText, with_locations};
 use crate::nginx::config::NginxConfig;
 use crate::nginx::overwrite_nginx_file;
 use crate::utils::challenge_check::{NotServed, check_served_to_ca};
@@ -46,7 +47,7 @@ impl ChallengeHost for Host {
 /// The locations that this run has added to the site's config, as long as they are
 /// there, and what is known against the ones it has.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct AddedLocations {
+pub(in crate::cli) struct AddedLocations {
     /// What the config had before; `None`: nothing was added, or it is taken back.
     before: Option<ChallengeLocations>,
     /// Why Nginx was not seen to serve the locations of a current config.
@@ -54,6 +55,14 @@ pub(super) struct AddedLocations {
 }
 
 impl AddedLocations {
+    /// Those that somebody has just added to a config that had the locations `before`.
+    pub(in crate::cli) fn to(before: ChallengeLocations) -> Self {
+        Self {
+            before: Some(before),
+            doubt: None,
+        }
+    }
+
     /// Whether they are in the config.
     pub(super) fn are_there(&self) -> bool {
         self.before.is_some()
@@ -99,7 +108,7 @@ impl AddedLocations {
     ///
     /// `Unchanged` if nothing had been added; `RolledBack` if Nginx runs without
     /// them; else, reported, `Partial`.
-    pub(super) fn take_back(
+    pub(in crate::cli) fn take_back(
         &mut self,
         host: &impl NginxHost,
         nginx_config: &NginxConfig,
@@ -232,7 +241,7 @@ fn add_locations(
 /// # Returns
 ///
 /// `None` if its port 80 block was edited.
-fn with_new_locations(config: &str, site_root: &str) -> Option<String> {
+pub(in crate::cli) fn with_new_locations(config: &str, site_root: &str) -> Option<String> {
     let wanted = ChallengeLocations::of(config, site_root).migrated()?;
     with_locations(config, site_root, wanted)
 }
@@ -324,9 +333,9 @@ fn ask(
             "✗ SSL cannot be enabled for site '{site_name}': Nginx does not serve ACME challenges from '{ACME_CHALLENGE_ROOT}': {why}"
         ));
         error_line(&format!("  {meaning}"));
-        error_line("  Every `server` block that answers for the site needs these lines, in place of any other location for '/.well-known/acme-challenge/':");
-        error_line(lines_to_add(&nginx_config.root).trim_end());
-        error_line("  Add them, run `sudo nginx -t && sudo systemctl reload nginx`, then retry.");
+        for line in how_to_add_locations(&nginx_config.root) {
+            error_line(&line);
+        }
         ErrorCode::ChallengeNotServed
     })
 }
@@ -337,6 +346,7 @@ mod tests {
     use super::*;
     use crate::cli::update_steps::StepFailure;
     use crate::nginx::ReloadError;
+    use crate::nginx::challenge::lines_to_add;
     use crate::nginx::config::{ConfigCheckError, NginxProtocol};
     use crate::nginx::php_fpm::set_php_version;
     use crate::utils::diag::{take_error_lines, take_undone};

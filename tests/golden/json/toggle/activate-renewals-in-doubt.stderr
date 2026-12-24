@@ -1,0 +1,5 @@
+Attempting to activate site: toggle-acme.e2sp.test
+<DATE> [warn] <PID>: the "listen ... http2" directive is deprecated, use the "http2" directive instead in /etc/nginx/conf.d/toggle-acme.e2sp.test.conf:34
+<DATE> [notice] <PID>: signal process started
+✓ Site 'toggle-acme.e2sp.test' activated successfully.
+⚠ Renewals of the certificate of 'toggle-acme.e2sp.test' ('/root/.acme.sh/toggle-acme.e2sp.test_ecc/toggle-acme.e2sp.test.conf') may fail: acme.sh puts the challenge files into '/var/lib/e2sp/acme', and the site's Nginx config does not prove that they are served from there: it has the lines of an older e2sp. To check and repair that, run: sudo e2sp migrate-acme toggle-acme.e2sp.test

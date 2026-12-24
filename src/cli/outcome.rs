@@ -124,6 +124,10 @@ codes! {
         /// Nginx does not serve the directory in which acme.sh would put the
         /// challenge files, so no certificate was asked for.
         ChallengeNotServed = "challenge_not_served",
+        /// Of a site of `migrate-acme`: acme.sh still writes into an open directory: one
+        /// that is not the site's, or the site's again, as acme.sh has written its old
+        /// record back.
+        ChallengeDirExposed = "challenge_dir_exposed",
         /// WordPress was not downloaded or not extracted.
         WordpressDownloadFailed = "wordpress_download_failed",
         /// A step of `--setup` failed.
@@ -144,6 +148,8 @@ codes! {
         DeleteIncomplete = "delete_incomplete",
         /// Several things `update` was asked for failed.
         UpdateFailed = "update_failed",
+        /// `migrate-acme` failed for a site, or had no time left for one.
+        MigrationIncomplete = "migration_incomplete",
     }
 }
 
@@ -627,6 +633,62 @@ pub struct ToggleReport {
     pub changed: bool,
 }
 
+/// What became of one site of `migrate-acme` (`result.sites[]`).
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct MigrationReport {
+    /// Site name.
+    pub site: String,
+    /// `Changed`, `Unchanged`, `Failed` or `Skipped` (not begun: no time left).
+    pub status: StepStatus,
+    /// Why it `Failed`.
+    pub code: Option<ErrorCode>,
+    /// If it `Failed`: what is left of this run's changes to it. The state of the
+    /// error is no answer to that, as every site that was moved makes it `partial`.
+    pub state: Option<SiteState>,
+    /// The same for people, and what was left alone.
+    messages: Vec<SafeText>,
+    /// Not in the document: running the command again is all that this site needs, so
+    /// `error.recovery` has it.
+    #[serde(skip)]
+    pub needs_repeat: bool,
+}
+
+impl MigrationReport {
+    /// The report on `site`.
+    ///
+    /// # Arguments
+    ///
+    /// * `site`, `status`, `code` - See the fields.
+    /// * `text` - Lines for people, maybe untrusted.
+    pub fn new(site: &str, status: StepStatus, code: Option<ErrorCode>, text: &str) -> Self {
+        let unmarked = text
+            .split('\n')
+            .map(|line| line.strip_prefix("✗ ").unwrap_or(line));
+        let unmarked: Vec<_> = unmarked.collect();
+        Self {
+            site: site.to_string(),
+            status,
+            code,
+            state: None,
+            messages: SafeText::lines(&unmarked.join("\n")),
+            needs_repeat: false,
+        }
+    }
+
+    /// Makes it a failure, whatever it was. What it says already stays.
+    ///
+    /// # Arguments
+    ///
+    /// * `code` - Why.
+    /// * `text` - See [`Self::new`]; added.
+    pub fn fail(&mut self, code: ErrorCode, text: &str) {
+        let failed = Self::new(&self.site, StepStatus::Failed, Some(code), text);
+        self.status = failed.status;
+        self.code = failed.code;
+        self.messages.extend(failed.messages);
+    }
+}
+
 /// `result`, by command.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
@@ -644,6 +706,11 @@ pub enum Report {
     Toggle(ToggleReport),
     /// `update`.
     Update(Box<UpdateReport>),
+    /// `migrate-acme`.
+    Migration {
+        /// Every site that was to be moved, sorted by name.
+        sites: Vec<MigrationReport>,
+    },
 }
 
 /// What a command reports besides an error: also a part of [`CommandError`].
@@ -714,7 +781,8 @@ pub struct CommandError {
     /// What this run left behind.
     state: SiteState,
     /// Shell commands that finish or undo what this run touched, or that make a
-    /// repeat possible (`wordpress_incomplete`).
+    /// repeat possible (`wordpress_incomplete`), or the repeat itself if that is all it
+    /// takes (`migration_incomplete`).
     recovery: Vec<String>,
     /// The rollback's steps, in the order they ran; `None` without a rollback.
     rollback: Option<Vec<RollbackStep>>,

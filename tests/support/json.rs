@@ -211,6 +211,60 @@ pub enum PasswordSource {
     Profile,
 }
 
+/// `result` of `migrate-acme`.
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MigrationResult {
+    pub sites: Vec<Migration>,
+}
+
+/// One entry of its `sites`.
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Migration {
+    pub site: String,
+    pub status: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub code: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub state: Option<String>,
+    pub messages: Vec<String>,
+}
+
+impl MigrationResult {
+    /// Checks the rules for `sites`: sorted, `code` and `state` exactly for a site that
+    /// failed, and a text for each that is not in order.
+    ///
+    /// # Panics
+    ///
+    /// When one is broken.
+    pub fn assert_valid(&self) {
+        assert!(self.sites.is_sorted_by(|a, b| a.site < b.site), "{self:?}");
+        for site in &self.sites {
+            let known = ["changed", "unchanged", "failed", "skipped"];
+            assert!(known.contains(&&*site.status), "{site:?}");
+            let failed = site.status == "failed";
+            assert_eq!(site.code.is_some(), failed, "{site:?}");
+            assert_eq!(site.state.is_some(), failed, "{site:?}");
+            if let (Some(code), Some(state)) = (&site.code, &site.state) {
+                assert_published("error", code);
+                assert_state(state);
+            }
+            let in_order = ["changed", "unchanged"].contains(&&*site.status);
+            assert!(in_order || !site.messages.is_empty(), "{site:?}");
+            site.messages.iter().for_each(|line| assert_text(line));
+        }
+    }
+
+    /// The names of the sites that are not in order.
+    pub fn left(&self) -> Vec<&str> {
+        let left = self.sites.iter();
+        left.filter(|site| ["failed", "skipped"].contains(&&*site.status))
+            .map(|site| &*site.site)
+            .collect()
+    }
+}
+
 /// Every subcommand of the program `e2sp`, as its `--help` lists them.
 ///
 /// # Panics
@@ -268,8 +322,13 @@ fn assert_error(error: &ErrorObject) {
     assert_published("error", &error.code);
     assert_text(&error.message);
     error.details.iter().for_each(|line| assert_text(line));
+    assert_state(&error.state);
+}
+
+/// Checks that `state` is one of the published values.
+fn assert_state(state: &str) {
     let states = ["unchanged", "rolled_back", "partial"];
-    assert!(states.contains(&error.state.as_str()), "{}", error.state);
+    assert!(states.contains(&state), "{state}");
 }
 
 /// Checks that `code` is in the published list.

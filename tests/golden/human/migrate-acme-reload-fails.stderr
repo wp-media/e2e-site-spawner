@@ -1,0 +1,3 @@
+nginx: injected
+✗ Site 'golden-move-a.e2sp.test': Nginx reload failed with status: exit status: 1
+✗ Not in order: golden-move-a.e2sp.test. The cause is given for each site: solve it, then run this again.

@@ -18,7 +18,7 @@ use crate::utils::diag::{
 use crate::utils::term::{err, out};
 
 /// Runs the nginx program. A trait, so that the tests can make it fail.
-pub(super) trait NginxHost {
+pub(in crate::cli) trait NginxHost {
     /// See [`validate_nginx_configuration`].
     fn check(&self) -> Result<(), ConfigCheckError>;
     /// See [`reload_nginx`].
@@ -582,7 +582,7 @@ pub(super) fn read_nginx_config_backup(nginx_config: &NginxConfig) -> Result<Str
 ///
 /// * `Ok(())` - The file holds the original contents again
 /// * `Err(())` - The write failed (reported as CRITICAL)
-pub(super) fn restore_nginx_config(
+pub(in crate::cli) fn restore_nginx_config(
     nginx_config: &NginxConfig,
     original_nginx_config: &str,
 ) -> Result<(), ()> {

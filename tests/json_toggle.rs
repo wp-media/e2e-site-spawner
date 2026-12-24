@@ -27,7 +27,9 @@ use nix::sys::signal::Signal;
 use golden::{directory_problems, golden_test};
 use json::{Document, ErrorObject, ListResult, RollbackStep, ToggleResult};
 use spawn_env::*;
-use support::{e2e_image_or_skip, root_test_lock, wait_for_pending_reloads};
+use support::{
+    CHALLENGE_ROOT, e2e_image_or_skip, fake_acme_or_skip, root_test_lock, wait_for_pending_reloads,
+};
 
 /// Both commands, in an order that starts with an active site.
 const COMMANDS: [&str; 2] = ["deactivate", "activate"];
@@ -663,4 +665,86 @@ fn unchanged_toggle_is_partial_when_nginx_fails_as_root() {
         recover(&error);
         assert_served(site.0, false);
     });
+}
+
+/// `activate` names `migrate-acme` for a certificate whose renewals write into the site,
+/// or may fail. It says so from files alone: acme.sh is never run and need not be there.
+/// The site is activated all the same, and one in order gets no word.
+#[test]
+#[ignore]
+fn activate_names_the_migration_that_a_site_needs_as_root() {
+    let _root = root_test_lock();
+    let test = "activate_names_the_migration_that_a_site_needs_as_root";
+    if !image_or_skip(test) || !fake_acme_or_skip(test) {
+        return;
+    }
+    let guard = Site::fresh("toggle-acme.e2sp.test");
+    let site = guard.0;
+    let new = respawn_legacy_https(&guard);
+    let old = legacy_https_config_of(&guard);
+    let conf = format!("{}/{site}.conf", Site::acme_dir(site));
+    let watched = || Stubs::new().with("acme.sh", "echo \"$*\" >>\"$dir/acme\"; exit 1");
+    let activate = |expected: Option<&str>| {
+        let stubs = watched();
+        let registration = registration_of(&guard);
+        // Without a word: nobody can migrate it while it is deactivated.
+        let out = toggle("deactivate", site);
+        assert_done("deactivate", &out, result(site, Some(false), true));
+        let out = stubs.e2sp(&["activate", site, "--json"]);
+        assert!(!stubs.0.path().join("acme").exists(), "asked acme.sh");
+        assert_eq!(registration_of(&guard), registration);
+        let document = document("activate", &out);
+        assert_eq!(document.result, Some(result(site, Some(true), true)));
+        let warnings = document.warnings.iter();
+        let warnings: Vec<_> = warnings.map(|w| (&*w.code, w.path.as_deref())).collect();
+        let expected: Vec<_> = expected.iter().map(|code| (*code, Some(&*conf))).collect();
+        assert_eq!(warnings, expected);
+        for warning in &document.warnings {
+            let command = format!("run: sudo e2sp migrate-acme {site}");
+            assert!(warning.message.ends_with(&command), "{warning:?}");
+        }
+        out
+    };
+    let outside = || set_webroot_line(&guard, &format!("Le_Webroot='{CHALLENGE_ROOT}'"));
+    golden_test(&golden_dir(), E2SP, |golden| {
+        let out = activate(Some("challenge_dir_exposed"));
+        golden.check("activate-needs-migration", 0, &out);
+        // The same for a repeat that has nothing to do, and without any acme.sh.
+        let path = [("PATH", PATH_WITHOUT_ACME)];
+        let again = e2sp_with(&["activate", site, "--json"], &path);
+        assert_eq!(document("activate", &again).warnings.len(), 1);
+
+        // As told; then the site is in order.
+        assert!(e2sp(&["migrate-acme", site]).status.success());
+        activate(None);
+
+        // An old config from a backup, and an HTTPS block without the lines.
+        load_config(&guard, &old);
+        outside();
+        let out = activate(Some("challenge_not_served"));
+        golden.check("activate-renewals-in-doubt", 0, &out);
+    });
+    let http = new.find("######E2SP-HTTPS").unwrap();
+    let lines = "    location ^~ /.well-known/acme-challenge/ {";
+    let edited = new[http..].replacen(lines, "    location ^~ /other/ {", 1);
+    load_config(&guard, &format!("{}{edited}", &new[..http]));
+    activate(Some("challenge_not_served"));
+    load_config(&guard, &new);
+    activate(None);
+    // Somebody else's choice.
+    set_webroot_line(&guard, "Le_Webroot='dns_cf'");
+    activate(None);
+
+    // Refused or undone: no word about renewals.
+    set_webroot_line(&guard, &format!("Le_Webroot='/var/www/html/{site}'"));
+    assert!(e2sp(&["deactivate", site]).status.success());
+    let out = Stubs::nginx("-t", 2, NGINX_FAILS).e2sp(&["activate", site, "--json"]);
+    failed("activate", &out, "nginx_config_failed", "rolled_back");
+    assert_eq!(document("activate", &out).warnings, []);
+
+    // Without a certificate there is nothing to say.
+    let plain = spawn_static("toggle-plain.e2sp.test");
+    assert!(e2sp(&["deactivate", plain.0]).status.success());
+    let out = toggle("activate", plain.0);
+    assert_done("activate", &out, result(plain.0, Some(true), true));
 }

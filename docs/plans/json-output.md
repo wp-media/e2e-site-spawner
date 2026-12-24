@@ -51,7 +51,7 @@ Every field listed in this contract is always present; "no value" is `null` or `
 | `message` | string | One line for people |
 | `details` | string array | More lines for people |
 | `state` | string | `unchanged`: this run changed nothing. `rolled_back`: it changed something, and all of it is undone. `partial`: a change remains (wanted or not), or e2sp cannot prove otherwise. **When in doubt: `partial`**. Five harmless leftovers never count: see below |
-| `recovery` | string array | Shell commands, to run as root in order, that finish or undo **only what this run touched** (one exception: the invariant below). `[]`: nothing to run, or a person must look |
+| `recovery` | string array | Shell commands, to run as root in order, that finish or undo **only what this run touched** (one exception: the invariant below), or that repeat the run, if that is all it takes (`migration_incomplete`). `[]`: nothing to run, or a person must look |
 | `rollback` | array or null | `[{step, ok, message}]` in execution order; `null` when no rollback ran |
 
 **Not counted in `state` (decided):** `unchanged` and `rolled_back` ignore exactly these five harmless leftovers:
@@ -64,7 +64,7 @@ Every field listed in this contract is always present; "no value" is `null` or `
 
 **Invariant: e2sp's rollback and `recovery` never destroy anything this run did not create.** So a failed spawn names its exact leftovers, e.g. `rm -r /var/www/html/<site>`, and never `e2sp delete --force`: that removes everything carrying the name, including an acme.sh registration that existed before. (`delete` itself removes what the user asked for; its recovery may repeat that command.) If others than root can replace the site directory or one above it (open modes of `/var/www/html`), there is no command for it: `rm -r` goes by path, so root would remove whatever they have put there since. A person must look.
 
-**One exception (decided): `wordpress_incomplete`**, the only `unchanged` with `recovery`. The command deletes the tables that an earlier, interrupted `core install` left, as `--setup` can never work before that. It is only given if the database has nothing but tables of WordPress itself, all empty (no routine, event or trigger either), the site's account may see all of it, and no other site may use it ([J5.3](#j53-update---setup---json)). Not noticed, accepted: rows that another session has not committed yet, and rows of a MyISAM table whose index file is damaged. e2sp never runs it itself.
+**One exception (decided): `wordpress_incomplete`**, with `migration_incomplete` the only `unchanged` with `recovery`. The command deletes the tables that an earlier, interrupted `core install` left, as `--setup` can never work before that. It is only given if the database has nothing but tables of WordPress itself, all empty (no routine, event or trigger either), the site's account may see all of it, and no other site may use it ([J5.3](#j53-update---setup---json)). Not noticed, accepted: rows that another session has not committed yet, and rows of a MyISAM table whose index file is damaged. e2sp never runs it itself.
 
 **Run `recovery` immediately, before any other run for this name; otherwise discard it.** Later, the same path or database name can belong to a new site, and the database that `wordpress_incomplete` empties can hold a finished one.
 
@@ -228,6 +228,7 @@ In the examples `e2sp_version` is illustrative, `details` and `messages` are sho
 | `activate`, `deactivate` | `site`, `exists`, `active` (null if no such site), `changed`. `deactivate` of an unknown site exits 0, as before, with `exists: false`; `activate` of one is `site_not_found`. |
 | `delete` | `site`, `existed` (`false` only if nothing of the site exists), `steps`; `status`: `removed`, `absent`, `kept` (left on purpose), `failed` |
 | `update` | `site`, `url`, `php_version`, `ssl`, `steps`, `wordpress`; `status`: `changed`, `unchanged`, `undone`, `failed`, `skipped`. Details in [J5.2](#j52-update---json) and [J5.3](#j53-update---setup---json) |
+| `migrate-acme` | `sites`: `[{site, status, code, state, messages}]`; `status`: `changed`, `unchanged`, `failed`, `skipped`. Details in [J7](#j7-migrate-acme---json) |
 
 `steps` is `[{step, status, code, messages}]` in execution order for both; `code` is an error code when `status` is `failed`, the reason when it is `kept` ([kept codes](#codes)), else `null`; both have `messages`. **`absent`**: it was not there, the goal is reached. **`skipped`**: wanted, but not done (e.g. because an earlier step failed), the goal is not reached. Never use one for the other: one consumer reads the `steps` of all commands. **`kept` is no failure**: the thing is, or may be, there, `ok` stays `true`, and a consumer that needs everything gone must look for it. A step code can repeat (`delete` removes an active and a deactivated config). `nginx_reload` is listed only when the final `nginx -t` or reload **failed**.
 
@@ -287,6 +288,7 @@ main() -> ExitCode
 | `src/cli/update.rs`, `src/cli/update/*.rs` | `check_update`, `run_parts`; `php.rs`, `ssl.rs`, `wordpress.rs`: the steps; `nginx.rs`: the final nginx result; `failure.rs` (pure): the error of a failed run and its `recovery`; `report.rs`: `result` |
 | `src/cli/update_steps.rs` (pure) | `Records`: outcome, code, state and lines of every part of an `update`, and what was taken back |
 | `src/cli/catch_up.rs` | Check and reload of nginx when nothing had to be changed on the disk (`delete`, the toggles, `update`) |
+| `src/cli/migrate.rs`, `src/cli/migrate/*.rs` | `migrate-acme`: which sites, each site, a last look, `result` and `recovery`; `hint.rs`: the warnings of other commands |
 | `src/cli/recovery.rs` (pure) | `state`, `recovery` and rollback report of a failed `spawn` |
 | `src/utils/term.rs` | `out!`, `out_part!`, `err!` macros |
 | `src/utils/diag.rs` | Thread-local recorder of warnings, error lines and what a step took back |
@@ -575,6 +577,19 @@ Entry `setup`. `installed` and `users`:
 - **Half an administrator:** WordPress counts as installed as soon as its options exist, then come the roles, the user and its role. So the text after such a failure has `wp role reset --all`, `wp user create` and `wp user set-role` for the administrator (`restore_roles_step`, `complete_admin_steps`): run in order they are right in every case. The first one would take capabilities from the standard roles that a plugin added: it is for a new site only.
 - **"Already installed" is proof only as a line of its own** (`check_fresh_install`): WP-CLI repeats the command, title included. As a part of a line without WP-CLI's success line it is `InstallUnknown`.
 - **Lost document:** a reset command for each generated password whose user exists or may exist (`created` not `false`); after `InstallUnknown` also that the user may be missing.
+
+### J7: `migrate-acme --json`
+
+The run is about many sites, so the shape was judged once more before it was published (2026-12-24): can a script or an agent tell which sites are not in order, why, and what to run next?
+
+- **Which:** `result.sites`, sorted by name, one entry for each site that was to be moved, whatever became of it. In order: `changed`, `unchanged`. Not: `failed`, `skipped`. Exit 0 ⇔ all are in order. `[]`: e2sp manages no site.
+- **Why:** `code`, set exactly if `failed`. `error.code` is always `migration_incomplete`, also for one site: as with `delete_incomplete`, a consumer need not count.
+- **`state` per site (added in the review), set exactly if `failed`:** `error.state` is the greatest of all sites, so one site that was moved as wanted makes it `partial`. That hid whether a *failed* site is as before or half changed.
+- **What next:** `error.recovery` is the command of the run itself, or empty. It is there if a repeat brings at least one more site in order without a person: `skipped`; the record written back by acme.sh; the certificate is also for a site that was moved only later in the run, and for none that failed. The whole command and not one per site, so that its success still means "all in order". It is not there for a deactivated site, although the message has two commands: activating it puts a site online that somebody took offline. Nor for `migrate-acme <site>` if its certificate waits for a site that was not asked for: that would move another site, and `messages` have both commands.
+- `recovery` is empty if the run failed before the first site (`nginx_reload_failed`): the reload has just failed, nothing of this run is left, and a repeat does it again.
+- `rollback` is always `null`: its steps do not say of which site they are. `state` does.
+- A foreign domain below `/var/www` is a warning with exit 0: e2sp cannot bring it in order, so the exit code would never become 0. Every warning has a `path` that tells what it is about: a record of acme.sh, or a site's config.
+- The other commands name `migrate-acme` in warnings (`cli::migrate::hint`): `update --ssl` if the config is older or edited, `activate`. Read from files alone: no acme.sh, no nginx, never a failure.
 
 ## Risks
 

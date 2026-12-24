@@ -75,6 +75,11 @@ use crate::utils::term::out;
 ///     .expect("Path validation failed");
 /// ```
 fn get_validated_nginx_path(path: &str) -> Result<PathBuf, FileCreationError> {
+    validated_path(path, &[".conf"])
+}
+
+/// [`get_validated_nginx_path`] for names that end with one of `extensions`.
+fn validated_path(path: &str, extensions: &[&str]) -> Result<PathBuf, FileCreationError> {
     // 1. Validate path isn't empty
     if path.is_empty() {
         return Err(FileCreationError::InvalidPath(
@@ -91,9 +96,10 @@ fn get_validated_nginx_path(path: &str) -> Result<PathBuf, FileCreationError> {
     }
 
     // 3. Validate file extension (should be .conf for nginx)
-    if !path.ends_with(".conf") {
+    if !extensions.iter().any(|extension| path.ends_with(extension)) {
         return Err(FileCreationError::InvalidPath(format!(
-            "File must have .conf extension, got: {}",
+            "File must have {} extension, got: {}",
+            extensions.join(" or "),
             path
         )));
     }
@@ -359,7 +365,8 @@ pub fn append_to_nginx_file(path: &str, content: &str) -> Result<(), FileCreatio
 ///
 /// # Arguments
 ///
-/// * `path` - Path to the `.conf` file; validated like every other helper here.
+/// * `path` - Path to the `.conf` file, or to one that `deactivate` renamed
+///   (`.conf.deactivated`); else validated like every other helper here.
 /// * `content` - New full contents; must not be blank.
 ///
 /// # Returns
@@ -381,7 +388,7 @@ pub fn overwrite_nginx_file(path: &str, content: &str) -> Result<(), FileCreatio
             "Configuration content cannot be empty".to_string(),
         ));
     }
-    let file_path = get_validated_nginx_path(path)?;
+    let file_path = validated_path(path, &[".conf", ".conf.deactivated"])?;
     let meta = existing_regular_file_metadata(&file_path, path)?;
     let tmp_path = temp_sibling_path(&file_path, path)?;
     replace_contents(&file_path, &tmp_path, content.as_bytes(), &meta)
@@ -456,7 +463,9 @@ fn temp_sibling_path(file_path: &Path, display: &str) -> Result<PathBuf, FileCre
     let invalid = || FileCreationError::InvalidPath(format!("Invalid target '{}'", display));
     let dir = file_path.parent().ok_or_else(invalid)?;
     let name = file_path.file_name().ok_or_else(invalid)?.to_string_lossy();
-    Ok(dir.join(temp_file_name(&name, std::process::id(), rand::random())))
+    // That of the active config also for a deactivated one: `delete` finds those.
+    let name = name.strip_suffix(".deactivated").unwrap_or(&name);
+    Ok(dir.join(temp_file_name(name, std::process::id(), rand::random())))
 }
 
 /// Reloads the Nginx service to apply configuration changes.
@@ -1200,6 +1209,27 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "server { listen 81; }");
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o640);
+    }
+
+    /// A deactivated config too, and only that: what a killed run leaves has the name
+    /// that `delete` looks for.
+    #[test]
+    fn test_overwrite_deactivated_file() {
+        let dir = tmp_dir();
+        let path = dir.path().join("site.conf.deactivated");
+        fs::write(&path, "server { listen 80; }").unwrap();
+        overwrite_nginx_file(path.to_str().unwrap(), "server { listen 81; }").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "server { listen 81; }");
+        let temp = temp_sibling_path(&path, "").unwrap();
+        let temp = temp.file_name().unwrap().to_str().unwrap().to_string();
+        assert!(temp.starts_with(".site.conf."), "{temp}");
+        assert!(!temp.contains("deactivated"), "{temp}");
+
+        let other = dir.path().join("site.deactivated");
+        fs::write(&other, "keep").unwrap();
+        let result = overwrite_nginx_file(other.to_str().unwrap(), "server {}");
+        assert!(matches!(result, Err(FileCreationError::InvalidPath(_))));
+        assert_eq!(fs::read_to_string(&other).unwrap(), "keep");
     }
 
     /// A regular file passes; a symlink (even to a regular file), a directory

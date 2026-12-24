@@ -1,0 +1,4 @@
+  Site 'golden-move-a.e2sp.test': left alone: '/root/.acme.sh/golden-move-a.e2sp.test_ecc/golden-move-a.e2sp.test.conf': acme.sh writes into '/srv/golden', not into the site
+✓ Site 'golden-move-a.e2sp.test': nothing to change
+
+Sites: 1 (0 changed, 1 unchanged, 0 failed, 0 skipped)

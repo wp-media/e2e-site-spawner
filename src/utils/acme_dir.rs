@@ -7,6 +7,8 @@
 //! ECC directory. So e2sp looks at both, and names the one it means in every command
 //! (measured: `docs/plans/acme-challenge-dir.md`, "Two directories").
 
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::utils::acme_conf::SavedWebroot;
@@ -100,6 +102,27 @@ impl AcmeDir {
     }
 }
 
+/// Every registration in acme.sh, whatever its domain, sorted by path.
+///
+/// # Arguments
+///
+/// * `cert_home` - acme.sh's certificate home.
+///
+/// # Errors
+///
+/// The home cannot be read.
+pub fn registered_domains(cert_home: &Path) -> io::Result<Vec<AcmeDir>> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(cert_home)? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        let domain = name.strip_suffix(ECC_DIR_SUFFIX).unwrap_or(&name);
+        let dirs = AcmeDir::both(cert_home, domain).into_iter();
+        found.extend(dirs.filter(|dir| dir.path.ends_with(&name) && dir.is_registered()));
+    }
+    found.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(found)
+}
+
 /// The directories of a domain as they were before a run: tells its registrations
 /// from those that the run makes, and remembers the webroots of the earlier ones.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,7 +177,6 @@ impl EarlierRegistrations {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
     use tempfile::TempDir;
 
     /// Registers `dir`, with this webroot.
@@ -223,6 +245,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn every_registration_of_the_home_is_found() {
+        let home = TempDir::new().unwrap();
+        let [rsa_a, ecc_a] = AcmeDir::both(home.path(), "a.test");
+        let [_, ecc_b] = AcmeDir::both(home.path(), "b.test");
+        let [removed, _] = AcmeDir::both(home.path(), "c.test");
+        for dir in [&ecc_b, &ecc_a, &removed, &rsa_a] {
+            register(dir, "/x");
+        }
+        fs::rename(removed.conf(), removed.removed_conf()).unwrap();
+        fs::write(home.path().join("account.conf"), "").unwrap();
+        let found = registered_domains(home.path()).unwrap();
+        assert_eq!(found, [rsa_a, ecc_a, ecc_b]);
+        assert!(registered_domains(&home.path().join("none")).is_err());
     }
 
     /// `acme.sh --remove` keeps the directory with the key and the certificate.

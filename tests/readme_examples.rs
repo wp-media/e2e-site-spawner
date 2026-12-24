@@ -23,7 +23,10 @@ use std::process::{Command, ExitStatus, Output};
 
 use serde_json::Value;
 
-use json::{DeleteResult, ListResult, PasswordSource, SpawnResult, ToggleResult, UpdateResult};
+use json::{
+    DeleteResult, ListResult, MigrationResult, PasswordSource, SpawnResult, ToggleResult,
+    UpdateResult,
+};
 use spawn_env::*;
 use support::{e2e_image_or_skip, fake_acme_or_skip, root_test_lock};
 
@@ -34,13 +37,14 @@ const README: &str = include_str!("../README.md");
 const GUIDE: &str = "\n## Use from scripts and agents\n";
 
 /// Every example, each with a root test below that takes all its branches.
-const EXAMPLES: [&str; 7] = [
+const EXAMPLES: [&str; 8] = [
     "call",
     "complete",
     "done-flags",
     "finish-setup",
     "list",
     "mask",
+    "migrate",
     "recover",
 ];
 
@@ -176,7 +180,9 @@ fn commands_from(cell: &str) -> BTreeSet<String> {
     for word in cell.split('`').skip(1).step_by(2) {
         match word.split(' ').next().unwrap() {
             "--ssl" | "--setup" => named.extend(["spawn", "update"].map(String::from)),
-            command if all.contains(command) => drop(named.insert(command.to_string())),
+            command if all.contains(command) => {
+                named.insert(command.to_string());
+            }
             other => panic!("{other} in {cell}"),
         }
     }
@@ -210,14 +216,18 @@ fn origins() -> BTreeMap<(&'static str, &'static str), BTreeSet<String>> {
     origins
 }
 
-/// `(kind, code)` of the error and the warnings in `document`.
+/// `(kind, code)` of the error, the warnings and the sites of `migrate-acme` in
+/// `document`.
 fn codes_of(document: &Value) -> Vec<(&'static str, String)> {
     let code = |kind, value: &Value| Some((kind, value["code"].as_str()?.to_string()));
     let warnings = document["warnings"].as_array().expect("warnings");
     let warnings = warnings.iter().filter_map(|w| code("warning", w));
+    let sites = document["result"]["sites"].as_array().into_iter().flatten();
+    let sites = sites.filter_map(|site| code("error", site));
     code("error", &document["error"])
         .into_iter()
         .chain(warnings)
+        .chain(sites)
         .collect()
 }
 
@@ -274,11 +284,16 @@ fn every_json_example_is_a_valid_document() {
             "list" => drop(json::document::<ListResult>(&out)),
             "delete" => drop(json::document::<DeleteResult>(&out)),
             "update" => drop(json::document::<UpdateResult>(&out)),
+            "migrate-acme" => {
+                let document = json::document::<MigrationResult>(&out);
+                document.result.expect("sites").assert_valid();
+            }
             other => panic!("an example of {other}: read its result here"),
         }
         commands.push(command);
     }
-    assert_eq!(commands, ["spawn", "spawn", "list", "delete", "update"]);
+    let expected = ["spawn", "spawn", "list", "delete", "update", "migrate-acme"];
+    assert_eq!(commands, expected);
 
     // The short one stands in the text.
     let (_, toggle) = guide().split_once("`result` of a `deactivate`: `").unwrap();
@@ -331,7 +346,7 @@ fn every_golden_document_comes_from_where_the_guide_says() {
     let origins = origins();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/json");
     let mut checked = 0;
-    for directory in ["spawn", "delete", "toggle", "update"] {
+    for directory in ["spawn", "delete", "toggle", "update", "migrate"] {
         for file in std::fs::read_dir(root.join(directory)).unwrap() {
             let path = file.unwrap().path();
             if path
@@ -380,7 +395,7 @@ fn commands_from_reads_every_way_to_name_them() {
             .join(" ")
     };
     let all = named("all");
-    assert_eq!(all.split(' ').count(), 6, "{all}");
+    assert_eq!(all.split(' ').count(), 7, "{all}");
     assert_eq!(named("all but `list`"), all.replace("list ", ""));
     assert_eq!(named("`--ssl`, `delete`"), "delete spawn update");
     assert_eq!(named("`update --ssl`"), "update");
@@ -756,4 +771,59 @@ fn finish_setup_as_root() {
         let permalinks = get(&["option", "get", "permalink_structure"]);
         assert_eq!(permalinks, "/%postname%/");
     }
+}
+
+/// `migrate` is silent if all is in order, repeats a run that needs only that, and says
+/// what a person must look at.
+#[test]
+#[ignore]
+fn migrate_as_root() {
+    let _root = root_test_lock();
+    let test = "migrate_as_root";
+    if !may_run(test) || !fake_acme_or_skip(test) {
+        return;
+    }
+    let [a, b] = ["readme-move-a.e2sp.test", "readme-move-b.e2sp.test"].map(Site::fresh);
+    respawn_legacy_https(&a);
+    respawn_legacy_https(&b);
+    let is_moved = |site| webroot_of(site).as_deref() == Some(support::CHALLENGE_ROOT);
+
+    let silent = Ran::with(0, "", "");
+    let shell = Shell::new(cron_writes_back(&a));
+    assert_eq!(shell.run("migrate", ""), silent);
+    assert!(shell.stubs.0.path().join("done").exists());
+    assert!(is_moved(&a) && is_moved(&b));
+
+    let mut shell = Shell::new(Stubs::new());
+    assert_eq!(shell.run("migrate", ""), silent);
+    {
+        let foreign = ForeignRegistration::create("readme-move-foreign.e2sp.test");
+        let ran = shell.run("migrate", "");
+        let says = format!("challenge_dir_exposed: '{}' is no site", foreign.0);
+        assert!(
+            ran.code == Some(0) && ran.stderr.starts_with(&says),
+            "{ran:?}"
+        );
+    }
+    let edited = legacy_https_config_of(&b).replace("# Serve ACME challenges", "# mine");
+    set_webroot_line(&b, &format!("Le_Webroot='/var/www/html/{}'", b.0));
+    load_config(&b, &edited);
+    let ran = shell.run("migrate", "");
+    let first = format!("{}: challenge_not_served\n", b.0);
+    assert!(
+        ran.code == Some(1) && ran.stderr.starts_with(&first),
+        "{ran:?}"
+    );
+    assert!(ran.stderr.contains("so e2sp does not change it"), "{ran:?}");
+    let last = "\nnot done: migration_incomplete\n";
+    assert!(ran.stderr.ends_with(last), "{ran:?}");
+
+    // Refused before any site: no `result`.
+    std::fs::write(shell.file("result.json"), "").unwrap();
+    shell.sudo("shift; PATH=/usr/bin:/bin exec \"$(command -v e2sp)\" migrate-acme --json");
+    let ran = shell.run("migrate", "");
+    assert_eq!(ran, Ran::with(1, "", "not done: acme_unavailable\n"));
+    shell.sudo("exit 1");
+    let lost = Ran::with(1, "", "no result, see e2sp.log\n");
+    assert_eq!(shell.run("migrate", ""), lost);
 }
