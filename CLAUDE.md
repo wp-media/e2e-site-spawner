@@ -59,8 +59,8 @@ src/
 │   ├── update/              # php.rs, ssl.rs, wordpress.rs: the steps and their undo; challenge.rs: old config gets the challenge locations before acme.sh runs, and keeps them while a registration may need them; nginx.rs: final nginx result; failure.rs: error and `recovery` (pure); report.rs: `result` of --json, read from the disk
 │   ├── catch_up.rs          # nothing to change on the disk: check and reload nginx before saying so (delete, toggles, update)
 │   ├── renewal.rs           # after spawn/update --ssl, before WordPress is there: moves reused registrations out of the site once Nginx has loaded the config (proven) and serves the outside directory, else a warning; a repeated --ssl does what a killed one did not
-│   ├── migrate.rs           # migrate-acme: sites from an older e2sp, one or all: which ones, time, summary; deactivated ones are refused
-│   ├── migrate/             # steps.rs: what comes next and what a failure leads to (pure; a model test covers every path and kill); site.rs: runs the steps for an active site; registered.rs: what its acme.sh registrations ask for
+│   ├── migrate.rs           # migrate-acme: sites from an older e2sp, one or all: which ones, time, summary
+│   ├── migrate/             # steps.rs: what comes next and what a failure leads to (pure; a model test covers every path and kill); site.rs: runs the steps for a site; registered.rs: what its acme.sh registrations ask for; last_look.rs: at the end, registrations that acme.sh has written back, and those of other domains below /var/www
 │   ├── recovery.rs          # what a failed spawn leaves: `state`, `recovery` commands (`update` shares them), rollback report (pure)
 │   ├── https_urls.rs        # update --ssl beyond the certificate: already-on-https no-op, WordPress URLs to https, resume, messages
 │   ├── spawn_checks.rs      # spawn preflight: existing SSL dir / database, DB name length (nothing changed)
@@ -74,6 +74,7 @@ src/
 │   ├── reload_proof.rs      # reload_nginx_proven: exit 0 of a reload proves nothing; new workers, and no old one that serves, do
 │   ├── config.rs            # NginxConfig, NginxProtocol, config generation & `nginx -t`
 │   ├── challenge.rs         # where a config looks for ACME tokens: old / new / unknown text, replace and exact undo (pure)
+│   ├── challenge_proof.rs   # does the text of a config alone prove that renewals work? For a site that nginx does not serve: every `server` block must (pure)
 │   ├── conf_scan.rs         # cross-site checks: shared DB names, letter-case variants, `nginx -T` dump / path references
 │   ├── dir_use.rs           # which configs use a directory (nginx -T, conf.d): before one is removed, or a person is told to
 │   ├── includes.rs          # `nginx -T` as nginx reads it: each file where it is `include`d (pure)
@@ -392,9 +393,9 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 1588 unit + 75 integration + 38 golden + 206 JSON + 27 README + 18 closed-site + 18 migrate-acme + 33 e2e-shard
-pass; 400 are `#[ignore]`d (57 unit + 161 integration + 33 golden + 113 JSON + 6 README + 16 closed-site + 14 migrate-acme: root / Nginx / MySQL / WP-CLI /
-network / acme.sh), all green in the Docker e2e stack on both databases (the 21
+**zero warnings**. `cargo test --locked`: 1609 unit + 75 integration + 38 golden + 206 JSON + 27 README + 18 closed-site + 18 migrate-acme + 33 e2e-shard
+pass; 406 are `#[ignore]`d (57 unit + 163 integration + 33 golden + 113 JSON + 6 README + 16 closed-site + 18 migrate-acme: root / Nginx / MySQL / WP-CLI /
+network / acme.sh), all green in the Docker e2e stack on both databases (the 23
 `test_pebble_*` ones in its Pebble leg, skipped elsewhere).
 **Keep it green — do not introduce new fmt/clippy violations, test failures, or
 rustdoc warnings.**

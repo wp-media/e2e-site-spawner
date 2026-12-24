@@ -227,7 +227,9 @@ Not covered: public DNS, Let's Encrypt's own limits and wording, IPv6 validation
 
 ## migrate-acme tests
 
-`*_as_root` in `tests/migrate_acme.rs` (domains `migrate-*.e2sp.test`, `E2SP_E2E=1`, fake acme.sh, offline): `migrate-acme` on sites with the config and registration of e2sp 0.1.x (`respawn_legacy_https`). After each failure, and after `kill -9` at `nginx -t`, the reload and the question to nginx, a file in the webroot that acme.sh would use is served, and a repeat finishes the site. A port in use makes nginx keep its old config while the site fakes the right answer: nothing moves, neither with `update --ssl`. With the real acme.sh (`test_pebble_migration_*`, `tests/integration_tests.rs`): root writes through a planted symlink before, not after; renewals; an HTTPS block written by hand.
+`*_as_root` in `tests/migrate_acme.rs` (domains `migrate-*.e2sp.test`, `E2SP_E2E=1`, fake acme.sh, offline): `migrate-acme` on sites with the config and registration of e2sp 0.1.x (`respawn_legacy_https`). After each failure, and after `kill -9` at `nginx -t`, the reload and the question to nginx, a file in the webroot that acme.sh would use is served, and a repeat finishes the site. A port in use makes nginx keep its old config while the site fakes the right answer: nothing moves, neither with `update --ssl`. With the real acme.sh (`test_pebble_migration_*`, `tests/integration_tests.rs`): root writes through a planted symlink before, not after; renewals; an HTTPS block written by hand; a deactivated site moves, is activated and renews, also behind a redirect, and one without a proof stays as it is.
+
+Deactivated sites: `a_deactivated_site_without_a_proof_stays`: one config per reason; `a_killed_move_of_a_deactivated_site_can_renew`: a pipe in place of acme.sh's record stops e2sp between its two changes, then `kill -9`. `the_end_of_a_run_finds_what_is_still_exposed`: a stub writes the old record back during the run, as acme.sh's cron can; the record of a foreign domain is only told.
 
 ## Closed site tests
 

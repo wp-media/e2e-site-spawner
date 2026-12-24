@@ -1,12 +1,12 @@
 # Plan: ACME challenges outside the sites
 
-**Status (2026-12-24):** P1-P4 and P5.1 done. P5.2 and P6 open. One question [waits for the user](#open-question).
+**Status (2026-12-24):** P1-P5 done. P6 open. One question [waits for the user](#open-question).
 
 ## TLDR
 
 - **The hole:** the real acme.sh runs as root and writes its HTTP-01 token by path into `<site root>/.well-known/acme-challenge`. Site roots are `0777`, so any local user or site PHP can redirect that write. Reproduced: a root-only file became world-readable for good, and root created and deleted a file in a root-only directory.
 - **The fix:** acme.sh writes to the root-owned `/var/lib/e2sp/acme`. nginx looks there first and **falls back to the site directory**, so a site whose config is new but whose registration is old still renews.
-- **Existing sites** need a migration of nginx config and acme.sh registration, without a new certificate: `e2sp migrate-acme`. **Until it has run they stay exposed**. It moves active sites; deactivated ones wait for P5.2.
+- **Existing sites** need a migration of nginx config and acme.sh registration, without a new certificate: `e2sp migrate-acme`. **Until it has run they stay exposed**. It moves active sites, and deactivated ones whose config proves enough.
 - Small phases. P3, P4 and P5 are released together.
 
 ## Open question
@@ -88,8 +88,8 @@ Every phase ends with the validation suite of `CLAUDE.md` green, root tests on M
 | P3 new webroot of `spawn --ssl`: **done** | P1, P2 | - | M | medium |
 | P4 `update --ssl` on old http-only sites: **done** | P3 | - | M | high |
 | P5.1 `migrate-acme`, active sites: **done** | P4 | - | M | high |
-| P5.2 deactivated sites, check at the end | P5.1 | P6 | M | high |
-| P6 JSON, warning, docs | P5.1, user | P5.2 | S | low |
+| P5.2 deactivated sites, check at the end: **done** | P5.1 | - | M | high |
+| P6 JSON, warning, docs | P5.2, user | - | S | low |
 
 Stack: no new dependency. Rust 1.100 std and the crates in `Cargo.toml`, nginx, `curl`, acme.sh.
 
@@ -232,8 +232,7 @@ What each end leaves (unit test each, root test or real acme.sh where marked *; 
 | registration not writable * | same | works | keeps the config, `failed` |
 | killed during the rename | old or new file, never half | works | next run finishes |
 | edited config, or an HTTPS block by hand *, that does not serve the directory | nothing | as before | prints the lines |
-| deactivated * | nothing | as before | `failed`, "activate it, then run this again" |
-| cron overwrites the line | config new, registration old | works | nothing: next run (P5.2) |
+| cron overwrites the line * | config new, registration old | works | `failed` at the end of the run (P5.2); next run |
 
 "Works" still means exposed.
 
@@ -256,29 +255,52 @@ What later phases use:
 - Time: no new site after 1200 s (`MIGRATION_TIMEOUT`), no further name after 300 s in a site; `HOST_LOCK_WAIT` is checked at compile time.
 - `respawn_legacy_https`, `make_legacy_https`, `OtherConfig` (`tests/support/spawn_env.rs`); `kill_stalled_renewal` (`tests/integration_tests.rs`): the attack without a race.
 
-### P5.2: deactivated sites, check at the end
+### P5.2: deactivated sites, check at the end (done)
 
-**Goal:** a deactivated site moves if its text proves enough, and nothing that is still exposed is overlooked. Now such a site is `failed` (`refuse_deactivated` in `cli::migrate`), also if it is moved already.
+A deactivated site moves only if text proves everything, as neither `nginx -t` nor `activate` sees a missing location (with the real acme.sh: an old port 80 block that redirects to an edited HTTPS block renews before a move and gets a 404 after it). `Step::Prove`, then config, registration last. No `nginx -t` and no reload: nginx does not load the file, and `activate` runs `nginx -t` and undoes its rename.
 
-1. **Deactivated site.** No probe is possible, and neither `nginx -t` nor `activate` sees a missing location. Reproduced with the real acme.sh: old port 80 block + hand-made redirect + an `Unknown` or hand-written HTTPS block renewed before and got a 404 after. So change it only if the text proves everything; else leave config **and** registration, "activate it, then run this again" (still exposed). All four:
-   - port 80 is `Old` or `New`;
-   - every block with TLS is recognised: `https` is `New` after the change, or `None` with `has_tls` false. A hand-written block next to e2sp's counts: `https_block` needs a count of the `server` blocks with TLS (then use it in `has_unknown_tls` of `migrate::site`, too);
-   - no `include` but the two of the template (its text is not seen);
-   - no other config uses the site directory (`dir_use::dir_users`): one that serves the name from there renews it today although the site is deactivated. The same if both `.conf` and `.conf.deactivated` exist.
+**The proof** is about the config as it will be. Each rule has unit tests and a root test that refuses:
 
-   Then: write the config, registration last. No `nginx -t` and no reload, as nginx does not load the file; exact text replacement, and `activate` runs `nginx -t` and undoes its rename. `overwrite_nginx_file` accepts only names that end with `.conf`: it needs the deactivated one as well. In `steps.rs` this is one more way through (`WriteConfig` → `MoveRegistrations`) with its own row in the model test. Moved already: `unchanged` if the four hold, else `failed` with the lines. If the registration cannot be written, the config stays.
-2. **At the end** read the registrations of every site of the run again: one that has the site directory once more (cron has renewed it at the same moment and written its old line back) is `failed`, "run this again".
-3. **Then scan acme.sh's home** (`ssl::acme_dirs` knows a custom one) for domain confs with a webroot below `/var/www` that belong to no site of e2sp: warning `challenge_dir_exposed`, `path` = the conf; no change, exit code as without it. Only without `SITE_NAME`.
-4. The time of 2 and 3 must fit into the compile-time check in `constants.rs` (reading files only: no acme.sh per site).
+1. **Every `server` block** in it has e2sp's two locations, compared as parsed directives, and nothing else about that path (`nginx::challenge_proof`, pure).
+2. No `include` but the two of the template, no Lua: text that is not seen.
+3. Every block has every name of the certificate, and no `rewrite` or `return` before the location leads elsewhere than to the same path of these names.
+4. Nothing else may serve the site now (`challenge_check::who_serves_deactivated`): no config uses the site directory (`dir_use`, deactivated ones too), and no block that answers for its names has a `SiteTie`. It may renew the site today, without the new directory.
 
-**Done when:** each of the four rules has a unit test and one root test where it refuses; with the real acme.sh a deactivated site is moved, activated, and renews, also behind a redirect; the rewritten line is found (a stub that puts it back during the run); a foreign conf is told; the second run is all `unchanged`, deactivated sites included. README ("Deactivated site"), help and golden files follow.
+| Stops at | Left behind | Renewal once active | e2sp does |
+|---|---|---|---|
+| proof * | nothing | as before | `failed`, `site_deactivated`, the reason, the lines if they help, "activate it, then run this again" |
+| config not writable | nothing | as before | `failed` |
+| killed after the config change * | config new, registration old | works | next run finishes |
+| registration not writable | same | works | keeps the config, `failed` |
+| moved already, proof fails | nothing | not known | `failed` as above |
+
+**At the end** (`cli::migrate::last_look`, reads files only):
+
+- Every site that ended well is read again. The site directory once more: `failed`, `challenge_dir_exposed`, "Run this again" *.
+- Without `SITE_NAME`: warning `challenge_dir_exposed` for each registration below `/var/www` of a domain that is no site of e2sp, `path` = the conf; exit code unchanged *. acme.sh's home is the one it has named for the sites (`ssl::acme_dirs`).
+
+Other than planned, because the code or the core rule says so:
+
+- **Blocks are compared one by one, not by e2sp's markers** (planned: `ChallengeLocations` and `has_tls`). The marker does not tell of a second block without TLS, nor of one before it. So lines that a person has added are a proof, too, comments or not. `any_tls_block_lacks_locations` also closes that gap in the warning for active sites.
+- **New: redirects and names** (rule 3). `return 301 https://other…` in the text would have been taken for proven.
+- **New: blocks with a variable** (rule 4): `root /var/www/html/$host` serves a deactivated site, and `dir_users` cannot see it (root test).
+- **Both `.conf` and `.conf.deactivated`:** the active one counts, as for every command, and moves by nginx's answer: refusing would leave the site exposed. No command can activate the other one while the first is there; a warning names it if its lines are not current. If the active one is not e2sp's, the name is no site: nothing moves, and the scan tells its registration.
+- **Temporary file of a deactivated config** is named after `<site>.conf`, so that `delete` finds what a killed run left.
+- **Not seen:** a foreign webroot that leads below `/var/www` by a symlink.
+
+What P6 uses: `challenge_proof::prove_challenges_served(config, site_root, names)`, `acme_conf::names`, `MigrationReport::fail`.
 
 ### P6: JSON, warning, docs
 
 **Goal:** the migration cannot be overlooked, and scripts can run it.
 
-1. `--json`: `{"sites": [{"site", "status", "code", "messages"}]}`, sorted; `status` `changed`, `unchanged`, `failed`, `skipped`. The command returns that already (P5.1), and `migration_incomplete` is in the code list. Left: `json_arg()` and its help block; take the command out of `json::WITHOUT_JSON` (`tests/support/json.rs`; a test fails until then) and the exception in `every_command_documents_its_json_output`; reader, contract and golden tests; the columns "From" and "no `--json` yet" in the README; the contract in `json-output.md`. Additions only.
-2. `update --ssl` on a site that has HTTPS: still "nothing to change", plus that warning if its registration is exposed (done for a site whose config is `New`: `settle_left_over`). `activate`: warn if the registration is new and the config does not prove that the new directory is served (the same function as in P5.2).
+1. `--json`: `{"sites": [{"site", "status", "code", "messages"}]}`, sorted; `status` `changed`, `unchanged`, `failed`, `skipped`. The command returns that already, and its codes are in `codes.txt` (`migration_incomplete`; per site also `challenge_dir_exposed`, `site_deactivated`). Left:
+   - `json_arg()` and its help block in `cli/args.rs`; remove the exception in `every_command_documents_its_json_output` there, and the command from `WITHOUT_JSON` in `tests/support/json.rs` (a test fails until then).
+   - Reader, contract and golden tests. Cases: all four `status`, a deactivated site with and without a proof, a record written back (stub in `the_end_of_a_run_finds_what_is_still_exposed_as_root`), a foreign domain (`warnings`, exit 0), an error before any site (`result` is `null`).
+   - README: columns "From" of the error codes a site can have and of both `challenge_*` warnings, "no `--json` yet", "Never in a document yet"; the contract in `json-output.md`. Additions only.
+2. Warnings `challenge_not_served` / `challenge_dir_exposed`, both without a failure:
+   - `update --ssl` on a site that has HTTPS: still "nothing to change", plus the warning if its registration is exposed. Done for a site whose config is `New` (`settle_left_over`); an older or edited one has no word yet: name `migrate-acme`.
+   - `activate`: warn if a registration has the new directory (`Registered`) and `prove_challenges_served` refuses the config. It must not ask or need acme.sh if there is none (`ssl::registrations_if_installed`), and never refuse the site.
 3. `json-output.md`: the leftovers were corrected in P3 and P4.
 4. README (the command is described since P5.1): **the upgrade step**, the leftover token, no way back to an older e2sp after the migration (below). Close the open point in `wp-auto-setup.md`.
 
