@@ -86,6 +86,9 @@ pub mod wp_urls;
 /// Tells whether a database holds a WordPress that is only half installed.
 pub mod wp_tables;
 
+/// Keeps a new WordPress closed to visitors until `--setup` has installed it.
+pub mod wp_guard;
+
 /// Finds the `wp-config.php` files that may use a database.
 pub mod wp_config_scan;
 

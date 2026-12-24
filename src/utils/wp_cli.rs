@@ -55,6 +55,7 @@ use crate::utils::trust::{
     first_untrusted_parent, trusted_parents,
 };
 use crate::utils::untrusted::{inline, quoted};
+use crate::utils::wp_guard;
 
 /// `PATH` given to the sandboxed process (no root-specific entries).
 const SANDBOX_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
@@ -448,6 +449,21 @@ pub trait RunStep {
     ///
     /// Any [`WpCliError`].
     fn run(&self, step: &WpCliStep) -> Result<String, WpCliError>;
+
+    /// Lets visitors in. Called as soon as WordPress is installed; nothing to do for
+    /// a runner without a real site.
+    ///
+    /// # Errors
+    ///
+    /// Why the site is still closed.
+    fn open_site(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Whether the site is closed to visitors now ([`wp_guard::is_closed`]).
+    fn is_closed(&self) -> bool {
+        false
+    }
 }
 
 impl WpCli {
@@ -589,6 +605,16 @@ impl RunStep for WpCli {
     /// Delegates to [`WpCli::run`].
     fn run(&self, step: &WpCliStep) -> Result<String, WpCliError> {
         WpCli::run(self, step)
+    }
+
+    /// See [`wp_guard::open_site`].
+    fn open_site(&self) -> Result<(), String> {
+        wp_guard::open_site(&self.site_root).map_err(|e| e.to_string())
+    }
+
+    /// See [`wp_guard::is_closed`].
+    fn is_closed(&self) -> bool {
+        wp_guard::is_closed(&self.site_root)
     }
 }
 

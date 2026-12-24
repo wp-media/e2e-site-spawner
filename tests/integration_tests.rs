@@ -5452,6 +5452,13 @@ admin_user = "Non-Admin"
         assert!(missing.is_empty(), "{missing:?}");
     }
 
+    /// The same for the root tests in `closed_site.rs`.
+    #[test]
+    fn test_every_ignored_closed_site_test_takes_the_root_lock() {
+        let missing = ignored_tests_without_root_lock(include_str!("closed_site.rs"));
+        assert!(missing.is_empty(), "no root_test_lock(): {missing:?}");
+    }
+
     /// The same for the root tests in `json_lock.rs`.
     #[test]
     fn test_every_ignored_json_lock_test_takes_the_root_lock() {

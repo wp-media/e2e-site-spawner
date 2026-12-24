@@ -281,7 +281,7 @@ impl FailingWpCli {
 
     /// Puts the PHP `script` in place of the phar. Panics if an earlier one was
     /// never restored.
-    fn replace(script: &str) -> Self {
+    pub fn replace(script: &str) -> Self {
         assert!(!Path::new(REAL_WP_CLI).exists(), "{REAL_WP_CLI} exists");
         std::fs::rename(WP_CLI, REAL_WP_CLI).unwrap();
         let guard = Self;

@@ -171,7 +171,13 @@ update --setup [--wp] [--ssl] [--php] [--profile P]:
     an interrupted install is recognised by its tables: `wordpress_incomplete`)
 ```
 - `--setup` conflicts with `spawn --no-wp` (exit 2); `--profile` requires `--setup` (exit 2).
-- `update --setup` never reverts: a failed `core install` → re-run hint, and unless it never ran the administrator's login (it may exist) and the commands that complete it; a later failed step → the site is installed, so the tool prints the logins that exist and the exact sandboxed `wp` commands (no secrets) for the remaining steps.
+- **Closed until installed** (`utils::wp_guard`): with `--setup` the new WordPress answers every web request with 503 until its first step has succeeded.
+  - Why: nginx serves the site meanwhile. Reproduced before: a stranger who asks every 20 ms became administrator through `install.php` in 12 of 12 `update --wp --ssl --setup` and made 11 of 12 `spawn --ssl --setup` fail; through `setup-config.php`, before `wp-config.php` was there, he made 7 of 12 updated and 10 of 12 new sites use his database, once with exit 0 of e2sp. With the guard: 0 stolen, 0 failed, 12 runs each.
+  - How: a `wp-config.php` with only the guard comes before the archive is unpacked (every page loads it first; `setup-config.php` refuses to work if there is one), the real one with the guard on top replaces it, and `RunStep::open_site` takes the guard out right after `core install`. Both by rename through `safe_dir`. `PHP_SAPI` lets WP-CLI through. The later steps do not matter: nobody can install it any more, and the password is known to nobody else.
+  - OPcache: the guard invalidates itself, so the opened site is not answered with the old 503 for `revalidate_freq` (or for good with `validate_timestamps=0`). The other way round is not safe: that is why a site that was open is never closed (`update --setup` of a site made without it).
+  - An installed WordPress on a closed site is an interrupted setup, and nobody's: `plan_completion` replaces `core install` by a `wp eval` that calls `wp_install` again (it adds what is missing) and sets the administrator's password, e-mail and role.
+  - Rejected: a rule in the nginx config (one more reload, hand-edited configs, a kill leaves nginx changed) and preparing the site elsewhere (it has to be merged into the files of a static site, which is not atomic).
+- `update --setup` never reverts: a failed `core install` → re-run hint, and, on a site that is not closed, unless it never ran the administrator's login (it may exist) and the commands that complete it; a later failed step → the site is installed, so the tool prints the logins that exist and the exact sandboxed `wp` commands (no secrets) for the remaining steps.
 
 ---
 

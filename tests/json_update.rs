@@ -1919,6 +1919,68 @@ fn update_setup_ends_as_root() {
     });
 }
 
+/// `core install` fails on a site that is still closed to visitors: a repeat completes
+/// it, whatever WordPress thinks of it, and until then nobody knows if it is installed.
+/// Only then the site is open.
+#[test]
+#[ignore]
+fn update_setup_completes_a_closed_site_as_root() {
+    let _root = root_test_lock();
+    if !may_run("update_setup_completes_a_closed_site_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-closed.e2sp.test");
+    spawn_static(&site);
+    let wp_cli = SimulatedWpCli::install();
+    let is_closed = || {
+        let config = format!("/var/www/html/{}/wp-config.php", site.0);
+        let config = std::fs::read_to_string(config).unwrap();
+        config.contains("closed until WordPress is installed")
+    };
+    let note = "Until a setup has installed WordPress, the site is closed: its PHP pages answer every visitor with 503.";
+    let failing = |stubs: Stubs, flags: &[&str], code: &str| {
+        let (error, result) = failed(&stubs.e2sp(&update_args(&site, flags)), code, "partial");
+        assert!(is_closed());
+        (error, result)
+    };
+
+    wp_cli.set("fails", "core install");
+    let archive = Stubs::new().wordpress(&WORDPRESS_FILES, "");
+    let (error, result) = failing(archive, &["--wp", "--setup"], "wordpress_setup_failed");
+    assert_eq!(error.details.last().unwrap(), note);
+    assert_eq!(error.recovery, [""; 0]);
+    let rerun = format!("re-run: sudo e2sp update {} --setup (", site.0);
+    assert!(error.details.join("\n").contains(&rerun), "{error:?}");
+    assert_eq!(wordpress(&result).installed, None);
+    assert_eq!(logins(wordpress(&result)), both(None, Some(false)));
+
+    // As if WP-CLI had been killed after WordPress counted as installed.
+    wp_cli.installed("", "");
+    wp_cli.set("fails", "eval");
+    let (error, result) = failing(Stubs::new(), &["--setup"], "wordpress_setup_failed");
+    assert!(
+        error
+            .message
+            .contains("finish the interrupted installation")
+    );
+    assert_eq!(error.details.last().unwrap(), note);
+    assert_eq!(logins(wordpress(&result)), both(None, Some(false)));
+
+    // Skipped: nobody has looked at how complete it is.
+    wp_cli.installed("", "");
+    let broken = Stubs::nginx("-s reload", 1, NGINX_FAILS);
+    let flags = ["--php", "8.3", "--setup"];
+    let (_, result) = failing(broken, &flags, "nginx_reload_failed");
+    assert_eq!(endings(&result).last(), Some(&("setup", "skipped")));
+    assert_eq!(wordpress(&result).installed, None);
+    assert_eq!(wordpress(&result).users, []);
+
+    let result = updated(&update(&site, &["--setup"]));
+    assert_eq!(logins(wordpress(&result)), both(Some(true), Some(true)));
+    assert!(!is_closed());
+    assert_refused(&update(&site, &["--setup"]), "wordpress_already_installed");
+}
+
 /// The title is WP-CLI's answer for an installed WordPress, and WP-CLI repeats
 /// it: only the answer itself counts.
 #[test]

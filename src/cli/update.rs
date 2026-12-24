@@ -54,7 +54,7 @@ use nginx::{finish_update, load_config, read_nginx_config_backup};
 use php::{resolve_update_php, update_with_php};
 use report::{nothing_requested, update_report, with_setup};
 use ssl::{check_ssl_fits, update_with_ssl};
-use wordpress::{WpNextSteps, refuse_existing_wordpress, update_with_wordpress};
+use wordpress::{NewWordpress, WpNextSteps, refuse_existing_wordpress, update_with_wordpress};
 
 /// Updates an existing site with new configurations.
 ///
@@ -351,9 +351,8 @@ trait UpdateParts {
 /// * `steps` - The requested steps, from [`UpdateStep::requested`].
 /// * `records` - Gets a record per part that applies.
 fn run_parts(parts: &mut impl UpdateParts, steps: &[UpdateStep], records: &mut Records) {
-    // Anybody who asks for `install.php` between `--wp` and `--setup` can become the
-    // administrator: nothing that takes time may come in between. So everything about
-    // Nginx, which can take minutes, comes first.
+    // Between `--wp` and `--setup` the site answers nobody (`utils::wp_guard`), so
+    // everything about Nginx, which can take minutes, comes first.
     let split = steps
         .iter()
         .take_while(|step| step.changes_config())
@@ -456,7 +455,8 @@ impl UpdateParts for SiteUpdate<'_> {
                     error_line(NOBODY_WOULD_FINISH);
                     return StepOutcome::Skipped;
                 }
-                update_with_wordpress(&Host, self.config, self.next, url).map(|()| true)
+                let host = NewWordpress(self.next.access());
+                update_with_wordpress(&host, self.config, self.next, url).map(|()| true)
             }
             UpdateStep::Ssl => self.add_ssl().map(|()| true),
         };

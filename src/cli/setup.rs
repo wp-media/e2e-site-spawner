@@ -100,6 +100,9 @@ pub struct PreparedSetup {
     profile_name: String,
     /// The site's PHP-FPM version (named in remediation hints).
     php: PhpVersion,
+    /// An earlier setup was interrupted after WordPress counted as installed, so
+    /// nobody knows how much of it there is ([`update`] only).
+    interrupted: bool,
 }
 
 impl PreparedSetup {
@@ -231,6 +234,7 @@ impl PreparedSetup {
             cli: WpCli::new(Path::new("/nonexistent"), PhpCliChoice::Fallback),
             profile_name: "default".to_string(),
             php,
+            interrupted: false,
         }
     }
 }
@@ -395,6 +399,7 @@ pub fn prepare_setup(
         cli,
         profile_name: profile_name.to_string(),
         php,
+        interrupted: false,
     })
 }
 

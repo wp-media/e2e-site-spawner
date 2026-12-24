@@ -41,6 +41,7 @@ use crate::utils::setup_profile::NamedProfile;
 use crate::utils::sites::{self, FileCreationError, revert_site_spawn};
 use crate::utils::ssl;
 use crate::utils::term::{err, out};
+use crate::utils::wp_guard::Access;
 use crate::utils::wp_setup::SiteUrl;
 
 /// Spawns a new site with the given configuration.
@@ -293,6 +294,16 @@ struct SpawnPlan {
     wordpress: Option<DownloadUrl>,
     /// The WordPress setup; `None` without `--setup`.
     setup: Option<PreparedSetup>,
+}
+
+impl SpawnPlan {
+    /// Who may reach the new WordPress before it is installed (pure).
+    fn access(&self) -> Access {
+        match self.setup {
+            Some(_) => Access::Closed,
+            None => Access::Open,
+        }
+    }
 }
 
 /// Runs every check of `spawn`. Changes nothing, apart from the shared WP-CLI
@@ -562,11 +573,11 @@ fn provision(plan: &SpawnPlan, steps: &mut Vec<SpawnSteps>) -> Result<(), Provis
     if config.ssl_root.is_some() {
         settle_renewals(config);
     }
-    // From here to the end of the setup anybody who asks for `install.php` can become
-    // the administrator, as Nginx serves the site already: nothing that takes time
-    // may come in between. Nor after the setup, whose passwords nobody has seen yet.
+    // Nginx serves the site already, so with `--setup` it stays closed until WordPress
+    // is installed (`utils::wp_guard`). Nothing that takes time may come after the
+    // setup, whose passwords nobody has seen yet.
     match &plan.wordpress {
-        Some(url) => install_wordpress(config, url, steps)?,
+        Some(url) => install_wordpress(config, url, plan.access(), steps)?,
         None => create_default_page(config),
     }
     hand_over_files(config)?;
@@ -800,6 +811,7 @@ fn add_https_block(
 ///
 /// * `config` - The spawn's config.
 /// * `url` - Where the archive comes from.
+/// * `access` - Who may reach it from the start.
 /// * `steps` - Receives each completed step.
 ///
 /// # Errors
@@ -809,12 +821,13 @@ fn add_https_block(
 fn install_wordpress(
     config: &NginxConfig,
     url: &DownloadUrl,
+    access: Access,
     steps: &mut Vec<SpawnSteps>,
 ) -> Result<(), ProvisionError> {
     out!("Installing WordPress on the site.");
-    download_wordpress(config, url)?;
+    download_wordpress(config, url, access)?;
     let db_name = create_database(&config.site_name, steps)?;
-    write_wp_config(config, &db_name, steps)?;
+    write_wp_config(config, &db_name, access, steps)?;
     create_uploads_directory(config)
 }
 
@@ -839,8 +852,12 @@ fn create_uploads_directory(config: &NginxConfig) -> Result<(), ProvisionError> 
 /// # Errors
 ///
 /// See [`install_failure_code`].
-fn download_wordpress(config: &NginxConfig, url: &DownloadUrl) -> Result<(), ProvisionError> {
-    sites::put_wordpress_in_site_directory(&config.root, url)
+fn download_wordpress(
+    config: &NginxConfig,
+    url: &DownloadUrl,
+    access: Access,
+) -> Result<(), ProvisionError> {
+    sites::put_wordpress_in_site_directory(&config.root, url, access)
         .map_err(|e| files_not_installed(&e, config))?;
     out!("✓ WordPress installed successfully in site directory");
     Ok(())
@@ -899,6 +916,7 @@ fn database_error(failure: &CreateFailure, db_name: &str) -> ProvisionError {
 fn write_wp_config(
     config: &NginxConfig,
     db_name: &str,
+    access: Access,
     steps: &mut Vec<SpawnSteps>,
 ) -> Result<(), ProvisionError> {
     sites::create_wp_config_file(
@@ -908,6 +926,7 @@ fn write_wp_config(
         DB_PASSWORD,
         DB_HOST,
         DB_CHARSET,
+        access,
     )
     .map_err(|e| {
         let text = format!("✗ Failed to create wp-config.php file: {e}");
@@ -1258,7 +1277,10 @@ mod tests {
         assert_eq!(ending(|s| create_site_directory(&config, s)), clean);
         assert_eq!(ending(|s| enable_https(&config, &ssl_root, s)), clean);
         assert_eq!(ending(|s| add_https_block(&config, s)), clean);
-        assert_eq!(ending(|s| write_wp_config(&config, "wp_a", s)), clean);
+        assert_eq!(
+            ending(|s| write_wp_config(&config, "wp_a", Access::Open, s)),
+            clean
+        );
         assert_eq!(ending(|_| create_uploads_directory(&config)), clean);
         assert_eq!(ending(|_| hand_over_files(&config)), clean);
     }

@@ -538,12 +538,12 @@ Entry `setup`. `installed` and `users`:
 | Outcome | Status, code | `installed` | `users` |
 |---|---|---|---|
 | All steps done | `changed` | `true` | all, `created: true` |
-| Skipped because a step or nginx failed | `skipped` | `false`: this run checked it, or added the files | `[]` |
+| Skipped because a step or nginx failed | `skipped` | `false`: this run checked it, or added the files; `null` if it found an interrupted setup on a closed site | `[]` |
 | Second check: already installed | `failed`, `wordpress_already_installed` | `true` | `[]`: these passwords are not the site's |
 | Second check: no `wp-config.php` | `failed`, `not_wordpress` | object is `null` | |
 | Second check could not run | `failed`, `setup_preflight_failed` | `null` | `[]`: `core install` never started |
 | Second check: an interrupted install | `failed`, `wordpress_incomplete` | `null` | `[]`: the same |
-| `core install` never started | `failed`, `wordpress_setup_failed` | `false` | `[]` |
+| `core install` never started | `failed`, `wordpress_setup_failed` | `false`; `null` as above | `[]` |
 | `core install` started, any failure | `failed`, `wordpress_setup_failed` | `null` | all; administrator `created: null`, others `false` |
 | `core install` says already installed | `failed`, `wordpress_already_installed` | `true` | `[]` |
 | A later step failed | `failed`, `wordpress_setup_failed` | `true` | all; `created` is `true` for finished steps, `null` for the failed one, `false` for steps not reached |
@@ -559,7 +559,7 @@ Entry `setup`. `installed` and `users`:
 | before the first table | none | works |
 | before the options have a row | all empty, the options table missing or not | `wordpress_incomplete`, `recovery` |
 | before `siteurl` | the options have a row, e.g. only `cron` | `wordpress_incomplete`, `recovery: []` |
-| later | `siteurl` is there | `wordpress_already_installed` |
+| later | `siteurl` is there | closed site: completed; else `wordpress_already_installed` |
 
   - `recovery` also needs: every table is one of WordPress's with the site's prefix (no view, no other table), there is no routine, event or trigger, the site's account has the rights to see all that (`SEES_ALL_SQL`: a reset also deletes what it cannot see), the database is the one e2sp makes for this site, and no other site or `wp-config.php` may use it. On any doubt `[]`, and the text says why; if somebody else may use the database, it has no command at all.
   - Asked with `wp db query`: the account, server and client of the reset. `--defaults` in both: WP-CLI skips the host's MySQL option files otherwise, and in the MySQL image the client then looks for the wrong socket. If the database cannot be asked, `setup_preflight_failed` stays.
@@ -568,6 +568,7 @@ Entry `setup`. `installed` and `users`:
 - The second user's `created` is `wp_setup::non_admin_state(plan, failed)`: `Created` → `true`, `Unknown` → `null`, `NotCreated` → `false`; after a failed `core install` it is `NotCreated`, as in the table.
 - **Log and `details` are the same lines** (`document_failure_lines`), never with a password: the cause, `Login: see the JSON result`, the commands to finish by hand. The one for a second user that was not created says to use its password from the document, also one from the profile, which the caller may not know. Without `--json` only the cause is recorded, as the printed lines hold passwords.
 - After a `core install` that may have worked, the text says so instead of "WordPress was not installed", which would contradict `installed: null`. Human output decides by `SetupEnd` too and shows the administrator's login, never recorded for the error: a generated password must be shown at least once.
+- **Closed site** (`SetupEnd::StillClosed`, `utils::wp_guard`): the first step failed and no visitor can get in, so a repeat completes everything with new passwords. The text has only the cause, that command and a note that the site is closed: no login, no commands by hand, nothing for a lost document. `installed` and `users` are as in the table. The next two points are about sites whose WordPress was added without `--setup`.
 - **Half an administrator:** WordPress counts as installed as soon as its options exist, then come the roles, the user and its role. So the text after such a failure has `wp role reset --all`, `wp user create` and `wp user set-role` for the administrator (`restore_roles_step`, `complete_admin_steps`): run in order they are right in every case. The first one would take capabilities from the standard roles that a plugin added: it is for a new site only.
 - **"Already installed" is proof only as a line of its own** (`check_fresh_install`): WP-CLI repeats the command, title included. As a part of a line without WP-CLI's success line it is `InstallUnknown`.
 - **Lost document:** a reset command for each generated password whose user exists or may exist (`created` not `false`); after `InstallUnknown` also that the user may be missing.

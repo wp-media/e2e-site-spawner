@@ -3,7 +3,6 @@
 
 use std::path::Path;
 
-use super::Host;
 use crate::cli::commands::{install_failure_code, leftover_hint};
 use crate::cli::outcome::{ErrorCode, RollbackStep, StepCode};
 use crate::cli::update_steps::StepError;
@@ -14,6 +13,7 @@ use crate::utils::diag::{error_line, record_undone};
 use crate::utils::download_url::DownloadUrl;
 use crate::utils::sites::{self, FileCreationError, GRANT_LEFT};
 use crate::utils::term::out;
+use crate::utils::wp_guard::{Access, has_wp_config};
 
 /// What the step does to the host. A trait, so that the tests can make each
 /// part fail.
@@ -36,7 +36,10 @@ pub(super) trait WordpressHost {
     fn hand_over_files(&self, root: &str) -> Result<(), FileCreationError>;
 }
 
-impl WordpressHost for Host {
+/// This host, for a new WordPress that is open or closed to visitors.
+pub(super) struct NewWordpress(pub(super) Access);
+
+impl WordpressHost for NewWordpress {
     fn check_root(&self, root: &str) -> Result<(), FileCreationError> {
         sites::check_site_root(root)
     }
@@ -46,7 +49,7 @@ impl WordpressHost for Host {
     }
 
     fn install_files(&self, root: &str, url: &DownloadUrl) -> Result<(), FileCreationError> {
-        sites::put_wordpress_in_site_directory(root, url)
+        sites::put_wordpress_in_site_directory(root, url, self.0)
     }
 
     fn create_database(&self, db_name: &str) -> Result<String, DbError> {
@@ -58,7 +61,15 @@ impl WordpressHost for Host {
     }
 
     fn write_wp_config(&self, root: &str, db_name: &str) -> Result<(), FileCreationError> {
-        sites::create_wp_config_file(root, db_name, DB_USER, DB_PASSWORD, DB_HOST, DB_CHARSET)
+        sites::create_wp_config_file(
+            root,
+            db_name,
+            DB_USER,
+            DB_PASSWORD,
+            DB_HOST,
+            DB_CHARSET,
+            self.0,
+        )
     }
 
     fn create_uploads_directory(&self, root: &str) -> Result<(), FileCreationError> {
@@ -305,7 +316,8 @@ fn print_leftover_hint(error: &FileCreationError) {
 }
 
 /// Refuses `update --wp` on a site that already has a `wp-config.php`, before
-/// [`update_with_wordpress`] changes anything.
+/// [`update_with_wordpress`] changes anything. One that only keeps the site closed, from
+/// an interrupted `--wp --setup`, does not count ([`has_wp_config`]).
 ///
 /// # Arguments
 ///
@@ -315,10 +327,10 @@ fn print_leftover_hint(error: &FileCreationError) {
 ///
 /// `already_enabled` (already reported) when the file exists.
 pub(super) fn refuse_existing_wordpress(nginx_config: &NginxConfig) -> Result<(), StepError> {
-    let wp_config_path = format!("{}/wp-config.php", nginx_config.root);
-    if !Path::new(&wp_config_path).exists() {
+    if !has_wp_config(Path::new(&nginx_config.root)) {
         return Ok(());
     }
+    let wp_config_path = format!("{}/wp-config.php", nginx_config.root);
     error_line(&format!(
         "✗ WordPress seems to already exist for site '{}'. Cannot update.",
         nginx_config.site_name
@@ -351,6 +363,14 @@ impl WpNextSteps {
             Self::AutomaticSetup
         } else {
             Self::Wizard
+        }
+    }
+
+    /// Who may reach the new WordPress until then (pure).
+    pub(super) fn access(self) -> Access {
+        match self {
+            Self::Wizard => Access::Open,
+            Self::AutomaticSetup => Access::Closed,
         }
     }
 
@@ -388,6 +408,7 @@ mod tests {
     use crate::cli::outcome::SiteState::{Partial, Unchanged};
     use crate::cli::update_steps::{StepFailure, ver};
     use crate::utils::diag;
+    use crate::utils::wp_guard;
     use std::cell::RefCell;
     use std::fs;
     use tempfile::TempDir;
@@ -644,5 +665,22 @@ mod tests {
         let too_long = db::validate_db_name(&"x".repeat(65)).unwrap_err();
         assert_eq!(database_check_code(&too_long), ErrorCode::InvalidSiteName);
         assert_eq!(database_check_code(&no_server()), ErrorCode::DatabaseFailed);
+    }
+
+    /// Closed to visitors only if e2sp itself finishes the installation.
+    #[test]
+    fn only_a_setup_closes_the_new_wordpress() {
+        assert_eq!(WpNextSteps::for_setup(false).access(), Access::Open);
+        assert_eq!(WpNextSteps::for_setup(true).access(), Access::Closed);
+    }
+
+    /// What an interrupted `--wp --setup` left does not keep `--wp` from going on.
+    #[test]
+    fn a_site_that_is_only_closed_has_no_wordpress_yet() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = build_spawn_config("x.com", false, ver("8.5"));
+        config.root = tmp.path().to_string_lossy().into_owned();
+        wp_guard::close_new_site(tmp.path()).unwrap();
+        assert_eq!(refuse_existing_wordpress(&config), Ok(()));
     }
 }
