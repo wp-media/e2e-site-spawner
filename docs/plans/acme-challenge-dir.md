@@ -211,7 +211,7 @@ What later phases use:
 
 Every site that e2sp manages, or the named one, sorted, under the host lock. At the start `nginx -t`, the directory, and a proven reload: if one fails, no site is touched. Then per site:
 
-1. Registrations with the site directory (trailing `/` allowed) are to be moved. None, DNS, a path outside `/var/www`: `unchanged`, the path is told; another one below it: `failed` ([P5.2](#p52-deactivated-sites-check-at-the-end-done)). The site directory in another form (a list, other quotes), or a name in `Le_Domain`/`Le_Alt` that nginx cannot be asked for (`*.x`): `failed`, the rest is done.
+1. Registrations with the site directory (also as `//`, `/./` or with a trailing `/`) are to be moved; one with the new directory, spelled in whatever way, needs the new config, too. None, DNS, a path outside `/var/www`: `unchanged`, the path is told; another one below it: `failed` ([P5.2](#p52-deactivated-sites-check-at-the-end-done)). The site directory in another form (a list, other quotes), or a name in `Le_Domain`/`Le_Alt` that nginx cannot be asked for (`*.x`): `failed`, the rest is done.
 2. `with_locations` to `migrated()`, if that changes the text; `nginx -t`; proven reload. The reload also if only the registration is old: the text may not be loaded.
 3. `check_served_to_ca` for every name of the certificates, without patience: after the proof no old worker answers.
 4. Rewrite `Le_Webroot`, always last.
@@ -290,7 +290,7 @@ Other than planned, because the code or the core rule says so:
 
 Added after the audit of P5.1 (each reproduced, root test):
 
-- **A site's registration with another path below `/var/www`** (`/var/www/html`, another site's directory, a list): `failed`, `challenge_dir_exposed`, with the line to set (`Registered::misplaced`); it was "nothing to change". Another spelling of the site directory (`//`, `/./`) is the site directory (`Webroot::of`), for `--ssl`, too; `..` is not, as a symlink can lead elsewhere.
+- **A site's registration with another path below `/var/www`** (`/var/www/html`, another site's directory, a list): `failed`, `challenge_dir_exposed`, with the line to set (`Registered::misplaced`); it was "nothing to change". Another spelling of the site directory (`//`, `/./`) is the site directory (`Webroot::of`), and one of the new directory is the new directory, for `--ssl`, too; `..` is not, as a symlink can lead elsewhere, and is told as it is written.
 - **A certificate that names another site of e2sp** whose config is still old: the message says to move that one first. No second round in the same run: it would print a failure and then a success for one site.
 
 What P6 uses: `challenge_proof::prove_challenges_served(config, site_root, names)`, `acme_conf::names`, `MigrationReport::fail`.

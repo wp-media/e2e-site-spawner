@@ -67,13 +67,26 @@ pub fn active_webroot_lines(conf: &str) -> impl Iterator<Item = &str> {
         .filter(|line| is_about_webroot(line))
 }
 
-/// Every directory that the lines about the webroot name, in whatever form, in its
-/// shortest spelling (pure): no `//`, `.` or `..`. Symlinks are not looked up.
-pub fn webroot_dirs(conf: &str) -> impl Iterator<Item = String> {
+/// Every directory that the lines about the webroot name, in whatever form, as it is
+/// written there (pure).
+pub fn webroot_dirs_as_written(conf: &str) -> impl Iterator<Item = &str> {
     active_webroot_lines(conf)
         .flat_map(|line| line.split([',', '=', '\'', '"', ' ', '\t']))
         .filter(|word| word.starts_with('/'))
-        .filter_map(|dir| normalize_config_path(dir, "/"))
+}
+
+/// [`webroot_dirs_as_written`], each in its shortest spelling (pure): no `//`, `.` or
+/// `..`. Symlinks are not looked up.
+pub fn webroot_dirs(conf: &str) -> impl Iterator<Item = String> {
+    webroot_dirs_as_written(conf).filter_map(|dir| normalize_config_path(dir, "/"))
+}
+
+/// Whether `path` is `dir` (absolute, in its shortest spelling), maybe with `//`, `/./`
+/// or a `/` at the end (pure). Not with `..`, which a symlink can lead elsewhere.
+pub fn is_spelling_of(path: &str, dir: &str) -> bool {
+    path.starts_with('/')
+        && !path.split('/').any(|level| level == "..")
+        && normalize_config_path(path, "/").as_deref() == Some(dir)
 }
 
 /// Whether acme.sh has nothing to validate the domain with (pure): no
@@ -300,6 +313,23 @@ mod tests {
             ("Le_Other='/a'", &[]),
         ] {
             assert!(webroot_dirs(line).eq(expected.iter().copied()), "{line}");
+        }
+    }
+
+    #[test]
+    fn another_spelling_is_the_same_directory() {
+        for path in [SITE, "/var/www/html/a.test/", "//var/./www//html/a.test/."] {
+            assert!(is_spelling_of(path, SITE), "{path}");
+        }
+        for path in [
+            "",
+            "var/www/html/a.test",
+            "/var/www/html/x/../a.test",
+            "/var/www/html/a.test/x",
+            "/var/www/html/a.tes",
+            "/var/www/html/A.test",
+        ] {
+            assert!(!is_spelling_of(path, SITE), "{path}");
         }
     }
 

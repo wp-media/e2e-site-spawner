@@ -114,7 +114,8 @@ pub(super) fn writes_into_open_dir(conf: &str) -> bool {
 
 /// What to say about a registration of a site that writes into [`open_dir`], but not
 /// into the site directory (pure). e2sp's config of the site serves only the latter, so
-/// that is the way back.
+/// that is the way back. The directory is told as it is written: `x/../a.test` may be
+/// another one than `a.test`.
 ///
 /// # Arguments
 ///
@@ -122,7 +123,7 @@ pub(super) fn writes_into_open_dir(conf: &str) -> bool {
 /// * `text` - Content of that.
 /// * `site_root` - The site directory.
 fn misplaced(file: &str, text: &str, site_root: &str) -> String {
-    let dirs: Vec<_> = acme_conf::webroot_dirs(text).collect();
+    let dirs: Vec<_> = acme_conf::webroot_dirs_as_written(text).collect();
     format!(
         "'{file}': acme.sh writes into '{}', which is not the site directory, but where local users can redirect it, too. If the certificate is for this site alone, set {} there, then run this again",
         inline(&dirs.join("', '")),
@@ -208,6 +209,9 @@ mod tests {
             assert_eq!(found.left_alone.len(), 1, "{webroot}");
         }
         assert!(!registered(&[(ACME_CHALLENGE_ROOT, "no")]).is_exposed());
+        // Another spelling needs the same config, so it is no choice of somebody else.
+        let found = registered(&[("/var/lib/e2sp/acme/", "no")]);
+        assert_eq!(found, registered(&[(ACME_CHALLENGE_ROOT, "no")]));
     }
 
     /// They are not moved, and nobody may take that for a success.
@@ -244,6 +248,20 @@ mod tests {
             let set = format!("set Le_Webroot='{SITE}'");
             assert!(found.misplaced[0].contains(&set), "{:?}", found.misplaced);
         }
+        // As it is written, or the message would say to set what is there already.
+        let elsewhere = "/var/www/html/x/../a.test";
+        let found = registered(&[(elsewhere, "no")]);
+        let told = &found.misplaced[0];
+        assert!(
+            told.contains("writes into '/var/www/html/x/../a.test', which is not"),
+            "{told}"
+        );
+        let found = registered(&[("/var/www/\u{1b}[31m", "no")]);
+        assert!(
+            !found.misplaced[0].contains('\u{1b}'),
+            "{:?}",
+            found.misplaced
+        );
         for webroot in ["/var/www2", "/srv/var/www", "dns_cf"] {
             assert!(registered(&[(webroot, "no")]).is_empty(), "{webroot}");
         }
