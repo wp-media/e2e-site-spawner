@@ -44,6 +44,10 @@ Real acme.sh 3.1.8 with Pebble in the e2e image, unless another version is named
   - "Fails" is exit 1. `--issue` without `--force` fails on a leftover key in the directory it writes to; one in the other directory does not matter.
   - So for a certificate with an ECC key **only `--ecc` always finds it**, and no command names both.
   - e2sp itself was run by hand with all five versions and with a custom `CERT_HOME`, with and without both directories left over: `spawn --ssl`, `delete`, reuse, failing `spawn`.
+- **`--issue --force` replaces the domain key before the CA answers** if `Le_Keylength` in the conf is not that of the new key, so always after `--remove` (3.0.7 and 3.1.8). A refusal then leaves the older certificate next to a new key:
+  - acme.sh keeps no copy of the old key: `backup/` only gets installed files that `--install-cert` overwrites.
+  - Cron does not repair it: an active registration in that state is skipped (`Skipping invalid cert`). `--renew` by hand or the next `--ssl` does.
+  - So e2sp reuses a certificate only if it is for its key (`utils::ssl::certificate_matches_key`), and after `--issue` accepts only a new one. 3.0.2 keeps the key (3.0.0: same code, source): there the old pair is reused by the next run.
 - With the new webroot a renewal opens nothing under `/var/www` (`strace`), only `stat`s on the current directory.
 
 **nginx** (the first five rows are root tests: `test_challenge_locations_serve_tokens_as_root`, `test_pebble_challenge_locations_renew_as_root`)

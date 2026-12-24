@@ -7577,6 +7577,142 @@ admin_user = "Non-Admin"
 
     // ===== END two acme.sh directories =====
 
+    // ===== BEGIN refused re-issue: an older certificate next to a new key =====
+    // Root-only `#[ignore]` tests on `reissue-*.e2sp.test`.
+
+    /// How often `run` made acme.sh order a certificate, and its result.
+    fn counting_orders<T>(run: impl FnOnce(&[(&str, &str)]) -> T) -> (usize, T) {
+        if in_pebble_image() {
+            let orders = || {
+                let log = std::fs::read_to_string(PEBBLE_REQUESTS).unwrap();
+                log.matches(" POST /order-plz ").count()
+            };
+            let before = orders();
+            let result = run(&[]);
+            return (orders() - before, result);
+        }
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let result = run(&[(FAKE_ACME_LOG_ENV, log.path().to_str().unwrap())]);
+        let calls = std::fs::read_to_string(log.path()).unwrap();
+        (calls.matches("'--issue'").count(), result)
+    }
+
+    /// Runs `e2sp <args>`, which must succeed with exactly `orders` orders.
+    fn e2sp_ordering(cleanup: &mut SslCleanup, args: &[&str], orders: usize) -> String {
+        let (ordered, (code, out)) = counting_orders(|env| pebble_e2sp(cleanup, args, env));
+        assert_eq!((code, ordered), (Some(0), orders), "{args:?}: {out}");
+        out
+    }
+
+    /// Whether acme.sh's certificate of `site` is for the key next to it.
+    fn acme_pair_matches(site: &SslTestSite) -> bool {
+        let public_key = |args: &[&str], file: &str| {
+            let out = std::process::Command::new("openssl")
+                .args(args)
+                .args(["-in", &format!("{}/{file}", site.acme_dir())])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            out.stdout
+        };
+        let key = public_key(&["pkey", "-pubout"], &format!("{}.key", site.0));
+        public_key(&["x509", "-noout", "-pubkey"], "fullchain.cer") == key
+    }
+
+    /// acme.sh replaces the key before the CA answers, so a refusal leaves an older
+    /// certificate that does not fit it. The refusal is what e2sp reports, and once
+    /// the CA agrees, one new certificate makes the site work, removed or active.
+    /// That one is then reused.
+    #[test]
+    #[ignore]
+    fn test_refused_reissue_is_reported_and_replaced_once_as_root() {
+        let _root = root_test_lock();
+        let test = "test_refused_reissue_is_reported_and_replaced_once_as_root";
+        if !fake_or_pebble_acme_or_skip(test) {
+            return;
+        }
+        let mut cleanup = x67_guard("reissue-key.e2sp.test");
+        let site = SslTestSite(cleanup.site.0);
+        let removed = format!("{}.removed", site.acme_conf());
+        e2sp_ordering(&mut cleanup, &["spawn", site.0, "--ssl", "--no-wp"], 1);
+        for (update, active) in [(false, false), (true, false), (false, true), (true, true)] {
+            let args = if update {
+                &["update", site.0, "--ssl"][..]
+            } else {
+                &["spawn", site.0, "--ssl", "--no-wp"]
+            };
+            pebble_ok(&mut cleanup, &["delete", site.0]);
+            cleanup.delete_site = false;
+            // Somebody else's, so not reused.
+            set_webroot(&removed, "/srv/elsewhere");
+            if update {
+                pebble_ok(&mut cleanup, &["spawn", site.0, "--no-wp"]);
+            }
+
+            let dns = in_pebble_image().then(|| BrokenDns::new(site.0));
+            let refuse = [(FAKE_ACME_FAIL_ENV, "issue")];
+            let (code, out) = pebble_e2sp(&mut cleanup, args, &refuse);
+            drop(dns);
+            assert_eq!(code, Some(1), "{out}");
+            assert!(!acme_pair_matches(&site), "acme.sh kept the key: {out}");
+            assert!(out.contains("Domain verification failed"), "{out}");
+            assert!(!out.contains("issued successfully"), "{out}");
+            assert!(!out.contains("PRIVATE KEY"), "{out}");
+            assert!(!std::path::Path::new(&site.acme_conf()).exists(), "{out}");
+            if active {
+                // As if e2sp had been killed before its rollback.
+                std::fs::rename(&removed, site.acme_conf()).unwrap();
+            }
+
+            let out = e2sp_ordering(&mut cleanup, args, 1);
+            assert!(out.contains("re-issuing"), "{out}");
+            assert!(acme_pair_matches(&site));
+            assert_ssl_installed(&site);
+            assert_serves_serial(&site, &installed_serial(&site));
+            // A healthy one is reused as before.
+            let certificate = installed_serial(&site);
+            pebble_ok(&mut cleanup, &["delete", site.0]);
+            e2sp_ordering(&mut cleanup, &["spawn", site.0, "--ssl", "--no-wp"], 0);
+            assert_eq!(installed_serial(&site), certificate);
+        }
+    }
+
+    /// acme.sh before 3.0.7 keeps the key, so the older pair fits, and registers the
+    /// domain before the CA refuses: still no success. The next run reuses the pair.
+    #[test]
+    #[ignore]
+    fn test_refused_reissue_with_a_kept_key_is_no_success_as_root() {
+        let _root = root_test_lock();
+        if !fake_acme_or_skip("test_refused_reissue_with_a_kept_key_is_no_success_as_root") {
+            return;
+        }
+        let mut cleanup = x67_guard("reissue-kept.e2sp.test");
+        let site = SslTestSite(cleanup.site.0);
+        let spawn = ["spawn", site.0, "--ssl", "--no-wp"];
+        let removed = format!("{}.removed", site.acme_conf());
+        put_certificate(&site, &site.acme_dir(), &removed, "/srv/elsewhere", true);
+        let script = format!(
+            "[ \"$1\" = --issue ] || exec /usr/local/bin/acme.sh \"$@\"\n\
+             printf '%s\\n' \"Le_Domain='{}'\" \"{}\" > '{}'\n\
+             echo 'Verify error: injected' >&2; exit 1",
+            site.0,
+            webroot_line(CHALLENGE_ROOT),
+            site.acme_conf()
+        );
+        let (_shims, path) = urls_path_shim("acme.sh", &script);
+
+        let (code, out) = pebble_e2sp(&mut cleanup, &spawn, &[("PATH", &path)]);
+
+        assert_eq!(code, Some(1), "{out}");
+        assert!(out.contains("Domain verification failed"), "{out}");
+        assert!(acme_pair_matches(&site));
+        assert_rolled_back(&site);
+        e2sp_ordering(&mut cleanup, &spawn, 0);
+        assert_ssl_installed(&site);
+    }
+
+    // ===== END refused re-issue =====
+
     // ===== BEGIN nginx-limits (J0.2): hanging nginx, large `nginx -T` =====
     // Root-only `#[ignore]` tests on dedicated `nginx-*.e2sp.test` names.
 
