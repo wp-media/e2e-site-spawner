@@ -120,8 +120,8 @@ pub const ACME_SH_FALLBACK_PATH: &str = "/root/.acme.sh/acme.sh";
 ///
 /// Site roots are writable by any local user, who could redirect what acme.sh
 /// writes there as root. So `spawn --ssl` and `update --ssl` give acme.sh this
-/// directory as webroot. Sites that got HTTPS from an older e2sp are not moved yet:
-/// see `docs/plans/acme-challenge-dir.md` (P5).
+/// directory as webroot, and `migrate-acme` moves the sites that got HTTPS from an
+/// older e2sp (`docs/plans/acme-challenge-dir.md`).
 pub const ACME_CHALLENGE_ROOT: &str = "/var/lib/e2sp/acme";
 
 /// Directory for Nginx site configuration files.
@@ -737,6 +737,28 @@ const _: () = assert!(
             + 3 * CHALLENGE_CHECK_SECS
             + 3 * HTTPS_CHECK_SECS
             + GUARD_CHECK_SECS
+            + NORMAL_STEPS.as_secs()
+);
+
+/// `migrate-acme` begins with no further site later than this after its start; a
+/// repeat does the rest.
+pub const MIGRATION_TIMEOUT: Duration = Duration::from_secs(1200);
+
+/// `migrate-acme` asks for no further name of a site later than this after it has begun
+/// with the site.
+pub const MIGRATION_SITE_TIMEOUT: Duration = Duration::from_secs(300);
+
+// `migrate-acme`: the last site, begun just before the limit, with a last check begun
+// just before its own: `-T` and the names looked up once more, all addresses; then the
+// undo: `-t` and reload. If its reload hangs, no check follows: `-t`, reload, and the wait
+// for its proof, before and after, instead.
+const _: () = assert!(
+    HOST_LOCK_WAIT.as_secs()
+        >= MIGRATION_TIMEOUT.as_secs()
+            + MIGRATION_SITE_TIMEOUT.as_secs()
+            + CHALLENGE_CHECK_SECS
+            + 6 * NGINX_TIMEOUT.as_secs()
+            + 2 * NGINX_RELOAD_TIMEOUT.as_secs()
             + NORMAL_STEPS.as_secs()
 );
 

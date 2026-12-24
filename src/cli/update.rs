@@ -9,9 +9,9 @@
 //! ([`crate::cli::update_steps::StepFailure`]); `nginx::finish_update` undoes all
 //! of them if the result is not valid. Files that successful steps created stay.
 
-mod challenge;
+pub(super) mod challenge;
 mod failure;
-mod nginx;
+pub(super) mod nginx;
 mod php;
 mod report;
 mod ssl;
@@ -189,7 +189,7 @@ pub struct SetupRequest {
 }
 
 /// This host: what the steps really run. The tests replace it.
-struct Host;
+pub(super) struct Host;
 
 /// A site that passed every check of [`check_update`].
 struct CheckedUpdate {

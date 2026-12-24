@@ -211,7 +211,11 @@ pub enum PasswordSource {
     Profile,
 }
 
-/// Every subcommand of the program `e2sp`, as its `--help` lists them.
+/// Commands that have no `--json` yet (docs/plans/acme-challenge-dir.md, P6).
+pub const WITHOUT_JSON: [&str; 1] = ["migrate-acme"];
+
+/// Every subcommand of the program `e2sp`, as its `--help` lists them, but for
+/// [`WITHOUT_JSON`].
 ///
 /// # Panics
 ///
@@ -224,6 +228,7 @@ pub fn commands(e2sp: &str) -> Vec<String> {
     let names = names.filter_map(|line| line.split_whitespace().next());
     let commands: Vec<String> = names
         .filter(|name| *name != "help") // clap's own
+        .filter(|name| !WITHOUT_JSON.contains(name))
         .map(String::from)
         .collect();
     assert!(!commands.is_empty(), "{help}");

@@ -38,11 +38,12 @@ use crate::utils::setup_config::{ConfigError, LoadedConfig, load_config};
 use crate::utils::setup_profile::NamedProfile;
 use crate::utils::term::{err, out};
 use crate::utils::wp_cli::{ParentFault, WpCliError, check_phar};
-use cli::args::site_name;
+use cli::args::{optional_site_name, site_name};
 use cli::commands::list_sites;
 use cli::delete::delete_site;
 use cli::json_output::{StdoutGuard, asks_for_json};
 use cli::locking::with_host_lock;
+use cli::migrate::migrate_acme;
 use cli::outcome::{
     CommandError, CommandOutput, ErrorCode, Outcome, SiteState, exit_code, with_warnings,
 };
@@ -66,7 +67,7 @@ use std::process::ExitCode;
 /// 2. Parse command-line arguments using clap ([`finish_unparsed`] on failure)
 /// 3. With `--json`: reserve stdout for the document ([`run`])
 /// 4. Check for required privileges (root/sudo)
-/// 5. Validate prerequisites (acme.sh for `--ssl`, WP-CLI for `--setup`)
+/// 5. Validate prerequisites (acme.sh for `--ssl` and `migrate-acme`, WP-CLI for `--setup`)
 ///    and, when WordPress is installed or set up, load [`E2SP_CONFIG_PATH`]
 ///    once (download URL and `--setup` profile)
 /// 6. Take the host lock, or wait for it (every command but `list`)
@@ -82,6 +83,7 @@ use std::process::ExitCode;
 /// - `activate` - Re-enables a previously deactivated site
 /// - `update` - Switches the PHP-FPM version, adds WordPress and/or SSL to an existing site,
 ///   and/or finishes its WordPress install (`--setup`)
+/// - `migrate-acme` - Moves the ACME challenges of older sites out of their directories
 /// - `list` - Lists all configured sites and their status
 ///
 /// # Exit Codes
@@ -209,6 +211,7 @@ fn run_command(command: &str, args: &clap::ArgMatches) -> Outcome {
         // They lock after checks of their own.
         "spawn" => run_spawn(args),
         "update" => run_update(args),
+        "migrate-acme" => run_migrate_acme(args),
         _ => with_host_lock(command, args, || run_locked(command, args)),
     }
 }
@@ -281,6 +284,22 @@ fn run_update(args: &clap::ArgMatches) -> Outcome {
     })
 }
 
+/// Checks what `migrate-acme` needs besides root, then runs it.
+///
+/// # Arguments
+///
+/// * `args` - The matches of `migrate-acme`.
+///
+/// # Errors
+///
+/// See [`require_acme_sh`], [`with_host_lock`] and [`migrate_acme`].
+fn run_migrate_acme(args: &clap::ArgMatches) -> Outcome {
+    require_acme_sh()?;
+    with_host_lock("migrate-acme", args, || {
+        migrate_acme(optional_site_name(args))
+    })
+}
+
 /// Checks if the program is running with elevated privileges (root or sudo).
 ///
 /// This function verifies that the current process has the necessary administrative
@@ -344,8 +363,8 @@ fn require_elevated_privileges() -> Result<(), CommandError> {
 ///
 /// # Used By
 ///
-/// Both `spawn --ssl` and `update --ssl`, so the prerequisite is enforced
-/// consistently for every command that can request a certificate.
+/// `spawn --ssl`, `update --ssl` and `migrate-acme`, so the prerequisite is enforced
+/// consistently for every command that needs a certificate or its registration.
 fn require_acme_sh() -> Result<(), CommandError> {
     check_acme_sh().map_err(|reason| acme_sh_refusal(&reason))
 }

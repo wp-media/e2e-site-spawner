@@ -144,6 +144,8 @@ codes! {
         DeleteIncomplete = "delete_incomplete",
         /// Several things `update` was asked for failed.
         UpdateFailed = "update_failed",
+        /// `migrate-acme` failed for a site, or had no time left for one.
+        MigrationIncomplete = "migration_incomplete",
     }
 }
 
@@ -627,6 +629,37 @@ pub struct ToggleReport {
     pub changed: bool,
 }
 
+/// What became of one site of `migrate-acme`. The command has no `--json` yet, so no
+/// document has it.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct MigrationReport {
+    /// Site name.
+    pub site: String,
+    /// `Changed`, `Unchanged`, `Failed` or `Skipped` (not begun: no time left).
+    pub status: StepStatus,
+    /// Why it `Failed`.
+    pub code: Option<ErrorCode>,
+    /// The same for people, and what was left alone.
+    messages: Vec<SafeText>,
+}
+
+impl MigrationReport {
+    /// The report on `site`.
+    ///
+    /// # Arguments
+    ///
+    /// * `site`, `status`, `code` - See the fields.
+    /// * `text` - Lines for people, maybe untrusted.
+    pub fn new(site: &str, status: StepStatus, code: Option<ErrorCode>, text: &str) -> Self {
+        Self {
+            site: site.to_string(),
+            status,
+            code,
+            messages: SafeText::lines(text.strip_prefix("✗ ").unwrap_or(text)),
+        }
+    }
+}
+
 /// `result`, by command.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
@@ -644,6 +677,11 @@ pub enum Report {
     Toggle(ToggleReport),
     /// `update`.
     Update(Box<UpdateReport>),
+    /// `migrate-acme`.
+    Migration {
+        /// Every site that was to be moved, sorted by name.
+        sites: Vec<MigrationReport>,
+    },
 }
 
 /// What a command reports besides an error: also a part of [`CommandError`].

@@ -1,0 +1,873 @@
+//! Moves one active site: runs the [`Step`]s on this host and says what happened.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use super::registered::Registered;
+use super::steps::{End, Situation, Step};
+use crate::cli::outcome::{ErrorCode, SiteState, WarningCode};
+use crate::cli::renewal::{how_to_add_locations, move_out};
+use crate::cli::update::Host;
+use crate::cli::update::challenge::{AddedLocations, with_new_locations};
+use crate::cli::update::nginx::{NginxHost, restore_nginx_config};
+use crate::constants::{ACME_CHALLENGE_ROOT, MIGRATION_SITE_TIMEOUT};
+use crate::nginx::challenge::{ChallengeLocations, LocationText};
+use crate::nginx::config::NginxConfig;
+use crate::nginx::https_block::has_tls;
+use crate::nginx::reload_proof::reload_nginx_proven;
+use crate::nginx::{ReloadError, overwrite_nginx_file};
+use crate::utils::challenge_check::{NotServed, Served, check_served_to_ca};
+use crate::utils::diag::{self, error_line, record_error_line};
+use crate::utils::ssl;
+use crate::utils::term::{err, out};
+use crate::utils::untrusted::inline;
+
+/// What moving a site needs from the host. A trait, so that the tests can answer.
+pub(super) trait MigrationHost: NginxHost {
+    /// The domain confs of the site's registrations ([`ssl::registrations`]).
+    fn registrations(&self, site_name: &str) -> Result<Vec<PathBuf>, String>;
+    /// See [`reload_nginx_proven`].
+    fn load(&self) -> Result<(), ReloadError>;
+    /// See [`check_served_to_ca`], which need not wait after [`Self::load`].
+    fn check_served(&self, name: &str, site_root: &str) -> Result<Served, NotServed>;
+    /// Time since `began`.
+    fn since(&self, began: Instant) -> Duration {
+        began.elapsed()
+    }
+}
+
+impl MigrationHost for Host {
+    fn registrations(&self, site_name: &str) -> Result<Vec<PathBuf>, String> {
+        let registrations = ssl::registrations(site_name)?;
+        Ok(registrations.iter().map(|dir| dir.conf()).collect())
+    }
+
+    fn load(&self) -> Result<(), ReloadError> {
+        reload_nginx_proven()
+    }
+
+    fn check_served(&self, name: &str, site_root: &str) -> Result<Served, NotServed> {
+        check_served_to_ca(name, Path::new(site_root), Duration::ZERO)
+    }
+}
+
+/// How a site ended. The error lines of a failure are printed and recorded
+/// ([`diag::take_error_lines`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Ended {
+    /// What it was, or what failed.
+    pub(super) result: Result<Moved, ErrorCode>,
+    /// What is left of the changes.
+    pub(super) state: SiteState,
+}
+
+/// What a success was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Moved {
+    /// Something had to be changed.
+    Changed,
+    /// Nothing had to be.
+    Unchanged,
+}
+
+impl Ended {
+    /// A failure that changed nothing.
+    pub(super) fn refused(code: ErrorCode) -> Self {
+        Self {
+            result: Err(code),
+            state: SiteState::Unchanged,
+        }
+    }
+}
+
+/// Moves an active site ([`super::steps`]). Prints a success, too.
+///
+/// # Arguments
+///
+/// * `host` - The host.
+/// * `site` - The site; e2sp manages its config.
+/// * `found` - Its registrations, not empty.
+/// * `began` - When the run got to this site.
+pub(super) fn move_site(
+    host: &impl MigrationHost,
+    site: &NginxConfig,
+    found: &Registered,
+    began: Instant,
+) -> Ended {
+    let before = match fs::read_to_string(&site.nginx_config_file_path) {
+        Ok(before) => before,
+        Err(e) => {
+            let path = &site.nginx_config_file_path;
+            site_failed(site, &format!("'{path}' cannot be read: {e}"));
+            return Ended::refused(ErrorCode::FilesystemFailed);
+        }
+    };
+    let run = SiteRun::new(host, site, found, before, began);
+    let ended = run.finish();
+    if ended.result.is_ok() {
+        warn_about_unknown_tls(site);
+    }
+    ended
+}
+
+/// Reports what is wrong with a site; more lines may follow.
+pub(super) fn site_failed(site: &NginxConfig, why: &str) {
+    error_line(&format!("✗ Site '{}': {why}", site.site_name));
+}
+
+/// A site on its way.
+struct SiteRun<'a, H> {
+    /// See [`move_site`].
+    host: &'a H,
+    /// See [`move_site`].
+    site: &'a NginxConfig,
+    /// See [`move_site`].
+    found: &'a Registered,
+    /// Its config before.
+    before: String,
+    /// The same with the new locations; `None` if e2sp has no text for it.
+    new: Option<String>,
+    /// See [`move_site`].
+    began: Instant,
+    /// The first failure.
+    failure: Option<ErrorCode>,
+    /// What is left of the changes.
+    state: SiteState,
+}
+
+impl<'a, H: MigrationHost> SiteRun<'a, H> {
+    /// Nothing is done yet. For the arguments see [`move_site`]; `before` is the site's
+    /// config.
+    fn new(
+        host: &'a H,
+        site: &'a NginxConfig,
+        found: &'a Registered,
+        before: String,
+        began: Instant,
+    ) -> Self {
+        Self {
+            new: with_new_locations(&before, &site.root),
+            before,
+            host,
+            site,
+            found,
+            began,
+            failure: None,
+            state: SiteState::Unchanged,
+        }
+    }
+
+    /// What is to be done.
+    fn situation(&self) -> Situation {
+        Situation {
+            old_config: self.new.as_ref().is_some_and(|new| *new != self.before),
+            to_move: !self.found.to_move.is_empty(),
+            outside: self.found.outside,
+        }
+    }
+
+    /// Runs all steps.
+    fn finish(mut self) -> Ended {
+        let situation = self.situation();
+        let mut step = situation.first();
+        let end = loop {
+            if let Step::End(end) = step {
+                break end;
+            }
+            let result = self.run(step);
+            let worked = result.is_ok();
+            self.failure = self.failure.or(result.err());
+            step = situation.after(step, worked);
+        };
+        self.report(end)
+    }
+
+    /// Says how the site ended.
+    fn report(mut self, end: End) -> Ended {
+        for why in &self.found.stuck {
+            site_failed(self.site, why);
+            self.failure = self.failure.or(Some(ErrorCode::FilesystemFailed));
+        }
+        if end == End::FailedWithNewConfig {
+            error_line(
+                "  Its Nginx config keeps the new lines for ACME challenges: they serve the site directory, too.",
+            );
+        }
+        let result = match (self.failure, end) {
+            (Some(code), _) => Err(code),
+            (None, End::Unchanged) => Ok(Moved::Unchanged),
+            (None, _) => Ok(Moved::Changed),
+        };
+        if result == Ok(Moved::Changed) {
+            let name = &self.site.site_name;
+            out!(
+                "✓ Site '{name}': acme.sh renews the certificate through '{ACME_CHALLENGE_ROOT}' now, not through the site directory"
+            );
+        }
+        Ended {
+            result,
+            state: self.state,
+        }
+    }
+
+    /// Runs one step.
+    ///
+    /// # Errors
+    ///
+    /// What did not work, reported.
+    fn run(&mut self, step: Step) -> Result<(), ErrorCode> {
+        match step {
+            Step::WriteConfig => self.write_config(),
+            Step::CheckConfig => self.check_config(),
+            Step::Load => self.load(),
+            Step::Ask => self.ask(),
+            Step::MoveRegistrations => self.move_registrations(),
+            Step::RestoreConfig => {
+                let restored = restore_nginx_config(self.site, &self.before);
+                self.state = restored.map_or(SiteState::Partial, |()| SiteState::RolledBack);
+                Ok(())
+            }
+            Step::TakeBack => {
+                let locations = ChallengeLocations::of(&self.before, &self.site.root);
+                self.state = AddedLocations::to(locations).take_back(self.host, self.site);
+                Ok(())
+            }
+            Step::End(_) => Ok(()),
+        }
+    }
+
+    /// [`Step::WriteConfig`].
+    ///
+    /// # Errors
+    ///
+    /// `filesystem_failed`; the config is as before.
+    fn write_config(&mut self) -> Result<(), ErrorCode> {
+        let new = self.new.as_deref().unwrap_or(&self.before);
+        overwrite_nginx_file(&self.site.nginx_config_file_path, new).map_err(|e| {
+            site_failed(
+                self.site,
+                &format!("its Nginx config cannot be changed: {e}"),
+            );
+            ErrorCode::FilesystemFailed
+        })?;
+        self.state = SiteState::Partial;
+        Ok(())
+    }
+
+    /// [`Step::CheckConfig`].
+    ///
+    /// # Errors
+    ///
+    /// `nginx_config_failed`.
+    fn check_config(&self) -> Result<(), ErrorCode> {
+        self.host.check().map_err(|e| {
+            site_failed(self.site, &e.to_string());
+            ErrorCode::NginxConfigFailed
+        })
+    }
+
+    /// [`Step::Load`].
+    ///
+    /// # Errors
+    ///
+    /// `nginx_reload_failed`.
+    fn load(&self) -> Result<(), ErrorCode> {
+        self.host.load().map_err(|e| {
+            let name = &self.site.site_name;
+            err!("✗ Site '{name}': {e}");
+            // What nginx says itself is printed already.
+            record_error_line(&format!("✗ Site '{name}': {}", e.with_output()));
+            ErrorCode::NginxReloadFailed
+        })
+    }
+
+    /// [`Step::Ask`], for every name of the certificates.
+    ///
+    /// # Errors
+    ///
+    /// `challenge_not_served`, also if there is no time left.
+    fn ask(&self) -> Result<(), ErrorCode> {
+        for name in &self.found.names {
+            if self.host.since(self.began) > MIGRATION_SITE_TIMEOUT {
+                let limit = MIGRATION_SITE_TIMEOUT.as_secs();
+                let why = format!("e2sp could not check it within {limit} s");
+                site_failed(self.site, &why);
+                return Err(ErrorCode::ChallengeNotServed);
+            }
+            let served = self.host.check_served(name, &self.site.root);
+            let served = served.map_err(|why| self.not_served(name, &why))?;
+            if let Some(why) = served.unless {
+                self.warn_about_other_answer(name, &why);
+            }
+        }
+        Ok(())
+    }
+
+    /// Reports that `name` is not served, with the lines to add unless nobody can tell.
+    fn not_served(&self, name: &str, why: &NotServed) -> ErrorCode {
+        let is_known = !matches!(why, NotServed::Unknown(_));
+        let what = if is_known {
+            "Nginx does not serve"
+        } else {
+            "e2sp could not check whether Nginx serves"
+        };
+        let why =
+            format!("{what} ACME challenges for '{name}' from '{ACME_CHALLENGE_ROOT}': {why}");
+        site_failed(self.site, &why);
+        if is_known {
+            let new = self.new.as_deref().unwrap_or(&self.before);
+            error_line(meaning(new, &self.site.root));
+            for line in how_to_add_locations(&self.site.root) {
+                error_line(&line);
+            }
+        }
+        ErrorCode::ChallengeNotServed
+    }
+
+    /// Warns about another block for `name` that does not serve the directory
+    /// ([`Served::unless`]): no obstacle.
+    fn warn_about_other_answer(&self, name: &str, why: &str) {
+        let site = &self.site.site_name;
+        let text = format!(
+            "⚠ Renewals of the certificate of '{site}' may fail if the DNS sends the CA there: '{name}': {why}"
+        );
+        diag::warn(WarningCode::ChallengeNotServed, None, &text);
+    }
+
+    /// [`Step::MoveRegistrations`]: all that can be.
+    ///
+    /// # Errors
+    ///
+    /// `filesystem_failed` if one stays.
+    fn move_registrations(&mut self) -> Result<(), ErrorCode> {
+        let mut result = Ok(());
+        for (conf, webroot) in &self.found.to_move {
+            match move_out(conf, webroot) {
+                Ok(()) => self.state = SiteState::Partial,
+                Err(why) => {
+                    let why = format!("{}. Its renewals go on as before", inline(&why));
+                    site_failed(self.site, &why);
+                    result = Err(ErrorCode::FilesystemFailed);
+                }
+            }
+        }
+        result
+    }
+}
+
+/// What it means that Nginx, which has loaded the site's `config`, does not serve the
+/// directory (pure).
+fn meaning(config: &str, site_root: &str) -> &'static str {
+    let locations = ChallengeLocations::of(config, site_root);
+    if locations.http != LocationText::New {
+        "  The site's Nginx config was edited, so e2sp does not change it."
+    } else if has_unknown_tls(config, site_root) {
+        "  The site has an HTTPS block that was written or edited by hand, which e2sp does not change."
+    } else {
+        "  The lines for that in the site's own config do not help: another `server` block answers for the site."
+    }
+}
+
+/// Whether `config` serves HTTPS in a way that is not e2sp's current text (pure).
+fn has_unknown_tls(config: &str, site_root: &str) -> bool {
+    let https = ChallengeLocations::of(config, site_root).https;
+    has_tls(config) && https != Some(LocationText::New)
+}
+
+/// Warns if the site has an HTTPS block without the locations, as far as its text says:
+/// a redirect that somebody adds later makes the renewals fail without a word.
+fn warn_about_unknown_tls(site: &NginxConfig) {
+    let path = Path::new(&site.nginx_config_file_path);
+    let config = fs::read_to_string(path).unwrap_or_default();
+    if !has_unknown_tls(&config, &site.root) {
+        return;
+    }
+    let text = format!(
+        "⚠ Site '{}' has an HTTPS block that was written or edited by hand. Renewals of its certificate fail once port 80 redirects to it, unless it serves ACME challenges.\n{}",
+        site.site_name,
+        how_to_add_locations(&site.root)[..2].join("\n")
+    );
+    diag::warn(WarningCode::ChallengeNotServed, Some(path), &text);
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use crate::nginx::config::{ConfigCheckError, NginxProtocol};
+    use crate::utils::diag::{take, take_error_lines};
+    use ErrorCode::*;
+    use SiteState::{Partial, RolledBack, Unchanged};
+    use std::cell::RefCell;
+    use tempfile::TempDir;
+
+    /// The templates of e2sp 0.1.x.
+    const LEGACY_HTTP: &str = include_str!("../../../tests/support/legacy/http.conf.template");
+    const LEGACY_HTTPS: &str = include_str!("../../../tests/support/legacy/https.conf.template");
+
+    /// The host of the tests: a site with real files, and programs that answer as told.
+    /// Notes each call, and what a SIGKILL then would leave.
+    pub(in crate::cli::migrate) struct FakeHost {
+        /// Holds the files.
+        dir: TempDir,
+        /// The site.
+        pub(in crate::cli::migrate) site: NginxConfig,
+        /// The calls that fail: name, and how often it was called before.
+        fails: Vec<(&'static str, usize)>,
+        /// What a failing check for challenges says.
+        not_served: NotServed,
+        /// What a successful one says.
+        served: Served,
+        /// How long each check takes.
+        pace: Duration,
+        /// A file that is replaced by a symlink at this call, so that e2sp refuses it.
+        blocks: Option<(&'static str, PathBuf)>,
+        /// The calls so far.
+        pub(in crate::cli::migrate) calls: RefCell<Vec<String>>,
+    }
+
+    impl FakeHost {
+        /// A site with this config and one registration per `(webroot, other names)`.
+        pub(in crate::cli::migrate) fn new(config: &str, registrations: &[(&str, &str)]) -> Self {
+            // The only temp location in which a config may be written.
+            let dir = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+            let conf_d = dir.path().to_str().unwrap().to_string();
+            let site = NginxConfig::new("a.test".into(), "/var/www/html".into(), conf_d, true);
+            fs::write(&site.nginx_config_file_path, config).unwrap();
+            for (i, (webroot, alt)) in registrations.iter().enumerate() {
+                let text = format!("Le_Domain='a.test'\nLe_Alt='{alt}'\nLe_Webroot='{webroot}'\n");
+                fs::write(dir.path().join(format!("acme-{i}")), text).unwrap();
+            }
+            Self {
+                dir,
+                site,
+                fails: vec![],
+                not_served: NotServed::OnlySite("why".into()),
+                served: Served::default(),
+                pace: Duration::ZERO,
+                blocks: None,
+                calls: RefCell::default(),
+            }
+        }
+
+        /// Lets these calls fail.
+        pub(in crate::cli::migrate) fn failing(mut self, fails: &[(&'static str, usize)]) -> Self {
+            self.fails = fails.to_vec();
+            self
+        }
+
+        /// Makes a file unusable at the call `at`.
+        fn blocking(mut self, at: &'static str, path: impl Into<PathBuf>) -> Self {
+            self.blocks = Some((at, path.into()));
+            self
+        }
+
+        /// The domain conf number `i`.
+        fn conf(&self, i: usize) -> PathBuf {
+            self.dir.path().join(format!("acme-{i}"))
+        }
+
+        /// Its webroot.
+        fn webroot(&self, i: usize) -> String {
+            let text = fs::read_to_string(self.conf(i)).unwrap();
+            crate::utils::acme_conf::webroot(&text).unwrap().to_string()
+        }
+
+        /// The site's config.
+        fn config(&self) -> String {
+            fs::read_to_string(&self.site.nginx_config_file_path).unwrap()
+        }
+
+        /// Notes the call; an error if it is to fail.
+        fn call(&self, name: &'static str, argument: &str) -> Result<(), String> {
+            let count = {
+                let calls = self.calls.borrow();
+                calls.iter().filter(|call| call.starts_with(name)).count()
+            };
+            if let Some((at, path)) = &self.blocks
+                && *at == name
+                && path.exists()
+                && !path.is_symlink()
+            {
+                let moved = path.with_extension("moved");
+                fs::rename(path, &moved).unwrap();
+                std::os::unix::fs::symlink(&moved, path).unwrap();
+            }
+            let call = format!("{name}{argument}");
+            self.calls.borrow_mut().push(call);
+            let fails = self.fails.contains(&(name, count));
+            (!fails).then_some(()).ok_or("injected".into())
+        }
+
+        /// Moves the site: how it ended, and its error lines.
+        fn run(&self) -> (Ended, String) {
+            take_error_lines();
+            take();
+            let confs = self.registrations("a.test").unwrap();
+            let found = Registered::read(confs, &self.site.root);
+            self.calls.borrow_mut().clear();
+            let ended = move_site(self, &self.site, &found, Instant::now());
+            (ended, take_error_lines().join("\n"))
+        }
+
+        /// The calls so far.
+        fn calls(&self) -> Vec<String> {
+            self.calls.borrow().clone()
+        }
+    }
+
+    impl NginxHost for FakeHost {
+        fn check(&self) -> Result<(), ConfigCheckError> {
+            self.call("check", "").map_err(ConfigCheckError::Invalid)
+        }
+
+        fn reload(&self) -> Result<(), ReloadError> {
+            unreachable!("too loud")
+        }
+
+        fn reload_quietly(&self) -> Result<(), ReloadError> {
+            self.call("reload", "").map_err(ReloadError::Failed)
+        }
+    }
+
+    impl MigrationHost for FakeHost {
+        fn registrations(&self, _: &str) -> Result<Vec<PathBuf>, String> {
+            self.call("acme", "")?;
+            let confs = (0..).map(|i| self.conf(i));
+            Ok(confs.take_while(|conf| conf.exists()).collect())
+        }
+
+        fn load(&self) -> Result<(), ReloadError> {
+            self.call("load", "").map_err(ReloadError::NotLoaded)
+        }
+
+        fn check_served(&self, name: &str, _: &str) -> Result<Served, NotServed> {
+            let served = self
+                .call("ask", &format!(" {name}"))
+                .map(|()| self.served.clone());
+            served.map_err(|_| self.not_served.clone())
+        }
+
+        fn since(&self, _: Instant) -> Duration {
+            let asked = self.calls().iter().filter(|c| c.starts_with("ask")).count();
+            self.pace * asked as u32
+        }
+    }
+
+    /// The site directory.
+    pub(in crate::cli::migrate) const ROOT: &str = "/var/www/html/a.test";
+
+    /// The registration of an older e2sp.
+    pub(in crate::cli::migrate) const IN_SITE: &[(&str, &str)] = &[(ROOT, "no")];
+
+    /// One that is moved already.
+    const OUTSIDE: &[(&str, &str)] = &[(ACME_CHALLENGE_ROOT, "no")];
+
+    /// The config of an older e2sp with HTTPS.
+    pub(in crate::cli::migrate) fn old_config() -> String {
+        format!("{LEGACY_HTTP}\n{LEGACY_HTTPS}")
+            .replace("!{{site_name}}!", "a.test")
+            .replace("!{{site_path}}!", ROOT)
+            .replace("!{{ssl_path}}!", "/etc/nginx/ssl/a.test")
+            .replace("!{{php_fpm_socket}}!", "/var/run/php/php8.5-fpm.sock")
+    }
+
+    /// What it becomes.
+    fn new_config() -> String {
+        let site = NginxConfig::new("a.test".into(), "/var/www/html".into(), "/x".into(), true);
+        let block = |protocol| site.generate_config(protocol);
+        format!(
+            "{}\n{}",
+            block(NginxProtocol::Http),
+            block(NginxProtocol::Https)
+        )
+    }
+
+    /// The new config, with an HTTPS block written by hand.
+    fn by_hand() -> String {
+        let new = new_config();
+        let end = new.find("######E2SP-HTTPS").unwrap();
+        let http = new[..end].trim_end().trim_end_matches('#');
+        format!("{http}\nserver {{ listen 443 ssl; root {ROOT}; }}\n")
+    }
+
+    fn changed() -> Ended {
+        Ended {
+            result: Ok(Moved::Changed),
+            state: Partial,
+        }
+    }
+
+    fn unchanged() -> Ended {
+        Ended {
+            result: Ok(Moved::Unchanged),
+            state: Unchanged,
+        }
+    }
+
+    fn failed(code: ErrorCode, state: SiteState) -> Ended {
+        Ended {
+            result: Err(code),
+            state,
+        }
+    }
+
+    #[test]
+    fn an_old_site_gets_the_config_first_and_the_registration_last() {
+        let host = FakeHost::new(&old_config(), IN_SITE);
+        assert_eq!(host.run(), (changed(), String::new()));
+        assert_eq!(host.config(), new_config());
+        assert_eq!(host.webroot(0), ACME_CHALLENGE_ROOT);
+        assert_eq!(host.calls(), ["check", "load", "ask a.test"]);
+        assert_eq!(take(), []);
+        // The second run only asks.
+        assert_eq!(host.run(), (unchanged(), String::new()));
+        assert_eq!(host.calls(), ["ask a.test"]);
+    }
+
+    /// Every failure before the registration: all is as before, and Nginx runs it.
+    #[test]
+    fn a_failure_takes_the_config_back() {
+        for (fails, code, calls) in [
+            (("check", 0), NginxConfigFailed, vec!["check"]),
+            (
+                ("load", 0),
+                NginxReloadFailed,
+                vec!["check", "load", "check", "reload"],
+            ),
+            (
+                ("ask", 0),
+                ChallengeNotServed,
+                vec!["check", "load", "ask a.test", "check", "reload"],
+            ),
+        ] {
+            let host = FakeHost::new(&old_config(), IN_SITE).failing(&[fails]);
+            let (ended, lines) = host.run();
+            assert_eq!(ended, failed(code, RolledBack), "{lines}");
+            assert_eq!(
+                (host.config(), host.webroot(0)),
+                (old_config(), ROOT.into())
+            );
+            assert_eq!(host.calls(), calls);
+            assert!(lines.starts_with("✗ Site 'a.test': "), "{lines}");
+        }
+        // Nginx may go on with the new lines, which do no harm.
+        let fails = [("ask", 0), ("reload", 0)];
+        let host = FakeHost::new(&old_config(), IN_SITE).failing(&fails);
+        assert_eq!(host.run().0, failed(ChallengeNotServed, Partial));
+        assert_eq!(
+            (host.config(), host.webroot(0)),
+            (old_config(), ROOT.into())
+        );
+    }
+
+    #[test]
+    fn the_lines_to_add_are_told_unless_nobody_can_tell() {
+        let lines = crate::nginx::challenge::lines_to_add(ROOT);
+        let host = FakeHost::new(&old_config(), IN_SITE).failing(&[("ask", 0)]);
+        let (_, told) = host.run();
+        assert!(told.contains(lines.trim_end()), "{told}");
+        assert!(told.contains("another `server` block"), "{told}");
+        assert!(told.contains("does not serve"), "{told}");
+
+        let mut host = FakeHost::new(&old_config(), IN_SITE).failing(&[("ask", 0)]);
+        host.not_served = NotServed::Unknown("why".into());
+        let (ended, told) = host.run();
+        assert_eq!(ended, failed(ChallengeNotServed, RolledBack));
+        assert!(told.contains("could not check"), "{told}");
+        assert!(!told.contains(lines.trim_end()), "{told}");
+    }
+
+    #[test]
+    fn a_config_that_cannot_be_used_stops_the_site() {
+        let host = FakeHost::new(&old_config(), IN_SITE);
+        let path = host.site.nginx_config_file_path.clone();
+        let host = host.blocking("acme", path);
+        assert_eq!(host.run().0, failed(FilesystemFailed, Unchanged));
+        assert_eq!(
+            (host.config(), host.webroot(0)),
+            (old_config(), ROOT.into())
+        );
+        assert_eq!(host.calls(), [""; 0]);
+
+        fs::remove_file(&host.site.nginx_config_file_path).unwrap();
+        let (ended, lines) = host.run();
+        assert_eq!(ended, failed(FilesystemFailed, Unchanged));
+        assert!(lines.contains("cannot be read"), "{lines}");
+
+        // Nor can it be restored.
+        let host = FakeHost::new(&old_config(), IN_SITE).failing(&[("check", 0)]);
+        let path = host.site.nginx_config_file_path.clone();
+        let host = host.blocking("check", path);
+        let (ended, lines) = host.run();
+        assert_eq!(ended, failed(NginxConfigFailed, Partial));
+        assert!(lines.contains("CRITICAL"), "{lines}");
+        assert_eq!(host.webroot(0), ROOT);
+    }
+
+    /// The new lines serve both directories, so the renewal works.
+    #[test]
+    fn a_registration_that_cannot_be_written_keeps_the_new_config() {
+        let host = FakeHost::new(&old_config(), IN_SITE);
+        let conf = host.conf(0);
+        let host = host.blocking("ask", conf);
+        let (ended, lines) = host.run();
+        assert_eq!(ended, failed(FilesystemFailed, Partial));
+        assert_eq!(
+            (host.config(), host.webroot(0)),
+            (new_config(), ROOT.into())
+        );
+        assert!(lines.contains("go on as before"), "{lines}");
+        assert!(lines.contains("keeps the new lines"), "{lines}");
+    }
+
+    /// One of two registrations cannot be written: the other one moves all the same.
+    #[test]
+    fn two_registrations_move_together_or_as_far_as_possible() {
+        let both = [IN_SITE, IN_SITE].concat();
+        let host = FakeHost::new(&old_config(), &both);
+        assert_eq!(host.run().0, changed());
+        assert_eq!(host.calls(), ["check", "load", "ask a.test"]);
+        assert_eq!([host.webroot(0), host.webroot(1)], [ACME_CHALLENGE_ROOT; 2]);
+
+        let host = FakeHost::new(&old_config(), &both);
+        let conf = host.conf(0);
+        let host = host.blocking("ask", conf);
+        assert_eq!(host.run().0, failed(FilesystemFailed, Partial));
+        let webroots = [host.webroot(0), host.webroot(1)];
+        assert_eq!(webroots, [ROOT, ACME_CHALLENGE_ROOT]);
+        assert_eq!(host.config(), new_config());
+
+        // One is moved already, so nothing may take the config back.
+        let mixed = [IN_SITE, OUTSIDE].concat();
+        let host = FakeHost::new(&old_config(), &mixed).failing(&[("ask", 0)]);
+        assert_eq!(host.run().0, failed(ChallengeNotServed, Partial));
+        assert_eq!(
+            (host.config(), host.webroot(0)),
+            (new_config(), ROOT.into())
+        );
+    }
+
+    /// A run that was killed after its change of the config is finished.
+    #[test]
+    fn a_new_config_with_an_old_registration_is_finished() {
+        let host = FakeHost::new(&new_config(), IN_SITE);
+        assert_eq!(host.run().0, changed());
+        assert_eq!(host.calls(), ["load", "ask a.test"]);
+        assert_eq!(host.webroot(0), ACME_CHALLENGE_ROOT);
+
+        // The text alone is no proof: Nginx may run an older one.
+        for fails in [("load", 0), ("ask", 0)] {
+            let host = FakeHost::new(&new_config(), IN_SITE).failing(&[fails]);
+            assert_eq!(host.run().0.state, Unchanged);
+            assert_eq!(
+                (host.config(), host.webroot(0)),
+                (new_config(), ROOT.into())
+            );
+        }
+    }
+
+    /// An old config from a backup: its renewals fail until this run.
+    #[test]
+    fn an_old_config_with_a_new_registration_is_repaired() {
+        let host = FakeHost::new(&old_config(), OUTSIDE);
+        assert_eq!(host.run().0, changed());
+        assert_eq!(host.config(), new_config());
+        assert_eq!(host.webroot(0), ACME_CHALLENGE_ROOT);
+
+        let host = FakeHost::new(&old_config(), OUTSIDE).failing(&[("ask", 0)]);
+        assert_eq!(host.run().0, failed(ChallengeNotServed, Partial));
+        assert_eq!(host.config(), new_config());
+    }
+
+    /// Never changed; it counts only what Nginx answers.
+    #[test]
+    fn an_edited_config_is_never_changed() {
+        let edited = old_config().replace("# Serve ACME challenges", "# mine");
+        let host = FakeHost::new(&edited, IN_SITE);
+        assert_eq!(host.run().0, changed());
+        assert_eq!(
+            (host.config(), host.webroot(0)),
+            (edited.clone(), ACME_CHALLENGE_ROOT.into())
+        );
+        // Its HTTPS block has no location for challenges.
+        assert_eq!(take().len(), 1);
+
+        let host = FakeHost::new(&edited, IN_SITE).failing(&[("ask", 0)]);
+        let (ended, lines) = host.run();
+        assert_eq!(ended, failed(ChallengeNotServed, Unchanged));
+        assert_eq!((host.config(), host.webroot(0)), (edited, ROOT.into()));
+        assert!(lines.contains("was edited"), "{lines}");
+        assert_eq!(take(), []);
+    }
+
+    /// It is told also if the site works: a redirect added later would break it.
+    #[test]
+    fn an_https_block_written_by_hand_is_told() {
+        for (registrations, result) in [(IN_SITE, changed()), (OUTSIDE, unchanged())] {
+            let host = FakeHost::new(&by_hand(), registrations);
+            assert_eq!(host.run().0, result);
+            assert_eq!(host.config(), by_hand());
+            assert_eq!(take().len(), 1);
+        }
+        let host = FakeHost::new(&by_hand(), IN_SITE).failing(&[("ask", 0)]);
+        let (ended, lines) = host.run();
+        assert_eq!(ended, failed(ChallengeNotServed, Unchanged));
+        assert!(lines.contains("written or edited by hand"), "{lines}");
+        assert_eq!(host.webroot(0), ROOT);
+    }
+
+    #[test]
+    fn every_name_of_the_certificate_must_be_served_in_time() {
+        let names = &[(ROOT, "b.test,c.test")][..];
+        let host = FakeHost::new(&old_config(), names);
+        assert_eq!(host.run().0, changed());
+        assert_eq!(
+            host.calls()[2..],
+            ["ask a.test", "ask b.test", "ask c.test"]
+        );
+
+        let host = FakeHost::new(&old_config(), names).failing(&[("ask", 1)]);
+        let (ended, lines) = host.run();
+        assert_eq!(ended, failed(ChallengeNotServed, RolledBack));
+        assert!(lines.contains("for 'b.test'"), "{lines}");
+
+        let mut host = FakeHost::new(&old_config(), names);
+        host.pace = MIGRATION_SITE_TIMEOUT * 2 / 3;
+        let (ended, lines) = host.run();
+        assert_eq!(ended, failed(ChallengeNotServed, RolledBack));
+        assert!(lines.contains("within 300 s"), "{lines}");
+        assert!(!host.calls().contains(&"ask c.test".to_string()));
+        assert_eq!(
+            (host.config(), host.webroot(0)),
+            (old_config(), ROOT.into())
+        );
+    }
+
+    /// Nothing else is changed for it, but the rest is done.
+    #[test]
+    fn a_registration_that_cannot_be_moved_fails_the_site() {
+        let list = format!("{ROOT},/srv/x");
+        let host = FakeHost::new(&old_config(), &[(ROOT, "no"), (&list, "no")]);
+        let (ended, lines) = host.run();
+        assert_eq!(ended, failed(FilesystemFailed, Partial));
+        assert_eq!(
+            [host.webroot(0), host.webroot(1)],
+            [ACME_CHALLENGE_ROOT, &list]
+        );
+        assert!(lines.contains("not written the way"), "{lines}");
+
+        let host = FakeHost::new(&old_config(), &[(&list, "no")]);
+        assert_eq!(host.run().0, failed(FilesystemFailed, Unchanged));
+        assert_eq!(host.config(), old_config());
+        assert_eq!(host.calls(), [""; 0]);
+    }
+
+    #[test]
+    fn another_answer_for_the_name_is_told_but_no_obstacle() {
+        let mut host = FakeHost::new(&old_config(), IN_SITE);
+        host.served.unless = Some("on 10.0.0.1, 410".into());
+        assert_eq!(host.run().0, changed());
+        assert_eq!(take().len(), 1);
+    }
+}

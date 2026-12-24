@@ -148,6 +148,17 @@ fn every_command_answers_with_a_document() {
     }
 }
 
+/// Its flag is refused like any unknown one. Fails once a command gets `--json`: then
+/// take it out of the list, so that all other tests cover it.
+#[test]
+fn a_command_without_json_refuses_the_flag() {
+    for command in json::WITHOUT_JSON {
+        let out = e2sp(&[command, "--json"]);
+        assert_eq!(refusal(document(&out)), "usage", "{command}");
+        assert!(stderr(&out).contains("unexpected argument '--json'"));
+    }
+}
+
 /// Whatever clap rejects before a `--`, `--json` itself included. A flag that
 /// does not go with `--json` is among them.
 #[test]

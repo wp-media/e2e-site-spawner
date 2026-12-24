@@ -36,6 +36,9 @@ pub mod recovery;
 /// directory.
 mod renewal;
 
+/// `migrate-acme`: ACME challenges of older sites, out of the site directories.
+pub mod migrate;
+
 /// `spawn`: checks, creation, and the one rollback.
 pub mod spawn;
 

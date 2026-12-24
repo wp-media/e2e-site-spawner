@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use crate::cli::outcome::WarningCode;
 use crate::constants::{ACME_CHALLENGE_ROOT, CHALLENGE_LIVE_TIMEOUT};
-use crate::nginx::challenge::ChallengeLocations;
+use crate::nginx::challenge::{ChallengeLocations, lines_to_add};
 use crate::nginx::conf_scan::config_references_path;
 use crate::nginx::config::NginxConfig;
 use crate::nginx::reload_proof::reload_nginx_proven;
@@ -73,7 +73,7 @@ impl Concern {
             Self::Exposed(why) => (
                 WarningCode::ChallengeDirExposed,
                 format!(
-                    "{renewals} work, but acme.sh still writes their challenge files into the site directory, where local users can redirect them: {why}"
+                    "{renewals} work, but acme.sh still writes their challenge files into the site directory, where local users can redirect them: {why}. Once that is solved, run: sudo e2sp migrate-acme {site_name}"
                 ),
             ),
             Self::NotServed(why) => (
@@ -173,7 +173,7 @@ pub(super) fn settle_renewals(config: &NginxConfig) {
 /// Only if the text of the config has the locations for [`ACME_CHALLENGE_ROOT`] in
 /// both blocks. An answer of Nginx is no proof here: any PHP of a site with an older
 /// config can give it, by a symlink, and take it back later. Such a site is left as
-/// it is.
+/// it is, for `e2sp migrate-acme`.
 ///
 /// # Arguments
 ///
@@ -269,7 +269,7 @@ enum Proof {
 
 /// Where acme.sh puts the challenge files of a registration, seen from its site.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Webroot<'a> {
+pub(super) enum Webroot<'a> {
     /// [`ACME_CHALLENGE_ROOT`].
     Outside,
     /// The site directory, in the form that e2sp can change; its value.
@@ -291,7 +291,7 @@ impl<'a> Webroot<'a> {
     ///
     /// * `conf` - Content of the domain conf.
     /// * `site_root` - The site directory.
-    fn of(conf: &'a str, site_root: &str) -> Self {
+    pub(super) fn of(conf: &'a str, site_root: &str) -> Self {
         match acme_conf::webroot(conf) {
             Some(ACME_CHALLENGE_ROOT) => Self::Outside,
             Some(webroot) if webroot.trim_end_matches('/') == site_root => Self::InSite(webroot),
@@ -343,7 +343,7 @@ fn settle(
 }
 
 /// Why a registration with [`Webroot::InSiteOtherwise`] stays as it is.
-const OTHER_FORM: &str = "its webroot is not written the way e2sp can change it";
+pub(super) const OTHER_FORM: &str = "its webroot is not written the way e2sp can change it";
 
 /// Whether a line about the webroot, in whatever form, names the site directory
 /// (pure): in a list, with other quotes or none, exported, or one of several.
@@ -376,9 +376,23 @@ fn check_single_name(conf: &str) -> Result<(), String> {
 /// # Errors
 ///
 /// Why it is as before.
-fn move_out(conf: &Path, webroot: &str) -> Result<(), String> {
+pub(super) fn move_out(conf: &Path, webroot: &str) -> Result<(), String> {
     acme_conf::change_webroot(conf, webroot, ACME_CHALLENGE_ROOT)
         .map_err(|e| format!("'{}' cannot be changed: {e}", conf.display()))
+}
+
+/// What to tell somebody whose `server` blocks lack the locations for
+/// [`ACME_CHALLENGE_ROOT`].
+///
+/// # Arguments
+///
+/// * `site_root` - The site directory.
+pub(super) fn how_to_add_locations(site_root: &str) -> [String; 3] {
+    [
+        "  Every `server` block that answers for the site needs these lines, in place of any other location for '/.well-known/acme-challenge/':".to_string(),
+        lines_to_add(site_root).trim_end().to_string(),
+        "  Add them, run `sudo nginx -t && sudo systemctl reload nginx`, then retry.".to_string(),
+    ]
 }
 
 #[cfg(test)]
@@ -677,10 +691,14 @@ mod tests {
             assert!(text.contains("('/acme/a.conf')"), "{text}");
             assert!(text.contains(says), "{text}");
             assert_eq!(text.contains(" work"), found == ChallengeDirExposed);
-            assert!(
-                text.contains("'a.test'") && text.ends_with(": why"),
-                "{text}"
-            );
+            // The way out only where nothing speaks against that they work.
+            let end = match code {
+                ChallengeDirExposed => {
+                    ": why. Once that is solved, run: sudo e2sp migrate-acme a.test"
+                }
+                _ => ": why",
+            };
+            assert!(text.contains("'a.test'") && text.ends_with(end), "{text}");
         }
         let (code, text) = Concern::NoValidation.warning("a.test", None);
         assert_eq!(code, ChallengeNotServed);

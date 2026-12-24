@@ -77,6 +77,27 @@ pub fn lacks_validation(conf: &str) -> bool {
         .all(is_empty)
 }
 
+/// The names of the certificate (pure): the domain, then the others.
+///
+/// # Arguments
+///
+/// * `conf` - The domain conf.
+///
+/// # Returns
+///
+/// `None` if [`value`] does not know the domain, or knows no value of a `Le_Alt` that
+/// is there. Without other names acme.sh writes `no`.
+pub fn names(conf: &str) -> Option<Vec<&str>> {
+    let domain = value(conf, "Le_Domain").filter(|domain| !domain.is_empty())?;
+    let others = match value(conf, "Le_Alt") {
+        None if conf.contains("Le_Alt") => return None,
+        None | Some("" | "no") => "",
+        Some(others) => others,
+    };
+    let others = others.split(',').filter(|name| !name.is_empty());
+    Some(std::iter::once(domain).chain(others).collect())
+}
+
 /// Replaces the webroot `from` by `to` in the file `conf`, atomically.
 ///
 /// # Arguments
@@ -252,6 +273,26 @@ mod tests {
         fs::write(&path, conf(webroot)).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         path
+    }
+
+    #[test]
+    fn names_are_the_domain_and_all_others() {
+        for (conf, expected) in [
+            ("Le_Domain='a.test'\nLe_Alt='no'\n", Some(vec!["a.test"])),
+            ("Le_Domain='a.test'\nLe_Alt=''\n", Some(vec!["a.test"])),
+            ("Le_Domain='a.test'\n", Some(vec!["a.test"])),
+            (
+                "Le_Domain='a.test'\nLe_Alt='b.test,*.a.test'\n",
+                Some(vec!["a.test", "b.test", "*.a.test"]),
+            ),
+            // Not known, so nobody may take it for one name.
+            ("Le_Domain='a.test'\nLe_Alt=b.test\n", None),
+            ("Le_Domain='a.test'\nLe_Alt='no'\nLe_Alt='b.test'\n", None),
+            ("Le_Domain=''\nLe_Alt='no'\n", None),
+            ("Le_Alt='no'\n", None),
+        ] {
+            assert_eq!(names(conf), expected, "{conf}");
+        }
     }
 
     #[test]

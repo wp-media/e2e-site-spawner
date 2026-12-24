@@ -176,7 +176,9 @@ fn commands_from(cell: &str) -> BTreeSet<String> {
     for word in cell.split('`').skip(1).step_by(2) {
         match word.split(' ').next().unwrap() {
             "--ssl" | "--setup" => named.extend(["spawn", "update"].map(String::from)),
-            command if all.contains(command) => drop(named.insert(command.to_string())),
+            command if all.contains(command) || json::WITHOUT_JSON.contains(&command) => {
+                named.insert(command.to_string());
+            }
             other => panic!("{other} in {cell}"),
         }
     }
