@@ -394,7 +394,7 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 1627 unit + 76 integration + 38 golden + 244 JSON + 27 README + 18 closed-site + 18 migrate-acme + 33 e2e-shard
+**zero warnings**. `cargo test --locked`: 1632 unit + 76 integration + 38 golden + 244 JSON + 27 README + 18 closed-site + 18 migrate-acme + 33 e2e-shard
 pass; 419 are `#[ignore]`d (58 unit + 163 integration + 33 golden + 122 JSON + 7 README + 16 closed-site + 20 migrate-acme: root / Nginx / MySQL / WP-CLI /
 network / acme.sh), all green in the Docker e2e stack on both databases (the 23
 `test_pebble_*` ones in its Pebble leg, skipped elsewhere).
