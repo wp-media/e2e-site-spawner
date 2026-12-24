@@ -7396,6 +7396,87 @@ admin_user = "Non-Admin"
         assert_renews(&site, CHALLENGE_ROOT);
     }
 
+    /// Runs `e2sp <command>` on `site` and waits for its reload.
+    fn toggle(site: &SslTestSite, command: &str) {
+        reload_completely(|| {
+            e2sp_ok(&[command, site.0]);
+        });
+    }
+
+    /// The real acme.sh renews a site that was moved while it was deactivated, once it is
+    /// active again; also if port 80 only redirects to its HTTPS block.
+    #[test]
+    #[ignore]
+    fn test_pebble_migration_moves_a_deactivated_site_as_root() {
+        let _root = root_test_lock();
+        if !pebble_acme_or_skip("test_pebble_migration_moves_a_deactivated_site_as_root") {
+            return;
+        }
+        let mut cleanup = x67_guard("pebble-off.e2sp.test");
+        let site = SslTestSite(cleanup.site.0);
+        pebble_ok(&mut cleanup, &["spawn", site.0, "--ssl", "--no-wp"]);
+        for redirects in [false, true] {
+            make_legacy_https(&site);
+            if redirects {
+                redirect_http_to_https(&site);
+            }
+            assert_renews(&site, &site.root());
+            toggle(&site, "deactivate");
+            let requests = std::fs::read(PEBBLE_REQUESTS).unwrap();
+            let out = pebble_ok(&mut cleanup, &["migrate-acme", site.0]);
+            assert!(out.contains("(1 changed, "), "{out}");
+            let out = pebble_ok(&mut cleanup, &["migrate-acme", site.0]);
+            assert!(out.contains("(0 changed, 1 unchanged, "), "{out}");
+            assert_eq!(std::fs::read(PEBBLE_REQUESTS).unwrap(), requests);
+            toggle(&site, "activate");
+            assert_renewable_registration(&site, CHALLENGE_ROOT);
+            assert_renews(&site, CHALLENGE_ROOT);
+            assert_no_challenges_in(&site);
+        }
+    }
+
+    /// Port 80 of a deactivated site redirects to an HTTPS block written by hand: nginx
+    /// would not notice that renewals fail after a move. So the site stays as it is, and
+    /// renews once it is active, until somebody has added the lines.
+    #[test]
+    #[ignore]
+    fn test_pebble_migration_refuses_a_deactivated_site_without_a_proof_as_root() {
+        let _root = root_test_lock();
+        let test = "test_pebble_migration_refuses_a_deactivated_site_without_a_proof_as_root";
+        if !pebble_acme_or_skip(test) {
+            return;
+        }
+        let mut cleanup = x67_guard("pebble-off-by-hand.e2sp.test");
+        let site = SslTestSite(cleanup.site.0);
+        pebble_ok(&mut cleanup, &["spawn", site.0, "--ssl", "--no-wp"]);
+        make_legacy_https(&site);
+        let anchor = "    # Your original locations\n";
+        let edited = std::fs::read_to_string(site.conf()).unwrap();
+        std::fs::write(site.conf(), edited.replace(anchor, "")).unwrap();
+        redirect_http_to_https(&site);
+        assert_renews(&site, &site.root());
+        toggle(&site, "deactivate");
+        let off = format!("{}.deactivated", site.conf());
+        let before = std::fs::read_to_string(&off).unwrap();
+
+        let (code, out) = pebble_e2sp(&mut cleanup, &["migrate-acme", site.0], &[]);
+        assert_eq!(code, Some(1), "{out}");
+        assert_eq!(std::fs::read_to_string(&off).unwrap(), before);
+        toggle(&site, "activate");
+        assert_renews(&site, &site.root());
+        toggle(&site, "deactivate");
+
+        // The lines go into the HTTPS block; e2sp changes the other one itself.
+        let start = out.find("    # Serve ACME challenges").unwrap();
+        let lines = &out[start..out.find("  Activate it, then").unwrap()];
+        let place = "    # Strong SSL settings\n";
+        assert_eq!(before.matches(place).count(), 1);
+        std::fs::write(&off, before.replace(place, &format!("{lines}{place}"))).unwrap();
+        pebble_ok(&mut cleanup, &["migrate-acme", site.0]);
+        toggle(&site, "activate");
+        assert_renews(&site, CHALLENGE_ROOT);
+    }
+
     // ===== END ACME challenge directory =====
 
     // ===== BEGIN two acme.sh directories: RSA (`<d>`) and ECC (`<d>_ecc`) =====

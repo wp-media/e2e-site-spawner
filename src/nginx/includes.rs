@@ -120,7 +120,7 @@ fn matches_mask(path: &str, mask: &str) -> bool {
 
 /// The directives of a file. Half a file is read as if the braces that are missing
 /// were there.
-fn parse(text: &str) -> Vec<Directive> {
+pub(super) fn parse(text: &str) -> Vec<Directive> {
     let mut words = Vec::new();
     let mut current = Vec::new();
     // The blocks around `current`: the directives before each, and its words.

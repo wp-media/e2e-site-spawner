@@ -13,7 +13,4 @@
         root /var/www/html/golden-move-b.e2sp.test;
     }
   Add them, run `sudo nginx -t && sudo systemctl reload nginx`, then retry.
-✗ Site 'golden-move-c.e2sp.test': it is deactivated, so Nginx cannot be asked about it.
-  acme.sh still tries to renew its certificate, and writes into the site directory, where local users can redirect it.
-  Activate it, then run this again: sudo e2sp activate golden-move-c.e2sp.test && sudo e2sp migrate-acme golden-move-c.e2sp.test
-✗ Not in order: golden-move-b.e2sp.test, golden-move-c.e2sp.test. Fix the causes above, then run this again.
+✗ Not in order: golden-move-b.e2sp.test. Fix the causes above, then run this again.

@@ -24,14 +24,17 @@
 //! with so many addresses that do not answer that [`crate::constants::CHALLENGE_CHECK_TIMEOUT`] ends
 //! the check.
 
+use std::collections::BTreeSet;
 use std::fmt;
+use std::fs;
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::constants::{CHALLENGE_CHECK_TIMEOUT, CHALLENGE_REQUEST_TIMEOUT, WEB_SERVER_USER};
 use crate::nginx::config::dump_nginx_configuration;
+use crate::nginx::dir_use::dir_users;
 use crate::nginx::listen::WebServers;
 use crate::nginx::site_tie::SiteTie;
 use crate::utils::challenge_dir::ensure_challenge_dir;
@@ -92,24 +95,99 @@ pub fn check_served_to_ca(
     patience: Duration,
 ) -> Result<Served, NotServed> {
     let outside = ensure_challenge_dir().map_err(|e| NotServed::Unknown(e.to_string()))?;
+    let dump = dump_nginx_configuration().map_err(NotServed::Unknown)?;
     let host = Host {
         name,
         site_root,
         outside,
-        servers: servers_of_nginx(name, site_root).map_err(NotServed::Unknown)?,
+        servers: servers_of_nginx(&dump, name, site_root).map_err(NotServed::Unknown)?,
         began: Instant::now(),
     };
     check(&host, patience)
 }
 
-/// The `server` blocks that Nginx loads, their host names looked up. For the
-/// arguments see [`check_served_to_ca`].
+/// Whether Nginx may serve a site now although its own config is deactivated: another
+/// config uses the site directory, active or not, or the block that answers for one of
+/// the names has to do with the site (e.g. `root /var/www/html/$host`). Then renewals may
+/// work today, by something that need not look into the directory outside the sites.
+///
+/// Reads what Nginx loads and `conf.d`; asks Nginx nothing.
+///
+/// # Arguments
+///
+/// * `site_name` - Validated site name; its own configs do not count.
+/// * `site_root` - The site directory.
+/// * `names` - All names of the certificates.
+///
+/// # Returns
+///
+/// What it is, a sentence for people without its full stop; `None` if there is nothing.
 ///
 /// # Errors
 ///
-/// `nginx -T` failed, a host name is unknown, or see [`WebServers::of`].
-fn servers_of_nginx(name: &str, site_root: &Path) -> Result<WebServers, String> {
-    WebServers::of(&dump_nginx_configuration()?, name, site_root, |host| {
+/// It cannot be checked.
+pub fn who_serves_deactivated<'a>(
+    site_name: &str,
+    site_root: &Path,
+    names: impl IntoIterator<Item = &'a str>,
+) -> Result<Option<String>, String> {
+    let dump = dump_nginx_configuration();
+    for dir in names_of_dir(site_root).map_err(|e| format!("the site directory: {e}"))? {
+        let users = dir_users(site_name, &dir.to_string_lossy(), &dump, None)?;
+        if !users.is_empty() {
+            let users = users.join("', '");
+            return Ok(Some(format!("'{users}' also uses the site directory")));
+        }
+    }
+    let dump = dump?;
+    for name in names {
+        let servers = servers_of_nginx(&dump, name, site_root)?;
+        if let Some(address) = tied_address(&servers, name) {
+            return Ok(Some(format!(
+                "on {address}, another `server` block that names the site or may look into its directory answers for '{name}'"
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// `dir`, and where it is if it is a symlink or below one: a config can use either.
+///
+/// # Errors
+///
+/// That cannot be found out. A directory that is not there is no error.
+fn names_of_dir(dir: &Path) -> io::Result<BTreeSet<PathBuf>> {
+    let real = match fs::canonicalize(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        real => Some(real?),
+    };
+    Ok([dir.to_path_buf()].into_iter().chain(real).collect())
+}
+
+/// The first address on which the block that answers for `name`, over HTTP or HTTPS, has
+/// to do with the site (pure).
+fn tied_address(servers: &WebServers, name: &str) -> Option<IpAddr> {
+    let urls = ["http", "https"].map(|scheme| format!("{scheme}://{name}/"));
+    let is_tied = |address| {
+        urls.iter()
+            .any(|url| servers.tie(address, url) > SiteTie::None)
+    };
+    let mut addresses = servers.addresses().into_iter();
+    addresses.find(|address| is_tied(*address))
+}
+
+/// The `server` blocks that Nginx loads, their host names looked up. For the
+/// other arguments see [`check_served_to_ca`].
+///
+/// # Arguments
+///
+/// * `dump` - From [`dump_nginx_configuration`].
+///
+/// # Errors
+///
+/// A host name is unknown, or see [`WebServers::of`].
+fn servers_of_nginx(dump: &str, name: &str, site_root: &Path) -> Result<WebServers, String> {
+    WebServers::of(dump, name, site_root, |host| {
         // `nginx -T` has just looked it up, within its own time limit.
         let resolved = (host, 0)
             .to_socket_addrs()
@@ -392,6 +470,73 @@ mod tests {
             let index = self.addresses.iter().position(|a| *a == address);
             self.answers[index.unwrap()]
         }
+    }
+
+    /// The address on which something else may serve the deactivated `a.test`, if Nginx
+    /// loads this file.
+    fn tied(config: &str) -> Option<String> {
+        let dump = format!("# configuration file /etc/nginx/nginx.conf:\n{config}\n");
+        let root = Path::new("/var/www/html/a.test");
+        let servers = servers_of_nginx(&dump, "a.test", root).unwrap();
+        tied_address(&servers, "a.test").map(|address| address.to_string())
+    }
+
+    #[test]
+    fn a_block_that_may_serve_a_deactivated_site_is_found() {
+        for (config, expected) in [
+            (
+                "server { listen 80; server_name a.test; root /srv; }",
+                Some("127.0.0.1"),
+            ),
+            // By a variable, only for this name, on one address or over HTTPS.
+            (
+                "server { listen 80 default_server; root /var/www/html/$host; }",
+                Some("127.0.0.1"),
+            ),
+            (
+                "server { listen 80; server_name b.test; } \
+                 server { listen 80; server_name *.test; root /var/www/html/$host; }",
+                Some("127.0.0.1"),
+            ),
+            (
+                "server { listen 80; } server { listen 10.0.0.5:80; server_name a.test; }",
+                Some("10.0.0.5"),
+            ),
+            (
+                "server { listen 80; } server { listen 443 ssl; server_name a.test; }",
+                Some("127.0.0.1"),
+            ),
+            // Debian's default block, and another site.
+            (
+                "server { listen 80 default_server; root /var/www/html; \
+                 location / { try_files $uri $uri/ =404; } }",
+                None,
+            ),
+            (
+                "server { listen 80; server_name b.test; root /var/www/html/b.test; } \
+                 server { listen 80; server_name $host; root /var/www/html/$host; }",
+                Some("127.0.0.1"),
+            ),
+            ("events {}", None),
+        ] {
+            assert_eq!(tied(config).as_deref(), expected, "{config}");
+        }
+    }
+
+    #[test]
+    fn a_directory_is_known_by_its_real_name_too() {
+        let dir = TempDir::new().unwrap();
+        let real = fs::canonicalize(dir.path()).unwrap().join("real");
+        fs::create_dir(&real).unwrap();
+        assert_eq!(names_of_dir(&real).unwrap(), [real.clone()].into());
+        let link = real.with_file_name("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(names_of_dir(&link).unwrap(), [link, real.clone()].into());
+        let none = real.join("none");
+        assert_eq!(names_of_dir(&none).unwrap(), [none.clone()].into());
+        let endless = real.join("endless");
+        std::os::unix::fs::symlink(&endless, &endless).unwrap();
+        assert!(names_of_dir(&endless).is_err());
     }
 
     impl Asked for FakeHost {

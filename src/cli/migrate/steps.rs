@@ -1,14 +1,20 @@
-//! The order in which an active site is moved, and what a failure leads to (pure).
+//! The order in which a site is moved, and what a failure leads to (pure).
 //!
 //! acme.sh must never put its files where the config on the disk does not look, or a
 //! renewal fails weeks later without a word. So the config changes first and the
 //! registrations last, and after a failure the config is only taken back while no
 //! registration needs it. Between any two steps the run may be killed: every renewal
 //! that worked before works then, too (tested on all paths).
+//!
+//! Nginx cannot be asked about a deactivated site, nor does it load the config. So the
+//! text must prove everything before anything changes ([`Step::Prove`]); then the order
+//! is the same.
 
 /// What is to be done for a site.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Situation {
+    /// Nginx does not load the config.
+    pub(super) deactivated: bool,
     /// The config has locations of an older e2sp, which can be replaced.
     pub(super) old_config: bool,
     /// A registration has the site directory and can be moved.
@@ -20,6 +26,9 @@ pub(super) struct Situation {
 /// What to do next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Step {
+    /// Prove from the texts of the host alone that renewals work with the new locations
+    /// once the site is active, and that nothing serves it now. Changes nothing.
+    Prove,
     /// Write the new locations into the config.
     WriteConfig,
     /// `nginx -t`.
@@ -60,6 +69,8 @@ impl Situation {
     pub(super) fn first(self) -> Step {
         if !self.to_move && !self.outside {
             Step::End(End::Unchanged)
+        } else if self.deactivated {
+            Step::Prove
         } else if self.old_config {
             Step::WriteConfig
         } else if self.to_move {
@@ -78,21 +89,34 @@ impl Situation {
     /// * `worked` - Whether it did what it is for.
     pub(super) fn after(self, step: Step, worked: bool) -> Step {
         match (step, worked) {
+            (Step::Prove, true) if self.old_config => Step::WriteConfig,
+            (Step::Prove, true) => self.finish(),
+            // `activate` runs `nginx -t`.
+            (Step::WriteConfig, true) if self.deactivated => self.finish(),
             (Step::WriteConfig, true) => Step::CheckConfig,
-            (Step::WriteConfig, false) => Step::End(End::Failed),
+            (Step::Prove | Step::WriteConfig, false) => Step::End(End::Failed),
             (Step::CheckConfig, true) => Step::Load,
             // Nobody may keep a config with which Nginx cannot start.
             (Step::CheckConfig, false) => Step::RestoreConfig,
             (Step::Load, true) => Step::Ask,
             (Step::Load | Step::Ask, false) => self.undo(),
-            (Step::Ask, true) if self.to_move => Step::MoveRegistrations,
-            (Step::Ask, true) if self.old_config => Step::End(End::Changed),
-            (Step::Ask, true) => Step::End(End::Unchanged),
+            (Step::Ask, true) => self.finish(),
             (Step::MoveRegistrations, true) => Step::End(End::Changed),
             // Some may have moved.
             (Step::MoveRegistrations, false) => Step::End(self.failed()),
             (Step::RestoreConfig | Step::TakeBack, _) => Step::End(End::Failed),
             (Step::End(end), _) => Step::End(end),
+        }
+    }
+
+    /// What is left to do once the config is known to serve both directories.
+    fn finish(self) -> Step {
+        if self.to_move {
+            Step::MoveRegistrations
+        } else if self.old_config {
+            Step::End(End::Changed)
+        } else {
+            Step::End(End::Unchanged)
         }
     }
 
@@ -123,7 +147,8 @@ mod tests {
 
     /// Every situation.
     fn situations() -> impl Iterator<Item = Situation> {
-        (0..8).map(|bits| Situation {
+        (0..16).map(|bits| Situation {
+            deactivated: bits & 8 != 0,
             old_config: bits & 1 != 0,
             to_move: bits & 2 != 0,
             outside: bits & 4 != 0,
@@ -132,6 +157,7 @@ mod tests {
 
     /// An old config with the registration of an older e2sp.
     const OLD: Situation = Situation {
+        deactivated: false,
         old_config: true,
         to_move: true,
         outside: false,
@@ -194,6 +220,7 @@ mod tests {
     #[test]
     fn a_moved_site_is_only_asked() {
         let site = Situation {
+            deactivated: false,
             old_config: false,
             to_move: false,
             outside: true,
@@ -217,6 +244,7 @@ mod tests {
     #[test]
     fn new_locations_stay_if_a_registration_needs_them() {
         let site = Situation {
+            deactivated: false,
             old_config: true,
             to_move: false,
             outside: true,
@@ -231,6 +259,40 @@ mod tests {
         assert_eq!(path(site, &[CheckConfig]), rejected);
     }
 
+    /// Without a proof nothing changes; with one, neither `nginx -t` nor a reload runs,
+    /// as Nginx does not load the file.
+    #[test]
+    fn a_deactivated_site_moves_only_with_a_proof() {
+        for site in situations().filter(|site| site.deactivated) {
+            let has_work = site.to_move || site.outside;
+            let mut expected = vec![Prove];
+            expected.extend(site.old_config.then_some(WriteConfig));
+            expected.extend(site.to_move.then_some(MoveRegistrations));
+            let changes = expected.len() > 1;
+            expected.push(End(if changes { Changed } else { Unchanged }));
+            if !has_work {
+                expected = vec![End(Unchanged)];
+            }
+            assert_eq!(path(site, &[]), expected, "{site:?}");
+            if has_work {
+                assert_eq!(path(site, &[Prove]), [Prove, End(Failed)], "{site:?}");
+            }
+        }
+        let site = Situation {
+            deactivated: true,
+            ..OLD
+        };
+        let not_written = [Prove, WriteConfig, End(Failed)];
+        assert_eq!(path(site, &[WriteConfig]), not_written);
+        let not_moved = [
+            Prove,
+            WriteConfig,
+            MoveRegistrations,
+            End(FailedWithNewConfig),
+        ];
+        assert_eq!(path(site, &[MoveRegistrations]), not_moved);
+    }
+
     /// The host, as far as renewals depend on it.
     #[derive(Debug, Clone, Copy)]
     struct World {
@@ -240,13 +302,23 @@ mod tests {
         new_running: bool,
         /// Some registration has the directory outside.
         outside: bool,
+        /// The site is deactivated, and this is what its proof would find.
+        proof: Option<bool>,
     }
 
     impl World {
         /// Whether every renewal works, now and after any later reload: the new
-        /// locations serve both directories, the old ones only the site.
+        /// locations serve both directories, the old ones only the site. For a
+        /// deactivated site: once it is active, or by whatever else serves it now. If
+        /// the proof fails, the new locations may be of no use.
         fn renews(self) -> bool {
-            !self.outside || (self.new_config && self.new_running)
+            let serves_both = self.new_config && self.proof.unwrap_or(self.new_running);
+            !self.outside || serves_both
+        }
+
+        /// Whether `step` can end like this.
+        fn allows(self, step: Step, worked: bool) -> bool {
+            step != Prove || self.proof == Some(worked)
         }
 
         /// What `step` changes. If it fails, it may have changed nothing.
@@ -288,15 +360,23 @@ mod tests {
             "{site:?} {step:?} {world:?}"
         );
         if step == MoveRegistrations {
-            assert!(world.new_config && world.new_running, "{site:?}");
+            let is_known = world.proof.unwrap_or(world.new_running);
+            assert!(world.new_config && is_known, "{site:?}");
         }
         if matches!(step, End(Changed | Unchanged)) {
             assert!(world.renews(), "{site:?}");
+        }
+        if site.deactivated {
+            let asks_nginx = [CheckConfig, Load, Ask, RestoreConfig, TakeBack];
+            assert!(!asks_nginx.contains(&step), "{site:?} {step:?}");
         }
         if matches!(step, End(_)) {
             return;
         }
         for worked in [true, false] {
+            if !world.allows(step, worked) {
+                continue;
+            }
             let next = site.after(step, worked);
             follow(
                 site,
@@ -313,14 +393,16 @@ mod tests {
     #[test]
     fn no_path_breaks_a_renewal() {
         for site in situations() {
-            // The text can be new and Nginx run an older one.
+            // The text can be new and Nginx run an older one. Of a deactivated site it
+            // runs none: there the bit is what the proof finds.
             for loaded in [true, false] {
                 let world = World {
                     new_config: !site.old_config,
-                    new_running: !site.old_config && loaded,
+                    new_running: !site.deactivated && !site.old_config && loaded,
                     outside: site.outside,
+                    proof: site.deactivated.then_some(loaded),
                 };
-                if !loaded && !site.old_config && !site.to_move {
+                if !site.deactivated && !loaded && !site.old_config && !site.to_move {
                     continue; // Then `Ask` fails, which this model does not know.
                 }
                 follow(site, site.first(), world, world.renews(), 0);

@@ -3,7 +3,8 @@
 //! redirect (`docs/plans/acme-challenge-dir.md`, P5).
 //!
 //! One site after the other, sorted by name. A failure does not stop the others. A
-//! deactivated site is left as it is: Nginx cannot be asked about it.
+//! deactivated site moves only if its config proves that renewals will work, as Nginx
+//! cannot be asked about it.
 
 mod registered;
 mod site;
@@ -22,10 +23,10 @@ use crate::cli::update::Host;
 use crate::constants::{MIGRATION_TIMEOUT, NGINX_CONF_D_PATH, SITES_PATH};
 use crate::nginx::conf_scan::config_site_names;
 use crate::nginx::config::NginxConfig;
-use crate::nginx::managed::{SiteConfigs, UpdateRefusal, update_refusal};
+use crate::nginx::managed::{SiteConfigs, UpdateRefusal, deactivated_config_path, update_refusal};
 use crate::nginx::reload_proof::reload_nginx_proven;
 use crate::utils::challenge_dir::ensure_challenge_dir;
-use crate::utils::diag::{error_line, record_error_line, take_error_lines, take_undone};
+use crate::utils::diag::{record_error_line, take_error_lines, take_undone};
 use crate::utils::term::{err, out};
 use crate::utils::validators::validate_site_name;
 use registered::Registered;
@@ -36,7 +37,7 @@ use site::{Ended, MigrationHost, Moved, move_site, site_failed};
 enum Kind {
     /// Move it.
     Active,
-    /// Nothing: Nginx cannot be asked about it.
+    /// Move it, if its text is proof enough: Nginx cannot be asked about it.
     Deactivated,
     /// Nothing: its name has capital letters, from before e2sp lowercased them.
     CapitalLetters,
@@ -72,7 +73,7 @@ pub fn migrate_acme(only: Option<&str>) -> Outcome {
     let ended = migrate_each(
         &sites,
         || began.elapsed(),
-        |name, kind| migrate_site(&Host, &site_config(name), kind),
+        |name, kind| migrate_site(&Host, &config_of(name, kind), kind),
     );
     finish(ended)
 }
@@ -102,6 +103,15 @@ fn prepare_host() -> Result<(), CommandError> {
 fn site_config(name: &str) -> NginxConfig {
     let (sites, configs) = (SITES_PATH.to_string(), NGINX_CONF_D_PATH.to_string());
     NginxConfig::new(name.to_string(), sites, configs, true)
+}
+
+/// [`site_config`] with the path of the config that a site of this kind has.
+fn config_of(name: &str, kind: Kind) -> NginxConfig {
+    let mut config = site_config(name);
+    if kind == Kind::Deactivated {
+        config.nginx_config_file_path = deactivated_config_path(&config.nginx_config_file_path);
+    }
+    config
 }
 
 /// The site that was asked for.
@@ -215,7 +225,7 @@ fn migrate_each(
 /// # Arguments
 ///
 /// * `host` - The host.
-/// * `site` - The site.
+/// * `site` - The site, from [`config_of`].
 /// * `kind` - What can be done with it.
 fn migrate_site(host: &impl MigrationHost, site: &NginxConfig, kind: Kind) -> Ended {
     let began = Instant::now();
@@ -237,38 +247,13 @@ fn migrate_site(host: &impl MigrationHost, site: &NginxConfig, kind: Kind) -> En
             result: Ok(Moved::Unchanged),
             state: SiteState::Unchanged,
         },
-        Kind::Active => move_site(host, site, &found, began),
-        Kind::Deactivated => refuse_deactivated(site, &found),
+        Kind::Active | Kind::Deactivated => move_site(host, site, &found, began),
         Kind::CapitalLetters => refuse_capital_letters(site),
     };
     if ended.result == Ok(Moved::Unchanged) {
         out!("✓ Site '{name}': nothing to change");
     }
     ended
-}
-
-/// Refuses a deactivated site: neither its text nor Nginx is asked whether renewals would
-/// work after a change.
-///
-/// # Arguments
-///
-/// * `site` - The site.
-/// * `found` - Its registrations, not empty.
-fn refuse_deactivated(site: &NginxConfig, found: &Registered) -> Ended {
-    site_failed(
-        site,
-        "it is deactivated, so Nginx cannot be asked about it.",
-    );
-    if found.is_exposed() {
-        error_line(
-            "  acme.sh still tries to renew its certificate, and writes into the site directory, where local users can redirect it.",
-        );
-    }
-    let name = &site.site_name;
-    error_line(&format!(
-        "  Activate it, then run this again: sudo e2sp activate {name} && sudo e2sp migrate-acme {name}"
-    ));
-    Ended::refused(ErrorCode::SiteDeactivated)
 }
 
 /// Refuses a site from before e2sp lowercased names: no command acts on it.
@@ -353,6 +338,7 @@ fn output(sites: Vec<MigrationReport>) -> CommandOutput {
 mod tests {
     use super::site::tests::{FakeHost, IN_SITE, ROOT, old_config};
     use super::*;
+    use crate::utils::diag::error_line;
     use std::cell::Cell;
 
     /// Sites that can be moved.
@@ -462,25 +448,13 @@ mod tests {
 
     /// Whatever its registration is: nothing is changed, and Nginx is not asked.
     #[test]
-    fn a_site_that_nginx_does_not_serve_is_left_as_it_is() {
+    fn a_site_with_capital_letters_is_left_as_it_is() {
         let outside = &[(crate::constants::ACME_CHALLENGE_ROOT, "no")][..];
-        for (kind, code) in [
-            (Kind::Deactivated, ErrorCode::SiteDeactivated),
-            (Kind::CapitalLetters, ErrorCode::NameConflict),
-        ] {
-            for registrations in [IN_SITE, outside] {
-                take_error_lines();
-                let host = FakeHost::new(&old_config(), registrations);
-                let refused = migrate_site(&host, &host.site, kind);
-                assert_eq!(refused, Ended::refused(code));
-                assert_eq!(*host.calls.borrow(), ["acme"]);
-                let lines = take_error_lines().join("\n");
-                if kind == Kind::Deactivated {
-                    assert!(lines.contains("sudo e2sp activate a.test && "), "{lines}");
-                    let exposed = lines.contains("writes into the site directory");
-                    assert_eq!(exposed, registrations == IN_SITE);
-                }
-            }
+        for registrations in [IN_SITE, outside] {
+            let host = FakeHost::new(&old_config(), registrations);
+            let refused = migrate_site(&host, &host.site, Kind::CapitalLetters);
+            assert_eq!(refused, Ended::refused(ErrorCode::NameConflict));
+            assert_eq!(*host.calls.borrow(), ["acme"]);
         }
     }
 
@@ -515,5 +489,9 @@ mod tests {
         let site = site_config("a.test");
         assert_eq!(site.root, ROOT);
         assert_eq!(site.nginx_config_file_path, "/etc/nginx/conf.d/a.test.conf");
+        let path = |kind| config_of("a.test", kind).nginx_config_file_path;
+        assert_eq!(path(Kind::Active), site.nginx_config_file_path);
+        let deactivated = "/etc/nginx/conf.d/a.test.conf.deactivated";
+        assert_eq!(path(Kind::Deactivated), deactivated);
     }
 }

@@ -1,0 +1,16 @@
+✗ Site 'golden-move-b.e2sp.test': it is deactivated, so Nginx cannot be asked about it, and nothing else proves that renewals work through '/var/lib/e2sp/acme': a `server` block that was written or edited by hand does not have e2sp's lines for ACME challenges.
+  acme.sh still tries to renew its certificate, and writes into the site directory, where local users can redirect it.
+  Every `server` block that answers for the site needs these lines, in place of any other location for '/.well-known/acme-challenge/':
+    # Serve ACME challenges
+    location ^~ /.well-known/acme-challenge/ {
+        default_type "text/plain";
+        root /var/lib/e2sp/acme;
+        try_files $uri @e2sp_site_challenge;
+    }
+    # For a certificate registered with the site directory, and tools of the site itself
+    location @e2sp_site_challenge {
+        default_type "text/plain";
+        root /var/www/html/golden-move-b.e2sp.test;
+    }
+  Activate it, then run this again: sudo e2sp activate golden-move-b.e2sp.test && sudo e2sp migrate-acme golden-move-b.e2sp.test
+✗ Not in order: golden-move-b.e2sp.test. Fix the causes above, then run this again.

@@ -369,7 +369,7 @@ For each site: the challenge lines in its nginx config are replaced, nginx must 
 
 - One line per site: `✓ … acme.sh renews the certificate through '/var/lib/e2sp/acme' now`, `✓ … nothing to change` (also for a site without a certificate, or whose acme.sh record names a DNS API or another directory) or `✗ …` with the cause. A failure does not stop the others. Exit 0 only if no site failed or was skipped.
 - **Edited config:** never changed. If nginx does not serve the new directory with it, the lines to add are printed; add them and run the command again. An HTTPS block written by hand without these lines is a warning even if the site is moved: once port 80 redirects to it, renewals fail.
-- **Deactivated site with a certificate:** not moved, as nginx cannot be asked about it. acme.sh still writes into its directory. Activate it, then run the command again.
+- **Deactivated site:** nginx cannot be asked about it, so it moves only if its config proves that renewals will work: every `server` block in it has the challenge lines and every name of the certificate, no other file is included, no redirect leads elsewhere, and no other nginx config uses the site directory or answers for the site. Else it stays as it is (✗, with the reason), and acme.sh still writes into its directory: activate it, then run the command again.
 - **`Nginx is not seen to have loaded its configuration`:** its error log says why, e.g. a port that another program uses. `nginx -t` and `systemctl reload nginx` do not notice that.
 - It begins with no further site 20 minutes after its start; those are `skipped`. Run it again.
 - Safe to repeat at any time, e.g. after an old config was restored from a backup, whose renewals would fail: it repairs that.

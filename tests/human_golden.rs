@@ -1267,7 +1267,8 @@ fn golden_update_ssl_old_site_as_root() {
 }
 
 /// `migrate-acme` on sites with the config and registration of e2sp 0.1.x: all sites,
-/// where one is edited and one deactivated, a repeat, one site, and each failure.
+/// where one is edited and one deactivated, a repeat, the edited one deactivated, one
+/// site, and each failure.
 #[test]
 #[ignore]
 fn golden_migrate_acme_as_root() {
@@ -1292,6 +1293,9 @@ fn golden_migrate_acme_as_root() {
     golden_test(&golden_dir(), E2SP, |golden| {
         golden.check("migrate-acme-all", 1, &e2sp(&["migrate-acme"]));
         golden.check("migrate-acme-again", 0, &e2sp(&one));
+        assert!(e2sp(&["deactivate", edited.0]).status.success());
+        let refused = e2sp(&["migrate-acme", edited.0]);
+        golden.check("migrate-acme-deactivated", 1, &refused);
         make_legacy_https(&old);
         golden.check("migrate-acme-one", 0, &e2sp(&one));
 

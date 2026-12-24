@@ -1,5 +1,6 @@
-//! Moves one active site: runs the [`Step`]s on this host and says what happened.
+//! Moves one site: runs the [`Step`]s on this host and says what happened.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -13,11 +14,17 @@ use crate::cli::update::challenge::{AddedLocations, with_new_locations};
 use crate::cli::update::nginx::{NginxHost, restore_nginx_config};
 use crate::constants::{ACME_CHALLENGE_ROOT, MIGRATION_SITE_TIMEOUT};
 use crate::nginx::challenge::{ChallengeLocations, LocationText};
+use crate::nginx::challenge_proof::{
+    Unproven, any_tls_block_lacks_locations, prove_challenges_served,
+};
 use crate::nginx::config::NginxConfig;
 use crate::nginx::https_block::has_tls;
+use crate::nginx::managed::deactivated_config_path;
 use crate::nginx::reload_proof::reload_nginx_proven;
 use crate::nginx::{ReloadError, overwrite_nginx_file};
-use crate::utils::challenge_check::{NotServed, Served, check_served_to_ca};
+use crate::utils::challenge_check::{
+    NotServed, Served, check_served_to_ca, who_serves_deactivated,
+};
 use crate::utils::diag::{self, error_line, record_error_line};
 use crate::utils::ssl;
 use crate::utils::term::{err, out};
@@ -31,6 +38,12 @@ pub(super) trait MigrationHost: NginxHost {
     fn load(&self) -> Result<(), ReloadError>;
     /// See [`check_served_to_ca`], which need not wait after [`Self::load`].
     fn check_served(&self, name: &str, site_root: &str) -> Result<Served, NotServed>;
+    /// See [`who_serves_deactivated`].
+    fn who_serves_deactivated(
+        &self,
+        site: &NginxConfig,
+        names: &BTreeSet<String>,
+    ) -> Result<Option<String>, String>;
     /// Time since `began`.
     fn since(&self, began: Instant) -> Duration {
         began.elapsed()
@@ -49,6 +62,15 @@ impl MigrationHost for Host {
 
     fn check_served(&self, name: &str, site_root: &str) -> Result<Served, NotServed> {
         check_served_to_ca(name, Path::new(site_root), Duration::ZERO)
+    }
+
+    fn who_serves_deactivated(
+        &self,
+        site: &NginxConfig,
+        names: &BTreeSet<String>,
+    ) -> Result<Option<String>, String> {
+        let names = names.iter().map(String::as_str);
+        who_serves_deactivated(&site.site_name, Path::new(&site.root), names)
     }
 }
 
@@ -81,12 +103,13 @@ impl Ended {
     }
 }
 
-/// Moves an active site ([`super::steps`]). Prints a success, too.
+/// Moves a site ([`super::steps`]). Prints a success, too.
 ///
 /// # Arguments
 ///
 /// * `host` - The host.
-/// * `site` - The site; e2sp manages its config.
+/// * `site` - The site; e2sp manages its config. If the name of that file is that of a
+///   deactivated one, Nginx does not serve the site.
 /// * `found` - Its registrations, not empty.
 /// * `began` - When the run got to this site.
 pub(super) fn move_site(
@@ -107,6 +130,7 @@ pub(super) fn move_site(
     let ended = run.finish();
     if ended.result.is_ok() {
         warn_about_unknown_tls(site);
+        warn_about_second_config(site);
     }
     ended
 }
@@ -161,6 +185,7 @@ impl<'a, H: MigrationHost> SiteRun<'a, H> {
     /// What is to be done.
     fn situation(&self) -> Situation {
         Situation {
+            deactivated: is_deactivated(self.site),
             old_config: self.new.as_ref().is_some_and(|new| *new != self.before),
             to_move: !self.found.to_move.is_empty(),
             outside: self.found.outside,
@@ -201,8 +226,13 @@ impl<'a, H: MigrationHost> SiteRun<'a, H> {
         };
         if result == Ok(Moved::Changed) {
             let name = &self.site.site_name;
+            let once_active = if is_deactivated(self.site) {
+                ". The site is deactivated: renewals work once it is activated"
+            } else {
+                ""
+            };
             out!(
-                "✓ Site '{name}': acme.sh renews the certificate through '{ACME_CHALLENGE_ROOT}' now, not through the site directory"
+                "✓ Site '{name}': acme.sh renews the certificate through '{ACME_CHALLENGE_ROOT}' now, not through the site directory{once_active}"
             );
         }
         Ended {
@@ -218,6 +248,7 @@ impl<'a, H: MigrationHost> SiteRun<'a, H> {
     /// What did not work, reported.
     fn run(&mut self, step: Step) -> Result<(), ErrorCode> {
         match step {
+            Step::Prove => self.prove(),
             Step::WriteConfig => self.write_config(),
             Step::CheckConfig => self.check_config(),
             Step::Load => self.load(),
@@ -235,6 +266,62 @@ impl<'a, H: MigrationHost> SiteRun<'a, H> {
             }
             Step::End(_) => Ok(()),
         }
+    }
+
+    /// [`Step::Prove`]: the config with the new locations is one, and no other config
+    /// serves the site meanwhile.
+    ///
+    /// # Errors
+    ///
+    /// `site_deactivated`.
+    fn prove(&self) -> Result<(), ErrorCode> {
+        let config = self.new.as_deref().unwrap_or(&self.before);
+        let names = self.found.names.iter().map(String::as_str);
+        let proof = prove_challenges_served(config, &self.site.root, names);
+        let lacks_lines = matches!(proof, Err(Unproven::Locations { .. }));
+        let elsewhere = || {
+            self.host
+                .who_serves_deactivated(self.site, &self.found.names)
+        };
+        let why = match proof {
+            Err(why) => why.to_string(),
+            Ok(()) => match elsewhere() {
+                Ok(None) => return Ok(()),
+                Ok(Some(who)) => who,
+                Err(why) => format!("e2sp could not check whether another config serves it: {why}"),
+            },
+        };
+        self.not_proven(&why, lacks_lines);
+        Err(ErrorCode::SiteDeactivated)
+    }
+
+    /// Reports that nobody knows whether renewals would work after a change.
+    ///
+    /// # Arguments
+    ///
+    /// * `why` - A sentence without its full stop.
+    /// * `lacks_lines` - The lines to add help.
+    fn not_proven(&self, why: &str, lacks_lines: bool) {
+        site_failed(
+            self.site,
+            &format!(
+                "it is deactivated, so Nginx cannot be asked about it, and nothing else proves that renewals work through '{ACME_CHALLENGE_ROOT}': {why}."
+            ),
+        );
+        if self.found.is_exposed() {
+            error_line(
+                "  acme.sh still tries to renew its certificate, and writes into the site directory, where local users can redirect it.",
+            );
+        }
+        if lacks_lines {
+            for line in &how_to_add_locations(&self.site.root)[..2] {
+                error_line(line);
+            }
+        }
+        let name = &self.site.site_name;
+        error_line(&format!(
+            "  Activate it, then run this again: sudo e2sp activate {name} && sudo e2sp migrate-acme {name}"
+        ));
     }
 
     /// [`Step::WriteConfig`].
@@ -372,7 +459,36 @@ fn meaning(config: &str, site_root: &str) -> &'static str {
 /// Whether `config` serves HTTPS in a way that is not e2sp's current text (pure).
 fn has_unknown_tls(config: &str, site_root: &str) -> bool {
     let https = ChallengeLocations::of(config, site_root).https;
-    has_tls(config) && https != Some(LocationText::New)
+    let is_new = https == Some(LocationText::New);
+    has_tls(config) && (!is_new || any_tls_block_lacks_locations(config, site_root))
+}
+
+/// Whether Nginx does not load the site's config, by its name (pure).
+fn is_deactivated(site: &NginxConfig) -> bool {
+    !site.nginx_config_file_path.ends_with(".conf")
+}
+
+/// Warns if an active site also has a deactivated config whose locations for challenges
+/// are not the current ones: if somebody puts that one in place, renewals fail without a
+/// word. No command does it, as `activate` and `deactivate` refuse to overwrite a config.
+fn warn_about_second_config(site: &NginxConfig) {
+    let path = deactivated_config_path(&site.nginx_config_file_path);
+    let Ok(second) = fs::read_to_string(&path) else {
+        return;
+    };
+    let is_current = with_new_locations(&second, &site.root).is_some_and(|new| new == second);
+    if is_current && !has_unknown_tls(&second, &site.root) {
+        return;
+    }
+    let name = &site.site_name;
+    let text = format!(
+        "⚠ Site '{name}' also has a deactivated config, '{path}', without the current lines for ACME challenges. Renewals fail if you put it in place of the active one: then run 'sudo e2sp migrate-acme {name}' again."
+    );
+    diag::warn(
+        WarningCode::ChallengeNotServed,
+        Some(Path::new(&path)),
+        &text,
+    );
 }
 
 /// Warns if the site has an HTTPS block without the locations, as far as its text says:
@@ -418,6 +534,8 @@ pub(super) mod tests {
         not_served: NotServed,
         /// What a successful one says.
         served: Served,
+        /// What serves the site although it is deactivated.
+        elsewhere: Result<Option<String>, String>,
         /// How long each check takes.
         pace: Duration,
         /// A file that is replaced by a symlink at this call, so that e2sp refuses it.
@@ -444,10 +562,19 @@ pub(super) mod tests {
                 fails: vec![],
                 not_served: NotServed::OnlySite("why".into()),
                 served: Served::default(),
+                elsewhere: Ok(None),
                 pace: Duration::ZERO,
                 blocks: None,
                 calls: RefCell::default(),
             }
+        }
+
+        /// Deactivates the site.
+        fn deactivated(mut self) -> Self {
+            let path = deactivated_config_path(&self.site.nginx_config_file_path);
+            fs::rename(&self.site.nginx_config_file_path, &path).unwrap();
+            self.site.nginx_config_file_path = path;
+            self
         }
 
         /// Lets these calls fail.
@@ -546,6 +673,16 @@ pub(super) mod tests {
                 .call("ask", &format!(" {name}"))
                 .map(|()| self.served.clone());
             served.map_err(|_| self.not_served.clone())
+        }
+
+        fn who_serves_deactivated(
+            &self,
+            _: &NginxConfig,
+            names: &BTreeSet<String>,
+        ) -> Result<Option<String>, String> {
+            let names: Vec<_> = names.iter().map(String::as_str).collect();
+            self.call("elsewhere", &format!(" {}", names.join(" ")))?;
+            self.elsewhere.clone()
         }
 
         fn since(&self, _: Instant) -> Duration {
@@ -861,6 +998,136 @@ pub(super) mod tests {
         assert_eq!(host.run().0, failed(FilesystemFailed, Unchanged));
         assert_eq!(host.config(), old_config());
         assert_eq!(host.calls(), [""; 0]);
+    }
+
+    /// Nginx is neither checked nor reloaded nor asked for a file.
+    #[test]
+    fn a_deactivated_site_with_a_proof_is_moved() {
+        let old = old_config();
+        let http = &old[..old.find("######E2SP-HTTPS").unwrap()];
+        for config in [&old, http] {
+            let host = FakeHost::new(config, IN_SITE).deactivated();
+            assert_eq!(host.run(), (changed(), String::new()));
+            assert!(new_config().starts_with(&host.config()));
+            assert_eq!(host.webroot(0), ACME_CHALLENGE_ROOT);
+            assert_eq!(host.calls(), ["elsewhere a.test"]);
+            assert_eq!(host.run(), (unchanged(), String::new()));
+            assert_eq!(take(), []);
+        }
+        // Killed in between, or lines that a person has added.
+        let mine = new_config().replace("# Serve ACME challenges", "# mine");
+        for config in [new_config(), mine] {
+            let host = FakeHost::new(&config, IN_SITE).deactivated();
+            assert_eq!(host.run().0, changed());
+            assert_eq!(host.webroot(0), ACME_CHALLENGE_ROOT);
+            assert_eq!(host.config(), config);
+        }
+    }
+
+    /// One test per reason is in `nginx::challenge_proof`.
+    #[test]
+    fn a_deactivated_site_without_a_proof_stays_as_it_is() {
+        let redirect = |config: String| {
+            config.replacen("   index ", "   return 301 https://b.test/;\n   index ", 1)
+        };
+        for (config, has_lines) in [
+            (by_hand(), true),
+            (
+                old_config() + "\nserver { listen 80; server_name a.test; }",
+                true,
+            ),
+            (
+                old_config().replace("# Serve ACME challenges", "# mine"),
+                true,
+            ),
+            (redirect(old_config()), false),
+            (
+                old_config().replace("index ", "include x.conf; index "),
+                false,
+            ),
+        ] {
+            for registrations in [IN_SITE, OUTSIDE] {
+                let host = FakeHost::new(&config, registrations).deactivated();
+                let (ended, lines) = host.run();
+                assert_eq!(ended, failed(SiteDeactivated, Unchanged), "{lines}");
+                assert_eq!(host.config(), config);
+                assert_eq!(host.webroot(0), registrations[0].0);
+                assert_eq!(host.calls(), [""; 0]);
+                assert!(lines.contains("sudo e2sp activate a.test && "), "{lines}");
+                assert_eq!(lines.contains(&format!("root {ROOT};")), has_lines);
+                let exposed = lines.contains("writes into the site directory");
+                assert_eq!(exposed, registrations == IN_SITE);
+            }
+        }
+    }
+
+    #[test]
+    fn a_deactivated_site_that_something_else_may_serve_stays_as_it_is() {
+        for (elsewhere, says) in [
+            (Ok(Some("who".to_string())), "acme': who."),
+            (Err("why".to_string()), "could not check whether another"),
+        ] {
+            let mut host = FakeHost::new(&old_config(), IN_SITE).deactivated();
+            host.elsewhere = elsewhere;
+            let (ended, lines) = host.run();
+            assert_eq!(ended, failed(SiteDeactivated, Unchanged));
+            assert!(lines.contains(says), "{lines}");
+            assert_eq!(
+                (host.config(), host.webroot(0)),
+                (old_config(), ROOT.into())
+            );
+        }
+    }
+
+    /// The config first, and it stays: once the site is active it serves both.
+    #[test]
+    fn a_deactivated_site_that_cannot_be_written_can_still_renew() {
+        let host = FakeHost::new(&old_config(), IN_SITE).deactivated();
+        let conf = host.conf(0);
+        let host = host.blocking("elsewhere", conf);
+        let (ended, lines) = host.run();
+        assert_eq!(ended, failed(FilesystemFailed, Partial));
+        assert_eq!(
+            (host.config(), host.webroot(0)),
+            (new_config(), ROOT.into())
+        );
+        assert!(lines.contains("keeps the new lines"), "{lines}");
+
+        let host = FakeHost::new(&old_config(), IN_SITE).deactivated();
+        let path = host.site.nginx_config_file_path.clone();
+        let host = host.blocking("elsewhere", path);
+        assert_eq!(host.run().0, failed(FilesystemFailed, Unchanged));
+        assert_eq!(
+            (host.config(), host.webroot(0)),
+            (old_config(), ROOT.into())
+        );
+    }
+
+    /// Both `.conf` and `.conf.deactivated`: the active one counts, the other is told.
+    #[test]
+    fn a_second_config_with_old_lines_is_told() {
+        for (second, warnings) in [
+            (old_config(), 1),
+            (new_config(), 0),
+            (by_hand(), 1),
+            ("x".into(), 1),
+        ] {
+            let host = FakeHost::new(&old_config(), IN_SITE);
+            let path = deactivated_config_path(&host.site.nginx_config_file_path);
+            fs::write(&path, &second).unwrap();
+            assert_eq!(host.run().0, changed());
+            assert_eq!(take().len(), warnings);
+            assert_eq!(fs::read_to_string(&path).unwrap(), second);
+        }
+    }
+
+    /// A block next to e2sp's own, which its marker does not tell.
+    #[test]
+    fn a_second_https_block_is_told() {
+        let second = format!("server {{ listen 443 ssl; server_name b.test; root {ROOT}; }}\n");
+        let host = FakeHost::new(&(new_config() + "\n" + &second), IN_SITE);
+        assert_eq!(host.run().0, changed());
+        assert_eq!(take().len(), 1);
     }
 
     #[test]

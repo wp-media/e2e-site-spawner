@@ -751,7 +751,7 @@ pub const MIGRATION_SITE_TIMEOUT: Duration = Duration::from_secs(300);
 // `migrate-acme`: the last site, begun just before the limit, with a last check begun
 // just before its own: `-T` and the names looked up once more, all addresses; then the
 // undo: `-t` and reload. If its reload hangs, no check follows: `-t`, reload, and the wait
-// for its proof, before and after, instead.
+// for its proof, before and after, instead. A deactivated site needs one `-T`.
 const _: () = assert!(
     HOST_LOCK_WAIT.as_secs()
         >= MIGRATION_TIMEOUT.as_secs()

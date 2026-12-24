@@ -7,6 +7,10 @@
 /// exact text.
 pub mod challenge;
 
+/// Whether the text of a site config proves that renewals work, for a site that Nginx
+/// does not serve.
+pub mod challenge_proof;
+
 /// Runs the `nginx` program under a time limit.
 mod command;
 

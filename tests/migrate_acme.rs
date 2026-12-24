@@ -454,37 +454,268 @@ fn a_config_that_nginx_has_not_loaded_proves_nothing_as_root() {
     assert_moved(&site, &new);
 }
 
-/// A deactivated site is left as it is and told; one without a certificate is in order.
+/// The deactivated config of `site`.
+fn off(site: &Site) -> String {
+    format!("{}.deactivated", config_of(site))
+}
+
+/// Gives `site` this config and deactivates it.
+fn deactivate_with(site: &Site, config: &str) {
+    load_config(site, config);
+    deactivate(site);
+}
+
+/// Deactivates `site`.
+fn deactivate(site: &Site) {
+    let out = e2sp(&["deactivate", site.0]);
+    assert!(out.status.success(), "{out:?}");
+}
+
+/// Activates `site` as e2sp says it. nginx may still have to carry out the reload.
+fn activate(site: &Site) {
+    let out = e2sp(&["activate", site.0]);
+    assert!(out.status.success(), "{out:?}");
+    wait_for_pending_reloads();
+}
+
+/// Runs `run` and asserts that it asks nginx only for what a deactivated site needs:
+/// one `-t`, the reload at the start, and `-T`.
+fn with_nginx_watched(run: impl FnOnce(&Stubs)) {
+    let script = "echo \"$*\" >>\"$dir/calls\"\nexec /usr/sbin/nginx \"$@\"";
+    let stubs = Stubs::new().with("nginx", script);
+    run(&stubs);
+    let calls = std::fs::read_to_string(stubs.0.path().join("calls")).unwrap();
+    assert_eq!(calls, "-t\n-s reload\n-T\n");
+}
+
+/// A deactivated site whose text proves everything moves, without a word to nginx about
+/// it; a repeat has nothing to do; once it is active, renewals work. One without a
+/// certificate is in order.
 #[test]
 #[ignore]
-fn a_deactivated_site_must_be_activated_first_as_root() {
+fn a_deactivated_site_with_a_proof_is_moved_as_root() {
     let _root = root_test_lock();
-    if !may_run("a_deactivated_site_must_be_activated_first_as_root") {
+    if !may_run("a_deactivated_site_with_a_proof_is_moved_as_root") {
         return;
     }
     let site = Site::fresh("migrate-off.e2sp.test");
     let new = respawn_legacy_https(&site);
-    assert!(e2sp(&["deactivate", site.0]).status.success());
-    let deactivated = format!("{}.deactivated", config_of(&site));
-    let old = std::fs::read(&deactivated).unwrap();
-    let out = migrate(&site, 1);
-    let command = format!(
-        "sudo e2sp activate {0} && sudo e2sp migrate-acme {0}",
-        site.0
-    );
-    assert!(out.contains(&command), "{out}");
-    assert_eq!(std::fs::read(&deactivated).unwrap(), old);
-    assert_eq!(webroot_of(&site), Some(root_of(&site)));
-    // As told.
-    assert!(e2sp(&["activate", site.0]).status.success());
-    migrate(&site, 0);
+    deactivate(&site);
+    with_nginx_watched(|stubs| {
+        let out = migrate_with(stubs, &site, 0);
+        assert!(out.contains("(1 changed, "), "{out}");
+        assert!(out.contains("once it is activated"), "{out}");
+    });
+    assert_eq!(std::fs::read_to_string(off(&site)).unwrap(), new);
+    assert_eq!(webroot_of(&site).as_deref(), Some(CHALLENGE_ROOT));
+    assert!(!Path::new(&config_of(&site)).exists());
+    with_nginx_watched(|stubs| {
+        let out = migrate_with(stubs, &site, 0);
+        assert!(out.contains("nothing to change"), "{out}");
+    });
+    activate(&site);
     assert_moved(&site, &new);
 
     let plain = Site::fresh("migrate-off-plain.e2sp.test");
     spawn_static(&plain);
-    assert!(e2sp(&["deactivate", plain.0]).status.success());
+    deactivate(&plain);
     let out = migrate(&plain, 0);
     assert!(out.contains("nothing to change"), "{out}");
+}
+
+/// Each thing that the text must prove, missing: neither the config nor the registration
+/// changes, and as told, the site moves once it is active if nginx serves the directory.
+#[test]
+#[ignore]
+fn a_deactivated_site_without_a_proof_stays_as_root() {
+    let _root = root_test_lock();
+    if !may_run("a_deactivated_site_without_a_proof_stays_as_root") {
+        return;
+    }
+    let site = Site::fresh("migrate-doubt.e2sp.test");
+    let new = respawn_legacy_https(&site);
+    let old = legacy_https_config_of(&site);
+    let root = root_of(&site);
+    let refused = |why: &str| {
+        let before = std::fs::read(off(&site)).unwrap();
+        let out = migrate(&site, 1);
+        assert!(out.contains(why), "{out}");
+        assert!(
+            out.contains(&format!(
+                "sudo e2sp activate {0} && sudo e2sp migrate-acme {0}",
+                site.0
+            )),
+            "{out}"
+        );
+        assert_eq!(std::fs::read(off(&site)).unwrap(), before, "{why}");
+        assert_eq!(webroot_of(&site), Some(root.clone()), "{why}");
+    };
+    let http_end = old.find("######E2SP-HTTPS").unwrap();
+    let ssl = format!("{}/{}", NoSslParent::PATH, site.0);
+    let by_hand = format!(
+        "server {{ listen 443 ssl; server_name {}; root {root};\n\
+         ssl_certificate {ssl}/fullchain.pem; ssl_certificate_key {ssl}/privkey.pem; }}\n",
+        site.0
+    );
+    let redirect = |config: &str| {
+        let line = "listen 80;\n   return 301 https://$host$request_uri;";
+        config.replacen("listen 80;", line, 1)
+    };
+    let edited = old.replacen("# Serve ACME challenges", "# mine", 1);
+    let https_edited = old.replacen("    # Your original locations\n", "", 1);
+    let elsewhere = redirect(&old).replacen("$host", "b.e2sp.test", 1);
+    let included = old.replacen("   index ", "   include mime.types;\n   index ", 1);
+    for (config, why) in [
+        // 1. The port 80 block.
+        (
+            edited.clone(),
+            "a `server` block that was written or edited",
+        ),
+        // 2. Every block with TLS: e2sp's edited one, one without e2sp's, one next to it.
+        (redirect(&https_edited), "a `server` block for HTTPS"),
+        (
+            redirect(&old[..http_end]) + "\n" + &by_hand,
+            "a `server` block for HTTPS",
+        ),
+        (
+            format!("{old}\n{}", by_hand.replace("443", "8443")),
+            "a `server` block for HTTPS",
+        ),
+        // 3. No other text.
+        (included, "`include mime.types`"),
+        // 4. No redirect to somewhere else.
+        (elsewhere, "where this line sends the CA"),
+    ] {
+        assert_ne!(config, old);
+        deactivate_with(&site, &config);
+        refused(why);
+        activate(&site);
+        assert_eq!(
+            answers_to_ca(&site)[0],
+            if config.contains("return 301") {
+                "301"
+            } else {
+                "200"
+            }
+        );
+    }
+
+    // 5. Every name of the certificate.
+    deactivate_with(&site, &old);
+    let conf = format!("{}/{}.conf", Site::acme_dir(site.0), site.0);
+    let registration = std::fs::read_to_string(&conf).unwrap();
+    std::fs::write(&conf, format!("{registration}Le_Alt='b.e2sp.test'\n")).unwrap();
+    refused("its certificate is also for 'b.e2sp.test'");
+    std::fs::write(&conf, registration).unwrap();
+
+    // 6. Another config serves the site meanwhile, by its directory or a variable, so
+    // renewals work. After a move they would not.
+    for (directory, why) in [
+        (root.clone(), "also uses the site directory"),
+        ("/var/www/html/$host".to_string(), "another `server` block"),
+    ] {
+        let block = format!("server {{ listen 80; server_name *.e2sp.test; root {directory}; }}\n");
+        let _other = OtherConfig::load(&block);
+        assert_eq!(answers_to_ca(&site)[0], "200");
+        refused(why);
+        assert_eq!(answers_to_ca(&site)[0], "200");
+    }
+    // Also one that nginx does not load now.
+    {
+        let path = format!("{CONF_D}/e2sp-test-other.conf.deactivated");
+        let _other = TestFile::create(path, &format!("server {{ root {root}; }}\n"));
+        refused("e2sp-test-other.conf.deactivated' also uses");
+    }
+    migrate(&site, 0);
+    activate(&site);
+    assert_moved(&site, &new);
+}
+
+/// Killed between the config and the registration of a deactivated site: once it is
+/// active, renewals work, and a repeat finishes it.
+#[test]
+#[ignore]
+fn a_killed_move_of_a_deactivated_site_can_renew_as_root() {
+    let _root = root_test_lock();
+    if !may_run("a_killed_move_of_a_deactivated_site_can_renew_as_root") {
+        return;
+    }
+    let site = Site::fresh("migrate-off-killed.e2sp.test");
+    let new = respawn_legacy_https(&site);
+    deactivate(&site);
+    let conf = format!("{}/{}.conf", Site::acme_dir(site.0), site.0);
+    // e2sp has read the registration by `nginx -T`. The next time is right before its
+    // change, after that of the config, and a pipe without a writer stops it there.
+    let swap = format!("{{ mv {conf} {conf}.away && mkfifo {conf}; }}");
+    let stubs = Stubs::nginx("-T", 1, &swap);
+    let mut run = Command::new(E2SP)
+        .args(["migrate-acme", site.0])
+        .env("PATH", stubs.path())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let started = std::time::Instant::now();
+    let is_new = || std::fs::read_to_string(off(&site)).unwrap() == new;
+    while !is_new() && started.elapsed().as_secs() < 60 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let ended_early = run.try_wait().unwrap();
+    run.kill().unwrap();
+    let status = run.wait().unwrap();
+    std::fs::rename(format!("{conf}.away"), &conf).unwrap();
+    assert_eq!(ended_early, None);
+    assert_eq!(status.signal(), Some(Signal::SIGKILL as i32));
+    assert!(is_new());
+    assert_eq!(webroot_of(&site), Some(root_of(&site)));
+
+    activate(&site);
+    assert_eq!(answers_to_ca(&site), ["200", "200"]);
+    deactivate(&site);
+    let out = migrate(&site, 0);
+    assert!(out.contains("(1 changed, "), "{out}");
+    activate(&site);
+    assert_moved(&site, &new);
+}
+
+/// Both `.conf` and `.conf.deactivated`: the active one counts, and the other is told.
+/// If the active one is written by hand, the name is no site of e2sp.
+#[test]
+#[ignore]
+fn a_site_with_both_configs_is_moved_by_its_active_one_as_root() {
+    let _root = root_test_lock();
+    if !may_run("a_site_with_both_configs_is_moved_by_its_active_one_as_root") {
+        return;
+    }
+    let site = Site::fresh("migrate-both.e2sp.test");
+    let new = respawn_legacy_https(&site);
+    let old = legacy_https_config_of(&site);
+    let second = TestFile::create(off(&site), &old);
+    let out = migrate(&site, 0);
+    assert!(out.contains("(1 changed, "), "{out}");
+    assert!(out.contains("also has a deactivated config"), "{out}");
+    assert_eq!(std::fs::read_to_string(&second.0).unwrap(), old);
+    assert_eq!(answers_to_ca(&site), ["200", "200"]);
+    // Put in its place by hand: renewals fail until this command runs again, as told.
+    load_config(&site, &old);
+    drop(second);
+    assert_ne!(answers_to_ca(&site)[0], "200");
+    migrate(&site, 0);
+    assert_moved(&site, &new);
+
+    deactivate_with(&site, &old);
+    set_webroot_line(&site, &format!("Le_Webroot='{}'", root_of(&site)));
+    let by_hand = format!(
+        "server {{ listen 80; server_name {}; root {}; }}\n",
+        site.0,
+        root_of(&site)
+    );
+    let active = TestFile::create(config_of(&site), &by_hand);
+    let out = migrate(&site, 1);
+    assert!(out.contains("is not managed by e2sp"), "{out}");
+    assert_eq!(std::fs::read_to_string(off(&site)).unwrap(), old);
+    assert_eq!(webroot_of(&site), Some(root_of(&site)));
+    drop(active);
 }
 
 /// Without a name: every site of e2sp in order of the names, whatever became of the one
