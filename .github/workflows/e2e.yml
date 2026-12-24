@@ -52,7 +52,7 @@ jobs:
         # The database variants run the full suite with the fake acme.sh: most
         # tests use the database. They run in `shards` containers, one per CPU
         # of the runner. `nginx-pebble` runs only the tests that depend on
-        # acme.sh, with the real one (~2.5 min), unsharded.
+        # acme.sh, with the real one (2-3 min), unsharded.
         include:
           - variant: nginx
             server: nginx
