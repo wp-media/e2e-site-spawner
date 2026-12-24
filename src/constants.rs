@@ -554,6 +554,15 @@ pub const WP_CLI_STATE_DIR: &str = "/var/cache/e2sp/wp-cli";
 /// down; 60 s tolerates that and still ends a hang.
 pub const NGINX_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Where the running Nginx keeps the pid of its master (Debian and Ubuntu:
+/// `pid /run/nginx.pid;`).
+pub const NGINX_PID_PATH: &str = "/run/nginx.pid";
+
+/// How long Nginx may take to end an earlier reload, and then to load its configuration
+/// ([`crate::nginx::reload_proof`]). Normally 0.2 s; a port in use takes 2.5 s, as
+/// Nginx tries it five times.
+pub const NGINX_RELOAD_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Most bytes kept of each output stream of an nginx command.
 ///
 /// `nginx -T` prints every loaded config file and `delete` must see all of
@@ -685,6 +694,8 @@ const GUARD_CHECK_SECS: u64 = GUARD_LIVE_TIMEOUT.as_secs() + GUARD_REQUEST_TIMEO
 // A limit that outgrows the wait must not go unnoticed. The checks for challenges, for
 // HTTPS and for PHP can take their whole time without a fault (many addresses, HTTPS
 // that does not work, an earlier site of the same name), so they are always added.
+// The proof of a reload before a registration moves ([`NGINX_RELOAD_TIMEOUT`]) takes its
+// time only after a fault, else 0.2 s: one of the normal steps.
 //
 // `spawn`. The rollback runs acme.sh at most twice (`--remove`, once per kind of key),
 // waits for MySQL at most five times (connect, `DROP`, `REVOKE`, then connect and

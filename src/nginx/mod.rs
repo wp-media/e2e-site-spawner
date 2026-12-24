@@ -38,6 +38,9 @@ pub mod managed;
 /// Detection and rewriting of the PHP-FPM version in existing site configs.
 pub mod php_fpm;
 
+/// A reload after which Nginx is known to run the configuration on the disk.
+pub mod reload_proof;
+
 /// Whether the text of a `server` block has to do with a site.
 pub mod site_tie;
 

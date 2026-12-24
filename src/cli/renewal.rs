@@ -8,8 +8,8 @@
 //! of the domain. So Nginx is asked for a file in the directory outside the sites.
 //!
 //! - A reused registration that names the site directory gets the one outside,
-//!   **only once Nginx is seen to serve that**. Until then the site directory goes
-//!   on working, as the config looks there, too.
+//!   **only once Nginx is proven to have loaded the config, and seen to serve that**.
+//!   Until then the site directory goes on working, as the config looks there, too.
 //! - What is not as it should be is a warning: the site works, and nothing is
 //!   reverted.
 //! - A registration with any other webroot belongs to somebody else's setup and is
@@ -20,12 +20,14 @@
 use std::cell::LazyCell;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::cli::outcome::WarningCode;
 use crate::constants::{ACME_CHALLENGE_ROOT, CHALLENGE_LIVE_TIMEOUT};
 use crate::nginx::challenge::ChallengeLocations;
 use crate::nginx::conf_scan::config_references_path;
 use crate::nginx::config::NginxConfig;
+use crate::nginx::reload_proof::reload_nginx_proven;
 use crate::utils::acme_conf;
 use crate::utils::challenge_check::{NotServed, Served, check_served_to_ca};
 use crate::utils::diag;
@@ -173,13 +175,9 @@ pub(super) fn settle_renewals(config: &NginxConfig) {
 /// config can give it, by a symlink, and take it back later. Such a site is left as
 /// it is.
 ///
-/// Known gap: that Nginx has *loaded* that text is not proven. A reload can exit 0 and
-/// keep an older config (a port in use), and then such a symlink moves the registration
-/// all the same (`docs/plans/acme-challenge-dir.md`, P4; P5 closes it).
-///
 /// # Arguments
 ///
-/// * `config` - The site. Nginx must have been told to load its config.
+/// * `config` - The site.
 pub(super) fn settle_left_over(config: &NginxConfig) {
     let is_current = fs::read_to_string(&config.nginx_config_file_path)
         .is_ok_and(|text| ChallengeLocations::of(&text, &config.root).are_current());
@@ -213,15 +211,24 @@ fn settle_each(config: &NginxConfig, extent: Extent) {
         Ok(registrations) => registrations,
         Err(e) => return warn(None, Concern::Unknown(e)),
     };
-    // Nginx is asked at most once: the answer is the same for all.
-    let served = LazyCell::new(|| {
-        check_served_to_ca(site_name, Path::new(&config.root), CHALLENGE_LIVE_TIMEOUT)
+    // Each is asked at most once: the answer is the same for all.
+    let ask = |patience| check_served_to_ca(site_name, Path::new(&config.root), patience);
+    let served = LazyCell::new(|| ask(CHALLENGE_LIVE_TIMEOUT));
+    let served_for_good = LazyCell::new(|| {
+        // A reload can exit 0 and keep an older config (a port in use). A site can make
+        // that one look right, by a symlink.
+        reload_nginx_proven().map_err(|e| NotServed::Unknown(e.to_string()))?;
+        ask(Duration::ZERO)
     });
+    let probe = |proof| match proof {
+        Proof::Answer => (*served).clone(),
+        Proof::Loaded => (*served_for_good).clone(),
+    };
     // None: acme.sh renews nothing.
     let confs = registrations.iter().map(|registration| registration.conf());
     let settled: Vec<_> = confs
         .map(|conf| {
-            let result = settle(&conf, &config.root, extent, || (*served).clone());
+            let result = settle(&conf, &config.root, extent, probe);
             (conf, result.unwrap_or_else(Settled::left_alone))
         })
         .collect();
@@ -251,6 +258,51 @@ fn concerns(settled: Vec<(PathBuf, Settled)>) -> Vec<(PathBuf, Concern)> {
         .collect()
 }
 
+/// What must be known before a registration may be relied on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Proof {
+    /// Nginx serves the directory now.
+    Answer,
+    /// Also that it has loaded the config on the disk: before a registration moves.
+    Loaded,
+}
+
+/// Where acme.sh puts the challenge files of a registration, seen from its site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Webroot<'a> {
+    /// [`ACME_CHALLENGE_ROOT`].
+    Outside,
+    /// The site directory, in the form that e2sp can change; its value.
+    InSite(&'a str),
+    /// The site directory in any other form: in a list, with other quotes, twice.
+    InSiteOtherwise,
+    /// Nowhere: every renewal fails ([`acme_conf::lacks_validation`]).
+    Missing,
+    /// Another directory, of somebody else's setup.
+    Foreign(&'a str),
+    /// No directory, e.g. a DNS API.
+    NoDirectory,
+}
+
+impl<'a> Webroot<'a> {
+    /// Reads it from a domain conf (pure).
+    ///
+    /// # Arguments
+    ///
+    /// * `conf` - Content of the domain conf.
+    /// * `site_root` - The site directory.
+    fn of(conf: &'a str, site_root: &str) -> Self {
+        match acme_conf::webroot(conf) {
+            Some(ACME_CHALLENGE_ROOT) => Self::Outside,
+            Some(webroot) if webroot.trim_end_matches('/') == site_root => Self::InSite(webroot),
+            _ if names_site_directory(conf, site_root) => Self::InSiteOtherwise,
+            _ if acme_conf::lacks_validation(conf) => Self::Missing,
+            Some(webroot) if webroot.starts_with('/') => Self::Foreign(webroot),
+            _ => Self::NoDirectory,
+        }
+    }
+}
+
 /// [`settle_renewals`] on the file `conf`.
 ///
 /// # Arguments
@@ -258,7 +310,7 @@ fn concerns(settled: Vec<(PathBuf, Settled)>) -> Vec<(PathBuf, Concern)> {
 /// * `conf` - The domain conf of acme.sh.
 /// * `site_root` - The site directory.
 /// * `extent` - Whether it is checked if it has [`ACME_CHALLENGE_ROOT`] already.
-/// * `probe` - See [`check_served_to_ca`].
+/// * `probe` - See [`check_served_to_ca`]; also gets the proof as asked.
 ///
 /// # Errors
 ///
@@ -267,33 +319,31 @@ fn settle(
     conf: &Path,
     site_root: &str,
     extent: Extent,
-    probe: impl FnOnce() -> Result<Served, NotServed>,
+    probe: impl FnOnce(Proof) -> Result<Served, NotServed>,
 ) -> Result<Settled, Concern> {
     let text = fs::read(conf)
         .map_err(|e| Concern::Unknown(format!("'{}' cannot be read: {e}", conf.display())))?;
     let text = String::from_utf8_lossy(&text);
-    match acme_conf::webroot(&text) {
-        Some(ACME_CHALLENGE_ROOT) if extent == Extent::LeftOver => Ok(Settled::default()),
-        Some(ACME_CHALLENGE_ROOT) => probe()
+    match Webroot::of(&text, site_root) {
+        Webroot::Outside if extent == Extent::LeftOver => Ok(Settled::default()),
+        Webroot::Outside => probe(Proof::Answer)
             .map(|served| Settled::of(served, false))
             .map_err(Concern::of_outside_directory),
-        Some(webroot) if webroot.trim_end_matches('/') == site_root => {
+        Webroot::InSite(webroot) => {
             check_single_name(&text).map_err(Concern::Exposed)?;
-            let served = probe().map_err(Concern::of_site_directory)?;
+            let served = probe(Proof::Loaded).map_err(Concern::of_site_directory)?;
             move_out(conf, webroot).map_err(Concern::Exposed)?;
             Ok(Settled::of(served, true))
         }
-        _ if names_site_directory(&text, site_root) => Err(Concern::Exposed(
-            "its webroot is not written the way e2sp can change it".to_string(),
-        )),
-        _ if acme_conf::lacks_validation(&text) => Ok(Settled::left_alone(Concern::NoValidation)),
-        // Anything else is no directory, e.g. a DNS API.
-        Some(webroot) if webroot.starts_with('/') => {
-            Ok(Settled::left_alone(Concern::Foreign(webroot.to_string())))
-        }
-        _ => Ok(Settled::default()),
+        Webroot::InSiteOtherwise => Err(Concern::Exposed(OTHER_FORM.to_string())),
+        Webroot::Missing => Ok(Settled::left_alone(Concern::NoValidation)),
+        Webroot::Foreign(webroot) => Ok(Settled::left_alone(Concern::Foreign(webroot.into()))),
+        Webroot::NoDirectory => Ok(Settled::default()),
     }
 }
+
+/// Why a registration with [`Webroot::InSiteOtherwise`] stays as it is.
+const OTHER_FORM: &str = "its webroot is not written the way e2sp can change it";
 
 /// Whether a line about the webroot, in whatever form, names the site directory
 /// (pure): in a list, with other quotes or none, exported, or one of several.
@@ -352,7 +402,7 @@ mod tests {
         site_root: &str,
         probe: impl FnOnce() -> Result<Served, NotServed>,
     ) -> Result<Settled, Concern> {
-        super::settle(conf, site_root, Extent::Every, probe)
+        super::settle(conf, site_root, Extent::Every, |_| probe())
     }
 
     /// A probe that must not run.
@@ -429,6 +479,36 @@ mod tests {
             let concern = Some(Concern::NotServed("410".into()));
             let settled = settle(&path, SITE, || Ok(Served { unless }));
             assert_eq!(settled, Ok(Settled { moved, concern }));
+        }
+    }
+
+    /// A site can make an answer look right, but not that Nginx has loaded the config.
+    #[test]
+    fn only_a_move_needs_the_proof_that_the_config_is_loaded() {
+        for (webroot, expected) in [(SITE, Proof::Loaded), (ACME_CHALLENGE_ROOT, Proof::Answer)] {
+            let dir = TempDir::new().unwrap();
+            let (path, _) = conf(&dir, webroot, "no");
+            let probe = |proof| {
+                assert_eq!(proof, expected);
+                served()
+            };
+            assert!(super::settle(&path, SITE, Extent::Every, probe).is_ok());
+        }
+    }
+
+    #[test]
+    fn every_kind_of_webroot_is_known() {
+        let inside = format!("{SITE}/");
+        for (value, expected) in [
+            (ACME_CHALLENGE_ROOT, Webroot::Outside),
+            (&*inside, Webroot::InSite(&inside)),
+            (&*format!("/srv/x,{SITE}"), Webroot::InSiteOtherwise),
+            ("", Webroot::Missing),
+            ("/srv/x", Webroot::Foreign("/srv/x")),
+            ("dns_cf", Webroot::NoDirectory),
+        ] {
+            let conf = format!("Le_Webroot='{value}'\n");
+            assert_eq!(Webroot::of(&conf, SITE), expected);
         }
     }
 
@@ -515,7 +595,7 @@ mod tests {
         let left_over = |webroot: &str, probe: fn() -> _| {
             let dir = TempDir::new().unwrap();
             let (path, _) = conf(&dir, webroot, "no");
-            let settled = super::settle(&path, SITE, Extent::LeftOver, probe);
+            let settled = super::settle(&path, SITE, Extent::LeftOver, |_| probe());
             (settled, fs::read_to_string(&path).unwrap())
         };
         let (settled, _) = left_over(ACME_CHALLENGE_ROOT, no_probe);
