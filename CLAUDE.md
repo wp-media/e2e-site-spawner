@@ -56,9 +56,9 @@ src/
 │   ├── spawn.rs             # spawn: check_spawn (changes nothing), provision (never rolls back), transact (the one rollback)
 │   ├── toggle.rs            # deactivate / activate: rename, `nginx -t` (else undo), reload, as one transaction
 │   ├── update.rs            # update: check_update (changes nothing) → run_parts: steps, final nginx result, URL switch, setup; a record per part
-│   ├── update/              # php.rs, ssl.rs, wordpress.rs: the steps and their undo; nginx.rs: final nginx result; failure.rs: error and `recovery` (pure); report.rs: `result` of --json, read from the disk
+│   ├── update/              # php.rs, ssl.rs, wordpress.rs: the steps and their undo; challenge.rs: old config gets the challenge locations before acme.sh runs, and keeps them while a registration may need them; nginx.rs: final nginx result; failure.rs: error and `recovery` (pure); report.rs: `result` of --json, read from the disk
 │   ├── catch_up.rs          # nothing to change on the disk: check and reload nginx before saying so (delete, toggles, update)
-│   ├── renewal.rs           # last step of spawn --ssl: moves a reused registration out of the site once Nginx serves the outside directory, else a warning
+│   ├── renewal.rs           # after spawn/update --ssl, before any password exists: moves a reused registration out of the site once Nginx serves the outside directory, else a warning
 │   ├── recovery.rs          # what a failed spawn leaves: `state`, `recovery` commands (`update` shares them), rollback report (pure)
 │   ├── https_urls.rs        # update --ssl beyond the certificate: already-on-https no-op, WordPress URLs to https, resume, messages
 │   ├── spawn_checks.rs      # spawn preflight: existing SSL dir / database, DB name length (nothing changed)
@@ -73,6 +73,7 @@ src/
 │   ├── challenge.rs         # where a config looks for ACME tokens: old / new / unknown text, replace and exact undo (pure)
 │   ├── conf_scan.rs         # cross-site checks: shared DB names, letter-case variants, `nginx -T` dump / path references
 │   ├── dir_use.rs           # which configs use a directory (nginx -T, conf.d): before one is removed, or a person is told to
+│   ├── listen.rs            # addresses of ports 80/443 in `nginx -T`, and whether a block there names the site (pure)
 │   ├── https_block.rs       # is e2sp's HTTPS block active, or commented out, in a site config? any `server` block or TLS at all? (tokenizer, pure)
 │   ├── temp_files.rs        # names of the temporary files through which a config is replaced; those a killed run left
 │   ├── managed.rs           # managed-marker state + rename/delete/update decisions (fail closed)
@@ -84,8 +85,9 @@ src/
     ├── acme_conf.rs         # acme.sh's <domain>.conf: read a value, change only the webroot line, remember it and put it back
     ├── bounded_process.rs   # run a command under a wall-clock limit (own process group, SIGKILL on expiry, parent-death SIGTERM): WP-CLI, acme.sh, curl/tar, nginx
     ├── bounded_process/signals.rs # SIGINT/TERM/HUP to e2sp: SIGKILL the run's group, then die of the signal
-    ├── challenge_dir.rs     # /var/lib/e2sp/acme for ACME tokens: created, or refused if others could change it (no caller yet)
-    ├── challenge_probe.rs   # does the running Nginx serve a challenge directory for a site? (curl that never leaves the host; no caller yet)
+    ├── challenge_dir.rs     # /var/lib/e2sp/acme for ACME tokens: created, or refused if others could change it
+    ├── challenge_probe.rs   # does the running Nginx serve a challenge directory for a site? (curl that never leaves the host)
+    ├── challenge_check.rs   # the same on every address where Nginx serves the site: the answer that --ssl acts on
     ├── db.rs                # MySQL create/drop/exists (DbError), bounded sessions (lock-wait + I/O limits), db-name derivation
     ├── diag.rs              # per thread: warnings for the --json document (drained once by main), error lines of the current update step (never a password) and what it took back
     ├── download_url.rs      # DownloadUrl: wordpress.org or [wordpress] mirror, strict https validation
@@ -370,9 +372,9 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 1426 unit + 73 integration + 37 golden + 201 JSON + 27 README + 33 e2e-shard
-pass; 328 are `#[ignore]`d (54 unit + 143 integration + 32 golden + 93 JSON + 6 README: root / Nginx / MySQL / WP-CLI /
-network / acme.sh), all green in the Docker e2e stack on both databases (the 15
+**zero warnings**. `cargo test --locked`: 1453 unit + 73 integration + 38 golden + 205 JSON + 27 README + 33 e2e-shard
+pass; 337 are `#[ignore]`d (54 unit + 144 integration + 33 golden + 100 JSON + 6 README: root / Nginx / MySQL / WP-CLI /
+network / acme.sh), all green in the Docker e2e stack on both databases (the 16
 `test_pebble_*` ones in its Pebble leg, skipped elsewhere).
 **Keep it green — do not introduce new fmt/clippy violations, test failures, or
 rustdoc warnings.**

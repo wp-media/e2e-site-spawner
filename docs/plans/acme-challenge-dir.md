@@ -1,13 +1,13 @@
 # Plan: ACME challenges outside the sites
 
-**Status (2026-12-23):** P1-P3 done. P4-P6 open. One question [waits for the user](#open-question).
+**Status (2026-12-23):** P1-P4 done. P5 and P6 open. One question [waits for the user](#open-question).
 
 ## TLDR
 
 - **The hole:** the real acme.sh runs as root and writes its HTTP-01 token by path into `<site root>/.well-known/acme-challenge`. Site roots are `0777`, so any local user or site PHP can redirect that write. Reproduced: a root-only file became world-readable for good, and root created and deleted a file in a root-only directory.
 - **The fix:** acme.sh writes to the root-owned `/var/lib/e2sp/acme`. nginx looks there first and **falls back to the site directory**, so a site whose config is new but whose registration is old still renews.
 - **Existing sites** need a migration of nginx config and acme.sh registration, without a new certificate: `e2sp migrate-acme`. **Until it has run they stay exposed**, deactivated ones too.
-- Six small phases. **No release between P3 and P4**: sites that get HTTPS by `update --ssl` would stay exposed.
+- Six small phases. P3 and P4 are released together.
 
 ## Open question
 
@@ -66,18 +66,18 @@ Every phase ends with the validation suite of `CLAUDE.md` green, root tests on M
 | P1 nginx text: **done** | - | P2 | S | low |
 | P2 directory and probe: **done** | - | P1 | S | medium |
 | P3 new webroot of `spawn --ssl`: **done** | P1, P2 | - | M | medium |
-| P4 `update --ssl` on old http-only sites | P3 | P5 | M | high |
-| P5 `migrate-acme` | P3, user | P4 | M | high |
+| P4 `update --ssl` on old http-only sites: **done** | P3 | - | M | high |
+| P5 `migrate-acme` | P4, user | - | M | high |
 | P6 JSON, warning, docs | P4, P5 | - | S | low |
 
 Stack: no new dependency. Rust 1.100 std and the crates in `Cargo.toml`, nginx, `curl`, acme.sh.
 
 ### P1: nginx text (done)
 
-New sites and new HTTPS blocks have the locations; acme.sh still gets the site directory. What later phases use:
+New sites and new HTTPS blocks have the locations. What later phases use:
 
 - `constants::ACME_CHALLENGE_ROOT`.
-- `nginx::challenge` (pure, no caller yet):
+- `nginx::challenge` (pure):
   - `ChallengeLocations::of(config, site_root)`: `Old`, `New` or `Unknown` for the port 80 block and, if there, the HTTPS block.
   - `.migrated()`: the state to migrate to; `None` if the port 80 block is unknown (change nothing). An unknown HTTPS block stays unknown (warn).
   - `with_locations(config, site_root, wanted)`: does it. **Undo: pass the state `of` the config before.** Exact also for mixed configs, and keeps a PHP switch made meanwhile.
@@ -93,7 +93,7 @@ New sites and new HTTPS blocks have the locations; acme.sh still gets the site d
 
 ### P2: directory and probe (done)
 
-No caller yet. What later phases use:
+What later phases use:
 
 - `utils::challenge_dir::ensure_challenge_dir() -> io::Result<SafeDir>`: creates what is missing (`0755` under any umask), changes nothing that exists, returns the open `acme-challenge` directory. The error names the refused level (symlink, foreign owner, writable for others, or closed to nginx: then with the `chmod` to run). Every level from `/` on is checked, so a symlinked `/var` or `/var/lib` is refused, too.
 - `utils::challenge_probe::check_challenge_served(&dir, &Target { name, scheme, address }, patience)`. `dir` can also be the `acme-challenge` of a site (P5, step 4). `patience`: `CHALLENGE_LIVE_TIMEOUT` (10 s) after a reload, else zero.
@@ -104,20 +104,22 @@ No caller yet. What later phases use:
   - `ProbeFailure { cause, url }` prints as one clean sentence (`Display`), `url` is raw. `ProbeCause`: `NoConnection`, `TimedOut`, `TooSlow` (right, but not 5 in time; no `url`), `TooManyRedirects`, `Tls`, `Status`, `WrongContent`, `Other`; `NoFile` and `NoCurl` say nothing about nginx.
   - Redirects reach only ports 80 and 443 of `address`, for every host; at most 5 (Let's Encrypt: 10, same ports). Not checked: where the DNS really sends the CA.
 - **Success proves that the directory is served now, not by what.** The site's PHP runs as nginx's user and can read the file; a symlink in the site to the new directory works as well (root test). So for an `Unknown` config a local user can fake it and later take it away: the renewal then fails. They could always break it, as the site directory is theirs to replace. Where the text can prove it (`ChallengeLocations`), the text decides.
-- <a id="addresses"></a>**Which addresses to probe (P3-P5):** 127.0.0.1 and every address with a `listen` for port 80 **or 443** in `nginx -T` (`[::1]` for `[::]`). Reproduced: port 80 redirects, e2sp's block has `listen 443`, a hand-written one for the same name `listen <server IP>:443` with the old location: 127.0.0.1 is served, the server's address gives 404. Skip an address where port 80 accepts no TCP connection: the CA cannot start there. If none is left: not served.
+- <a id="addresses"></a>**Which addresses to probe:** every address with a `listen` for port 80 **or 443** in `nginx -T`. Reproduced: port 80 redirects, e2sp's block has `listen 443`, a hand-written one for the same name `listen <server IP>:443` with the old location: 127.0.0.1 is served, the server's address gives 404. A wildcard is asked at the first `127.0.0.N` that no `listen` names (a status page on `127.0.0.1:80` hides it there), `[::]` at `::1`. Skip an address where port 80 accepts no TCP connection: the CA cannot start there.
+  - **Not every address must serve the directory** (corrected in P4): Debian's default block on `[::]:80` or a status page would then refuse every site. Where it is not served, a file in the site's own challenge directory decides: served → the site is there, refuse; not served → another site's address, ignore, but warn if a block there names this site. None serves it → not served.
 - A killed run leaves a file of 43 random characters, like the token of a killed acme.sh.
 
 ### P3: new webroot of `spawn --ssl` (done)
 
-`spawn --ssl` puts nothing into the site. **`update --ssl` still passes the site directory**, and gives a reused registration that has the new one the site directory back, before it counts again: its config may be old.
+`spawn --ssl` puts nothing into the site.
 
 What each end of a `spawn --ssl` leaves (tested, but for the last row; * with the real acme.sh, too):
 
 | End | Config | Webroot |
 |---|---|---|
 | success, new certificate * | new | new |
-| success, reused old registration, active or removed * | new | new, after the probe: the last step of all |
-| the same, but probe fails, record not writable, or `Le_Alt` names other domains (unit test) | new | **site** (the fallback serves it); warning `challenge_dir_exposed` |
+| success, reused old registration, active or removed * | new | new, after the probe: after the final reload, before `--setup` |
+| the same, but only the site directory is served, record not writable, or `Le_Alt` names other domains or the line has another form (unit tests) | new | **site** (the fallback serves it); warning `challenge_dir_exposed` |
+| the same, but neither directory is served | new | **site**; warning `challenge_not_served` |
 | probe fails, registration is new already | new | new; warning `challenge_not_served` |
 | foreign webroot: active / removed | new | unchanged / re-issued, new. As before |
 | directory for tokens refused | gone | acme.sh not asked; error `filesystem_failed` |
@@ -131,39 +133,39 @@ What later phases use:
 
 - `utils::acme_conf`: `value`, `webroot`, `change_webroot(conf, from, to)` (one plain line, no other mention of the setting, `to` without special characters; atomic, never through a symlink), `SavedWebroot` (`read`, `put_back`; any form of the line). A kill during the rename leaves `.<site>.conf.<pid>.<random>.tmp`, closed to all but root, next to the conf.
 - `utils::ssl`: `generate_ssl(config, webroot)`, `registered_domain_conf(site)`, `registration_before_run(site)`.
-- `cli::renewal::settle_renewals(config)`: after the final reload, probes on 127.0.0.1 and moves a reused registration out of the site. Never fails; warns.
+- `cli::renewal::settle_renewals(config)`: after the final reload, probes and moves a reused registration out of the site. Never fails; warns.
 - `rollback_order` (`utils::sites`): an earlier registration comes first.
 - `CHALLENGE_ROOT` (`tests/support/mod.rs`), `leave_registration`, `assert_renews` (`tests/integration_tests.rs`).
 
-### P4: `update --ssl` on old http-only sites
+### P4: `update --ssl` on old http-only sites (done)
 
-**Goal:** the config serves the new directory before acme.sh uses it.
+Also in it: findings of the P3 audit (warnings that said more than was known, passwords made only after the probe).
 
-0. **Switch from P3:** `SslHost::issue` (`cli/update/ssl.rs`) passes `ACME_CHALLENGE_ROOT` instead of the site directory, after `ensure_challenge_dir`. Then `keep_out_of_unserved_directory` (`utils::ssl`) has no use: remove it with its test. `settle_renewals` once the final reload worked, and only if this run made the HTTPS block: one that is reused with the site directory keeps that until then. It may also have the new one already (the undo below covers both). Texts that say `update --ssl` uses the site: README (SSL requirements, leftovers), `json-output.md` (leftover 2), `SiteState`, `ACME_CHALLENGE_ROOT`; README's "From" of the two warnings. Tests: those that call `assert_renewable_registration` with `site.root()`, `test_pebble_interrupted_issue_leaves_token_as_root`, `test_challenge_update_of_old_config_uses_the_site_as_root` (then: gets the new locations), golden files of `update` with "The webroot path".
-   **Open from P3:** `settle_renewals` probes 127.0.0.1 only. Give it [all addresses](#addresses), with the function that step 1 needs anyway, else a reused registration can move although one address does not serve the new directory.
-1. In `update_with_ssl`, before `issue` (which may also only restore a registration, without any validation): port 80 block `Old` → `with_locations`, `nginx -t`, reload, probe on [all addresses](#addresses). `Unknown` → go on only if every probe works, else refuse with `lines_to_add`; nothing changed.
-2. Undo after a later failure of the step. Decide by the `AcmeRollbackAction`, not by the `bool` of `release_acme_registration`, which is `true` for "kept", too:
+What each end of `update --ssl` leaves on a site with an old config (all tested; * with the real acme.sh, too):
 
-   | Registration | Locations | State |
-   |---|---|---|
-   | removed, or there is none | taken back, `nginx -t`, reload | `rolled_back` |
-   | kept, from before the run (`KeepPreExisting`) | **stay** | `rolled_back`, as today (leftover 3 of the contract, new wording in P6) |
-   | could not be removed (`Err`: acme.sh failed or hung) | **stay** | `partial` |
+| End | Port 80 block | Registration | `state` | `recovery` |
+|---|---|---|---|---|
+| success, new or reused certificate * | new | new | | |
+| directory refused, config not writable | old | as before | unchanged | none |
+| `nginx -t` fails with the locations | old | as before | rolled_back | none |
+| reload fails, or not served | old | as before | rolled_back; partial if the reload back fails | none; then the reload |
+| refused or failed later, new registration * | old | removed | rolled_back | none |
+| the same with an earlier registration * | **new** | kept, new webroot | rolled_back | none |
+| the same, and `acme.sh --remove` fails | **new** | stays, new webroot | partial | `--remove`, `rm -r` SSL directory |
+| HTTPS block rejected | old | removed | rolled_back | none |
+| last `nginx -t` fails * | **new**, no HTTPS block | stays, new webroot | partial | as above (with `--php` also the reload) |
+| last restore fails | new, with HTTPS block | stays | partial | none: a person |
+| edited config that does not serve the directory | unchanged | none made | unchanged | none |
+| killed at the first reload / during `--issue` | new | as before / new | | a repeat works |
 
-   Order: unregister, then take back. If taking back fails: `partial`; new config without registration does no harm.
-3. **The final nginx check** (`finish_update`). What happens today, read from the code:
-   - Every step worked, then `nginx -t` fails (e.g. another config broke meanwhile) → `apply_nginx_changes` writes `pre_update_config` back, without a reload. The HTTPS block goes, but the certificate **and the registration made in this run stay**: `undo_config_changes` marks the step `Undone` (its state is `partial`), and `recovery` has `acme.sh --remove` and `rm -r /etc/nginx/ssl/<site>`, which nobody has to run.
-   - A step could not restore its config → `retry_pre_update_restore` writes the same text.
-   - A failed final reload restores nothing.
+What later phases use:
 
-   With the new webroot, the first two would leave an old config with a new registration. **So the text to restore must have the locations whenever a registration may be left** (the step `Changed`, or it failed with "stay" above, or left the config modified): `with_locations(pre_update_config, New)` (an `Unknown` port 80 block that passed the probe: unchanged). Pass the text on from the step instead of the fixed `pre_update_config`. Taken back in step 2: the old text.
-   - `restored_lines` ("back to its pre-update state", "all Nginx changes … were undone") must then name the locations.
-   - `RunningNginx::MaybeNewPhp` counts only the reload by acme.sh; the reload of step 1 comes earlier and loads a `--php` switch just as well.
-   - A step that failed but left the locations is `ConfigIntact` for `FinalNginxAction`: right, as step 1 has loaded them. Correct the doc comment.
-
-**Edge cases:** `--php` in the same run (undo keeps the switch); a reload that fails or hangs; Ctrl-C (no rollback: new config, works).
-
-**Done when**, with the fake: success; failure with a new and with an older registration; **`--remove` fails: locations stay, `partial`**; final check fails: locations stay, HTTPS block gone, and `recovery` as given leaves nothing broken; the same with `--php`. With the real acme.sh: a refused validation, and a renewal after a failed final check.
+- `cli::update::challenge`: `serve_challenges`, `AddedLocations`. Undo order: unregister, then take the locations back.
+- `utils::challenge_check::check_served_to_ca(name, site_root)`: the probe on [all addresses](#addresses), for active sites. Normally 1 s per address; no new address after `CHALLENGE_CHECK_TIMEOUT` (60 s), so at most 90 s. Measured: 50 addresses that serve the site take 54 s. `NotServed` says which of "only the site directory", "neither" and "cannot tell" it is; `Served::unless`: another block names the site and serves neither.
+- `nginx::listen::WebAddresses::in_dump`: every `listen` for ports 80 and 443, anywhere. `/proc/net/tcp` cannot replace it: nginx binds one `0.0.0.0:80` for all.
+- **No proof of the reload here:** if nginx kept its old config, the probe gets a 404, and the change is taken back. P5 needs that proof for a text that is `New` already.
+- `settle_renewals` runs before `--setup`, so that a kill during the probe loses no password. An old registration with neither directory served: `challenge_not_served`, not "work".
+- `legacy_config_of`, `respawn_legacy`, `load_config` (`tests/support/spawn_env.rs`).
 
 ### P5: `e2sp migrate-acme [SITE_NAME]`
 
@@ -179,7 +181,7 @@ Per site:
 1. Registrations `<site>` and `<site>_ecc` (cron renews both). None → `unchanged`. Webroot already new → `unchanged` if the probe of step 4 works; if not, go on with 3 (e.g. an old config from a backup), or, if the text is `New` already: `failed`, nginx does not serve what is on the disk. Never `unchanged` for a deactivated site whose text does not prove it (below): `failed`, with the lines.
 2. The webroot must be the site root (trailing `/` allowed). DNS mode, a list, another path → left alone, reported.
 3. `with_locations` to `migrated()`, `nginx -t`, reload.
-4. Probe every name in `Le_Domain` and `Le_Alt`: over HTTP, redirects followed, on [all addresses](#addresses) (IPv6 only if the name has an AAAA record). For the addresses other than 127.0.0.1 only what was served before must be served after: before step 3, probe with a file in the site (`safe_dir`).
+4. Probe every name in `Le_Domain` and `Le_Alt`: over HTTP, redirects followed, on [all addresses](#addresses) (IPv6 only if the name has an AAAA record). Which of them count is decided by `check_served_to_ca`; no probe before step 3 is needed for that.
 5. Rewrite `Le_Webroot`. **Always last.** Then the warning `challenge_dir_exposed` of P3 can name this command as the way out; now it names only the cause.
 
 - **Edited config:** probe works → step 5; else nothing changes, print `lines_to_add`.
@@ -212,9 +214,9 @@ Per site:
 
 **Goal:** the migration cannot be overlooked, and scripts can run it.
 
-1. `--json`: `{"sites": [{"site", "status", "code", "messages"}]}`, sorted; `status` `changed`, `unchanged`, `failed`, `skipped`. New codes: errors `challenge_not_served`, `migration_incomplete`. The warnings `challenge_dir_exposed` and `challenge_not_served` (`path` = the registration) exist since P3. Additions only.
+1. `--json`: `{"sites": [{"site", "status", "code", "messages"}]}`, sorted; `status` `changed`, `unchanged`, `failed`, `skipped`. New error code: `migration_incomplete` (`challenge_not_served` exists since P4, the warnings `challenge_dir_exposed` and `challenge_not_served`, `path` = the registration, since P3). Additions only.
 2. `update --ssl` on a site that has HTTPS: still "nothing to change", plus that warning if its registration is exposed. `activate`: warn if the registration is new and the config does not prove that the new directory is served (the same function as in P5).
-3. `json-output.md`: leftover 3 (locations stay with an older registration). Leftover 2 was corrected in P3.
+3. `json-output.md`: the leftovers were corrected in P3 and P4.
 4. README: the command, **the upgrade step**, the directory, the leftover token, "an old config from a backup, or an HTTPS block written by hand: run `migrate-acme`, or add these lines"; no way back to an older e2sp after the migration (below). Close the open point in `wp-auto-setup.md`.
 
 **Done when:** contract tests and README examples pass on both databases.
@@ -224,7 +226,6 @@ Per site:
 | Risk | Mitigation |
 |---|---|
 | Nobody runs the command | Upgrade step in README and release notes; warning in `update --ssl` |
-| Release between P3 and P4: `update --ssl` still lets root write into the site | Nothing breaks, but merge P3 and P4 together |
 | e2sp edits a file of acme.sh | One line, exact match, atomic; five versions tested; read again at the end |
 | acme.sh writes the same file in the same instant | About a millisecond, no lock exists. End check; a lost renewal date only renews early |
 | Hand-edited configs | Exact text or nothing; the probe decides |
