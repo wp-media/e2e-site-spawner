@@ -16,7 +16,6 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use nix::fcntl::readlinkat;
-use walkdir::cursor::Dir;
 
 use super::{SafeDir, name_path};
 use crate::utils::trust::ROOT_UID;
@@ -79,10 +78,7 @@ impl Walk {
         path: &Path,
         missing: Missing,
     ) -> io::Result<Self> {
-        let start = || {
-            let dir = Dir::open(base).map_err(|e| name_path(base, e))?;
-            SafeDir::new(dir, base.to_path_buf(), None, trusted_uid)
-        };
+        let start = || SafeDir::start(base, trusted_uid);
         let mut walk = Self {
             above: Vec::new(),
             at: start()?,
