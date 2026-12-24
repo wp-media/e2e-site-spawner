@@ -633,6 +633,14 @@ pub const CHALLENGE_LIVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// second, so this is enough for about 50; the last one can take 30 s more.
 pub const CHALLENGE_CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Limit of one request that asks PHP-FPM for the `wp-config.php` that keeps a site
+/// closed (see [`crate::utils::guard_probe`]); a millisecond normally.
+pub const GUARD_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long to wait for PHP to run that file instead of an older one in OPcache: a
+/// little more than `opcache.revalidate_freq = 60`, a usual setting (PHP's own is 2).
+pub const GUARD_LIVE_TIMEOUT: Duration = Duration::from_secs(65);
+
 /// Lock file that keeps e2sp runs apart ([`crate::utils::host_lock`]). `/run`
 /// belongs to root and is emptied at boot; the file itself is never deleted.
 pub const HOST_LOCK_PATH: &str = "/run/e2sp.lock";
@@ -640,8 +648,9 @@ pub const HOST_LOCK_PATH: &str = "/run/e2sp.lock";
 /// How long a run waits for the host lock unless `--wait` says otherwise.
 ///
 /// Covers a run that hangs in its longest step and then hits every limit of
-/// the rollback (2310 s, checked below), plus 90 s for what ran normally. A
-/// run in which every step hangs needs about two hours: not worth waiting for.
+/// the rollback (2380 s, checked below, with a wait for PHP that only the reuse of a
+/// site's name can cause), plus 20 s for what ran normally. A run
+/// in which every step hangs needs about two hours: not worth waiting for.
 pub const HOST_LOCK_WAIT: Duration = Duration::from_secs(2400);
 
 /// Longest `--wait`: a day.
@@ -660,7 +669,8 @@ const fn longer_secs(a: Duration, b: Duration) -> u64 {
 // acme.sh at most twice (`--remove`, once per kind of key), waits for MySQL at most
 // five times (connect, `DROP`, `REVOKE`, then connect and `KILL`) and runs nginx
 // twice (`-t`, reload). The check for challenges can take its whole time without a fault,
-// on a host with many addresses.
+// on a host with many addresses, and so can the wait for PHP, after an earlier site of
+// the same name.
 const _: () = assert!(
     HOST_LOCK_WAIT.as_secs()
         >= longer_secs(ACME_ISSUE_TIMEOUT, WP_CLI_NETWORK_TIMEOUT)
@@ -669,6 +679,8 @@ const _: () = assert!(
             + 2 * NGINX_TIMEOUT.as_secs()
             + CHALLENGE_CHECK_TIMEOUT.as_secs()
             + 30
+            + GUARD_LIVE_TIMEOUT.as_secs()
+            + GUARD_REQUEST_TIMEOUT.as_secs()
 );
 
 // The same for `update --ssl`, whose nginx has more to do. Every command of the
@@ -682,6 +694,8 @@ const _: () = assert!(
             + 2 * ACME_LOCAL_TIMEOUT.as_secs()
             + 9 * NGINX_TIMEOUT.as_secs()
             + 2 * (CHALLENGE_CHECK_TIMEOUT.as_secs() + 30)
+            + GUARD_LIVE_TIMEOUT.as_secs()
+            + GUARD_REQUEST_TIMEOUT.as_secs()
 );
 
 // ===== WordPress setup profile defaults (`--setup`, built-in `default` profile) =====

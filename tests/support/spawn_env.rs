@@ -901,6 +901,13 @@ impl ParentModes {
     }
 }
 
+/// Sockets of the PHP-FPM versions that the e2e image can have.
+const PHP_SOCKETS: [&str; 3] = [
+    "/run/php/php8.1-fpm.sock",
+    "/run/php/php8.3-fpm.sock",
+    "/run/php/php8.5-fpm.sock",
+];
+
 /// Runs `e2sp <args>`, a `spawn --ssl --setup`, whose last step, the setup, fails and
 /// then every step of the rollback: acme.sh cannot unregister the domain, and while
 /// the setup waits, MySQL goes away and the [`ParentModes`] become read-only.
@@ -911,6 +918,12 @@ pub fn e2sp_whose_rollback_fails(stubs: Stubs, args: &[&str]) -> Output {
     // The default server on `[::]:80`: whose that address is can only be told by a file
     // in the site directory, which root cannot write there without that right.
     let _no_default = NoDefaultServer::hide();
+    // Only the web server's user may connect to PHP otherwise.
+    let _php = PHP_SOCKETS
+        .into_iter()
+        .filter(|path| Path::new(path).exists())
+        .map(|path| TestMode::set(path, 0o666))
+        .collect::<Vec<_>>();
     let wp_cli = SimulatedWpCli::install();
     wp_cli.set("waits", "core install");
     wp_cli.set("fails", "core install");

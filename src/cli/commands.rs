@@ -206,8 +206,8 @@ pub(super) fn leftover_hint(error: &FileCreationError) -> Option<String> {
 
 /// The stable code for WordPress files that were not installed (pure):
 /// `wordpress_download_failed` if the download failed (also without `curl`) or no
-/// intact archive is proven (also without `tar`), else `filesystem_failed`, e.g.
-/// for a full disk.
+/// intact archive is proven (also without `tar`), `php_unavailable` if PHP does not run
+/// what keeps the site closed, else `filesystem_failed`, e.g. for a full disk.
 ///
 /// # Arguments
 ///
@@ -215,6 +215,8 @@ pub(super) fn leftover_hint(error: &FileCreationError) -> Option<String> {
 pub(super) fn install_failure_code(error: &FileCreationError) -> ErrorCode {
     if error.is_download_failure() {
         ErrorCode::WordpressDownloadFailed
+    } else if error.is_not_closed() {
+        ErrorCode::PhpUnavailable
     } else {
         ErrorCode::FilesystemFailed
     }

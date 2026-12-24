@@ -13,9 +13,13 @@
 //!    WordPress is installed.
 //!
 //! A run that fails or is killed anywhere before step 3 leaves the site closed. The
-//! guard lets the PHP CLI through, so WP-CLI works all the time. There is no way to
-//! close a site that was open: PHP may run the old file for some seconds more
-//! (OPcache), and somebody may have been there before.
+//! guard lets the PHP CLI through, so WP-CLI works all the time.
+//!
+//! The file on the disk is not enough: PHP may go on running an older one of the same
+//! path from OPcache, for some seconds or for good. A deleted site of the same name had
+//! one, and its database had the same name, too. So after step 1, and before anything
+//! of WordPress is unpacked, [`crate::utils::guard_probe`] asks PHP which one it runs.
+//! A site that was open is never closed: somebody may have been there before.
 
 use std::io;
 use std::path::Path;
@@ -36,6 +40,12 @@ const GUARD_BEGIN: &str = "/* e2sp: closed until WordPress is installed (begin) 
 
 /// Last line of the guard. Also recognised by later versions: never change it.
 const GUARD_END: &str = "/* e2sp: closed until WordPress is installed (end) */";
+
+/// HTTP status with which the guard answers. Never change it, as [`GUARD_BEGIN`].
+const GUARD_STATUS: u16 = 503;
+
+/// What it answers. Never change it, as [`GUARD_BEGIN`].
+const GUARD_BODY: &str = "Service Unavailable\n";
 
 /// PHP opening tag.
 const PHP_OPEN_TAG: &str = "<?php";
@@ -62,14 +72,25 @@ fn guard() -> String {
          \tif ( function_exists( 'opcache_invalidate' ) ) {{\n\
          \t\t@opcache_invalidate( __FILE__, true );\n\
          \t}}\n\
-         \thttp_response_code( 503 );\n\
+         \thttp_response_code( {GUARD_STATUS} );\n\
          \theader( 'Retry-After: 30' );\n\
          \theader( 'Cache-Control: no-store' );\n\
          \theader( 'Content-Type: text/plain; charset=utf-8' );\n\
-         \texit( \"Service Unavailable\\n\" );\n\
+         \texit( \"{}\" );\n\
          }}\n\
-         {GUARD_END}\n"
+         {GUARD_END}\n",
+        GUARD_BODY.escape_default()
     )
+}
+
+/// Whether PHP has answered with the [`guard`] (pure). Only for an answer that comes
+/// straight from PHP: Nginx has pages with this status, too.
+///
+/// # Arguments
+///
+/// * `status`, `body` - Of the answer.
+pub(crate) fn is_guard_answer(status: u16, body: &[u8]) -> bool {
+    status == GUARD_STATUS && body == GUARD_BODY.as_bytes()
 }
 
 /// A `wp-config.php` that holds nothing but the guard (pure).
@@ -428,6 +449,23 @@ mod tests {
             io::ErrorKind::NotFound
         );
     }
+
+    /// The probe must know the answer of the guard as it is, and nothing else.
+    #[test]
+    fn the_answer_of_the_guard_is_known() {
+        assert!(guard().contains("\thttp_response_code( 503 );\n"));
+        assert!(guard().contains("\texit( \"Service Unavailable\\n\" );\n"));
+        assert!(is_guard_answer(503, b"Service Unavailable\n"));
+        for (status, body) in [
+            (200, "Service Unavailable\n"),
+            (503, ""),
+            (503, "Service Unavailable\n<html>"),
+            (503, "Briefly unavailable for scheduled maintenance."),
+        ] {
+            assert!(!is_guard_answer(status, body.as_bytes()), "{status} {body}");
+        }
+    }
+
     /// Whatever a person has put into a config, e2sp can open it if it was closed, and
     /// does not take it for closed if it was not.
     #[test]

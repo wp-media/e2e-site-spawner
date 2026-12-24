@@ -41,6 +41,7 @@ use crate::utils::db::{self, DropOutcome};
 use crate::utils::diag;
 use crate::utils::download_url::DownloadUrl;
 use crate::utils::fs_new;
+use crate::utils::guard_probe::wait_until_closed;
 use crate::utils::safe_dir::{self, SafeDir, chown_tree, hand_over_tree, remove_site, remove_tree};
 use crate::utils::ssl;
 use crate::utils::term::{err, out};
@@ -70,6 +71,8 @@ pub enum FileCreationError {
     DownloadFailed(String),
     /// Failed to set file or directory permissions
     PermissionSetFailed(String),
+    /// PHP does not run what keeps a new WordPress closed: nothing of it was unpacked
+    NotClosed(String),
     /// Detected attempt at path traversal attack
     PathTraversal(String),
     /// Creating something failed halfway and removing it again failed too
@@ -107,6 +110,7 @@ impl std::fmt::Display for FileCreationError {
             FileCreationError::PermissionSetFailed(msg) => {
                 write!(f, "Failed to set permissions: {}", msg)
             }
+            FileCreationError::NotClosed(msg) => f.write_str(msg),
             FileCreationError::PathTraversal(msg) => write!(f, "Path traversal detected: {}", msg),
             // No advice here: a rollback may still remove it, only the caller knows.
             FileCreationError::Leftover {
@@ -122,15 +126,22 @@ impl std::fmt::Display for FileCreationError {
 impl std::error::Error for FileCreationError {}
 
 impl FileCreationError {
-    /// Whether the cause is [`Self::DownloadFailed`], whatever was left.
-    pub fn is_download_failure(&self) -> bool {
+    /// The error that stopped the creation, whatever was left.
+    fn cause(&self) -> &Self {
         match self {
-            Self::DownloadFailed(_) => true,
-            Self::Leftover { cause, .. } | Self::DownloadLeft { cause, .. } => {
-                cause.is_download_failure()
-            }
-            _ => false,
+            Self::Leftover { cause, .. } | Self::DownloadLeft { cause, .. } => cause.cause(),
+            _ => self,
         }
+    }
+
+    /// Whether the cause is [`Self::DownloadFailed`].
+    pub fn is_download_failure(&self) -> bool {
+        matches!(self.cause(), Self::DownloadFailed(_))
+    }
+
+    /// Whether the cause is [`Self::NotClosed`].
+    pub fn is_not_closed(&self) -> bool {
+        matches!(self.cause(), Self::NotClosed(_))
     }
 }
 
@@ -1110,7 +1121,9 @@ fn download_and_extract(
 /// the archive cannot be written to `/tmp` (e.g. it is full), or an intact one
 /// cannot be extracted (including where the web server user cannot write) or that outlives [`WORDPRESS_EXTRACT_TIMEOUT`] (killed);
 /// [`FileCreationError::InsufficientPermissions`] if `/tmp` is not a
-/// root-owned, sticky (or not world-writable) directory; the site cannot be closed.
+/// root-owned, sticky (or not world-writable) directory; the site cannot be closed;
+/// [`FileCreationError::NotClosed`] if PHP does not go along
+/// ([`wait_until_closed`]).
 pub fn put_wordpress_in_site_directory(
     site_path: &str,
     url: &DownloadUrl,
@@ -1126,9 +1139,24 @@ pub fn put_wordpress_in_site_directory(
         SYSTEM_TOOLS,
         || match access {
             Access::Open => Ok(()),
-            Access::Closed => wp_guard::close_new_site(Path::new(site_path)),
+            Access::Closed => close_before_unpacking(Path::new(site_path)),
         },
     )
+}
+
+/// Closes a site on the disk, and makes sure that PHP sees it.
+///
+/// # Arguments
+///
+/// * `site_root` - Root directory of the site.
+///
+/// # Errors
+///
+/// See [`wp_guard::close_new_site`] and [`wait_until_closed`]. The file stays also
+/// after the second one, for PHP to find it.
+fn close_before_unpacking(site_root: &Path) -> Result<(), FileCreationError> {
+    wp_guard::close_new_site(site_root)?;
+    wait_until_closed(site_root).map_err(|e| FileCreationError::NotClosed(e.to_string()))
 }
 
 /// Creates a WordPress configuration file with database credentials.

@@ -23,6 +23,7 @@ use crate::constants::{NGINX_CONF_D_PATH, SITES_SSL_PATH};
 use crate::nginx::config::NginxConfig;
 use crate::nginx::https_block::HttpsBlock;
 use crate::utils::diag::{self, error_line};
+use crate::utils::guard_probe::wait_until_closed;
 use crate::utils::php::PhpVersion;
 use crate::utils::setup_profile::{NonAdminUser, SetupProfile};
 use crate::utils::term::err;
@@ -289,8 +290,9 @@ pub fn setup_allowed(any_step_failed: bool, finish_ok: bool) -> Result<(), &'sta
     Ok(())
 }
 
-/// Runs the setup of an updated site: re-checks the target (D11), runs the
-/// plan and shows the login. Reports every failure itself; never reverts
+/// Runs the setup of an updated site: re-checks the target (D11), on a closed site
+/// after making sure that PHP keeps it closed ([`wait_until_closed`]), runs the plan and
+/// shows the login. Reports every failure itself; never reverts
 /// anything.
 ///
 /// # Arguments
@@ -320,6 +322,12 @@ fn run_update_setup(
     };
     let (cli, login) = (&setup.cli, ctx.login);
     let show = || show_login(setup, &url, login);
+    if cli.is_closed()
+        && let Err(why) = wait_until_closed(site_root)
+    {
+        error_line(&format!("✗ WordPress cannot be installed: {why}"));
+        return (SetupEnd::Refused(ErrorCode::PhpUnavailable), Vec::new());
+    }
     let end = match check_target(cli, has_wp_config(site_root), &plan, target) {
         Ok(Progress::New) => apply_setup(cli, setup, &url, site_name, login, show),
         Ok(Progress::Interrupted) => {
@@ -1130,7 +1138,10 @@ pub(in crate::cli) fn setup_after_update(
         diag::warn(WarningCode::HttpsBlockInactive, None, &text);
     }
     let (end, recovery) = run_update_setup(nginx_config, &ctx);
-    note_if_closed(&ctx.setup.cli);
+    // Else PHP does not run what the note promises.
+    if end != SetupEnd::Refused(ErrorCode::PhpUnavailable) {
+        note_if_closed(&ctx.setup.cli);
+    }
     EndedSetup {
         setup: ctx.setup,
         end,

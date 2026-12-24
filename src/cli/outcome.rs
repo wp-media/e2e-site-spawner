@@ -110,7 +110,8 @@ codes! {
         FilesInUse = "files_in_use",
         /// `activate` or `deactivate` would overwrite a config.
         TargetExists = "target_exists",
-        /// PHP-FPM of the requested version does not run.
+        /// PHP-FPM of the requested version does not run, or one still runs an old file
+        /// in place of what keeps a new WordPress closed: restart it.
         PhpUnavailable = "php_unavailable",
         /// Nobody can tell which PHP version the site uses.
         PhpUndetectable = "php_undetectable",

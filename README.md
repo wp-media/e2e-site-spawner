@@ -352,6 +352,7 @@ Steps run in the order `--php` → `--ssl` → `--wp` (→ `--setup`, see above)
 Nginx serves a site while e2sp adds WordPress, and whoever opens a new WordPress first becomes its administrator (`install.php`), or makes it use a database of his own (`setup-config.php`). So `spawn --setup` and `update --wp --setup` put a `wp-config.php` in place before any other file of WordPress that answers every visitor with `503 Service Unavailable` (`Retry-After: 30`), and open the site as soon as WordPress is installed. Static files are served all the time; WP-CLI works.
 
 - **A run that is killed or fails before that leaves the site closed**, never open (a failed `spawn` removes it). Finish it with `sudo e2sp update <site> --setup`; if that says `not a WordPress site`, with `--wp --setup`. It also completes an installation that was interrupted halfway, with the profile of this run and new passwords. Only what `WordPress is only half installed` and an existing database report needs a command first; the message has it.
+- **A new site with the name of a deleted one:** PHP may still run the old site's `wp-config.php` from OPcache, which lets everybody in. So before anything of WordPress is there, e2sp asks every running PHP-FPM for the new file and waits up to 65 s for it (`opcache.revalidate_freq` is 2 s by default). If one does not follow, e.g. with `opcache.validate_timestamps=0`, it stops with `PHP-FPM X.Y does not run the wp-config.php that keeps the site closed` (`php_unavailable`): restart that PHP-FPM as the message says and run the same command again. If `PHP-FPM X.Y still answers for the site with 503` is printed after a setup, a restart helps, too. Not certain if the old `wp-config.php` was a symlink to a file that is still there: restart PHP-FPM first then.
 - To open it without e2sp, delete the lines from `/* e2sp: closed until WordPress is installed (begin) */` to `(end) */` in its `wp-config.php`. If WordPress is not installed yet, it then belongs to the next visitor.
 - **Without `--setup` the site is open from the start:** the first visitor installs it, so do that at once. A later `update <site> --setup` does not close it before: if somebody was faster, it refuses (`WordPress is already installed`), or its installation fails: look at the users then.
 
@@ -578,7 +579,7 @@ done || { echo "not cleaned up, a person must look" >&2; exit 1; }
 | `config_invalid`, `profile_invalid` | `spawn`, `update` | `/etc/e2sp/config.toml` is unusable; the requested profile is missing or one of its values is |
 | `acme_unavailable` | `--ssl`, `delete` | No acme.sh that root can use. `delete`: acme.sh has the domain, but cannot be run to remove it |
 | `challenge_not_served` | `update --ssl` | nginx does not serve `/var/lib/e2sp/acme` for the site (or that cannot be checked), so no certificate was requested. The config is as before; `details` has the lines to add |
-| `php_unavailable`, `php_undetectable` | `spawn`, `update`; `update` | That PHP-FPM version does not run; the config has no `fastcgi_pass` e2sp can rewrite, or `--ssl` or `--setup` cannot tell the PHP version (`details` or `message` say what helps) |
+| `php_unavailable`, `php_undetectable` | `spawn`, `update`; `update` | That PHP-FPM version does not run, or, with `--setup`, one still runs an old `wp-config.php` ([restart it](#closed-until-installed)); the config has no `fastcgi_pass` e2sp can rewrite, or `--ssl` or `--setup` cannot tell the PHP version (`details` or `message` say what helps) |
 | `wp_cli_unavailable`, `setup_preflight_failed` | `--setup` | WP-CLI is missing or unsafe; it, or PHP for it, does not work, or `update` cannot tell whether WordPress is installed |
 | `not_wordpress`, `wordpress_already_installed` | `update --setup` | There is no `wp-config.php` (add `--wp`); WordPress is installed already |
 | `already_enabled`, `https_not_working`, `wordpress_incomplete`, `wordpress_urls_failed` | `update` | See [`update`](#update---json) |
@@ -838,6 +839,7 @@ One rule, after a failure and after a run without a complete document, whatever 
 | WordPress was installed meanwhile | `failed`, `wordpress_already_installed` | `true` | `[]` |
 | `wp-config.php` disappeared meanwhile | `failed`, `not_wordpress` | `wordpress` is `null` | |
 | WordPress cannot be asked any more | `failed`, `setup_preflight_failed` | `null` | `[]` |
+| PHP does not run what keeps the site [closed](#closed-until-installed) | `failed`, `php_unavailable` | `null` | `[]` |
 | The tables of an interrupted installation have appeared meanwhile | `failed`, `wordpress_incomplete` | `null` | `[]` |
 | The installation could not be started | `failed`, `wordpress_setup_failed` | `false`; `null` as above | `[]` |
 | The installation failed or timed out | `failed`, `wordpress_setup_failed` | `null` | administrator (`null`), second user (`false`) |

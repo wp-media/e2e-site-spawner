@@ -379,8 +379,9 @@ The numbers are those of the phases; code and tests refer to them.
 | Rollback, database: connect, `DROP`, `REVOKE`, then connect and `KILL` | 5 × `DB_IO_TIMEOUT` (it also limits each connect as a whole) | 600 |
 | Rollback, nginx: `-t`, reload | 2 × `NGINX_TIMEOUT` | 120 |
 | Check for challenges, before WordPress | `CHALLENGE_CHECK_TIMEOUT` + 30 | 90 |
-| **Sum** | | **2310** |
-| Room for the steps that ran normally | | 90 |
+| Wait for PHP to see that a site is closed, before WordPress (only if its name is used again) | `GUARD_LIVE_TIMEOUT` + `GUARD_REQUEST_TIMEOUT` | 70 |
+| **Sum** | | **2380** |
+| Room for the steps that ran normally | | 20 |
 
 This is the worst case: a language download that hangs after the database exists. A hung certificate request has no database yet: 900 + 600 + 120 = 1620 s for `spawn`, 2220 s for `update --ssl` (up to 9 nginx commands and two checks for challenges; also in `constants.rs`). The non-admin user is one local step (300 s). The rollback also reloads after a *first* reload killed at its limit, but then those 60 s replace the longest step. A run in which every step hits its limit needs about two hours; waiting for that helps nobody. `delete` alone stays below it even if everything hangs: nginx 4 × 60 s, acme.sh 3 × 300 s (`--info`, two `--remove`), MySQL 10 × 120 s (look for leftovers: connect, `SELECT`, connect, `KILL`; drop: the five of the table and a `SELECT`), 2340 s in all.
 
@@ -542,6 +543,7 @@ Entry `setup`. `installed` and `users`:
 | Second check: already installed | `failed`, `wordpress_already_installed` | `true` | `[]`: these passwords are not the site's |
 | Second check: no `wp-config.php` | `failed`, `not_wordpress` | object is `null` | |
 | Second check could not run | `failed`, `setup_preflight_failed` | `null` | `[]`: `core install` never started |
+| Closed site: PHP runs another `wp-config.php` | `failed`, `php_unavailable` | `null` | `[]`: the same |
 | Second check: an interrupted install | `failed`, `wordpress_incomplete` | `null` | `[]`: the same |
 | `core install` never started | `failed`, `wordpress_setup_failed` | `false`; `null` as above | `[]` |
 | `core install` started, any failure | `failed`, `wordpress_setup_failed` | `null` | all; administrator `created: null`, others `false` |

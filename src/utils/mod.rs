@@ -70,6 +70,12 @@ pub mod validators;
 /// PHP version parsing and PHP-FPM socket discovery.
 pub mod php;
 
+/// Has PHP-FPM run one script, without Nginx (FastCGI over its Unix socket).
+pub mod fpm;
+
+/// Asks PHP whether it runs the `wp-config.php` that keeps a site closed.
+pub mod guard_probe;
+
 /// Sandboxed WP-CLI runner (runs `wp` and PHP checks as the web server user).
 pub mod wp_cli;
 

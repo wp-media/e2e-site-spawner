@@ -111,6 +111,8 @@ src/
     ├── untrusted.rs         # site/child output made safe to print (clean_line, quoted `    | ` blocks)
     ├── validators.rs        # RFC-1035 domain (site-name) validation
     ├── wp_tables.rs         # does a database hold a WordPress without address, and is it proven empty? (bounded `wp db query`)
+    ├── fpm.rs               # has a PHP-FPM run one script (FastCGI on its socket, no nginx), within a time limit
+    ├── guard_probe.rs       # does every running PHP-FPM run the guard of wp_guard, not an older wp-config.php in OPcache?
     ├── wp_guard.rs          # with --setup: wp-config.php answers visitors with 503 until WordPress is installed; close, write the config, open; has_wp_config
     ├── wp_config_scan.rs    # wp-config.php files that may use a database (before a DROP is suggested)
     ├── wp_cli.rs            # sandboxed WP-CLI runner (as www-data, env -i, cwd /, per-step timeout)
@@ -177,10 +179,10 @@ outside the sites (open phases): `docs/plans/acme-challenge-dir.md`.
 - **Activate/deactivate by rename.** `.conf` ⇄ `.conf.deactivated`; no file
   contents change; `list` derives the state from the extension.
 - **A new WordPress is closed until `--setup` has installed it** (`utils::wp_guard`):
-  nothing of WordPress may be on the disk before `close_new_site`, and only
-  `RunStep::open_site`, right after the first step of the plan, opens it. Never close a
-  site that was open: PHP may run the old file for some seconds, and an installed
-  WordPress on a closed site is taken for e2sp's own.
+  nothing of WordPress may be on the disk before `close_new_site` **and**
+  `guard_probe::wait_until_closed` (PHP can still run the open file of a deleted site of
+  that name), and only `RunStep::open_site`, right after the first step of the plan, opens
+  it. Never close a site that was open. An installed WordPress on a closed site is
 - **Template substitution.** `NginxConfig::generate_config` fills the
   `!{{…}}!` placeholders. Add new placeholders in both the template asset and
   the generator together.
@@ -265,7 +267,7 @@ The codebase uses a deliberate two-layer strategy — follow it:
   profiles/plan → `utils::{setup_profile,setup_config,wp_setup}` (CLI glue in
   `cli::setup`), siteurl/home → https → `utils::wp_urls` (CLI glue in
   `cli::https_urls`; HTTPS live → `nginx::https_block` + `utils::tls_probe`), any printed site/child
-  output → `utils::untrusted` (secrets in it → `utils::redact`), `wp-config.php` → `utils::wp_guard`, host lock → `utils::host_lock` (CLI glue in `cli::locking`), `update` step types → `cli::update_steps` (no imports from
+  output → `utils::untrusted` (secrets in it → `utils::redact`), `wp-config.php` → `utils::wp_guard`, asking PHP-FPM → `utils::fpm`, host lock → `utils::host_lock` (CLI glue in `cli::locking`), `update` step types → `cli::update_steps` (no imports from
   `cli::update`), shared config → `constants`.
 
 ### Documentation Standards

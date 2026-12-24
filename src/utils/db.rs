@@ -1475,6 +1475,11 @@ pub(super) mod full_backlog {
             }
         }
 
+        /// Path of the socket.
+        pub(in crate::utils) fn path(&self) -> std::path::PathBuf {
+            self.dir.path().join("s")
+        }
+
         /// Options to connect to it, with a read timeout no test waits for.
         pub(in crate::utils) fn opts(&self) -> OptsBuilder {
             OptsBuilder::new()

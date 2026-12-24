@@ -191,7 +191,9 @@ fn install_files(
 ) -> Result<(), StepError> {
     host.install_files(root, url).map_err(|e| {
         error_line(&format!("✗ Failed to install WordPress files: {e}"));
-        error_line("  Ensure the site directory exists and is writable.");
+        if !e.is_not_closed() {
+            error_line("  Ensure the site directory exists and is writable.");
+        }
         StepError::partial(install_failure_code(&e))
     })?;
     out!("✓ WordPress files installed successfully in site directory");
@@ -672,6 +674,26 @@ mod tests {
     fn only_a_setup_closes_the_new_wordpress() {
         assert_eq!(WpNextSteps::for_setup(false).access(), Access::Open);
         assert_eq!(WpNextSteps::for_setup(true).access(), Access::Closed);
+    }
+
+    /// PHP has to be restarted: the site directory is fine.
+    #[test]
+    fn a_site_that_php_does_not_close_has_its_own_code() {
+        let error = |cause| FileCreationError::DownloadLeft {
+            cause: Box::new(cause),
+            path: "/x".into(),
+        };
+        let not_closed = FileCreationError::NotClosed("restart it".into());
+        assert_eq!(not_closed.to_string(), "restart it");
+        assert_eq!(
+            install_failure_code(&error(not_closed)),
+            ErrorCode::PhpUnavailable
+        );
+        let other = FileCreationError::FileWriteFailed("x".into());
+        assert_eq!(
+            install_failure_code(&error(other)),
+            ErrorCode::FilesystemFailed
+        );
     }
 
     /// What an interrupted `--wp --setup` left does not keep `--wp` from going on.

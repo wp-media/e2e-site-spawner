@@ -70,15 +70,19 @@ fn assert_closed(site: &Site) {
     let config = || std::fs::read_to_string(wp_config(site)).unwrap();
     let before = config();
     for (page, data) in ATTACKS {
-        let answer = ask(site, page, data);
-        assert!(answer.starts_with("HTTP/1.1 503 "), "{page}: {answer}");
-        assert!(answer.contains("\r\nRetry-After: 30\r\n"), "{answer}");
-        assert!(
-            answer.ends_with("\r\n\r\nService Unavailable\n"),
-            "{page}: {answer}"
-        );
+        assert_closed_answer(&ask(site, page, data));
     }
     assert_eq!(config(), before);
+}
+
+/// Asserts that `answer` is that of a closed site and tells nothing but that.
+fn assert_closed_answer(answer: &str) {
+    assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
+    assert!(answer.contains("\r\nRetry-After: 30\r\n"), "{answer}");
+    assert!(
+        answer.ends_with("\r\n\r\nService Unavailable\n"),
+        "{answer}"
+    );
 }
 
 /// Asserts that `site` is open at once and belongs to the users of the built-in
@@ -479,6 +483,183 @@ fn site_that_cannot_be_opened_is_a_failure_as_root() {
     let config = config.replacen("\n}\n", &format!("\n}}\n{GUARD_END}\n"), 1);
     std::fs::write(wp_config(&site), config).unwrap();
     password_of(&e2sp(&["update", site.0, "--setup"]), "test");
+    assert_open_and_ours(&site);
+}
+
+/// Settings of PHP-FPM 8.5 for one test. Taken back on drop.
+struct PhpSettings;
+
+impl PhpSettings {
+    /// Where they are.
+    const FILE: &str = "/etc/php/8.5/fpm/conf.d/99-closed-site.ini";
+
+    /// Has PHP-FPM use `settings`, one per line, with an empty OPcache.
+    fn set(settings: &str) -> Self {
+        std::fs::write(Self::FILE, settings).unwrap();
+        let guard = Self;
+        Self::restart();
+        guard
+    }
+
+    /// Empties the OPcache of PHP-FPM, as the restart does that e2sp asks for. Returns
+    /// when none of the old processes can answer any more.
+    fn restart() {
+        assert!(Self::try_restart(), "PHP-FPM 8.5 did not restart");
+    }
+
+    /// [`Self::restart`]; `false` if that did not work within 60 s.
+    fn try_restart() -> bool {
+        let old = Self::processes();
+        let Some(master) = old.first() else {
+            return false;
+        };
+        let sent = Command::new("kill").args(["-USR2", master]).status();
+        let started = Instant::now();
+        while sent.as_ref().is_ok_and(|status| status.success()) {
+            let new = Self::processes();
+            // The master becomes a new process, too.
+            if new.len() > 1 && new.iter().all(|pid| !old.contains(pid)) {
+                return true;
+            }
+            if started.elapsed() > Duration::from_secs(60) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    /// The process ids of the master and its children; empty unless there is one
+    /// master.
+    fn processes() -> Vec<String> {
+        let pids = |args: &[&str]| -> Vec<String> {
+            let out = Command::new("pgrep").args(args).output();
+            let text = out.map_or_else(|_| Vec::new(), |out| out.stdout);
+            let text = String::from_utf8_lossy(&text);
+            text.lines().map(str::to_string).collect()
+        };
+        match &pids(&["-f", r"^php-fpm: master process .*/8\.5/"])[..] {
+            [master] => [vec![master.clone()], pids(&["-P", master])].concat(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+impl Drop for PhpSettings {
+    /// Takes the settings back, best effort.
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(Self::FILE);
+        if !Self::try_restart() {
+            eprintln!("PHP-FPM 8.5 still has the settings of the test");
+        }
+    }
+}
+
+/// Makes `site` with `--setup`, has PHP keep its open `wp-config.php` in OPcache, and
+/// deletes it.
+fn leave_an_open_config_in_opcache(site: &Site) {
+    password_of(&e2sp(&["spawn", site.0, "--setup"]), "test");
+    // PHP does not cache a file that is younger than 2 s.
+    std::thread::sleep(Duration::from_secs(3));
+    for _ in 0..3 {
+        assert!(ask(site, "/", "").starts_with("HTTP/1.1 200 "));
+    }
+    assert!(e2sp(&["delete", site.0]).status.success());
+}
+
+/// The names in the directory of `site`, sorted.
+fn files_of(site: &Site) -> Vec<String> {
+    let names = std::fs::read_dir(format!("/var/www/html/{}", site.0)).unwrap();
+    let names = names.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+    let mut names: Vec<String> = names.collect();
+    names.sort_unstable();
+    names
+}
+
+/// What e2sp says while PHP runs the file of the earlier site.
+const WAITS_FOR_PHP: &str = "PHP-FPM 8.5 does not run the new wp-config.php yet; waiting up to";
+
+/// A name is used again, and PHP never looks at the disk: it would run the open
+/// `wp-config.php` of the deleted site for good. e2sp refuses before anything of
+/// WordPress is there; after the restart it asks for, everything works.
+#[test]
+#[ignore]
+fn reused_name_with_an_opcache_that_never_looks_is_refused_as_root() {
+    let _root = root_test_lock();
+    if !e2e_image_or_skip(
+        "reused_name_with_an_opcache_that_never_looks_is_refused_as_root",
+        WHY,
+    ) {
+        return;
+    }
+    let _php = PhpSettings::set("opcache.validate_timestamps=0\n");
+    let site = Site::fresh("closed-reuse.e2sp.test");
+    leave_an_open_config_in_opcache(&site);
+    spawn_static(&site);
+    let out = e2sp(&["update", site.0, "--wp", "--setup", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let text = log(&out);
+    assert!(text.contains(WAITS_FOR_PHP), "{text}");
+    assert!(text.contains(r#""code":"php_unavailable""#), "{text}");
+    assert!(text.contains("sudo systemctl restart php8.5-fpm"), "{text}");
+    assert_eq!(files_of(&site), ["index.html", "wp-config.php"]);
+    let database = db_client()
+        .args(["-e", "USE wp_closed_reuse_e2sp_test"])
+        .output();
+    assert!(!database.unwrap().status.success());
+
+    PhpSettings::restart();
+    let out = e2sp(&["update", site.0, "--wp", "--setup"]);
+    let password = password_of(&out, "test");
+    assert!(!log(&out).contains(WAITS_FOR_PHP), "{out:?}");
+    assert_open_and_ours(&site);
+    let url = format!("http://{}", site.0);
+    assert!(can_log_in(&site, &url, "test", &password));
+}
+
+/// The same with a PHP that looks at the disk again after a while: e2sp waits, for
+/// `spawn` too, and nobody gets in meanwhile.
+#[test]
+#[ignore]
+fn reused_name_with_a_slow_opcache_is_waited_for_as_root() {
+    let _root = root_test_lock();
+    if !e2e_image_or_skip("reused_name_with_a_slow_opcache_is_waited_for_as_root", WHY) {
+        return;
+    }
+    let _php = PhpSettings::set("opcache.revalidate_freq=20\n");
+    let site = Site::fresh("closed-reuse.e2sp.test");
+    leave_an_open_config_in_opcache(&site);
+    let held = HeldInstall::install("");
+    let out = held.run(&["spawn", site.0, "--setup"], |_| assert_closed(&site));
+    let password = password_of(&out, "test");
+    assert!(log(&out).contains(WAITS_FOR_PHP), "{out:?}");
+    assert_open_and_ours(&site);
+    let url = format!("http://{}", site.0);
+    assert!(can_log_in(&site, &url, "test", &password));
+}
+
+/// PHP cannot take the guard out of an OPcache that never looks: the setup succeeds,
+/// but says that PHP has to be restarted.
+#[test]
+#[ignore]
+fn opened_site_that_php_keeps_closed_is_told_as_root() {
+    let _root = root_test_lock();
+    if !e2e_image_or_skip("opened_site_that_php_keeps_closed_is_told_as_root", WHY) {
+        return;
+    }
+    let _php = PhpSettings::set("opcache.validate_timestamps=0\nopcache.restrict_api=/nowhere\n");
+    let held = HeldInstall::install("");
+    let site = Site::fresh("closed-kept.e2sp.test");
+    let out = held.run(&["spawn", site.0, "--setup"], |_| {
+        std::thread::sleep(Duration::from_secs(3));
+        assert_closed(&site);
+    });
+    password_of(&out, "test");
+    let text = log(&out);
+    let told = "PHP-FPM 8.5 still answers for the site with 503";
+    assert!(text.contains(told), "{text}");
+    assert_closed_answer(&ask(&site, "/", ""));
+    PhpSettings::restart();
     assert_open_and_ours(&site);
 }
 
