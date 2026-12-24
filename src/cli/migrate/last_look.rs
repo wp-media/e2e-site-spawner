@@ -1,0 +1,263 @@
+//! The end of a run: what is still exposed. Reads files only, and changes nothing.
+//!
+//! - **Again:** acme.sh has no lock. If its cron renews a site at the moment in which
+//!   e2sp changes its record, it writes its old line back. So all records are read once
+//!   more, long after that moment.
+//! - **Foreign:** a certificate that acme.sh renews for a domain that is no site of e2sp,
+//!   e.g. of a hand-written config, can write into the same open directories. e2sp does
+//!   not know what serves it, so it only tells.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use super::registered::Registered;
+use crate::cli::outcome::{ErrorCode, MigrationReport, SiteState, StepStatus, WarningCode};
+use crate::constants::SITES_PATH;
+use crate::nginx::conf_scan::config_references_path;
+use crate::utils::acme_conf;
+use crate::utils::acme_dir::{AcmeDir, registered_domains};
+use crate::utils::diag::{self, error_line, take_error_lines};
+
+/// Reads the registrations of every site that ended well once more. One that has the
+/// site directory again makes its site a failure.
+///
+/// # Arguments
+///
+/// * `ended` - How the sites ended.
+/// * `cert_home` - acme.sh's certificate home.
+/// * `root_of` - The directory of a site.
+pub(super) fn read_again(
+    ended: &mut [(MigrationReport, SiteState)],
+    cert_home: &Path,
+    root_of: impl Fn(&str) -> String,
+) {
+    let is_good = |status| matches!(status, StepStatus::Changed | StepStatus::Unchanged);
+    for (report, _) in ended.iter_mut().filter(|(r, _)| is_good(r.status)) {
+        let dirs = AcmeDir::both(cert_home, &report.site);
+        let registered = dirs.iter().filter(|dir| dir.is_registered());
+        let confs = registered.map(AcmeDir::conf).collect();
+        let found = Registered::read(confs, &root_of(&report.site));
+        if !found.is_exposed() {
+            continue;
+        }
+        take_error_lines();
+        for line in exposed_again(&report.site, &found) {
+            error_line(&line);
+        }
+        let text = take_error_lines().join("\n");
+        report.fail(ErrorCode::ChallengeDirExposed, &text);
+    }
+}
+
+/// What to say about registrations that were in order before (pure).
+fn exposed_again(site: &str, found: &Registered) -> Vec<String> {
+    let back = found.to_move.iter().map(|(conf, _)| {
+        format!(
+            "✗ Site '{site}': '{}' names the site directory again: acme.sh must have renewed the certificate at the same moment and written back what it had read before. Run this again.",
+            conf.display()
+        )
+    });
+    let stuck = found.stuck.iter();
+    let stuck = stuck.map(|why| format!("✗ Site '{site}': {why}. It was in order before."));
+    back.chain(stuck).collect()
+}
+
+/// Warns about each registration in acme.sh that writes below `/var/www` for a domain
+/// that is none of `sites`.
+///
+/// # Arguments
+///
+/// * `cert_home` - acme.sh's certificate home.
+/// * `sites` - Every site that e2sp manages.
+pub(super) fn warn_about_foreign(cert_home: &Path, sites: &[&str]) {
+    let warn = |conf: &Path, text: String| {
+        diag::warn(WarningCode::ChallengeDirExposed, Some(conf), &text);
+    };
+    match foreign_confs(cert_home, sites) {
+        Ok(found) => {
+            for Foreign { domain, conf } in found {
+                let text = format!(
+                    "⚠ '{domain}' is no site that e2sp manages, but acme.sh writes the challenge files for its certificate below '{}', where local users may redirect them ('{}'). e2sp leaves it as it is: give it a webroot that only root can change.",
+                    open_dir().display(),
+                    conf.display()
+                );
+                warn(&conf, text);
+            }
+        }
+        Err(why) => warn(
+            cert_home,
+            format!(
+                "⚠ e2sp could not check whether acme.sh writes into '{}' for other domains: {why}",
+                open_dir().display()
+            ),
+        ),
+    }
+}
+
+/// A registration of a domain that is no site of e2sp.
+#[derive(Debug, PartialEq, Eq)]
+struct Foreign {
+    /// The domain.
+    domain: String,
+    /// Its domain conf.
+    conf: PathBuf,
+}
+
+/// `/var/www`: it and what is below it may be open to every local user.
+fn open_dir() -> &'static Path {
+    let sites = Path::new(SITES_PATH);
+    sites.parent().unwrap_or(sites)
+}
+
+/// The registrations that [`warn_about_foreign`] is about, sorted.
+///
+/// # Errors
+///
+/// The home, or a domain conf in it, cannot be read.
+fn foreign_confs(cert_home: &Path, sites: &[&str]) -> Result<Vec<Foreign>, String> {
+    let unreadable = |path: &Path, e| format!("'{}' cannot be read: {e}", path.display());
+    let dirs = registered_domains(cert_home).map_err(|e| unreadable(cert_home, e))?;
+    let mut found = Vec::new();
+    for dir in dirs {
+        if sites.contains(&dir.site_name.as_str()) {
+            continue;
+        }
+        let conf = dir.conf();
+        let text = fs::read(&conf).map_err(|e| unreadable(&conf, e))?;
+        if writes_into_open_dir(&String::from_utf8_lossy(&text)) {
+            let domain = dir.site_name;
+            found.push(Foreign { domain, conf });
+        }
+    }
+    Ok(found)
+}
+
+/// Whether a domain conf names a webroot below [`open_dir`], in whatever form (pure).
+fn writes_into_open_dir(conf: &str) -> bool {
+    let open = open_dir().to_string_lossy();
+    acme_conf::active_webroot_lines(conf).any(|line| config_references_path(line, &open))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::constants::ACME_CHALLENGE_ROOT;
+    use crate::utils::diag::take;
+    use tempfile::TempDir;
+
+    /// A certificate home with these domain confs: directory, domain, webroot line.
+    fn home(confs: &[(&str, &str, &str)]) -> TempDir {
+        let home = TempDir::new().unwrap();
+        for (dir, domain, line) in confs {
+            let dir = home.path().join(dir);
+            fs::create_dir_all(&dir).unwrap();
+            let text = format!("Le_Domain='{domain}'\n{line}\n");
+            fs::write(dir.join(format!("{domain}.conf")), text).unwrap();
+        }
+        home
+    }
+
+    /// The line for a webroot.
+    fn webroot(webroot: &str) -> String {
+        acme_conf::webroot_line(webroot)
+    }
+
+    /// The directory of a site.
+    fn root_of(site: &str) -> String {
+        format!("{SITES_PATH}/{site}")
+    }
+
+    /// A site that ended like this.
+    fn ended(site: &str, status: StepStatus, state: SiteState) -> (MigrationReport, SiteState) {
+        (MigrationReport::new(site, status, None, "before"), state)
+    }
+
+    #[test]
+    fn a_line_that_acme_sh_has_written_back_fails_the_site() {
+        use SiteState::{Partial, Unchanged};
+        let outside = webroot(ACME_CHALLENGE_ROOT);
+        let inside = |site| webroot(&root_of(site));
+        let list = format!("Le_Webroot='/srv,{}'", root_of("c.test"));
+        let home = home(&[
+            ("a.test_ecc", "a.test", &outside),
+            // One of two.
+            ("b.test", "b.test", &outside),
+            ("b.test_ecc", "b.test", &inside("b.test")),
+            ("c.test_ecc", "c.test", &list),
+            ("d.test_ecc", "d.test", &inside("d.test")),
+            ("e.test_ecc", "e.test", &inside("e.test")),
+        ]);
+        let failed = MigrationReport::new("d.test", StepStatus::Failed, None, "why");
+        let skipped = MigrationReport::new("e.test", StepStatus::Skipped, None, "why");
+        let mut sites = vec![
+            ended("a.test", StepStatus::Changed, Partial),
+            ended("b.test", StepStatus::Changed, Partial),
+            ended("c.test", StepStatus::Unchanged, Unchanged),
+            (failed, Unchanged),
+            (skipped, Unchanged),
+            // It has no registration.
+            ended("f.test", StepStatus::Unchanged, Unchanged),
+        ];
+        read_again(&mut sites, home.path(), root_of);
+        let exposed = Some(ErrorCode::ChallengeDirExposed);
+        let results: Vec<_> = sites.iter().map(|(r, _)| (r.status, r.code)).collect();
+        use StepStatus::{Changed, Failed, Skipped, Unchanged as Same};
+        let expected = [
+            (Changed, None),
+            (Failed, exposed),
+            (Failed, exposed),
+            (Failed, None),
+            (Skipped, None),
+            (Same, None),
+        ];
+        assert_eq!(results, expected);
+        let states: Vec<_> = sites.iter().map(|(_, state)| *state).collect();
+        assert_eq!(states[..3], [Partial, Partial, Unchanged]);
+        // What was said before stays.
+        let document = serde_json::to_string(&sites[1].0).unwrap();
+        assert!(document.contains("\"before\""), "{document}");
+        assert!(document.contains("Run this again"), "{document}");
+    }
+
+    #[test]
+    fn a_registration_of_somebody_else_in_an_open_directory_is_found() {
+        let home = home(&[
+            ("a.test_ecc", "a.test", &webroot("/var/www/html/a.test")),
+            ("b.test_ecc", "b.test", &webroot("/var/www/html/b.test")),
+            ("b.test", "b.test", &webroot("/var/www")),
+            ("c.test", "c.test", "export Le_Webroot=\"/srv,/var/www/c\""),
+            ("d.test", "d.test", &webroot("/var/www2")),
+            ("e.test", "e.test", &webroot(ACME_CHALLENGE_ROOT)),
+            ("f.test", "f.test", &webroot("dns_cf")),
+            ("g.test", "g.test", "# Le_Webroot='/var/www/g'"),
+        ]);
+        // Not registered any more, and things that are no domains.
+        let removed = home.path().join("h.test_ecc");
+        fs::create_dir(&removed).unwrap();
+        fs::write(
+            removed.join("h.test.conf.removed"),
+            webroot("/var/www/html/h"),
+        )
+        .unwrap();
+        fs::write(home.path().join("account.conf"), "Le_Webroot='/var/www'").unwrap();
+        fs::create_dir(home.path().join("ca")).unwrap();
+
+        let foreign = |dir: &str, domain: &str| Foreign {
+            domain: domain.into(),
+            conf: home.path().join(dir).join(format!("{domain}.conf")),
+        };
+        let expected = [
+            foreign("b.test", "b.test"),
+            foreign("b.test_ecc", "b.test"),
+            foreign("c.test", "c.test"),
+        ];
+        assert_eq!(foreign_confs(home.path(), &["a.test"]).unwrap(), expected);
+
+        take();
+        warn_about_foreign(home.path(), &["a.test"]);
+        assert_eq!(take().len(), 3);
+        warn_about_foreign(&home.path().join("none"), &[]);
+        let unknown = format!("{:?}", take());
+        assert!(unknown.contains("could not check"), "{unknown}");
+    }
+}

@@ -4,8 +4,10 @@
 //!
 //! One site after the other, sorted by name. A failure does not stop the others. A
 //! deactivated site moves only if its config proves that renewals will work, as Nginx
-//! cannot be asked about it.
+//! cannot be asked about it. At the end all registrations are read once more
+//! (`last_look`).
 
+mod last_look;
 mod registered;
 mod site;
 mod steps;
@@ -19,7 +21,6 @@ use crate::cli::commands::{
 use crate::cli::outcome::{
     CommandError, CommandOutput, ErrorCode, MigrationReport, Outcome, Report, SiteState, StepStatus,
 };
-use crate::cli::update::Host;
 use crate::constants::{MIGRATION_TIMEOUT, NGINX_CONF_D_PATH, SITES_PATH};
 use crate::nginx::conf_scan::config_site_names;
 use crate::nginx::config::NginxConfig;
@@ -29,8 +30,9 @@ use crate::utils::challenge_dir::ensure_challenge_dir;
 use crate::utils::diag::{record_error_line, take_error_lines, take_undone};
 use crate::utils::term::{err, out};
 use crate::utils::validators::validate_site_name;
+use last_look::{read_again, warn_about_foreign};
 use registered::Registered;
-use site::{Ended, MigrationHost, Moved, move_site, site_failed};
+use site::{Ended, MigrationHost, Moved, ThisHost, move_site, site_failed};
 
 /// What e2sp can do with a site that it manages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,11 +72,20 @@ pub fn migrate_acme(only: Option<&str>) -> Outcome {
         return Ok(output(Vec::new()));
     }
     prepare_host()?;
-    let ended = migrate_each(
+    let host = ThisHost::default();
+    let mut ended = migrate_each(
         &sites,
         || began.elapsed(),
-        |name, kind| migrate_site(&Host, &config_of(name, kind), kind),
+        |name, kind| migrate_site(&host, &config_of(name, kind), kind),
     );
+    // `None`: acme.sh has not answered, which failed every site.
+    if let Some(cert_home) = host.cert_home() {
+        read_again(&mut ended, &cert_home, |name| site_config(name).root);
+        if only.is_none() {
+            let names: Vec<_> = sites.iter().map(|(name, _)| name.as_str()).collect();
+            warn_about_foreign(&cert_home, &names);
+        }
+    }
     finish(ended)
 }
 

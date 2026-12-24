@@ -829,7 +829,7 @@ fn restore_acme_registration(dir: &AcmeDir) -> Result<(), String> {
 /// # Errors
 ///
 /// acme.sh could not be executed at all.
-fn acme_dirs(site_name: &str) -> Result<[AcmeDir; 2], String> {
+pub fn acme_dirs(site_name: &str) -> Result<[AcmeDir; 2], String> {
     let info = acme_info(site_name)?;
     Ok(dirs_from_info(
         &info,

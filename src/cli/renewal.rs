@@ -348,10 +348,7 @@ pub(super) const OTHER_FORM: &str = "its webroot is not written the way e2sp can
 /// Whether a line about the webroot, in whatever form, names the site directory
 /// (pure): in a list, with other quotes or none, exported, or one of several.
 fn names_site_directory(conf: &str, site_root: &str) -> bool {
-    conf.lines()
-        .filter(|line| !line.trim_start().starts_with('#'))
-        .filter(|line| acme_conf::is_about_webroot(line))
-        .any(|line| config_references_path(line, site_root))
+    acme_conf::active_webroot_lines(conf).any(|line| config_references_path(line, site_root))
 }
 
 /// Checks that the certificate is for the site alone (pure): whether the directory

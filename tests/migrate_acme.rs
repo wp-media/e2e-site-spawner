@@ -713,9 +713,93 @@ fn a_site_with_both_configs_is_moved_by_its_active_one_as_root() {
     let active = TestFile::create(config_of(&site), &by_hand);
     let out = migrate(&site, 1);
     assert!(out.contains("is not managed by e2sp"), "{out}");
+    // All sites: it is none of them, but acme.sh writes into its directory.
+    let out = text(&e2sp(&["migrate-acme"]));
+    assert!(
+        out.contains(&format!("⚠ '{}' is no site that e2sp manages", site.0)),
+        "{out}"
+    );
     assert_eq!(std::fs::read_to_string(off(&site)).unwrap(), old);
     assert_eq!(webroot_of(&site), Some(root_of(&site)));
     drop(active);
+}
+
+/// The end of a run reads the registrations again: one that acme.sh has written back
+/// meanwhile fails its site, and a repeat moves it. Then the registrations of domains
+/// that are no sites, which are only told, and only by a run for all sites. A repeat on a
+/// host in order changes nothing, deactivated sites included.
+#[test]
+#[ignore]
+fn the_end_of_a_run_finds_what_is_still_exposed_as_root() {
+    let _root = root_test_lock();
+    if !may_run("the_end_of_a_run_finds_what_is_still_exposed_as_root") {
+        return;
+    }
+    let [a, b, c] = [
+        "migrate-end-a.e2sp.test",
+        "migrate-end-b.e2sp.test",
+        "migrate-end-c.e2sp.test",
+    ]
+    .map(Site::fresh);
+    let new = respawn_legacy_https(&a);
+    respawn_legacy_https(&b);
+    respawn_legacy_https(&c);
+    deactivate(&b);
+    let conf = format!("{}/{}.conf", Site::acme_dir(a.0), a.0);
+    let before = registration_of(&a).unwrap();
+    // While the last site is checked, cron ends a renewal that began before the run.
+    let stubs = Stubs::new();
+    std::fs::write(stubs.0.path().join("before"), &before).unwrap();
+    let cron = format!(
+        "[ \"$1\" != -T ] || ! grep -q '{CHALLENGE_ROOT}' {conf} || [ -e \"$dir/done\" ] || {{ cp \"$dir/before\" {conf}; : >\"$dir/done\"; }}\nexec /usr/sbin/nginx \"$@\""
+    );
+    let stubs = stubs.with("nginx", &cron);
+    let out = stubs.e2sp(&["migrate-acme"]);
+    let text_of_run = text(&out);
+    assert!(stubs.0.path().join("done").exists());
+    assert_eq!(out.status.code(), Some(1), "{text_of_run}");
+    assert!(
+        text_of_run.contains("names the site directory again"),
+        "{text_of_run}"
+    );
+    assert!(
+        text_of_run.contains(&format!("Not in order: {}.", a.0)),
+        "{text_of_run}"
+    );
+    assert!(text_of_run.contains("(2 changed, "), "{text_of_run}");
+    assert_eq!(registration_of(&a), Some(before));
+    // The config serves the site directory, too.
+    assert_eq!(answers_to_ca(&a), ["200", "200"]);
+
+    // A certificate of somebody else, with a webroot below `/var/www`.
+    let domain = "migrate-end-foreign.e2sp.test";
+    let foreign = format!("Le_Domain='{domain}'\nLe_Webroot='/var/www/html/{domain}'\n");
+    let dir = Site::acme_dir(domain);
+    let foreign_conf = TestFile::create(format!("{dir}/{domain}.conf"), &foreign);
+    let told = format!("⚠ '{domain}' is no site that e2sp manages");
+    let out = migrate(&a, 0);
+    assert!(
+        out.contains("(1 changed, ") && !out.contains(&told),
+        "{out}"
+    );
+    let out = e2sp(&["migrate-acme"]);
+    let all = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{all}");
+    assert!(
+        all.contains(&told) && all.contains(&format!("{}", foreign_conf.0.display())),
+        "{all}"
+    );
+    assert!(
+        all.contains("(0 changed, ") && all.contains(" 0 failed, 0 skipped)"),
+        "{all}"
+    );
+    assert_eq!(std::fs::read_to_string(&foreign_conf.0).unwrap(), foreign);
+    drop(foreign_conf);
+    std::fs::remove_dir(dir).unwrap();
+    let out = text(&e2sp(&["migrate-acme"]));
+    assert!(!out.contains('⚠'), "{out}");
+    assert_eq!(webroot_of(&b).as_deref(), Some(CHALLENGE_ROOT));
+    assert_moved(&a, &new);
 }
 
 /// Without a name: every site of e2sp in order of the names, whatever became of the one

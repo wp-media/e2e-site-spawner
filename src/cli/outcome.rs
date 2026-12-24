@@ -124,6 +124,9 @@ codes! {
         /// Nginx does not serve the directory in which acme.sh would put the
         /// challenge files, so no certificate was asked for.
         ChallengeNotServed = "challenge_not_served",
+        /// `migrate-acme` had the site in order, but acme.sh has written the site
+        /// directory into its record again.
+        ChallengeDirExposed = "challenge_dir_exposed",
         /// WordPress was not downloaded or not extracted.
         WordpressDownloadFailed = "wordpress_download_failed",
         /// A step of `--setup` failed.
@@ -657,6 +660,19 @@ impl MigrationReport {
             code,
             messages: SafeText::lines(text.strip_prefix("✗ ").unwrap_or(text)),
         }
+    }
+
+    /// Makes it a failure, whatever it was. What it says already stays.
+    ///
+    /// # Arguments
+    ///
+    /// * `code` - Why.
+    /// * `text` - See [`Self::new`]; added.
+    pub fn fail(&mut self, code: ErrorCode, text: &str) {
+        let failed = Self::new(&self.site, StepStatus::Failed, Some(code), text);
+        self.status = failed.status;
+        self.code = failed.code;
+        self.messages.extend(failed.messages);
     }
 }
 

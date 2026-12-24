@@ -1,5 +1,6 @@
 //! Moves one site: runs the [`Step`]s on this host and says what happened.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,7 +18,7 @@ use crate::nginx::challenge::{ChallengeLocations, LocationText};
 use crate::nginx::challenge_proof::{
     Unproven, any_tls_block_lacks_locations, prove_challenges_served,
 };
-use crate::nginx::config::NginxConfig;
+use crate::nginx::config::{ConfigCheckError, NginxConfig};
 use crate::nginx::https_block::has_tls;
 use crate::nginx::managed::deactivated_config_path;
 use crate::nginx::reload_proof::reload_nginx_proven;
@@ -50,10 +51,40 @@ pub(super) trait MigrationHost: NginxHost {
     }
 }
 
-impl MigrationHost for Host {
+/// This host during one run of the command.
+#[derive(Default)]
+pub(super) struct ThisHost {
+    /// acme.sh's certificate home, once it has been asked about a site.
+    cert_home: RefCell<Option<PathBuf>>,
+}
+
+impl ThisHost {
+    /// acme.sh's certificate home; `None` if acme.sh has not answered about any site.
+    pub(super) fn cert_home(&self) -> Option<PathBuf> {
+        self.cert_home.borrow().clone()
+    }
+}
+
+impl NginxHost for ThisHost {
+    fn check(&self) -> Result<(), ConfigCheckError> {
+        Host.check()
+    }
+
+    fn reload(&self) -> Result<(), ReloadError> {
+        Host.reload()
+    }
+
+    fn reload_quietly(&self) -> Result<(), ReloadError> {
+        Host.reload_quietly()
+    }
+}
+
+impl MigrationHost for ThisHost {
     fn registrations(&self, site_name: &str) -> Result<Vec<PathBuf>, String> {
-        let registrations = ssl::registrations(site_name)?;
-        Ok(registrations.iter().map(|dir| dir.conf()).collect())
+        let dirs = ssl::acme_dirs(site_name)?;
+        *self.cert_home.borrow_mut() = dirs[0].path.parent().map(Path::to_path_buf);
+        let registrations = dirs.iter().filter(|dir| dir.is_registered());
+        Ok(registrations.map(|dir| dir.conf()).collect())
     }
 
     fn load(&self) -> Result<(), ReloadError> {

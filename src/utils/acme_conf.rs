@@ -55,8 +55,15 @@ pub fn webroot(conf: &str) -> Option<&str> {
 }
 
 /// Whether `line` mentions the setting with the webroot, in whatever form.
-pub fn is_about_webroot(line: &str) -> bool {
+fn is_about_webroot(line: &str) -> bool {
     line.contains(WEBROOT)
+}
+
+/// The lines of `conf` about the webroot, in whatever form, that are no comments (pure).
+pub fn active_webroot_lines(conf: &str) -> impl Iterator<Item = &str> {
+    conf.lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .filter(|line| is_about_webroot(line))
 }
 
 /// Whether acme.sh has nothing to validate the domain with (pure): no
@@ -71,10 +78,7 @@ pub fn lacks_validation(conf: &str) -> bool {
         let value = line.split_once('=').map(|(_, value)| value);
         value.is_some_and(|value| value.trim_matches(['\'', '"', ' ', '\t', '\r']).is_empty())
     };
-    conf.lines()
-        .filter(|line| !line.trim_start().starts_with('#'))
-        .filter(|line| is_about_webroot(line))
-        .all(is_empty)
+    active_webroot_lines(conf).all(is_empty)
 }
 
 /// The names of the certificate (pure): the domain, then the others.
