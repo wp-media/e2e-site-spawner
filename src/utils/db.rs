@@ -1718,6 +1718,14 @@ mod tests {
         connect: Duration::from_secs(3),
     };
 
+    /// [`SHORT`], but 10 s for an answer: for a run that also really drops a
+    /// database, which takes as long as the disk needs. Not more, as MariaDB
+    /// waits that long for a locked `mysql.db`.
+    const SHORT_LOCK: DbLimits = DbLimits {
+        io: Duration::from_secs(10),
+        ..SHORT
+    };
+
     /// A server error with `code`.
     fn server_error(code: u16) -> mysql::Error {
         mysql::Error::MySqlError(mysql::MySqlError {
@@ -2398,19 +2406,22 @@ mod tests {
         // 8.4 answers 1205.
         holder.query_drop("LOCK TABLES mysql.db WRITE").unwrap();
 
-        let (result, elapsed) = timed(|| create_wordpress_database_with(&db_name, false, &SHORT));
+        let limits = &SHORT_LOCK;
+        let (result, elapsed) = timed(|| create_wordpress_database_with(&db_name, false, limits));
         // The limit applies twice: to the GRANT, then to the undo's REVOKE
         // (also blocked by the locked mysql.db; it only warns).
-        let limit = match result {
+        let waits = match result {
             // The GRANT's undo handles the database: no follow-up hint.
             Err(DbError::IoTimeout {
-                limit_secs: 5,
+                limit_secs: 10,
                 hint: TimeoutHint::None,
-            }) => SHORT.io * 2,
+            }) => limits.io * 2,
             Err(DbError::LockWaitTimeout { limit_secs: 2 }) => Duration::from_secs(2) * 2,
             other => panic!("expected a timeout, got {other:?}"),
         };
-        assert_waited(elapsed, limit);
+        // The undo's DROP between the two may take up to the I/O limit.
+        assert!(elapsed >= waits - Duration::from_millis(200), "{elapsed:?}");
+        assert!(elapsed < waits + limits.io, "{elapsed:?}");
         // The created database was dropped again, while the lock is held.
         assert!(!database_exists(&db_name, None).unwrap());
         holder.query_drop("UNLOCK TABLES").unwrap();
@@ -2846,7 +2857,11 @@ mod tests {
         create_database(&mut conn, &db_name).unwrap();
         assert!(wordpress_grant_exists(&db_name));
 
-        let err = undo_create(&db_name, &SHORT, DbError::MySqlError("flush failed".into()));
+        let err = undo_create(
+            &db_name,
+            &DbLimits::PRODUCTION,
+            DbError::MySqlError("flush failed".into()),
+        );
         assert!(
             matches!(&err, DbError::MySqlError(m) if m == "flush failed"),
             "{err:?}"
@@ -2866,7 +2881,7 @@ mod tests {
         create_wordpress_database(&db_name, false).unwrap();
         let mut holder = create_connection(&DbConfig::default()).unwrap();
         holder.query_drop("LOCK TABLES mysql.db WRITE").unwrap();
-        let dropped = drop_database_with(&db_name, &SHORT);
+        let dropped = drop_database_with(&db_name, &SHORT_LOCK);
         assert_later_sessions_end(&mut holder);
         holder.query_drop("UNLOCK TABLES").unwrap();
         assert_eq!(dropped, Ok(DropOutcome::GrantLeft));
@@ -3035,7 +3050,7 @@ mod tests {
         let mut holder = create_connection(&DbConfig::default()).unwrap();
         holder.query_drop("LOCK TABLES mysql.db WRITE").unwrap();
         let left = |limits| try_create_database(&db_name, false, limits).map_err(|f| f.left);
-        let blocked_grant = left(&SHORT);
+        let blocked_grant = left(&SHORT_LOCK); // Drops the new database.
         holder.query_drop("UNLOCK TABLES").unwrap();
         assert_eq!(blocked_grant, Err(Some(LeftByCreate::Grant)));
 
