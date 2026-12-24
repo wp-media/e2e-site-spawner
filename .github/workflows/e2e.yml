@@ -50,20 +50,20 @@ jobs:
         # DB=<db> and ACME=<acme> (a future `apache` joins here). `variant` names the job, the
         # image tag, the cache scope and the log artifact, so keep it unique.
         # The database variants run the full suite with the fake acme.sh: most
-        # tests use the database; 6-8 min in a row, so they run in `shards`
-        # containers. `nginx-pebble` runs only the tests that depend on acme.sh,
-        # with the real one (~2 min), unsharded.
+        # tests use the database. They run in `shards` containers, one per CPU
+        # of the runner. `nginx-pebble` runs only the tests that depend on
+        # acme.sh, with the real one (2-3 min), unsharded.
         include:
           - variant: nginx
             server: nginx
             db: mariadb
             acme: fake
-            shards: 3
+            shards: 4
           - variant: nginx-mysql
             server: nginx
             db: mysql
             acme: fake
-            shards: 3
+            shards: 4
           - variant: nginx-pebble
             server: nginx
             db: mariadb
@@ -112,10 +112,11 @@ jobs:
           cache-to: type=gha,scope=e2e-${{ matrix.variant }},mode=max
       - name: Run e2e tests in the containers
         id: run
-        # A shard takes 3-4 min. One WordPress download gives up within
-        # ~10 min (e2sp's WORDPRESS_DOWNLOAD_LIMITS), so a first attempt that
-        # hits that worst case (~14 min) still leaves room for a normal retry
-        # (~4 min). The shards run, and retry, at the same time.
+        # With 3 shards, one took 4.5-8.5 min (6 CI runs); with 4, each has less
+        # to do. One WordPress download gives up within ~10 min (e2sp's
+        # WORDPRESS_DOWNLOAD_LIMITS), so a first attempt that hits that worst
+        # case (~18.5 min) still leaves room for a normal retry (~8.5 min). The
+        # shards run, and retry, at the same time.
         timeout-minutes: 30
         env:
           VARIANT: ${{ matrix.variant }}

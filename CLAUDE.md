@@ -325,7 +325,7 @@ All new code MUST be tested and MUST NOT break existing passing tests.
   run before every release). The last one runs the acme.sh tests with the real
   acme.sh against Pebble (image `ACME=pebble`, runner `--acme pebble`): run it
   when you touch `utils::ssl` or `utils::acme_bin`. The database jobs split the
-  tests over 3 containers (`docker/run-shards.sh`, also usable locally); it fails
+  tests over 4 containers (`docker/run-shards.sh`, also usable locally); it fails
   if any test ran in none, and new tests or binaries need no change there.
   Use it for root tests by default; they must pass on both databases (run both
   when you touch `utils::db`).
