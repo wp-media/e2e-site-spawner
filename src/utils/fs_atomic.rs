@@ -1,12 +1,57 @@
-//! Atomic filesystem moves shared by the SSL and site-config code.
+//! Atomic filesystem changes shared by the SSL and site-config code.
 //!
 //! [`crate::utils::fs_atomic::rename_noreplace`] never overwrites its target,
 //! so a concurrent creation of the target cannot be clobbered between a
-//! check and the rename.
+//! check and the rename. [`crate::utils::fs_atomic::replace_contents`] gives a
+//! file new contents, of which readers see all or nothing.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
 use std::path::Path;
+
+/// Gives `target` the contents `content` through the new file `temp`, which gets
+/// the mode and owner in `like`, is flushed, then renamed over `target`.
+///
+/// # Arguments
+///
+/// * `target` - The file to replace. A symlink would be replaced by a file: the
+///   caller must refuse it.
+/// * `temp` - Path in the same directory, which must not exist.
+/// * `content` - The new contents.
+/// * `like` - Metadata of `target`.
+///
+/// # Errors
+///
+/// The first step that failed; `target` is unchanged and `temp` is gone again.
+pub fn replace_contents(
+    target: &Path,
+    temp: &Path,
+    content: &[u8],
+    like: &fs::Metadata,
+) -> io::Result<()> {
+    // Closed to others until it has the owner and mode of the target.
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(temp)?;
+    let replaced = fill(&file, content, like).and_then(|()| fs::rename(temp, target));
+    if replaced.is_err() {
+        // Best effort: the first error is the one worth reporting.
+        let _ = fs::remove_file(temp);
+    }
+    replaced
+}
+
+/// Writes `content` to the new `file`, copies owner and mode of `like`, flushes.
+fn fill(mut file: &fs::File, content: &[u8], like: &fs::Metadata) -> io::Result<()> {
+    file.write_all(content)?;
+    // chown first: it may clear setuid/setgid bits, which the mode then restores.
+    fchown(file, Some(like.uid()), Some(like.gid()))?;
+    file.set_permissions(fs::Permissions::from_mode(like.mode() & 0o7777))?;
+    file.sync_all()
+}
 
 /// Renames `from` to `to`, failing (with nothing changed) if `to` exists.
 ///
@@ -80,6 +125,48 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    /// Contents, owner and mode; no temporary file stays.
+    #[test]
+    fn test_replace_contents_keeps_owner_and_mode() {
+        let temp_dir = TempDir::new().unwrap();
+        let (target, temp) = (temp_dir.path().join("a"), temp_dir.path().join("t"));
+        for mode in [0o600, 0o644, 0o4711] {
+            fs::write(&target, "old and longer").unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(mode)).unwrap();
+            let before = fs::metadata(&target).unwrap();
+
+            replace_contents(&target, &temp, b"\xffnew", &before).unwrap();
+
+            let after = fs::metadata(&target).unwrap();
+            assert_eq!(fs::read(&target).unwrap(), b"\xffnew");
+            assert_eq!(after.mode() & 0o7777, mode);
+            assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
+            assert_ne!(after.ino(), before.ino(), "changed in place");
+            assert!(!temp.exists());
+        }
+    }
+
+    #[test]
+    fn test_replace_contents_failure_changes_nothing() {
+        let temp_dir = TempDir::new().unwrap();
+        let (target, temp) = (temp_dir.path().join("a"), temp_dir.path().join("t"));
+        fs::write(&target, "old").unwrap();
+        let like = fs::metadata(&target).unwrap();
+
+        // The rename fails: a file cannot replace a directory.
+        let directory = temp_dir.path().join("d");
+        fs::create_dir(&directory).unwrap();
+        replace_contents(&directory, &temp, b"new", &like).unwrap_err();
+        assert!(directory.is_dir() && !temp.exists());
+
+        // Somebody else's file at the temporary path is not touched.
+        fs::write(&temp, "other").unwrap();
+        let error = replace_contents(&target, &temp, b"new", &like).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&temp).unwrap(), "other");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "old");
+    }
+
     #[test]
     fn test_rename_noreplace_moves_file() {
         let temp_dir = TempDir::new().unwrap();
@@ -122,7 +209,6 @@ mod tests {
 
     #[test]
     fn test_link_then_unlink_undoes_link_when_unlink_fails() {
-        use std::os::unix::fs::PermissionsExt;
         // A read-only source dir makes the unlink fail; the link target lives
         // in another (writable) dir. Root ignores permissions: skip there.
         if nix::unistd::geteuid().is_root() {
