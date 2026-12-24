@@ -186,7 +186,7 @@ What each end of `update --ssl` leaves on a site with an old config (all tested;
 | last `nginx -t` fails * | **new**, no HTTPS block | stays, new webroot | partial | as above (with `--php` also the reload) |
 | last restore fails | new, with HTTPS block | stays | partial | none: a person |
 | edited config that does not serve the directory | unchanged | none made | unchanged | none |
-| last reload fails, earlier registration | new, with HTTPS block | the earlier one, still with the site | partial | the reload; a repeat of `--ssl` moves it |
+| last reload fails, earlier registration | new, with HTTPS block | the earlier one, still with the site | partial | the reload, then `e2sp update <site> --ssl`, which moves it (also told without `--json`) |
 | killed at the first reload / during `--issue` | new | as before / new | | a repeat works |
 | killed after the HTTPS block, before the registration has moved | new, with HTTPS block | the earlier one, still with the site | | a repeat of `--ssl` moves it |
 

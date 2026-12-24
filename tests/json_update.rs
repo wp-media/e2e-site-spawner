@@ -1448,8 +1448,8 @@ fn a_repeated_ssl_settles_what_is_left_of_the_renewals_as_root() {
     respawn_legacy(&site);
     register_with_site_directory(&site, &[]);
     let out = last_reload_fails().e2sp(&ssl);
-    let (error, _) = failed(&out, "nginx_reload_failed", "partial");
-    recover(&error);
+    failed(&out, "nginx_reload_failed", "partial");
+    reload_nginx();
     assert_eq!(webroot_of(&site).as_ref(), Some(&root));
 
     let asking = || {
@@ -1487,6 +1487,30 @@ fn a_repeated_ssl_settles_what_is_left_of_the_renewals_as_root() {
     assert_eq!(std::fs::read_to_string(config_of(&site)).unwrap(), mixed);
 }
 
+/// What is told after a last reload that failed is enough, in that order.
+#[test]
+#[ignore]
+fn recovery_after_the_last_reload_failed_finishes_the_renewals_as_root() {
+    let _root = root_test_lock();
+    if !may_run("recovery_after_the_last_reload_failed_finishes_the_renewals_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-finish.e2sp.test");
+    let command = format!("update {} --ssl", site.0);
+    for flags in [&["--ssl"][..], &["--php", "8.3", "--ssl"]] {
+        respawn_legacy(&site);
+        register_with_site_directory(&site, &[]);
+        let out = last_reload_fails().e2sp(&update_args(&site, flags));
+        let (error, _) = failed(&out, "nginx_reload_failed", "partial");
+        assert_eq!(error.recovery, [RELOAD, &format!("{E2SP} {command}")]);
+        let hint = format!("  Then finish the renewals of the certificate: sudo e2sp {command}\n");
+        assert!(log(&out).contains(&hint), "{out:?}");
+        assert_ne!(webroot_of(&site).as_deref(), Some(CHALLENGE_ROOT));
+        recover(&error);
+        assert_eq!(webroot_of(&site).as_deref(), Some(CHALLENGE_ROOT));
+    }
+}
+
 /// The command printed for a setup that was skipped because nginx did not load the
 /// HTTPS block finishes the renewals, too.
 #[test]
@@ -1503,10 +1527,12 @@ fn update_setup_after_a_failed_reload_settles_the_renewals_as_root() {
     let _wp_cli = SimulatedWpCli::install();
     let args = update_args(&site, &["--ssl", "--setup"]);
     let out = last_reload_fails().e2sp(&args);
-    let (error, _) = failed(&out, "nginx_reload_failed", "partial");
+    failed(&out, "nginx_reload_failed", "partial");
     let command = format!("Run: sudo e2sp update {} --ssl --setup", site.0);
     assert!(log(&out).contains(&command), "{out:?}");
-    recover(&error);
+    let renewals = "Then finish the renewals";
+    assert!(!log(&out).contains(renewals), "one command is enough");
+    reload_nginx();
     let result = updated(&e2sp(&args));
     assert_eq!(
         endings(&result),

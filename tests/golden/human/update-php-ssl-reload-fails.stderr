@@ -2,4 +2,5 @@ nginx: injected
 ✗ Failed to reload Nginx: Nginx reload failed with status: exit status: 1
   The config is updated and valid; apply it with:
     sudo nginx -t && sudo systemctl reload nginx
+  Then finish the renewals of the certificate: sudo e2sp update golden-up-https.e2sp.test --ssl
 ✗ Update of site 'golden-up-https.e2sp.test' finished with errors.

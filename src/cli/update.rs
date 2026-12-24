@@ -24,6 +24,7 @@ use crate::cli::commands::{
     NewSiteAction, build_spawn_config, check_case_variant, check_name_and_paths,
     check_name_conflict, check_nginx_configuration, check_site_name, check_way_to_site,
 };
+use crate::cli::delete::own_command;
 use crate::cli::https_urls::{UpdateRun, UrlSwitch, check_https_now};
 use crate::cli::outcome::{CommandError, CommandOutput, ErrorCode, Outcome, SiteState};
 use crate::cli::recovery::{Left, recovery_commands};
@@ -50,7 +51,7 @@ use crate::utils::setup_profile::NamedProfile;
 use crate::utils::term::{err, out};
 use challenge::{AddedLocations, serve_challenges};
 use failure::{left_behind, update_error};
-use nginx::{finish_update, load_config, read_nginx_config_backup};
+use nginx::{finish_update, load_config, needs_ssl_again, read_nginx_config_backup};
 use php::{resolve_update_php, update_with_php};
 use report::{nothing_requested, update_report, with_setup};
 use ssl::{check_ssl_fits, update_with_ssl};
@@ -305,6 +306,7 @@ fn apply_update(
         ended_setup: None,
         registrations: None,
         locations: AddedLocations::default(),
+        needs_ssl_again: false,
     };
     run_parts(&mut parts, &steps, &mut records);
     let setup = parts.ended_setup;
@@ -317,6 +319,10 @@ fn apply_update(
     let left = left_behind(&records, removable(&config, new.as_deref()));
     let acme = acme_path(acme_binary());
     let mut recovery = recovery_commands(&left, &config, &acme);
+    // After the reload, or it finds that HTTPS does not work.
+    if parts.needs_ssl_again {
+        recovery.push(ssl_command(&own_command(), &config.site_name));
+    }
     recovery.extend_from_slice(setup.as_ref().map_or(&[], EndedSetup::recovery));
     Err(error
         .with_recovery(recovery)
@@ -442,6 +448,8 @@ struct SiteUpdate<'a> {
     registrations: Option<EarlierRegistrations>,
     /// The challenge locations that the `Ssl` step added.
     locations: AddedLocations,
+    /// See [`needs_ssl_again`].
+    needs_ssl_again: bool,
 }
 
 impl UpdateParts for SiteUpdate<'_> {
@@ -476,7 +484,14 @@ impl UpdateParts for SiteUpdate<'_> {
         let reload = self.url_switch.reload();
         let site_root = &self.config.root;
         let fallback = self.locations.fallback(self.pre_update_config, site_root);
-        let apply = finish_update(&Host, self.config, &fallback, reload, records);
+        // The hints of a skipped setup have a command that does it, too.
+        let ssl_rerun = self
+            .setup
+            .is_none()
+            .then(|| ssl_command("sudo e2sp", &self.config.site_name));
+        let ssl_rerun = ssl_rerun.as_deref();
+        let apply = finish_update(&Host, self.config, &fallback, reload, ssl_rerun, records);
+        self.needs_ssl_again = needs_ssl_again(records, apply);
         if has_new_https(records, apply) {
             settle_renewals(self.config);
         } else if apply.succeeded() && self.url_switch.had_https() {
@@ -515,6 +530,16 @@ impl SiteUpdate<'_> {
         let before = self.registrations.insert(before);
         update_with_ssl(&Host, self.config, before, locations)
     }
+}
+
+/// The command that finishes what an earlier `--ssl` could not (pure).
+///
+/// # Arguments
+///
+/// * `e2sp` - How to start this program.
+/// * `site_name` - The site, a valid name.
+fn ssl_command(e2sp: &str, site_name: &str) -> String {
+    format!("{e2sp} update {site_name} --ssl")
 }
 
 /// Whether Nginx runs an HTTPS block of this update (pure). From then on nothing takes
