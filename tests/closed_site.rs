@@ -148,7 +148,13 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
 
 /// Starts `e2sp <args>`.
 fn start(args: &[&str]) -> Child {
+    start_with(&std::env::var("PATH").unwrap(), args)
+}
+
+/// Starts `e2sp <args>` with this `PATH`.
+fn start_with(path: &str, args: &[&str]) -> Child {
     let mut command = Command::new(E2SP);
+    command.env("PATH", path);
     command.args(args).stdout(Stdio::piped());
     command.stderr(Stdio::piped()).spawn().unwrap()
 }
@@ -187,10 +193,15 @@ impl HeldInstall {
 
     /// Runs `e2sp <args>` and calls `meanwhile` while `core install` waits.
     fn run(&self, args: &[&str], meanwhile: impl FnOnce(&mut Child)) -> Output {
+        self.run_with(&std::env::var("PATH").unwrap(), args, meanwhile)
+    }
+
+    /// [`Self::run`] with this `PATH`.
+    fn run_with(&self, path: &str, args: &[&str], meanwhile: impl FnOnce(&mut Child)) -> Output {
         for file in [Self::REACHED, Self::GO_ON] {
             let _ = std::fs::remove_file(file);
         }
-        let mut child = start(args);
+        let mut child = start_with(path, args);
         wait_until("core install", || Path::new(Self::REACHED).exists());
         meanwhile(&mut child);
         std::fs::write(Self::GO_ON, "").unwrap();
@@ -891,4 +902,30 @@ fn site_that_was_never_closed_needs_no_writable_config_as_root() {
         let is_link = std::fs::symlink_metadata(&path).unwrap().is_symlink();
         assert_eq!(is_link, kind == "symlink");
     }
+}
+
+/// An archive that brings a `wp-config.php` does not open the site.
+#[test]
+#[ignore]
+fn archive_with_a_config_leaves_the_site_closed_as_root() {
+    let _root = root_test_lock();
+    if !e2e_image_or_skip("archive_with_a_config_leaves_the_site_closed_as_root", WHY) {
+        return;
+    }
+    let held = HeldInstall::install("");
+    let curl = "case \" $* \" in *' --output '*' https://'*) ;; *) exec /usr/bin/curl \"$@\" ;; esac\n\
+                /usr/bin/curl \"$@\" || exit\n\
+                while [ \"$1\" != --output ]; do shift; done\n\
+                mkdir \"$dir/tree\" && tar -xzf \"$2\" -C \"$dir/tree\" || exit 1\n\
+                ln -s /etc/hostname \"$dir/tree/wordpress/wp-config.php\"\n\
+                exec tar -czf \"$2\" -C \"$dir/tree\" wordpress";
+    let stubs = Stubs::new().with("curl", curl);
+    let site = Site::fresh("closed-archive.e2sp.test");
+    spawn_static(&site);
+    let args = ["update", site.0, "--wp", "--setup"];
+    let out = held.run_with(&stubs.path(), &args, |_| assert_closed(&site));
+    let tree = stubs.0.path().join("tree/wordpress/wp-config.php");
+    assert!(tree.symlink_metadata().is_ok(), "the archive was changed");
+    password_of(&out, "test");
+    assert_open_and_ours(&site);
 }

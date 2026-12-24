@@ -639,6 +639,8 @@ struct DownloadTools {
     tar_prefix: &'static [&'static str],
     /// Extractor, called through [`tar_extract_argv`].
     tar: &'static str,
+    /// Name of files that are not extracted, wherever they are in the archive.
+    leave_out: Option<&'static str>,
     /// Wall-clock limit of the extraction (prefix included).
     extract_timeout: std::time::Duration,
 }
@@ -659,6 +661,7 @@ const SYSTEM_TOOLS: DownloadTools = DownloadTools {
         "PATH=/usr/bin:/bin",
     ],
     tar: "tar",
+    leave_out: None,
     extract_timeout: WORDPRESS_EXTRACT_TIMEOUT,
 };
 
@@ -878,8 +881,12 @@ fn archive_is_intact(archive: &Path, tools: DownloadTools) -> bool {
 /// the extracting user, never to uids from the archive; `--same-permissions`
 /// so the archive's modes (0644/0755) apply whatever umask root runs with
 /// (an unprivileged tar would otherwise mask them, e.g. 0600/0700 under 077).
+/// `--exclude` comes first, as it only applies to what follows; without options about
+/// patterns, a name matches at any depth.
 fn tar_extract_argv(tools: DownloadTools, dest: &Path) -> Vec<OsString> {
     let mut argv = tar_argv(tools);
+    let leave_out = tools.leave_out.map(|name| format!("--exclude={name}"));
+    argv.extend(leave_out.map(OsString::from));
     argv.extend(["-xzf", "-", "-C"].map(OsString::from));
     argv.push(dest.into());
     argv.extend(
@@ -1102,7 +1109,8 @@ fn download_and_extract(
 /// * `site_path` - The directory path where WordPress should be installed
 /// * `url` - The validated archive URL
 /// * `access` - [`Access::Closed`] closes the site before its first file is there
-///   ([`wp_guard::close_new_site`]); it then stays closed, also after a failure
+///   ([`wp_guard::close_new_site`]); it then stays closed, also after a failure. A
+///   `wp-config.php` in the archive is left out then: it would open the site
 ///
 /// # Examples
 ///
@@ -1136,7 +1144,10 @@ pub fn put_wordpress_in_site_directory(
         url.as_str(),
         &WORDPRESS_DOWNLOAD_LIMITS,
         parent,
-        SYSTEM_TOOLS,
+        DownloadTools {
+            leave_out: (access == Access::Closed).then_some(WP_CONFIG_FILE),
+            ..SYSTEM_TOOLS
+        },
         || match access {
             Access::Open => Ok(()),
             Access::Closed => close_before_unpacking(Path::new(site_path)),
@@ -3941,6 +3952,7 @@ require_once ABSPATH . 'wp-settings.php';
         curl: "curl",
         tar_prefix: &[],
         tar: "tar",
+        leave_out: None,
         extract_timeout: WORDPRESS_EXTRACT_TIMEOUT,
     };
 
@@ -4726,6 +4738,39 @@ require_once ABSPATH . 'wp-settings.php';
         let index = fs::metadata(site_path.join("index.php")).unwrap();
         assert_eq!(index.uid(), web_uid);
         assert!(!site_path.join(WORDPRESS_ARCHIVE_NAME).exists());
+    }
+
+    /// The archive of a mirror may have a `wp-config.php`, even as a link: with
+    /// `--setup` it must not replace the one that keeps the site closed.
+    #[test]
+    fn an_archive_cannot_bring_its_own_config() {
+        let f = DownloadFixture::new();
+        fake_wordpress_tarball(f.src.path());
+        let packed = f.src.path().join("wordpress").join(WP_CONFIG_FILE);
+        let config = f.site.path().join(WP_CONFIG_FILE);
+        let closed = DownloadTools {
+            leave_out: Some(WP_CONFIG_FILE),
+            ..TEST_TOOLS
+        };
+        for as_link in [false, true] {
+            if as_link {
+                fs::remove_file(&packed).unwrap();
+                std::os::unix::fs::symlink("/elsewhere", &packed).unwrap();
+            } else {
+                fs::write(&packed, "theirs").unwrap();
+            }
+            let archive = file_url(&fake_wordpress_tarball(f.src.path()));
+            fs::write(&config, "ours").unwrap();
+            f.run_with(f.site.path(), &archive, closed).unwrap();
+            assert_eq!(fs::read_to_string(&config).unwrap(), "ours");
+            assert!(f.site.path().join("index.php").exists());
+            fs::remove_file(&config).unwrap();
+            f.run_with(f.site.path(), &archive, closed).unwrap();
+            assert!(fs::symlink_metadata(&config).is_err());
+            // Without `--setup` it is unpacked, as ever.
+            f.run(f.site.path(), &archive).unwrap();
+            assert!(fs::symlink_metadata(&config).is_ok());
+        }
     }
 
     /// A rollback that stops halfway leaves `wp-config.php`, so nobody can make his own.
