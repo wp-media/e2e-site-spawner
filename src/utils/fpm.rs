@@ -7,7 +7,7 @@
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -74,10 +74,18 @@ impl fmt::Display for FpmError {
     }
 }
 
-impl From<io::Error> for FpmError {
-    fn from(error: io::Error) -> Self {
+impl FpmError {
+    /// What an error on the socket means (pure).
+    ///
+    /// # Arguments
+    ///
+    /// * `error` - The error.
+    /// * `limit` - Time limit of the read or write.
+    fn of(error: &io::Error, limit: Duration) -> Self {
         match error.kind() {
             io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => Self::NotRunning,
+            // Linux says `WouldBlock` when the limit of a socket is over.
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => Self::TimedOut(limit),
             _ => Self::Failed(error.to_string()),
         }
     }
@@ -126,13 +134,18 @@ pub(crate) fn run_script(
 /// # Errors
 ///
 /// See [`FpmError`].
-fn exchange(socket: &PathBuf, request: &[u8], limit: Duration) -> Result<Answer, FpmError> {
+fn exchange(socket: &Path, request: &[u8], limit: Duration) -> Result<Answer, FpmError> {
+    let output = transfer(socket, request, limit).map_err(|e| FpmError::of(&e, limit))?;
+    parse_answer(&output).ok_or_else(|| FpmError::Failed("it is not one of PHP".to_string()))
+}
+
+/// The I/O of [`exchange`]; returns the output of the script ([`read_output`]).
+fn transfer(socket: &Path, request: &[u8], limit: Duration) -> io::Result<Vec<u8>> {
     let mut stream = UnixStream::connect(socket)?;
     stream.set_read_timeout(Some(limit))?;
     stream.set_write_timeout(Some(limit))?;
     stream.write_all(request)?;
-    let output = read_output(&mut stream)?;
-    parse_answer(&output).ok_or_else(|| FpmError::Failed("it is not one of PHP".to_string()))
+    read_output(&mut stream)
 }
 
 /// A complete request for `script` (pure).
@@ -247,6 +260,7 @@ mod tests {
     use super::*;
     use crate::utils::db::full_backlog::FullBacklog;
     use std::os::unix::net::UnixListener;
+    use std::path::PathBuf;
     use tempfile::TempDir;
 
     /// Limit for what must answer.
@@ -363,6 +377,18 @@ mod tests {
             Err(FpmError::TimedOut(short))
         );
         drop(listener);
+    }
+
+    /// The limit of the socket can be over before that of the caller, who must not be
+    /// told anything else then.
+    #[test]
+    fn a_limit_of_the_socket_is_a_timeout() {
+        let tmp = TempDir::new().unwrap();
+        let socket = tmp.path().join("silent");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        let short = Duration::from_millis(20);
+        let result = exchange(&socket, b"x", short);
+        assert_eq!(result, Err(FpmError::TimedOut(short)));
     }
 
     /// `connect(2)` itself waits, without any limit of its own.
