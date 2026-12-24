@@ -6,14 +6,15 @@ use std::path::Path;
 use crate::cli::commands::{install_failure_code, leftover_hint};
 use crate::cli::outcome::{ErrorCode, RollbackStep, StepCode};
 use crate::cli::update_steps::StepError;
-use crate::constants::{DB_CHARSET, DB_HOST, DB_PASSWORD, DB_USER, WEB_SERVER_USER};
+use crate::constants::{DB_CHARSET, DB_HOST, DB_PASSWORD, DB_USER, SITES_PATH, WEB_SERVER_USER};
 use crate::nginx::config::NginxConfig;
 use crate::utils::db::{self, DbError, DropOutcome};
 use crate::utils::diag::{error_line, record_undone};
 use crate::utils::download_url::DownloadUrl;
 use crate::utils::sites::{self, FileCreationError, GRANT_LEFT};
 use crate::utils::term::out;
-use crate::utils::wp_guard::{Access, has_wp_config};
+use crate::utils::wp_config_scan::wp_configs_naming_db;
+use crate::utils::wp_guard::{Access, has_wp_config, is_closed};
 
 /// What the step does to the host. A trait, so that the tests can make each
 /// part fail.
@@ -158,7 +159,12 @@ fn check_wordpress_fits(
                 "✗ Database '{db_name}' already exists for site '{site_name}'. Cannot update."
             ));
             error_line("  This may indicate a previous WordPress installation.");
-            error_line("  Please check and clean up any existing database if needed.");
+            let advice = if is_closed(Path::new(root)) {
+                interrupted_advice(&db_name, &wp_configs_naming_db(SITES_PATH, &db_name))
+            } else {
+                vec!["  Please check and clean up any existing database if needed.".to_string()]
+            };
+            advice.iter().for_each(|line| error_line(line));
             Err(StepError::unchanged(ErrorCode::DatabaseExists))
         }
         Err(e) => {
@@ -167,6 +173,30 @@ fn check_wordpress_fits(
             Err(StepError::unchanged(database_check_code(&e)))
         }
     }
+}
+
+/// What to do about the database of a site that is still closed (pure): most likely e2sp
+/// was killed right after it had made the database. That is not proven, so how to drop
+/// it is only told if no `wp-config.php` was found that may use it.
+///
+/// # Arguments
+///
+/// * `db_name` - The database.
+/// * `maybe_used_by` - From [`wp_configs_naming_db`].
+fn interrupted_advice(db_name: &str, maybe_used_by: &[String]) -> Vec<String> {
+    if !maybe_used_by.is_empty() {
+        let files = maybe_used_by.join(", ");
+        return vec![format!(
+            "  A person must look first: these files name it or cannot be read: {files}"
+        )];
+    }
+    vec![
+        "  Probably an interrupted --setup has left it: the site is still closed, and no wp-config.php was found that names it. Look inside first."
+            .to_string(),
+        format!(
+            "  If nobody needs it, drop only it as MySQL root, then run the same e2sp command again: DROP DATABASE `{db_name}`;"
+        ),
+    ]
 }
 
 /// The stable code of a failed check for the database (pure):
@@ -674,6 +704,16 @@ mod tests {
     fn only_a_setup_closes_the_new_wordpress() {
         assert_eq!(WpNextSteps::for_setup(false).access(), Access::Open);
         assert_eq!(WpNextSteps::for_setup(true).access(), Access::Closed);
+    }
+
+    /// The command only if nobody seems to use the database, and never as proven unused.
+    #[test]
+    fn a_database_that_an_interrupted_setup_left_has_a_way_out() {
+        let free = interrupted_advice("wp_x_com", &[]).join("\n");
+        assert!(free.contains("Look inside first."), "{free}");
+        assert!(free.ends_with(": DROP DATABASE `wp_x_com`;"), "{free}");
+        let used = interrupted_advice("wp_x_com", &["/a".into(), "/b".into()]).join("\n");
+        assert!(used.ends_with("cannot be read: /a, /b") && !used.contains("DROP"));
     }
 
     /// PHP has to be restarted: the site directory is fine.

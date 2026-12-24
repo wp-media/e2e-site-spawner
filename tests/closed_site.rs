@@ -930,6 +930,33 @@ fn archive_with_a_config_leaves_the_site_closed_as_root() {
     assert_open_and_ours(&site);
 }
 
+/// e2sp was killed between the database and `wp-config.php`: the refusal of a repeat has
+/// the command that is needed, and it works.
+#[test]
+#[ignore]
+fn database_of_a_killed_setup_has_a_way_out_as_root() {
+    let _root = root_test_lock();
+    if !e2e_image_or_skip("database_of_a_killed_setup_has_a_way_out_as_root", WHY) {
+        return;
+    }
+    let site = Site::fresh("closed-db.e2sp.test");
+    spawn_static(&site);
+    let args = ["update", site.0, "--wp", "--setup"];
+    kill_before_the_config(&site, &args);
+    let _database = Database::create("wp_closed_db_e2sp_test");
+    let out = e2sp(&args);
+    assert_eq!(out.status.code(), Some(1));
+    let text = log(&out);
+    assert!(text.contains("Look inside first."), "{text}");
+    let (_, statement) = text.split_once("e2sp command again: DROP").unwrap();
+    let statement = format!("DROP{}", statement.lines().next().unwrap());
+    assert_eq!(statement, "DROP DATABASE `wp_closed_db_e2sp_test`;");
+    assert_closed(&site);
+    assert!(Database::sql(&statement));
+    password_of(&e2sp(&args), "test");
+    assert_open_and_ours(&site);
+}
+
 /// Lets this host reach `site` by its name. Taken back on drop.
 struct HostsEntry(Vec<u8>);
 
