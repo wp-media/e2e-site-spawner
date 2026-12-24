@@ -164,7 +164,7 @@ What later phases use:
 
 ### P4: `update --ssl` on old http-only sites (done)
 
-Also in it: findings of the P3 audit (warnings that said more than was known, passwords made only after the probe).
+Also in it: findings of the P3 audit (warnings that said more than was known, passwords made only after the probe), and of the P4 audit (a symlink of another user refused a site, a repeat did not finish the renewals, a registration that cannot renew was reused silently).
 
 What each end of `update --ssl` leaves on a site with an old config (all tested; * with the real acme.sh, too):
 
