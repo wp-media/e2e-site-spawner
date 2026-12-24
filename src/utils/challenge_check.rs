@@ -14,8 +14,8 @@
 //! **What is served alone never refuses a site**, nor that nobody can tell: any local
 //! user can make a default block with an open `root` serve the site's files, by a
 //! symlink, and any PHP of the site can hide what is served. So the config must also
-//! say that a block there names the site or may look into its directory
-//! ([`crate::nginx::listen::SiteTie`]). If it does not, the caller is told, no more:
+//! say that a block that answers there, at the end of all redirects, names the site
+//! or may look into its directory ([`crate::nginx::site_tie::SiteTie`]). If it does not, the caller is told, no more:
 //! the renewal fails if the DNS sends the CA there, but it relied on somebody's
 //! symlink before.
 //!
@@ -32,7 +32,8 @@ use std::time::{Duration, Instant};
 
 use crate::constants::{CHALLENGE_CHECK_TIMEOUT, CHALLENGE_REQUEST_TIMEOUT, WEB_SERVER_USER};
 use crate::nginx::config::dump_nginx_configuration;
-use crate::nginx::listen::{SiteTie, web_addresses};
+use crate::nginx::listen::WebServers;
+use crate::nginx::site_tie::SiteTie;
 use crate::utils::challenge_dir::ensure_challenge_dir;
 use crate::utils::challenge_probe::{
     ProbeCause, ProbeFailure, Scheme, Target, ask_for_challenge, check_challenge_served,
@@ -95,34 +96,33 @@ pub fn check_served_to_ca(
         name,
         site_root,
         outside,
-        addresses: addresses_of_nginx(name).map_err(NotServed::Unknown)?,
+        servers: servers_of_nginx(name).map_err(NotServed::Unknown)?,
         began: Instant::now(),
     };
     check(&host, patience)
 }
 
-/// The addresses that count, looked up in what Nginx loads, each with what the
-/// blocks there have to do with the site.
+/// The `server` blocks that Nginx loads, their host names looked up.
 ///
 /// # Errors
 ///
-/// `nginx -T` failed, or a host name is unknown.
-fn addresses_of_nginx(site: &str) -> Result<Vec<(IpAddr, SiteTie)>, String> {
-    let found = web_addresses(&dump_nginx_configuration()?, site, |host| {
+/// `nginx -T` failed, a host name is unknown, or see [`WebServers::of`].
+fn servers_of_nginx(site: &str) -> Result<WebServers, String> {
+    WebServers::of(&dump_nginx_configuration()?, site, |host| {
         // `nginx -T` has just looked it up, within its own time limit.
         let resolved = (host, 0)
             .to_socket_addrs()
             .map_err(|e| format!("'{host}', on which Nginx listens, cannot be looked up: {e}"))?;
         Ok(resolved.map(|address| address.ip()).collect())
-    })?;
-    Ok(found.into_iter().collect())
+    })
 }
 
 /// What [`check`] asks. A trait, so that the tests can answer.
 trait Asked {
-    /// Where Nginx listens on port 80 or 443, and what the blocks there have to do
-    /// with the site.
-    fn addresses(&self) -> &[(IpAddr, SiteTie)];
+    /// Where Nginx listens on port 80 or 443.
+    fn addresses(&self) -> Vec<IpAddr>;
+    /// What the block that answers has to do with the site ([`WebServers::tie`]).
+    fn tie(&self, address: IpAddr, url: &str) -> SiteTie;
     /// Time since the check began.
     fn elapsed(&self) -> Duration;
     /// Whether port 80 of `address` accepts connections. The CA begins there.
@@ -130,8 +130,9 @@ trait Asked {
     /// Whether the directory outside the sites is served
     /// ([`check_challenge_served`]).
     fn outside(&self, address: IpAddr, patience: Duration) -> Result<(), ProbeFailure>;
-    /// Whether the site directory is served; an error if nobody can tell.
-    fn site(&self, address: IpAddr) -> Result<bool, String>;
+    /// The URL at which the site directory is served, if it is; an error if nobody can
+    /// tell.
+    fn site(&self, address: IpAddr) -> Result<Option<String>, String>;
 }
 
 /// [`check_served_to_ca`] without its I/O.
@@ -148,7 +149,7 @@ fn check(host: &impl Asked, mut patience: Duration) -> Result<Served, NotServed>
     let mut is_served = false;
     let mut result = Served::default();
     let mut refusal = None;
-    for &(address, tie) in host.addresses() {
+    for address in host.addresses() {
         if host.elapsed() > CHALLENGE_CHECK_TIMEOUT {
             let limit = CHALLENGE_CHECK_TIMEOUT.as_secs();
             return Err(NotServed::Unknown(format!(
@@ -163,19 +164,29 @@ fn check(host: &impl Asked, mut patience: Duration) -> Result<Served, NotServed>
             continue;
         };
         let why = format!("on {address}, {failure}");
-        let doubt = match (host.site(address), tie) {
+        let site = host.site(address);
+        // The block that did not serve the directory outside, and who served the site
+        // instead, or, if nobody can tell, who was asked first. All can be different,
+        // as a block may redirect to another, maybe only if a file is not there.
+        let instead = match &site {
+            Ok(Some(url)) => url,
+            _ => "",
+        };
+        let ties = [failure.url.as_str(), instead].map(|url| host.tie(address, url));
+        let tie = ties.into_iter().max().unwrap_or_default();
+        let doubt = match (site, tie) {
             // See the module docs for why these two are no refusals.
-            (Ok(true), SiteTie::None) => Some(format!(
+            (Ok(Some(_)), SiteTie::None) => Some(format!(
                 "{why}, but files in the site directory are served, although no `server` block there has to do with the site: look for a symbolic link or a script there"
             )),
             (Err(unknown), SiteTie::None) => Some(format!("{why}, and {unknown}")),
-            (Ok(true), _) => {
+            (Ok(Some(_)), _) => {
                 return Err(NotServed::OnlySite(format!(
                     "on {address}, where files in the site directory are served, {failure}"
                 )));
             }
             (Err(unknown), _) => return Err(NotServed::Unknown(unknown)),
-            (Ok(false), _) => (tie == SiteTie::Names).then(|| why.clone()),
+            (Ok(None), _) => (tie == SiteTie::Names).then(|| why.clone()),
         };
         result.unless = result.unless.or(doubt);
         refusal.get_or_insert(why);
@@ -194,8 +205,8 @@ struct Host<'a> {
     site_root: &'a Path,
     /// From [`ensure_challenge_dir`].
     outside: SafeDir,
-    /// From [`addresses_of_nginx`].
-    addresses: Vec<(IpAddr, SiteTie)>,
+    /// From [`servers_of_nginx`].
+    servers: WebServers,
     /// When the check began.
     began: Instant,
 }
@@ -212,8 +223,12 @@ impl Host<'_> {
 }
 
 impl Asked for Host<'_> {
-    fn addresses(&self) -> &[(IpAddr, SiteTie)] {
-        &self.addresses
+    fn addresses(&self) -> Vec<IpAddr> {
+        self.servers.addresses().into_iter().collect()
+    }
+
+    fn tie(&self, address: IpAddr, url: &str) -> SiteTie {
+        self.servers.tie(address, url)
     }
 
     fn elapsed(&self) -> Duration {
@@ -229,7 +244,7 @@ impl Asked for Host<'_> {
         check_challenge_served(&self.outside, &self.target(address), patience)
     }
 
-    fn site(&self, address: IpAddr) -> Result<bool, String> {
+    fn site(&self, address: IpAddr) -> Result<Option<String>, String> {
         let unknown = |why: String| {
             format!(
                 "nobody can tell whether files in the site directory are served on {address}: {why}"
@@ -237,11 +252,11 @@ impl Asked for Host<'_> {
         };
         let inside = SiteChallengeDir::open(self.site_root).map_err(|e| unknown(e.to_string()))?;
         match ask_for_challenge(&inside.dir, &self.target(address)) {
-            Ok(()) => Ok(true),
+            Ok(url) => Ok(Some(url)),
             Err(failure) if failure.is_final() || is_refused_for_now(&failure) => {
                 Err(unknown(failure.to_string()))
             }
-            Err(_) => Ok(false),
+            Err(_) => Ok(None),
         }
     }
 }
@@ -315,8 +330,12 @@ mod tests {
         outside: bool,
         /// See [`Asked::site`]; `None`: nobody can tell.
         site: Option<bool>,
-        /// What the blocks there have to do with the site.
+        /// What the block that answers for the directory outside has to do with the site.
         tie: SiteTie,
+        /// The same of the block that gets the first request.
+        first_tie: SiteTie,
+        /// The same of the block that answers for the site directory, if another one.
+        site_tie: Option<SiteTie>,
     }
 
     /// The new directory is served.
@@ -325,6 +344,8 @@ mod tests {
         outside: true,
         site: None,
         tie: SiteTie::None,
+        first_tie: SiteTie::None,
+        site_tie: None,
     };
     /// Only the site directory is, by a block for it.
     const OLD: Answers = Answers {
@@ -347,7 +368,7 @@ mod tests {
 
     /// `10.0.0.1`, `10.0.0.2`, … with their answers.
     struct FakeHost {
-        addresses: Vec<(IpAddr, SiteTie)>,
+        addresses: Vec<IpAddr>,
         answers: Vec<Answers>,
         /// How long each address takes.
         pace: Duration,
@@ -358,9 +379,8 @@ mod tests {
     impl FakeHost {
         fn new(answers: &[Answers]) -> Self {
             let address = |i| IpAddr::from([10, 0, 0, i as u8 + 1]);
-            let addresses = answers.iter().enumerate();
             Self {
-                addresses: addresses.map(|(i, a)| (address(i), a.tie)).collect(),
+                addresses: (0..answers.len()).map(address).collect(),
                 answers: answers.to_vec(),
                 pace: Duration::from_secs(1),
                 asked: RefCell::default(),
@@ -368,14 +388,24 @@ mod tests {
         }
 
         fn at(&self, address: IpAddr) -> Answers {
-            let index = self.addresses.iter().position(|(a, _)| *a == address);
+            let index = self.addresses.iter().position(|a| *a == address);
             self.answers[index.unwrap()]
         }
     }
 
     impl Asked for FakeHost {
-        fn addresses(&self) -> &[(IpAddr, SiteTie)] {
-            &self.addresses
+        fn addresses(&self) -> Vec<IpAddr> {
+            self.addresses.clone()
+        }
+
+        fn tie(&self, address: IpAddr, url: &str) -> SiteTie {
+            let answers = self.at(address);
+            match url {
+                "" => answers.first_tie,
+                "http://a.test/x" => answers.tie,
+                "http://a.test/site" => answers.site_tie.unwrap_or(answers.tie),
+                _ => panic!("{url}"),
+            }
         }
 
         fn elapsed(&self) -> Duration {
@@ -395,8 +425,9 @@ mod tests {
             })
         }
 
-        fn site(&self, address: IpAddr) -> Result<bool, String> {
-            self.at(address).site.ok_or("nobody can tell".into())
+        fn site(&self, address: IpAddr) -> Result<Option<String>, String> {
+            let served = self.at(address).site.ok_or("nobody can tell")?;
+            Ok(served.then(|| "http://a.test/site".into()))
         }
     }
 
@@ -498,6 +529,44 @@ mod tests {
         }
         // It proves nothing where the directory outside is served nowhere.
         assert!(matches!(result(&[linked]), Err(NotServed::Neither(_))));
+    }
+
+    /// A block that redirects to another one does not refuse if that serves a file by
+    /// somebody's symlink; but the site is named there.
+    #[test]
+    fn only_a_block_that_answers_can_refuse() {
+        let redirects = Answers {
+            first_tie: SiteTie::Names,
+            ..OTHER
+        };
+        let unless = |answers| result(&[SERVED, answers]).unwrap().unless.unwrap();
+        assert!(unless(redirects).ends_with("404"));
+        let linked = Answers {
+            site: Some(true),
+            ..redirects
+        };
+        assert!(unless(linked).contains("symbolic link"));
+        let site_answers = Answers {
+            tie: SiteTie::Names,
+            first_tie: SiteTie::None,
+            ..linked
+        };
+        // Redirects only if a file is not there.
+        let site_answers_at_first = Answers {
+            tie: SiteTie::None,
+            site_tie: Some(SiteTie::Names),
+            ..linked
+        };
+        for answers in [site_answers, site_answers_at_first] {
+            let refused = result(&[SERVED, answers]);
+            assert!(matches!(refused, Err(NotServed::OnlySite(_))));
+        }
+        let hidden = Answers {
+            site: None,
+            ..redirects
+        };
+        let refused = result(&[SERVED, hidden]);
+        assert!(matches!(refused, Err(NotServed::Unknown(_))));
     }
 
     #[test]

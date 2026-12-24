@@ -1248,6 +1248,19 @@ fn only_an_address_of_the_site_can_refuse_it_as_root() {
     assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
 }
 
+/// A directory in which anybody could write, with a symlink that makes it serve the
+/// challenges of `site`.
+fn open_directory_linked_to(site: &Site) -> tempfile::TempDir {
+    let open = tempfile::tempdir().unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o777);
+    std::fs::set_permissions(open.path(), mode).unwrap();
+    std::fs::create_dir(open.path().join(".well-known")).unwrap();
+    let in_site = format!("/var/www/html/{}/.well-known/acme-challenge", site.0);
+    let link = open.path().join(".well-known/acme-challenge");
+    std::os::unix::fs::symlink(in_site, link).unwrap();
+    open
+}
+
 /// A default block whose directory is open to everybody, as Debian's, serves the
 /// site's files once any local user has made a symlink there: a warning. Not so a
 /// block whose own text leads into the site: the CA may be sent there.
@@ -1273,13 +1286,7 @@ fn a_symlink_of_somebody_else_cannot_refuse_a_site_as_root() {
         assert_eq!(webroot_of(&site).as_ref(), Some(&root));
     }
 
-    let open = tempfile::tempdir().unwrap();
-    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o777);
-    std::fs::set_permissions(open.path(), mode).unwrap();
-    std::fs::create_dir(open.path().join(".well-known")).unwrap();
-    let in_site = format!("{root}/.well-known/acme-challenge");
-    let link = open.path().join(".well-known/acme-challenge");
-    std::os::unix::fs::symlink(in_site, link).unwrap();
+    let open = open_directory_linked_to(&site);
     let default = format!(
         "server {{ listen 127.0.0.8:80; server_name _; root {}; }}\n",
         open.path().display()
@@ -1298,6 +1305,116 @@ fn a_symlink_of_somebody_else_cannot_refuse_a_site_as_root() {
     );
     // Else the attacker could go on redirecting what root writes into the site.
     assert_eq!(webroot_of(&site).as_deref(), Some(CHALLENGE_ROOT));
+}
+
+/// What makes a block the site's can be in another file, or the block can be one that
+/// only has port 443 of the address.
+#[test]
+#[ignore]
+fn a_block_of_the_site_is_found_wherever_its_text_is_as_root() {
+    let _root = root_test_lock();
+    if !may_run("a_block_of_the_site_is_found_wherever_its_text_is_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-text.e2sp.test");
+    let root = format!("/var/www/html/{}", site.0);
+    let old = respawn_legacy(&site);
+    register_with_site_directory(&site, &[]);
+    let of_site = format!("server_name {}; root {root};", site.0);
+    let snippet = "e2sp-test-snippet.conf";
+    let certificate = tempfile::tempdir().unwrap();
+    let [key, cert] = ["key", "cert"].map(|name| certificate.path().join(name));
+    let mut openssl = Command::new("openssl");
+    let made = openssl
+        .args([
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=x",
+        ])
+        .arg("-keyout")
+        .arg(&key)
+        .arg("-out")
+        .arg(&cert);
+    assert!(made.output().unwrap().status.success());
+    let tls = format!(
+        "ssl_certificate {}; ssl_certificate_key {};",
+        cert.display(),
+        key.display()
+    );
+    for (included, blocks) in [
+        (
+            "listen 127.0.0.8:80;",
+            format!("server {{ include {snippet}; {of_site} }}"),
+        ),
+        (
+            &of_site,
+            "server { listen 127.0.0.8:80; include 'e2sp-test-*[t].conf'; }".to_string(),
+        ),
+        (
+            "",
+            format!(
+                "server {{ listen 127.0.0.8:80; server_name _; return 301 https://$host$request_uri; }}
+                 server {{ listen 443 ssl; {tls} {of_site} }}"
+            ),
+        ),
+        (
+            "",
+            "server { listen 127.0.0.8:80; server_name ~^(?<d>.+)$; root /var/www/html;
+                 location / { try_files /$d$uri =404; } }"
+                .to_string(),
+        ),
+    ] {
+        let _snippet = TestFile::create(format!("/etc/nginx/{snippet}"), included);
+        let _other = OtherConfig::load(&blocks);
+        let out = e2sp(&update_args(&site, &["--ssl"]));
+        let (error, _) = failed(&out, "challenge_not_served", "rolled_back");
+        assert!(error.message.contains("on 127.0.0.8"), "{blocks}: {error:?}");
+        assert_eq!(webroot_of(&site).as_ref(), Some(&root));
+        assert_eq!(std::fs::read_to_string(config_of(&site)).unwrap(), old);
+    }
+}
+
+/// `$host` is common in blocks that never look into the site. With it a symlink
+/// must not be more than a warning, either.
+#[test]
+#[ignore]
+fn common_texts_do_not_let_a_symlink_refuse_a_site_as_root() {
+    let _root = root_test_lock();
+    if !may_run("common_texts_do_not_let_a_symlink_refuse_a_site_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-common.e2sp.test");
+    let cache_key = "set $cache_key \"$scheme$host$request_uri\";";
+    let snippet = "e2sp-test-snippet.conf";
+    let _snippet = TestFile::create(format!("/etc/nginx/{snippet}"), cache_key);
+    for (default, more) in [
+        (
+            "location = /old { rewrite ^ https://$host/ permanent; }",
+            "",
+        ),
+        (cache_key, ""),
+        (
+            "",
+            "server { listen 80; server_name other.e2sp.test; include e2sp-test-snippet.conf; }",
+        ),
+        (
+            "",
+            "server { listen 127.0.0.8:80; server_name *.dev.e2sp.test; root /srv/$host; }",
+        ),
+    ] {
+        respawn_legacy(&site);
+        register_with_site_directory(&site, &[]);
+        let open = open_directory_linked_to(&site);
+        let _other = OtherConfig::load(&format!(
+            "server {{ listen 127.0.0.8:80; server_name _; root {}; {default} }}\n{more}\n",
+            open.path().display()
+        ));
+        let out = e2sp(&update_args(&site, &["--ssl"]));
+        let document = document(&out);
+        assert_eq!(document.error, None, "{default}{more}");
+        let warnings: Vec<_> = document.warnings.iter().map(|w| &w.code).collect();
+        assert_eq!(warnings, ["challenge_not_served"], "{default}{more}");
+        // Also after the HTTPS block has port 443 of all addresses.
+        assert_eq!(webroot_of(&site).as_deref(), Some(CHALLENGE_ROOT));
+    }
 }
 
 /// nginx whose last reload of an `--ssl` on an old site fails: after that for the

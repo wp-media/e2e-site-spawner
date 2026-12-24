@@ -73,11 +73,13 @@ src/
 │   ├── challenge.rs         # where a config looks for ACME tokens: old / new / unknown text, replace and exact undo (pure)
 │   ├── conf_scan.rs         # cross-site checks: shared DB names, letter-case variants, `nginx -T` dump / path references
 │   ├── dir_use.rs           # which configs use a directory (nginx -T, conf.d): before one is removed, or a person is told to
-│   ├── listen.rs            # addresses of ports 80/443 in `nginx -T`, and what the text of the blocks there has to do with the site: `SiteTie` (pure)
+│   ├── includes.rs          # `nginx -T` as nginx reads it: each file where it is `include`d (pure)
+│   ├── listen.rs            # addresses of ports 80/443 in `nginx -T`, and which `server` block answers a URL there (pure)
 │   ├── https_block.rs       # is e2sp's HTTPS block active, or commented out, in a site config? any `server` block or TLS at all? (tokenizer, pure)
 │   ├── temp_files.rs        # names of the temporary files through which a config is replaced; those a killed run left
 │   ├── managed.rs           # managed-marker state + rename/delete/update decisions (fail closed)
 │   ├── path_entry.rs        # does a path need a directory, also through symlinks? (reads the disk)
+│   ├── site_tie.rs          # does the text of a block lead into the directory of a site? `SiteTie` (pure)
 │   ├── php_fpm.rs           # detect/rewrite a config's PHP-FPM version
 │   └── utils.rs             # create/append config files, reload, managed-marker checks
 └── utils/
@@ -88,7 +90,7 @@ src/
     ├── bounded_process/signals.rs # SIGINT/TERM/HUP to e2sp: SIGKILL the run's group, then die of the signal
     ├── challenge_dir.rs     # /var/lib/e2sp/acme for ACME tokens: created, or refused if others could change it
     ├── challenge_probe.rs   # does the running Nginx serve a challenge directory for a site? (curl that never leaves the host)
-    ├── challenge_check.rs   # the same on every address where Nginx serves the site: the answer that --ssl acts on (only a block with a `SiteTie` can refuse: anybody can fake what is served)
+    ├── challenge_check.rs   # the same on every address where Nginx serves the site: the answer that --ssl acts on (only a block that answers and has a `SiteTie` can refuse: anybody can fake what is served)
     ├── db.rs                # MySQL create/drop/exists (DbError), bounded sessions (lock-wait + I/O limits), db-name derivation
     ├── diag.rs              # per thread: warnings for the --json document (drained once by main), error lines of the current update step (never a password) and what it took back
     ├── download_url.rs      # DownloadUrl: wordpress.org or [wordpress] mirror, strict https validation
