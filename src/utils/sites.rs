@@ -4773,6 +4773,43 @@ require_once ABSPATH . 'wp-settings.php';
         }
     }
 
+    /// The whole rollback, not only [`remove_new_site_directory`], keeps the config if
+    /// it stops halfway. Which entry a directory lists first depends on the file system,
+    /// so there are many names, made before the config and after it.
+    #[test]
+    fn a_rollback_that_stops_halfway_leaves_the_config() {
+        if Uid::effective().is_root() {
+            // Modes do not stop root.
+            return;
+        }
+        for (number, config_first) in (0..32).map(|number| (number, number % 2 == 0)) {
+            let tmp = TempDir::new().unwrap();
+            let site = tmp.path().join("site");
+            let (stuck, config) = (
+                site.join(format!("stuck{number}")),
+                site.join(WP_CONFIG_FILE),
+            );
+            fs::create_dir(&site).unwrap();
+            if config_first {
+                fs::write(&config, "").unwrap();
+            }
+            fs::create_dir_all(stuck.join("inner")).unwrap();
+            fs::write(&config, "").unwrap();
+            set_path_permissions(&stuck, 0o555).unwrap();
+
+            let sites = tmp.path().to_str().unwrap().to_string();
+            let nginx = nginx::config::NginxConfig::new("site".into(), sites.clone(), sites, false);
+            let steps = [
+                SpawnSteps::CreateSiteDirectory,
+                SpawnSteps::CreateWPConfigFile,
+            ];
+            let rollback = revert_site_spawn("a.test", &steps, &nginx);
+            assert_eq!(rollback.left, [Left::SiteDirectory]);
+            assert!(config.exists(), "{number}");
+            set_path_permissions(&stuck, 0o755).unwrap();
+        }
+    }
+
     /// A rollback that stops halfway leaves `wp-config.php`, so nobody can make his own.
     #[test]
     fn a_new_site_loses_its_config_last() {
