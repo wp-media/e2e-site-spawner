@@ -58,7 +58,7 @@ src/
 │   ├── update.rs            # update: check_update (changes nothing) → run_parts: PHP, SSL, final nginx result, WordPress, URL switch, setup; a record per part
 │   ├── update/              # php.rs, ssl.rs, wordpress.rs: the steps and their undo; challenge.rs: old config gets the challenge locations before acme.sh runs, and keeps them while a registration may need them; nginx.rs: final nginx result; failure.rs: error and `recovery` (pure); report.rs: `result` of --json, read from the disk
 │   ├── catch_up.rs          # nothing to change on the disk: check and reload nginx before saying so (delete, toggles, update)
-│   ├── renewal.rs           # after spawn/update --ssl, before WordPress is there: moves reused registrations out of the site once Nginx serves the outside directory, else a warning
+│   ├── renewal.rs           # after spawn/update --ssl, before WordPress is there: moves reused registrations out of the site once Nginx serves the outside directory, else a warning; a repeated --ssl does what a killed one did not
 │   ├── recovery.rs          # what a failed spawn leaves: `state`, `recovery` commands (`update` shares them), rollback report (pure)
 │   ├── https_urls.rs        # update --ssl beyond the certificate: already-on-https no-op, WordPress URLs to https, resume, messages
 │   ├── spawn_checks.rs      # spawn preflight: existing SSL dir / database, DB name length (nothing changed)

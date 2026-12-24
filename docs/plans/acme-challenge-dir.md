@@ -181,13 +181,16 @@ What each end of `update --ssl` leaves on a site with an old config (all tested;
 | last `nginx -t` fails * | **new**, no HTTPS block | stays, new webroot | partial | as above (with `--php` also the reload) |
 | last restore fails | new, with HTTPS block | stays | partial | none: a person |
 | edited config that does not serve the directory | unchanged | none made | unchanged | none |
+| last reload fails, earlier registration | new, with HTTPS block | the earlier one, still with the site | partial | the reload; a repeat of `--ssl` moves it |
 | killed at the first reload / during `--issue` | new | as before / new | | a repeat works |
+| killed after the HTTPS block, before the registration has moved | new, with HTTPS block | the earlier one, still with the site | | a repeat of `--ssl` moves it |
 
 What later phases use:
 
 - `cli::update::challenge`: `serve_challenges`, `AddedLocations`. Undo order: unregister, then take the locations back.
 - `utils::challenge_check::check_served_to_ca(name, site_root, patience)`: the probe on [all addresses](#addresses), for active sites. Normally 1 s per address; no new address after `CHALLENGE_CHECK_TIMEOUT` (60 s), so at most 90 s, plus `nginx -T`. Measured: 50 addresses that serve the site take 54 s. `NotServed` says which of "only the site directory", "neither" and "cannot tell" it is; `Served::unless`: another block names the site and serves neither, or nobody can tell whose an address is.
-- `nginx::listen::web_addresses`: every `listen` for ports 80 and 443, anywhere. `/proc/net/tcp` cannot replace it: nginx binds one `0.0.0.0:80` for all.
+- `cli::renewal::settle_left_over(config)`: the same as `settle_renewals` for an `--ssl` that finds HTTPS live, so that a repeat finishes a run that was killed. Only if the text of **both** blocks is `New`, as an answer can be faked by the site; asks nginx only for a registration that has the site directory. An edited or older config is left to P5, without a word (P6, point 2).
+- `nginx::listen::web_addresses`: every `listen` for ports 80 and 443, anywhere, with its `SiteTie`. `/proc/net/tcp` cannot replace it: nginx binds one `0.0.0.0:80` for all.
 - **No proof of the reload here:** if nginx kept its old config, the probe gets a 404, and the change is taken back. P5 needs that proof for a text that is `New` already.
 - **Order, because of takeovers:** nginx serves the site while it is made, and whoever finds a WordPress that nobody has installed becomes its administrator (reproduced: 10 of 10 while `settle_renewals` lay in between). So everything about nginx and acme.sh comes before the files of WordPress, in `spawn` and `update` (`--php`, `--ssl`, final reload, `settle_renewals`, `--wp`, `--setup`), and nothing that takes time between them and `core install`; root tests watch it (`e2sp_with_nothing_slow_before_setup`). After it comes nothing, either, or a kill loses the passwords.
   - **Open: the order does not close the gap** (measured, a stranger asks for `install.php` every 20 ms, 12 runs each): `update --wp --ssl --setup` was taken over 12 of 12 times, as before P4 (12 of 12); `spawn --ssl --setup` never, but it failed 12 of 12 times (before P4: 11 of 12), as the stranger's tables make `core install` refuse. About 0.1 s between `wp-config.php` and `core install` is enough. Before `wp-config.php` exists, `setup-config.php` may be a second way in (not tested). It needs a WordPress that answers no web request until `core install` is done, also after a failure or a kill. An old registration with neither directory served: `challenge_not_served`, not "work".
@@ -241,7 +244,7 @@ Per site:
 **Goal:** the migration cannot be overlooked, and scripts can run it.
 
 1. `--json`: `{"sites": [{"site", "status", "code", "messages"}]}`, sorted; `status` `changed`, `unchanged`, `failed`, `skipped`. New error code: `migration_incomplete` (`challenge_not_served` exists since P4, the warnings `challenge_dir_exposed` and `challenge_not_served`, `path` = the registration, since P3). Additions only.
-2. `update --ssl` on a site that has HTTPS: still "nothing to change", plus that warning if its registration is exposed. `activate`: warn if the registration is new and the config does not prove that the new directory is served (the same function as in P5).
+2. `update --ssl` on a site that has HTTPS: still "nothing to change", plus that warning if its registration is exposed (done for a site whose config is `New`: `settle_left_over`). `activate`: warn if the registration is new and the config does not prove that the new directory is served (the same function as in P5).
 3. `json-output.md`: the leftovers were corrected in P3 and P4.
 4. README: the command, **the upgrade step**, the directory, the leftover token, "an old config from a backup, or an HTTPS block written by hand: run `migrate-acme`, or add these lines"; no way back to an older e2sp after the migration (below). Close the open point in `wp-auto-setup.md`.
 

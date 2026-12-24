@@ -1,5 +1,7 @@
 //! Once the HTTPS block of a `spawn --ssl` or `update --ssl` is live: will acme.sh
-//! be able to renew the certificate, and without writing into the site?
+//! be able to renew the certificate, and without writing into the site? Also asked
+//! by an `update --ssl` that finds HTTPS live: an earlier run may have been killed
+//! before it got here (`settle_left_over`).
 //!
 //! Nothing else proves it. A certificate that acme.sh had already is installed
 //! without asking the CA, and for a new one the CA may count an earlier validation
@@ -21,6 +23,7 @@ use std::path::{Path, PathBuf};
 
 use crate::cli::outcome::WarningCode;
 use crate::constants::{ACME_CHALLENGE_ROOT, CHALLENGE_LIVE_TIMEOUT};
+use crate::nginx::challenge::ChallengeLocations;
 use crate::nginx::conf_scan::config_references_path;
 use crate::nginx::config::NginxConfig;
 use crate::utils::acme_conf;
@@ -158,6 +161,45 @@ impl Settled {
 ///
 /// * `config` - The site.
 pub(super) fn settle_renewals(config: &NginxConfig) {
+    settle_each(config, Extent::Every);
+}
+
+/// [`settle_renewals`] for a site whose HTTPS block was live before this run. Does
+/// what an earlier run did not get to, and nothing on a site that needs nothing:
+/// Nginx is asked only for a registration with the site directory.
+///
+/// Only if the text of the config has the locations for [`ACME_CHALLENGE_ROOT`] in
+/// both blocks. An answer of Nginx is no proof here: any PHP of a site with an older
+/// config can give it, by a symlink, and take it back later. Such a site is left as
+/// it is.
+///
+/// # Arguments
+///
+/// * `config` - The site. Nginx must have loaded its config.
+pub(super) fn settle_left_over(config: &NginxConfig) {
+    let is_current = fs::read_to_string(&config.nginx_config_file_path)
+        .is_ok_and(|text| ChallengeLocations::of(&text, &config.root).are_current());
+    if is_current {
+        settle_each(config, Extent::LeftOver);
+    }
+}
+
+/// Which registrations [`settle_each`] checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Extent {
+    /// All.
+    Every,
+    /// Only those that do not have [`ACME_CHALLENGE_ROOT`] yet.
+    LeftOver,
+}
+
+/// Settles the registrations of a site and reports.
+///
+/// # Arguments
+///
+/// * `config` - The site.
+/// * `extent` - Which ones.
+fn settle_each(config: &NginxConfig, extent: Extent) {
     let site_name = &config.site_name;
     let warn = |conf: Option<&Path>, concern: Concern| {
         let (code, text) = concern.warning(site_name, conf);
@@ -175,7 +217,7 @@ pub(super) fn settle_renewals(config: &NginxConfig) {
     let confs = registrations.iter().map(|registration| registration.conf());
     let settled: Vec<_> = confs
         .map(|conf| {
-            let result = settle(&conf, &config.root, || (*served).clone());
+            let result = settle(&conf, &config.root, extent, || (*served).clone());
             (conf, result.unwrap_or_else(Settled::left_alone))
         })
         .collect();
@@ -211,6 +253,7 @@ fn concerns(settled: Vec<(PathBuf, Settled)>) -> Vec<(PathBuf, Concern)> {
 ///
 /// * `conf` - The domain conf of acme.sh.
 /// * `site_root` - The site directory.
+/// * `extent` - Whether it is checked if it has [`ACME_CHALLENGE_ROOT`] already.
 /// * `probe` - See [`check_served_to_ca`].
 ///
 /// # Errors
@@ -219,12 +262,14 @@ fn concerns(settled: Vec<(PathBuf, Settled)>) -> Vec<(PathBuf, Concern)> {
 fn settle(
     conf: &Path,
     site_root: &str,
+    extent: Extent,
     probe: impl FnOnce() -> Result<Served, NotServed>,
 ) -> Result<Settled, Concern> {
     let text = fs::read(conf)
         .map_err(|e| Concern::Unknown(format!("'{}' cannot be read: {e}", conf.display())))?;
     let text = String::from_utf8_lossy(&text);
     match acme_conf::webroot(&text) {
+        Some(ACME_CHALLENGE_ROOT) if extent == Extent::LeftOver => Ok(Settled::default()),
         Some(ACME_CHALLENGE_ROOT) => probe()
             .map(|served| Settled::of(served, false))
             .map_err(Concern::of_outside_directory),
@@ -295,6 +340,15 @@ mod tests {
         let text = format!("Le_Domain='a.test'\nLe_Alt='{alt}'\nLe_Webroot='{webroot}'\nX='1'\n");
         fs::write(&path, &text).unwrap();
         (path, text)
+    }
+
+    /// [`super::settle`] of a registration of any kind.
+    fn settle(
+        conf: &Path,
+        site_root: &str,
+        probe: impl FnOnce() -> Result<Served, NotServed>,
+    ) -> Result<Settled, Concern> {
+        super::settle(conf, site_root, Extent::Every, probe)
     }
 
     /// A probe that must not run.
@@ -449,6 +503,24 @@ mod tests {
             assert_eq!(settle(&path, SITE, no_probe), Ok(expected), "{lines}");
             assert_eq!(fs::read_to_string(&path).unwrap(), text);
         }
+    }
+
+    /// An `--ssl` that has nothing to do must stay quick.
+    #[test]
+    fn what_an_earlier_run_left_is_settled_without_a_check_of_the_rest() {
+        let left_over = |webroot: &str, probe: fn() -> _| {
+            let dir = TempDir::new().unwrap();
+            let (path, _) = conf(&dir, webroot, "no");
+            let settled = super::settle(&path, SITE, Extent::LeftOver, probe);
+            (settled, fs::read_to_string(&path).unwrap())
+        };
+        let (settled, _) = left_over(ACME_CHALLENGE_ROOT, no_probe);
+        assert_eq!(settled, Ok(Settled::default()));
+        let (settled, text) = left_over(SITE, served);
+        assert!(settled.unwrap().moved && text.contains(ACME_CHALLENGE_ROOT));
+        let (settled, text) = left_over(SITE, || Err(NotServed::Neither("why".into())));
+        assert_eq!(settled, Err(Concern::NotServed("why".into())));
+        assert!(text.contains(SITE));
     }
 
     /// The site uses the certificate that e2sp can renew.

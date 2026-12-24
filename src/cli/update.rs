@@ -27,7 +27,7 @@ use crate::cli::commands::{
 use crate::cli::https_urls::{UpdateRun, UrlSwitch};
 use crate::cli::outcome::{CommandError, CommandOutput, ErrorCode, Outcome, SiteState};
 use crate::cli::recovery::{Left, recovery_commands};
-use crate::cli::renewal::settle_renewals;
+use crate::cli::renewal::{settle_left_over, settle_renewals};
 use crate::cli::setup::end::EndedSetup;
 use crate::cli::setup::update::{AfterSteps, prepare_update_setup, setup_after_update};
 use crate::cli::setup::{LoginOutput, PreparedSetup};
@@ -115,7 +115,9 @@ use wordpress::{WpNextSteps, refuse_existing_wordpress, update_with_wordpress};
 /// WordPress is then switched to `https://` URLs with WP-CLI
 /// (`cli::https_urls`), only once Nginx really serves HTTPS. On a site whose
 /// e2sp HTTPS block is already active, `ssl` finishes a pending switch, or is
-/// a no-op when nothing is left and HTTPS is live; else the update fails. Failing
+/// a no-op when nothing is left and HTTPS is live; else the update fails. Both finish
+/// the renewals too, if an earlier run did not get there
+/// (`cli::renewal::settle_left_over`). Failing
 /// to switch never undoes SSL; a missing WP-CLI only warns.
 ///
 /// `setup` runs last, only if every requested step succeeded and the final
@@ -474,6 +476,8 @@ impl UpdateParts for SiteUpdate<'_> {
         let apply = finish_update(&Host, self.config, &fallback, reload, records);
         if has_new_https(records, apply) {
             settle_renewals(self.config);
+        } else if apply.succeeded() && self.url_switch.had_https() {
+            settle_left_over(self.config);
         }
         apply
     }

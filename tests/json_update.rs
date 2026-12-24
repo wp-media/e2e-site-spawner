@@ -1300,6 +1300,105 @@ fn a_symlink_of_somebody_else_cannot_refuse_a_site_as_root() {
     assert_eq!(webroot_of(&site).as_deref(), Some(CHALLENGE_ROOT));
 }
 
+/// nginx whose last reload of an `--ssl` on an old site fails: after that for the
+/// challenge locations, and acme.sh's.
+fn last_reload_fails() -> Stubs {
+    Stubs::nginx("-s reload", 3, NGINX_FAILS)
+}
+
+/// Gives the registration of `site` another line for the webroot.
+fn set_webroot_line(site: &Site, line: &str) {
+    let now = format!("Le_Webroot='{}'", webroot_of(site).unwrap());
+    let conf = registration_of(site).unwrap();
+    let path = format!("{}/{}.conf", Site::acme_dir(site.0), site.0);
+    std::fs::write(path, conf.replace(&now, line)).unwrap();
+}
+
+/// An `--ssl` that ended before it could move the registration out of the site: the
+/// next one does it, although it has nothing else to do. It asks nginx for nothing
+/// once that is done.
+#[test]
+#[ignore]
+fn a_repeated_ssl_settles_what_is_left_of_the_renewals_as_root() {
+    let _root = root_test_lock();
+    if !may_run("a_repeated_ssl_settles_what_is_left_of_the_renewals_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-again.e2sp.test");
+    let ssl = update_args(&site, &["--ssl"]);
+    let root = format!("/var/www/html/{}", site.0);
+    let moves = |out: &Output| log(out).contains("not through the site directory");
+    respawn_legacy(&site);
+    register_with_site_directory(&site, &[]);
+    let out = last_reload_fails().e2sp(&ssl);
+    let (error, _) = failed(&out, "nginx_reload_failed", "partial");
+    recover(&error);
+    assert_eq!(webroot_of(&site).as_ref(), Some(&root));
+
+    let asking = || {
+        let script = "touch \"$dir/asked\"\nexec /usr/bin/curl \"$@\"";
+        Stubs::new().with("curl", script)
+    };
+    for is_left in [true, false] {
+        let stubs = asking();
+        let out = stubs.e2sp(&ssl);
+        let result = updated(&out);
+        assert_eq!(endings(&result), [("ssl", "unchanged")]);
+        assert_eq!(webroot_of(&site).as_deref(), Some(CHALLENGE_ROOT));
+        let asked = stubs.0.path().join("asked").exists();
+        assert_eq!((moves(&out), asked), (is_left, is_left));
+    }
+
+    // Another way to prove the domain is somebody else's choice.
+    set_webroot_line(&site, "Le_Webroot='dns_cf'");
+    updated(&e2sp(&ssl));
+    assert_eq!(webroot_of(&site).as_deref(), Some("dns_cf"));
+
+    // The config of an older e2sp must not get such a registration. The site can
+    // make nginx's answer look right.
+    let current = std::fs::read_to_string(config_of(&site)).unwrap();
+    let https = &current[current.find("######E2SP-HTTPS").unwrap()..];
+    let mixed = format!("{}\n{https}", legacy_config_of(&site, "8.5"));
+    load_config(&site, &mixed);
+    set_webroot_line(&site, &format!("Le_Webroot='{root}'"));
+    std::fs::create_dir(format!("{root}/.well-known")).unwrap();
+    let outside = format!("{CHALLENGE_ROOT}/.well-known/acme-challenge");
+    let link = format!("{root}/.well-known/acme-challenge");
+    std::os::unix::fs::symlink(outside, link).unwrap();
+    updated(&e2sp(&ssl));
+    assert_eq!(webroot_of(&site).as_ref(), Some(&root));
+    assert_eq!(std::fs::read_to_string(config_of(&site)).unwrap(), mixed);
+}
+
+/// The command printed for a setup that was skipped because nginx did not load the
+/// HTTPS block finishes the renewals, too.
+#[test]
+#[ignore]
+fn update_setup_after_a_failed_reload_settles_the_renewals_as_root() {
+    let _root = root_test_lock();
+    if !may_run("update_setup_after_a_failed_reload_settles_the_renewals_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-rerun.e2sp.test");
+    respawn_wordpress(&site);
+    load_config(&site, &legacy_config_of(&site, "8.5"));
+    register_with_site_directory(&site, &[]);
+    let _wp_cli = SimulatedWpCli::install();
+    let args = update_args(&site, &["--ssl", "--setup"]);
+    let out = last_reload_fails().e2sp(&args);
+    let (error, _) = failed(&out, "nginx_reload_failed", "partial");
+    let command = format!("Run: sudo e2sp update {} --ssl --setup", site.0);
+    assert!(log(&out).contains(&command), "{out:?}");
+    recover(&error);
+    let result = updated(&e2sp(&args));
+    assert_eq!(
+        endings(&result),
+        [("ssl", "unchanged"), ("setup", "changed")]
+    );
+    assert_site(&result, &format!("https://{}", site.0), "8.5", true);
+    assert_eq!(webroot_of(&site).as_deref(), Some(CHALLENGE_ROOT));
+}
+
 /// An edited config is never changed: refused with the lines to add, and once a
 /// person has added them it works.
 #[test]
