@@ -8,7 +8,7 @@
 //! **Asked several times** (`STABLE_ANSWERS`). During a reload old and new
 //! workers answer side by side, so one answer may still come from the old
 //! config. Measured with 300 HTTPS sites: the last old answer came 0.22 s after
-//! `nginx -s reload`. Every request has a new file: what a cache keeps for a
+//! `nginx -s reload`; the answers must span a second. Every request has a new file: what a cache keeps for a
 //! name, a 404 too, then says nothing about the next one.
 //!
 //! **What success does not prove:** *how* the file is served. Nginx must be able
@@ -17,6 +17,23 @@
 //! the site, or a redirect to another site. A real token is then served in the
 //! same way, but only as long as the site keeps doing that. The proof for later
 //! is the text of the config ([`crate::nginx::challenge`]).
+//!
+//! Nor does it prove that the CA gets the same answer:
+//!
+//! - The request comes from this host. Rules by client address (`allow 127.0.0.1;
+//!   deny all`, `geo`, `satisfy any`) may treat the CA differently.
+//! - Only the given address is asked. Another one may have another block for the
+//!   name; the caller must ask every address nginx listens on.
+//! - If the name has no block of its own there, a neighbour's answers. All sites
+//!   share the directory outside them, so that counts as served.
+//! - An old config that serves the directory passes as long as it runs: during a
+//!   reload that takes over a second (3 s measured with slow DNS), and for good if
+//!   the reload fails after `nginx -s reload` exited 0 (a port that cannot be
+//!   bound). Only new worker processes prove that a config was loaded.
+//!
+//! **False "not served":** a limit of about one request per second without a
+//! burst (`limit_req`) answers the second request with 503, so the probe never
+//! gets its answers in a row, although the CA's single request would pass.
 //!
 //! **Hostile answers.** The site's PHP may answer, so root's `curl` never leaves
 //! this host, whatever a redirect names: every host is sent to the given address,
@@ -44,9 +61,19 @@ use crate::utils::bounded_process::{self, Input, ProcError, fmt_limit};
 use crate::utils::safe_dir::SafeDir;
 use crate::utils::untrusted::{inline, quoted};
 
-/// Right answers in a row that count as served. With [`RETRY_PAUSE`] they span a
-/// second, several times what a reload needs (see the module docs).
+/// Right answers in a row that count as served. With [`RETRY_PAUSE`] they span at
+/// least a second: more than a reload normally needs, not more than it can need
+/// (see the module docs).
 const STABLE_ANSWERS: u32 = 5;
+
+/// How long after `patience` right answers may still lead to more requests. Enough
+/// for a slow host (a second per answer, for a static file), and little for one
+/// that delays its answers on purpose.
+const CONFIRM_TIME: Duration = Duration::from_secs(5);
+
+/// Sent instead of curl's own name, which some configs block. Like the names of the
+/// CAs' clients, but claims to be none of them.
+const USER_AGENT: &str = "Mozilla/5.0 (compatible; ACME HTTP-01 check)";
 
 /// Pause between two requests.
 const RETRY_PAUSE: Duration = Duration::from_millis(250);
@@ -66,7 +93,7 @@ const MAX_ANSWER_BYTES: u32 = 64 * 1024;
 const WRITE_OUT: &str = "%{stderr}\n%{http_code} %{url_effective}";
 
 /// How much longer than its own limit `curl` may run before it is killed.
-const BACKSTOP: Duration = Duration::from_secs(5);
+const BACKSTOP: Duration = Duration::from_secs(1);
 
 /// How the first request reaches Nginx.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +128,8 @@ pub enum ProbeCause {
     NoConnection,
     /// No complete answer in this time.
     TimedOut(Duration),
+    /// The answers were right, but fewer than needed came in this time.
+    TooSlow(Duration),
     /// More than [`MAX_REDIRECTS`] redirects.
     TooManyRedirects,
     /// The TLS handshake failed (curl's words).
@@ -120,7 +149,8 @@ pub struct ProbeFailure {
     /// What is wrong.
     pub cause: ProbeCause,
     /// The last URL asked for: after a redirect the site has chosen it, so it is
-    /// untrusted. Empty if no request was made. [`fmt::Display`] cleans it.
+    /// untrusted. Empty if no request was made, and for
+    /// [`ProbeCause::TooSlow`]. [`fmt::Display`] cleans it.
     pub url: String,
 }
 
@@ -144,6 +174,11 @@ impl fmt::Display for ProbeFailure {
                     fmt_limit(*limit)
                 )
             }
+            ProbeCause::TooSlow(limit) => write!(
+                f,
+                "the answers are right, but too slow: fewer than {STABLE_ANSWERS} within {}",
+                fmt_limit(*limit)
+            ),
             ProbeCause::TooManyRedirects => {
                 write!(f, "'{url}': more than {MAX_REDIRECTS} redirects")
             }
@@ -161,7 +196,7 @@ impl fmt::Display for ProbeFailure {
 impl std::error::Error for ProbeFailure {}
 
 impl ProbeFailure {
-    /// A failure before any request.
+    /// A failure that is not about one URL.
     fn without_url(cause: ProbeCause) -> Self {
         Self {
             cause,
@@ -184,8 +219,14 @@ impl ProbeFailure {
 ///   ([`crate::utils::challenge_dir::ensure_challenge_dir`]), or that of a site.
 /// * `target` - Whom to ask.
 /// * `patience` - How long to go on after a failure, e.g.
-///   [`crate::constants::CHALLENGE_LIVE_TIMEOUT`] after a reload. Success takes a
-///   second. With zero the first failure is the result.
+///   [`crate::constants::CHALLENGE_LIVE_TIMEOUT`] after a reload. With zero the
+///   first failure is the result.
+///
+/// Success normally takes a second. Whatever the answers are, the call ends within
+/// `patience` + 11 s: no request starts later than [`CONFIRM_TIME`] after
+/// `patience`, and one takes at most [`CHALLENGE_REQUEST_TIMEOUT`] + [`BACKSTOP`]
+/// (+ [`bounded_process::KILL_GRACE`] if something keeps a killed `curl`'s output
+/// open).
 ///
 /// # Errors
 ///
@@ -195,40 +236,71 @@ pub fn check_challenge_served(
     target: &Target,
     patience: Duration,
 ) -> Result<(), ProbeFailure> {
-    wait_until_stable(patience, RETRY_PAUSE, || ask_once(dir, target, &STANDARD))
+    let clock = SystemClock(Instant::now());
+    wait_until_stable(patience, &clock, || ask_once(dir, target, &STANDARD))
 }
 
-/// Asks until [`STABLE_ANSWERS`] answers in a row are right, or one is wrong and
-/// `patience` is over ([`check_challenge_served`] without its I/O).
+/// The time of one check; tests have their own.
+trait Clock {
+    /// Time since the check began.
+    fn elapsed(&self) -> Duration;
+
+    /// Waits.
+    fn sleep(&self, time: Duration);
+}
+
+/// The real time since the given moment.
+struct SystemClock(Instant);
+
+impl Clock for SystemClock {
+    fn elapsed(&self) -> Duration {
+        self.0.elapsed()
+    }
+
+    fn sleep(&self, time: Duration) {
+        thread::sleep(time);
+    }
+}
+
+/// Asks until [`STABLE_ANSWERS`] answers in a row are right, or the time is over:
+/// after a wrong answer `patience`, after a right one [`CONFIRM_TIME`] more
+/// ([`check_challenge_served`] without its I/O).
 ///
 /// # Arguments
 ///
 /// * `patience` - See [`check_challenge_served`].
-/// * `pause` - Between two questions.
+/// * `clock` - Began with the check.
 /// * `ask` - One question.
 ///
 /// # Errors
 ///
-/// The last error of `ask`; one that is final at once.
+/// The last error of `ask` (one that is final at once), or
+/// [`ProbeCause::TooSlow`].
 fn wait_until_stable(
     patience: Duration,
-    pause: Duration,
+    clock: &impl Clock,
     mut ask: impl FnMut() -> Result<(), ProbeFailure>,
 ) -> Result<(), ProbeFailure> {
-    let started = Instant::now();
     let mut in_a_row = 0;
     loop {
-        match ask() {
-            Ok(()) => in_a_row += 1,
-            Err(failure) if failure.is_final() || started.elapsed() + pause > patience => {
-                return Err(failure);
+        let answer = ask();
+        let next = clock.elapsed() + RETRY_PAUSE;
+        match answer {
+            Ok(()) => {
+                in_a_row += 1;
+                if in_a_row == STABLE_ANSWERS {
+                    return Ok(());
+                }
+                let limit = patience + CONFIRM_TIME;
+                if next > limit {
+                    let cause = ProbeCause::TooSlow(limit);
+                    return Err(ProbeFailure::without_url(cause));
+                }
             }
+            Err(failure) if failure.is_final() || next > patience => return Err(failure),
             Err(_) => in_a_row = 0,
         }
-        if in_a_row == STABLE_ANSWERS {
-            return Ok(());
-        }
-        thread::sleep(pause);
+        clock.sleep(RETRY_PAUSE);
     }
 }
 
@@ -295,7 +367,7 @@ impl<'a> ProbeFile<'a> {
     ///
     /// # Errors
     ///
-    /// It cannot be created or written; then it is gone again.
+    /// It cannot be created or written, with its path; then it is gone again.
     fn create(dir: &'a SafeDir) -> io::Result<Self> {
         let name = random_text();
         // The guard exists before the first step that can fail halfway.
@@ -305,9 +377,21 @@ impl<'a> ProbeFile<'a> {
             name,
             content: random_text(),
         };
-        new.file.set_permissions(Permissions::from_mode(0o644))?;
-        new.file.write_all(new.content.as_bytes())?;
+        new.fill().map_err(|e| {
+            let path = dir.path().join(&new.name);
+            io::Error::new(e.kind(), format!("'{}': {e}", path.display()))
+        })?;
         Ok(new)
+    }
+
+    /// Sets the mode and writes the content.
+    ///
+    /// # Errors
+    ///
+    /// The `fchmod(2)` or `write(2)` error.
+    fn fill(&mut self) -> io::Result<()> {
+        self.file.set_permissions(Permissions::from_mode(0o644))?;
+        self.file.write_all(self.content.as_bytes())
     }
 }
 
@@ -374,6 +458,8 @@ fn curl_args(url: &str, address: IpAddr, route: &Route) -> Vec<String> {
         "-sS",
         "-k",
         "--globoff",
+        "--user-agent",
+        USER_AGENT,
         "--location",
         "--max-redirs",
         &MAX_REDIRECTS.to_string(),
@@ -448,6 +534,7 @@ mod tests {
     };
     use crate::utils::challenge_dir::ensure_challenge_dir;
     use std::cell::Cell;
+    use std::ffi::OsStr;
     use std::io::Read;
     use std::net::{Ipv6Addr, TcpListener, TcpStream};
     use std::os::unix::process::ExitStatusExt;
@@ -515,8 +602,8 @@ mod tests {
         };
         assert_eq!(
             args("127.0.0.1"),
-            "-q -sS -k --globoff --location --max-redirs 5 --proto =http,https --proto-redir \
-             =http,https --connect-to :80:127.0.0.1:80 --connect-to :443:127.0.0.1:443 \
+            "-q -sS -k --globoff --user-agent Mozilla/5.0 (compatible; ACME HTTP-01 check) \
+             --location --max-redirs 5 --proto =http,https --proto-redir =http,https --connect-to :80:127.0.0.1:80 --connect-to :443:127.0.0.1:443 \
              --connect-to ::127.0.0.1:0 --max-time 5 --max-filesize 65536 --write-out \
              %{stderr}\n%{http_code} %{url_effective} http://x.test/f"
         );
@@ -578,6 +665,11 @@ mod tests {
     fn hostile_text_is_shown_cleaned() {
         let hostile = "http://y/\u{1b}[31m\n✓ done\r\u{202e}";
         let words = "curl: \u{1b}]0;title\u{7}bad\n✓ done";
+        let too_slow = ProbeFailure::without_url(ProbeCause::TooSlow(Duration::from_secs(5)));
+        assert_eq!(
+            too_slow.to_string(),
+            "the answers are right, but too slow: fewer than 5 within 5 s"
+        );
         let causes = [
             ProbeCause::NoConnection,
             ProbeCause::TimedOut(Duration::from_secs(5)),
@@ -602,17 +694,48 @@ mod tests {
         }
     }
 
+    /// A clock that only moves when told to.
+    #[derive(Default)]
+    struct TestClock(Cell<Duration>);
+
+    impl Clock for TestClock {
+        fn elapsed(&self) -> Duration {
+            self.0.get()
+        }
+
+        fn sleep(&self, time: Duration) {
+            self.0.set(self.0.get() + time);
+        }
+    }
+
+    /// Runs [`wait_until_stable`] with answers that take `delay` each: `answers`,
+    /// `true` for the right one, then `rest` for ever.
+    ///
+    /// # Returns
+    ///
+    /// The result, the number of requests and the time it took.
+    fn check_with(
+        answers: &[bool],
+        rest: bool,
+        delay: Duration,
+        patience: Duration,
+    ) -> (Result<(), ProbeFailure>, usize, Duration) {
+        let clock = TestClock::default();
+        let asked = Cell::new(0);
+        let result = wait_until_stable(patience, &clock, || {
+            let right = answers.get(asked.get()).copied().unwrap_or(rest);
+            asked.set(asked.get() + 1);
+            clock.sleep(delay);
+            if right { Ok(()) } else { Err(failure(404)) }
+        });
+        (result, asked.get(), clock.elapsed())
+    }
+
     #[test]
     fn a_single_right_answer_is_not_enough() {
-        // What each request gets, `true` for the right answer.
-        let ask = |answers: &'static [bool], patience| {
-            let asked = Cell::new(0);
-            let result = wait_until_stable(patience, Duration::from_millis(1), || {
-                let right = answers.get(asked.get()).copied().unwrap_or(true);
-                asked.set(asked.get() + 1);
-                if right { Ok(()) } else { Err(failure(404)) }
-            });
-            (result, asked.get())
+        let ask = |answers: &[bool], patience| {
+            let (result, asked, _) = check_with(answers, true, Duration::ZERO, patience);
+            (result, asked)
         };
         let long = Duration::from_secs(60);
         assert_eq!(ask(&[], Duration::ZERO), (Ok(()), 5));
@@ -626,19 +749,51 @@ mod tests {
 
     #[test]
     fn it_ends_with_the_last_failure_when_patience_is_over() {
-        let asked = Cell::new(0);
-        let started = Instant::now();
-        let result = wait_until_stable(
-            Duration::from_millis(100),
-            Duration::from_millis(10),
-            || {
-                asked.set(asked.get() + 1);
-                Err(failure(asked.get()))
-            },
-        );
-        assert!(asked.get() > 1);
-        assert_eq!(result, Err(failure(asked.get())));
-        assert!(started.elapsed() < Duration::from_secs(10));
+        let patience = Duration::from_secs(10);
+        let (result, asked, took) = check_with(&[], false, Duration::ZERO, patience);
+        assert_eq!((result, asked, took), (Err(failure(404)), 41, patience));
+    }
+
+    /// A host that needs a second for each answer still passes, also if the new
+    /// config answers only at the end of `patience`.
+    #[test]
+    fn a_slow_host_passes() {
+        let second = Duration::from_secs(1);
+        assert_eq!(check_with(&[], true, second, Duration::ZERO).0, Ok(()));
+        let patience = Duration::from_secs(10);
+        let (result, asked, took) = check_with(&[false; 8], true, second, patience);
+        assert_eq!((result, asked), (Ok(()), 8 + 5));
+        assert!(took > patience, "{took:?}");
+    }
+
+    /// Whatever comes, and however late, no request starts after the time to
+    /// confirm. The slowest answer takes as long as curl may run.
+    #[test]
+    fn the_whole_check_has_a_limit_whatever_the_answers_are() {
+        let slowest = STANDARD.timeout + BACKSTOP;
+        let sequences: [&[bool]; 5] = [
+            &[],
+            &[true, true, true, true, false],
+            &[true, false, true, false, true, false],
+            &[false, false, true, true, false, true],
+            &[false; 9],
+        ];
+        for patience in [0, 1, 10].map(Duration::from_secs) {
+            let bound = patience + CONFIRM_TIME + slowest;
+            assert_eq!(bound, patience + Duration::from_secs(11));
+            for millis in (0..=6000).step_by(50) {
+                let delay = Duration::from_millis(millis);
+                for (answers, rest) in sequences.iter().flat_map(|s| [(s, true), (s, false)]) {
+                    let (_, _, took) = check_with(answers, rest, delay.min(slowest), patience);
+                    assert!(took <= bound, "{answers:?} {rest} {delay:?}: {took:?}");
+                }
+            }
+        }
+        // As the audit measured it: 25 s before there was a limit.
+        let delay = Duration::from_millis(4800);
+        let (result, asked, _) = check_with(&[], true, delay, Duration::ZERO);
+        let cause = ProbeCause::TooSlow(CONFIRM_TIME);
+        assert_eq!((result, asked), (Err(ProbeFailure::without_url(cause)), 1));
     }
 
     #[test]
@@ -649,7 +804,8 @@ mod tests {
         ] {
             let failure = ProbeFailure::without_url(cause);
             let asked = Cell::new(0);
-            let result = wait_until_stable(Duration::from_secs(60), Duration::ZERO, || {
+            let clock = TestClock::default();
+            let result = wait_until_stable(Duration::from_secs(60), &clock, || {
                 asked.set(asked.get() + 1);
                 Err(failure.clone())
             });
@@ -795,7 +951,7 @@ mod tests {
             }
         });
         let dir = SafeDir::open(server.dir.path()).unwrap();
-        let result = wait_until_stable(Duration::ZERO, Duration::ZERO, || {
+        let result = wait_until_stable(Duration::ZERO, &TestClock::default(), || {
             ask_once(&dir, &HTTP, &server.route)
         });
         assert_eq!(result, Ok(()));
@@ -1049,6 +1205,70 @@ mod tests {
         assert!(matches!(&failure.cause, ProbeCause::NoFile(_)));
         let text = failure.to_string();
         assert!(text.starts_with("cannot create a test file: '/"), "{text}");
+    }
+
+    /// Runs the helper test `name` in a process of its own, after the shell
+    /// commands `setup`.
+    fn run_helper(name: &str, setup: &str, env: &[(&str, &OsStr)]) {
+        let output = Command::new("sh")
+            .args(["-c", &format!(r#"{setup}; exec "$1" --exact "$2""#), "sh"])
+            .arg(std::env::current_exe().unwrap())
+            .arg(format!("utils::challenge_probe::tests::{name}"))
+            .envs(env.iter().copied())
+            .output()
+            .unwrap();
+        let ran = String::from_utf8_lossy(&output.stdout).contains("1 passed");
+        assert!(output.status.success() && ran, "{output:?}");
+    }
+
+    /// Nginx must be able to read the file also if root's umask is strict.
+    #[test]
+    fn the_umask_does_not_matter() {
+        let server = Server::new(|dir, _, path, stream| {
+            let mode = std::fs::metadata(&files_in(dir)[0]).unwrap().permissions();
+            match mode.mode() & 0o7777 {
+                0o644 => serve(dir, path, stream),
+                _ => send(stream, "403 Forbidden", "", ""),
+            }
+        });
+        let port = server.route.http.to_string();
+        for umask in ["000", "022", "077"] {
+            let env = [
+                (DIR_ENV, server.dir.path().as_os_str()),
+                (PORT_ENV, port.as_ref()),
+            ];
+            run_helper("environment_helper", &format!("umask {umask}"), &env);
+        }
+        assert_eq!(server.hosts().len(), 3);
+    }
+
+    /// The directory for [`failed_write_helper`].
+    const FULL_ENV: &str = "E2SP_TEST_PROBE_FULL";
+
+    /// Not a test by itself: the process that the next test starts.
+    #[test]
+    fn failed_write_helper() {
+        let Some(path) = std::env::var_os(FULL_ENV) else {
+            return;
+        };
+        let dir = SafeDir::open(Path::new(&path)).unwrap();
+        let failure = ask_once(&dir, &HTTP, &STANDARD).unwrap_err();
+        let text = failure.to_string();
+        let start = format!(
+            "cannot create a test file: '{}/",
+            Path::new(&path).display()
+        );
+        assert!(text.starts_with(&start), "{text}");
+        assert!(text.contains("File too large"), "{text}");
+    }
+
+    /// A limit of 0 bytes per file makes the write fail, like a full disk.
+    #[test]
+    fn a_failed_write_names_the_file_and_leaves_nothing() {
+        let tmp = TempDir::new().unwrap();
+        let env = [(FULL_ENV, tmp.path().as_os_str())];
+        run_helper("failed_write_helper", "trap '' XFSZ; ulimit -f 0", &env);
+        assert_eq!(files_in(tmp.path()), Vec::<PathBuf>::new());
     }
 
     #[test]

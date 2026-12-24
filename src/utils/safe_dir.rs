@@ -129,6 +129,11 @@ impl SafeDir {
         Self::new(dir, path.to_path_buf(), None, trusted_uid)
     }
 
+    /// Where the directory was found, for messages only.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Checks that only root can have made or moved what is in here, on every
     /// level from `/` on.
     ///
