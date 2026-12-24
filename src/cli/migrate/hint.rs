@@ -72,7 +72,10 @@ fn warnings(
     let mut found = Vec::new();
     for conf in confs {
         let registered = Registered::read(vec![conf.clone()], &config.root);
-        let why = if registered.is_exposed() {
+        let why = if registered.stuck_outside {
+            let text = not_known(&config.site_name, &registered.stuck);
+            Some((WarningCode::ChallengeNotServed, text))
+        } else if registered.is_exposed() {
             let text = exposed(&config.site_name, &conf, &registered);
             Some((WarningCode::ChallengeDirExposed, text))
         } else if registered.outside {
@@ -88,14 +91,50 @@ fn warnings(
 
 /// The text about a registration that writes into an open directory, or may (pure).
 fn exposed(site: &str, conf: &Path, registered: &Registered) -> String {
-    let writes = if registered.stuck.is_empty() {
-        "writes"
+    if !registered.misplaced.is_empty() {
+        return misplaced(site, Some(conf));
+    }
+    let (writes, way_out) = if registered.stuck.is_empty() {
+        ("writes", "To end that")
     } else {
-        "may write"
+        ("may write", CANNOT_CHANGE)
     };
+    exposed_text(site, Some(conf), writes, way_out)
+}
+
+/// Why `migrate-acme` is named although it fails for the site: it says what to do.
+const CANNOT_CHANGE: &str = "e2sp cannot change that by itself. To see what to do";
+
+/// The text about a registration that writes into another open directory than that of the
+/// site (pure). `--ssl` uses it, too (`cli::renewal`).
+///
+/// # Arguments
+///
+/// * `site` - The site.
+/// * `conf` - The domain conf, if known.
+pub(in crate::cli) fn misplaced(site: &str, conf: Option<&Path>) -> String {
+    exposed_text(site, conf, "writes", CANNOT_CHANGE)
+}
+
+/// The text of [`exposed`] and [`misplaced`] (pure).
+fn exposed_text(site: &str, conf: Option<&Path>, writes: &str, way_out: &str) -> String {
+    let conf = conf.map_or(String::new(), |conf| format!(" ('{}')", conf.display()));
     format!(
-        "⚠ At every renewal of the certificate of '{site}' acme.sh {writes} into a directory where local users can redirect it ('{}'). To end that, run: sudo e2sp migrate-acme {site}",
-        conf.display()
+        "⚠ At every renewal of the certificate of '{site}' acme.sh {writes} into a directory where local users can redirect it{conf}. {way_out}, run: sudo e2sp migrate-acme {site}"
+    )
+}
+
+/// The text about a registration that writes outside the sites, but has a name that
+/// Nginx cannot be asked for, e.g. `*.a.test` (pure).
+///
+/// # Arguments
+///
+/// * `site` - The site.
+/// * `why` - [`Registered::stuck`].
+fn not_known(site: &str, why: &[String]) -> String {
+    format!(
+        "⚠ Renewals of the certificate of '{site}' may fail: {}. e2sp cannot change that. To check it again, run: sudo e2sp migrate-acme {site}",
+        why.join("; ")
     )
 }
 
@@ -221,18 +260,18 @@ mod tests {
         assert_eq!(codes(&old_config(), Doubt::Always, &[]), []);
     }
 
-    /// A registration in a form that e2sp cannot change may be harmless.
+    /// A registration in a form that e2sp cannot change may be harmless, and running
+    /// the command does not end it.
     #[test]
     fn the_text_says_no_more_than_is_known() {
         let edited = new_config().replacen("root /var/lib/e2sp/acme;", "root /srv;", 1);
         for (config, webroot, alt, says) in [
             (new_config(), ROOT, "no", " writes into"),
-            (
-                new_config(),
-                ACME_CHALLENGE_ROOT,
-                "*.a.test",
-                " may write into",
-            ),
+            (new_config(), ROOT, "no", ". To end that, run"),
+            (new_config(), ROOT, "*.a.test", " may write into"),
+            (new_config(), ROOT, "*.a.test", "cannot change that"),
+            (new_config(), "/var/www/html", "no", " writes into"),
+            (new_config(), "/var/www/html", "no", "cannot change that"),
             (
                 old_config(),
                 ACME_CHALLENGE_ROOT,
@@ -244,6 +283,22 @@ mod tests {
             let (_dir, config, confs) = site(&config, &[(webroot, alt)]);
             let found = warnings(&config, Doubt::Always, confs);
             assert!(found[0].2.contains(says), "{found:?}");
+        }
+    }
+
+    /// Nothing is exposed then, but nobody can tell whether renewals work.
+    #[test]
+    fn a_registration_outside_with_a_name_nobody_can_ask_for_is_in_doubt() {
+        for doubt in [Doubt::Always, Doubt::IfOld] {
+            for alt in ["*.a.test", "it's"] {
+                let outside = [(ACME_CHALLENGE_ROOT, alt)];
+                let found = codes(&new_config(), doubt, &outside);
+                assert_eq!(found, [ChallengeNotServed], "{alt}");
+                let (_dir, config, confs) = site(&new_config(), &outside);
+                let text = &warnings(&config, doubt, confs)[0].2;
+                assert!(text.contains(" may fail: '"), "{text}");
+                assert!(!text.contains("redirect"), "{text}");
+            }
         }
     }
 

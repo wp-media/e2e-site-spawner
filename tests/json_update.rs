@@ -1547,6 +1547,14 @@ fn a_repeated_ssl_names_the_migration_that_a_site_needs_as_root() {
     let current = legacy_https_to_current(&site);
     load_config(&site, &current.replace("# Serve ACME challenges", "# mine"));
     ssl_of(None);
+
+    // Another open directory, with the current config: the same words as `activate`.
+    load_config(&site, &current);
+    set_webroot_line(&site, "Le_Webroot='/var/www/html'");
+    let told = document(&ssl_of(Some("challenge_dir_exposed"))).warnings;
+    let activate = e2sp(&["activate", site.0, "--json"]);
+    let activate: serde_json::Value = serde_json::from_slice(&activate.stdout).unwrap();
+    assert_eq!(activate["warnings"][0]["message"], *told[0].message);
 }
 
 /// Has e2sp bring the config of `site` up to date; its text.

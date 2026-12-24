@@ -20,6 +20,8 @@ pub(super) struct Registered {
     pub(super) names: BTreeSet<String>,
     /// Why one that e2sp should move or check cannot be: lines for people.
     pub(super) stuck: Vec<String>,
+    /// One of [`Self::stuck`] has the directory outside the sites, so it exposes nothing.
+    pub(super) stuck_outside: bool,
     /// Those that write into another directory below [`open_dir`]: lines for people.
     pub(super) misplaced: Vec<String>,
     /// What was left alone, as it is somebody else's choice: lines for people.
@@ -90,6 +92,7 @@ impl Registered {
             Ok(names) => self.names.extend(names),
             Err(why) => {
                 self.stuck.push(format!("'{file}': {why}"));
+                self.stuck_outside |= webroot.is_none();
                 return;
             }
         }
@@ -107,7 +110,7 @@ pub(super) fn open_dir() -> &'static Path {
 }
 
 /// Whether a domain conf names a webroot in [`open_dir`], in whatever form (pure).
-pub(super) fn writes_into_open_dir(conf: &str) -> bool {
+pub(in crate::cli) fn writes_into_open_dir(conf: &str) -> bool {
     acme_conf::webroot_dirs(conf).any(|dir| Path::new(&dir).starts_with(open_dir()))
 }
 
@@ -149,10 +152,10 @@ fn checked_names(conf: &str) -> Result<Vec<String>, String> {
 mod tests {
     use super::*;
     use crate::constants::ACME_CHALLENGE_ROOT;
+    use std::fs;
     use tempfile::TempDir;
 
     const SITE: &str = "/var/www/html/a.test";
-    use std::fs;
 
     /// The registrations with these webroots and other names.
     fn registered(confs: &[(&str, &str)]) -> Registered {
@@ -223,6 +226,7 @@ mod tests {
             assert!(found.stuck[0].contains(says), "{:?}", found.stuck);
             assert!(found.is_exposed() && !found.is_empty());
             assert!(found.to_move.is_empty() && !found.outside);
+            assert_eq!(found.stuck_outside, webroot == ACME_CHALLENGE_ROOT);
         }
     }
 

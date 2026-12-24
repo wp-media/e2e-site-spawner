@@ -9,7 +9,7 @@
 
 pub(super) mod hint;
 mod last_look;
-mod registered;
+pub(super) mod registered;
 mod site;
 mod steps;
 

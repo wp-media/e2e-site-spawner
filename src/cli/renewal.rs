@@ -13,16 +13,17 @@
 //! - What is not as it should be is a warning: the site works, and nothing is
 //!   reverted.
 //! - A registration with any other webroot belongs to somebody else's setup and is
-//!   left alone. That is a warning if it names the site directory in another form;
-//!   also if it is a directory, or empty, and no other registration renews the
-//!   certificate.
+//!   left alone. That is a warning if it names the site directory in another form, or
+//!   another directory that is open to local users; also if it is any other directory,
+//!   or empty, and no other registration renews the certificate.
 
 use std::cell::LazyCell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::cli::migrate::hint::warn_if_left_to_migration;
+use crate::cli::migrate::hint::{misplaced, warn_if_left_to_migration};
+use crate::cli::migrate::registered::writes_into_open_dir;
 use crate::cli::outcome::WarningCode;
 use crate::constants::{ACME_CHALLENGE_ROOT, CHALLENGE_LIVE_TIMEOUT};
 use crate::nginx::challenge::{ChallengeLocations, lines_to_add};
@@ -49,6 +50,9 @@ enum Concern {
     /// They write into a directory of somebody else's setup (its webroot). Whether
     /// Nginx serves that for this site was not checked.
     Foreign(String),
+    /// They write into another open directory than that of the site, which e2sp does not
+    /// change: it does not know what it is for.
+    Misplaced,
     /// They fail: acme.sh knows no way to prove the domain
     /// ([`acme_conf::lacks_validation`]).
     NoValidation,
@@ -68,8 +72,8 @@ impl Concern {
     /// * `site_name` - The site.
     /// * `conf` - The registration, if known. There can be two.
     fn warning(&self, site_name: &str, conf: Option<&Path>) -> (WarningCode, String) {
-        let conf = conf.map_or(String::new(), |conf| format!(" ('{}')", conf.display()));
-        let renewals = format!("⚠ Renewals of the certificate of '{site_name}'{conf}");
+        let file = conf.map_or(String::new(), |conf| format!(" ('{}')", conf.display()));
+        let renewals = format!("⚠ Renewals of the certificate of '{site_name}'{file}");
         match self {
             Self::Exposed(why) => (
                 WarningCode::ChallengeDirExposed,
@@ -94,6 +98,7 @@ impl Concern {
                     inline(webroot)
                 ),
             ),
+            Self::Misplaced => (WarningCode::ChallengeDirExposed, misplaced(site_name, conf)),
             Self::NoValidation => (
                 WarningCode::ChallengeNotServed,
                 format!(
@@ -348,6 +353,9 @@ fn settle(
             Ok(Settled::of(served, true))
         }
         Webroot::InSiteOtherwise => Err(Concern::Exposed(OTHER_FORM.to_string())),
+        Webroot::Foreign(_) | Webroot::NoDirectory if writes_into_open_dir(&text) => {
+            Err(Concern::Misplaced)
+        }
         Webroot::Missing => Ok(Settled::left_alone(Concern::NoValidation)),
         Webroot::Foreign(webroot) => Ok(Settled::left_alone(Concern::Foreign(webroot.into()))),
         Webroot::NoDirectory => Ok(Settled::default()),
@@ -586,7 +594,7 @@ mod tests {
     fn somebody_elses_webroot_is_left_alone() {
         for (webroot, is_directory) in [
             ("/srv/x", true),
-            ("/var/www/html/a.test.old,/srv/x", true),
+            ("/srv/a.test.old,/srv/x", true),
             ("dns_cf", false),
             ("no", false),
         ] {
@@ -600,6 +608,38 @@ mod tests {
             assert_eq!(settled, Ok(expected), "{webroot}");
             assert_eq!(fs::read_to_string(&path).unwrap(), before);
         }
+    }
+
+    /// Local users can redirect what acme.sh writes there as well. `activate` says the
+    /// same (`cli::migrate::hint`).
+    #[test]
+    fn another_open_directory_is_told_as_exposed() {
+        for lines in [
+            "Le_Webroot='/var/www/html'",
+            "Le_Webroot='/var/www/html/a.test.old,/srv/x'",
+            "Le_Webroot=\"/var/www/html/b.test\"",
+        ] {
+            for extent in [Extent::Every, Extent::LeftOver] {
+                let dir = TempDir::new().unwrap();
+                let path = dir.path().join("a.test.conf");
+                fs::write(&path, lines).unwrap();
+                let settled = super::settle(&path, SITE, extent, |_| no_probe());
+                assert_eq!(settled, Err(Concern::Misplaced), "{lines}");
+                assert_eq!(fs::read_to_string(&path).unwrap(), lines);
+            }
+        }
+        let conf = Path::new("/acme/a.conf");
+        let (code, text) = Concern::Misplaced.warning("a.test", Some(conf));
+        assert_eq!(code, WarningCode::ChallengeDirExposed);
+        assert!(text.contains("('/acme/a.conf')"), "{text}");
+        assert!(
+            text.ends_with("run: sudo e2sp migrate-acme a.test"),
+            "{text}"
+        );
+        // Also next to one that is in order: acme.sh goes on writing.
+        let settled = [Settled::left_alone(Concern::Misplaced), Settled::default()];
+        let settled = settled.map(|s| (conf.to_path_buf(), s)).into();
+        assert_eq!(concerns(settled).len(), 1);
     }
 
     /// acme.sh cannot renew it, and only its log says so.

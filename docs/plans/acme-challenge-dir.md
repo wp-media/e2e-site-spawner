@@ -265,9 +265,14 @@ Added after the audit of P5.1 (each reproduced, root test):
   | Command | `challenge_dir_exposed` | `challenge_not_served` |
   |---|---|---|
   | `activate`, also of an active site | a record names an open directory | the record names the new one, and the config proves nothing |
+  | `update --ssl`, HTTPS there, config current (`cli::renewal`) | the same, but the site directory is moved out if it can be | nginx was asked for that, and serves neither directory |
   | `update --ssl`, HTTPS there, config older or edited | the same | the same, only if the lines are those of an older e2sp: an edited config may have been moved after nginx was asked |
 
-  Accepted: `activate` of a site whose edited config works warns each time, as nobody asks nginx.
+  A record that names the new directory and a name that nginx cannot be asked for (`*.x`) exposes nothing: `challenge_not_served`. "To end that, run" only if the command can change the record.
+
+  acme.sh's files are read without waiting and up to 1 MiB (`acme_conf::read`): a FIFO as `account.conf` held up `activate`, with the lock of the host.
+
+  Accepted: `activate` of a site whose edited config works warns each time, as nobody asks nginx (README).
 - README: upgrade step, leftover token, no way back to an older e2sp.
 
 ## Risks
