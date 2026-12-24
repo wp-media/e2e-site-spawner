@@ -34,6 +34,15 @@ impl KeyType {
         format!("{acme} {}", self.args("--remove", site_name).join(" "))
     }
 
+    /// The command that renews this certificate now, due or not, for a shell.
+    /// Arguments: see [`Self::removal_command`].
+    pub fn renewal_command(self, acme: &str, site_name: &str) -> String {
+        format!(
+            "{acme} {} --force",
+            self.args("--renew", site_name).join(" ")
+        )
+    }
+
     /// The arguments of the acme.sh `command` on this certificate.
     fn args<'a>(self, command: &'a str, site_name: &'a str) -> Vec<&'a str> {
         let mut args = vec![command, "-d", site_name];
@@ -166,6 +175,12 @@ mod tests {
         let command = |key: KeyType| key.removal_command("/x/acme.sh", "a.test");
         assert_eq!(command(KeyType::Rsa), "/x/acme.sh --remove -d a.test");
         assert_eq!(command(KeyType::Ecc), "/x/acme.sh --remove -d a.test --ecc");
+        let renew = |key: KeyType| key.renewal_command("acme.sh", "a.test");
+        assert_eq!(renew(KeyType::Rsa), "acme.sh --renew -d a.test --force");
+        assert_eq!(
+            renew(KeyType::Ecc),
+            "acme.sh --renew -d a.test --ecc --force"
+        );
     }
 
     /// Every combination of what was there before and what the run adds.
