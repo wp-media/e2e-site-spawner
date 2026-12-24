@@ -34,9 +34,10 @@ use crate::utils::wp_setup::{
     WpSetupError, complete_admin_steps, is_installed_before, plan_completion, plan_setup,
     restore_roles_step, run_plan_tracking, set_non_admin_role_step, setup_scheme,
 };
+use crate::utils::wp_tables::find_users;
 
 use super::end::{EndedSetup, SetupEnd};
-use super::incomplete::{Target, refine};
+use super::incomplete::{Target, check_users, refine};
 use super::{
     LoginOutput, PreparedSetup, SetupCommand, announce_setup, non_admin_lines, password_text,
     prepare_setup, print_setup_done, print_setup_summary, role_line, setup_failure_lines,
@@ -107,7 +108,7 @@ pub fn prepare_update_setup(
             site_root,
             then: "run the same e2sp command again.",
         };
-        let progress = check_target(&prepared.cli, has_config, &plan, target)
+        let progress = check_target(&prepared, has_config, &plan, target)
             .map_err(|refusal| refusal.into_error(command))?;
         prepared.interrupted = progress == Progress::Interrupted;
     }
@@ -178,7 +179,7 @@ enum Progress {
     /// Not installed.
     New,
     /// It counts as installed, but the site is still closed: an earlier setup was
-    /// interrupted, so parts may be missing, and nobody can have used it.
+    /// interrupted, so parts may be missing. Nobody but that setup has been in.
     Interrupted,
 }
 
@@ -245,24 +246,35 @@ fn inspect_setup_target(
 ///
 /// # Arguments
 ///
-/// * `cli` - The site's WP-CLI.
+/// * `setup` - The setup about to run.
 /// * `has_wp_config`, `plan` - See [`inspect_setup_target`].
 /// * `target` - The site.
 ///
 /// # Errors
 ///
-/// See [`inspect_setup_target`]; also `wordpress_incomplete`.
+/// See [`inspect_setup_target`]; also `wordpress_incomplete`, for an interrupted
+/// installation with other users, too ([`incomplete::check_users`](super::incomplete::check_users)).
 fn check_target(
-    cli: &WpCli,
+    setup: &PreparedSetup,
     has_wp_config: bool,
     plan: &[SetupStep],
     target: Target,
 ) -> Result<Progress, TargetRefusal> {
+    let cli = &setup.cli;
     let checked = inspect_setup_target(cli, has_wp_config, plan);
-    progress_of(checked, cli.is_closed()).map_err(|refusal| match refusal.code {
+    let progress = progress_of(checked, cli.is_closed()).map_err(|refusal| match refusal.code {
         ErrorCode::SetupPreflightFailed => refine(refusal, cli, target),
         _ => refusal,
-    })
+    })?;
+    if progress == Progress::Interrupted {
+        let users = find_users(cli);
+        check_users(
+            users.as_deref(),
+            setup.resolved.admin_user(),
+            target.site_name,
+        )?;
+    }
+    Ok(progress)
 }
 
 /// Whether `update --setup` may run after the update steps (pure, D13).
@@ -328,7 +340,7 @@ fn run_update_setup(
         error_line(&format!("✗ WordPress cannot be installed: {why}"));
         return (SetupEnd::Refused(ErrorCode::PhpUnavailable), Vec::new());
     }
-    let end = match check_target(cli, has_wp_config(site_root), &plan, target) {
+    let end = match check_target(setup, has_wp_config(site_root), &plan, target) {
         Ok(Progress::New) => apply_setup(cli, setup, &url, site_name, login, show),
         Ok(Progress::Interrupted) => {
             let plan = plan_completion(&setup.resolved, &url);

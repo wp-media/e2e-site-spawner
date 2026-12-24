@@ -447,6 +447,12 @@ switch ("$words[0] $words[1]") {
         }
         touch('installed');
         exit("Success: WordPress installed successfully.\n");
+    case 'db query':
+        if (str_contains($option, 'user_login')) {
+            // Nobody has used the administrator that `core install` has made.
+            exit(is_file('installed') ? "0\ttest\n" : '');
+        }
+        break;
     case 'option get':
         exit($read($option) . "\n");
     case 'option update':

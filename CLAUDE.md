@@ -65,7 +65,7 @@ src/
 │   ├── setup.rs             # --setup preflight, spawn setup run, summary, failure hints
 │   ├── setup/end.rs         # how update --setup ended → code, state, `installed`, reported logins (pure); the credentials rule
 │   ├── setup/update.rs      # update --setup: context, guards, re-run plan, manual-finish commands
-│   ├── setup/incomplete.rs  # an interrupted install blocks --setup: `wordpress_incomplete`, reset in `recovery` only if there is nothing but its empty tables
+│   ├── setup/incomplete.rs  # an interrupted install blocks --setup: `wordpress_incomplete`, reset in `recovery` only if there is nothing but its empty tables; unexpected users
 │   └── update_steps.rs      # update sub-steps and Records: outcome, code, state, lines of every part (pure data shared by update, https_urls and setup/update)
 ├── nginx/
 │   ├── command.rs           # run_nginx: every nginx command, bounded in time and output
@@ -110,7 +110,7 @@ src/
     ├── trust.rs             # root-trust rules (owner, no g/w-write, real dirs): config + acme.sh
     ├── untrusted.rs         # site/child output made safe to print (clean_line, quoted `    | ` blocks)
     ├── validators.rs        # RFC-1035 domain (site-name) validation
-    ├── wp_tables.rs         # does a database hold a WordPress without address, and is it proven empty? (bounded `wp db query`)
+    ├── wp_tables.rs         # does a database hold a WordPress without address, and is it proven empty? which users does it have? (bounded `wp db query`)
     ├── fpm.rs               # has a PHP-FPM run one script (FastCGI on its socket, no nginx), within a time limit
     ├── guard_probe.rs       # does every running PHP-FPM run the guard of wp_guard, not an older wp-config.php in OPcache?
     ├── wp_guard.rs          # with --setup: wp-config.php answers visitors with 503 until WordPress is installed; close, write the config, open; has_wp_config
@@ -183,6 +183,7 @@ outside the sites (open phases): `docs/plans/acme-challenge-dir.md`.
   `guard_probe::wait_until_closed` (PHP can still run the open file of a deleted site of
   that name), and only `RunStep::open_site`, right after the first step of the plan, opens
   it. Never close a site that was open. An installed WordPress on a closed site is
+  completed only if it has no user but the expected administrator, never used.
 - **Template substitution.** `NginxConfig::generate_config` fills the
   `!{{…}}!` placeholders. Add new placeholders in both the template asset and
   the generator together.

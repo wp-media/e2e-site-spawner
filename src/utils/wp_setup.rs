@@ -409,9 +409,10 @@ const COMPLETE_INSTALL_LABEL: &str = "finish the interrupted installation of Wor
 /// variables of [`complete_install_code`]; the password comes on stdin.
 ///
 /// `wp_install` adds whatever is missing, but would create the sample content twice,
-/// and leaves an existing user as it is.
+/// and leaves an existing user as it is. The password is stored with slashes, as
+/// `core install` does: WordPress adds them to what comes from the login form, too.
 const COMPLETE_INSTALL_PHP: &str = r#"
-$password = rtrim( stream_get_contents( STDIN ), "\n" );
+$password = wp_slash( rtrim( stream_get_contents( STDIN ), "\n" ) );
 foreach ( array( 'send_password_change_email', 'send_email_change_email' ) as $mail ) {
 	add_filter( $mail, '__return_false' );
 }
@@ -426,14 +427,17 @@ require_once ABSPATH . 'wp-admin/includes/upgrade.php';
 update_option( 'siteurl', $url );
 update_option( 'home', $url );
 $installed = wp_install( $title, $login, $email, true, '', $password );
-$updated = wp_update_user( array(
-	'ID' => $installed['user_id'],
-	'user_pass' => $password,
-	'user_email' => $email,
-	'role' => 'administrator',
-) );
-if ( is_wp_error( $updated ) ) {
-	WP_CLI::error( $updated->get_error_message() );
+$user = $installed['user_id'];
+if ( ! is_wp_error( $user ) ) {
+	$user = wp_update_user( array(
+		'ID' => $user,
+		'user_pass' => $password,
+		'user_email' => $email,
+		'role' => 'administrator',
+	) );
+}
+if ( is_wp_error( $user ) ) {
+	WP_CLI::error( $user->get_error_message() );
 }
 "#;
 
@@ -687,8 +691,9 @@ pub fn plan_setup(setup: &ResolvedSetup, url: &SiteUrl) -> Vec<SetupStep> {
 
 /// [`plan_setup`] for a site whose earlier setup was interrupted after WordPress
 /// counted as installed (pure): its first step completes the installation, with the
-/// administrator and the new password of `setup`. Only for a site that has been closed
-/// since it was made ([`crate::utils::wp_guard`]): else its users may be somebody's.
+/// administrator and the new password of `setup`. Only for a site that is closed
+/// ([`crate::utils::wp_guard`]) and has no other user than this administrator, never
+/// used ([`crate::utils::wp_tables::find_users`]).
 ///
 /// # Arguments
 ///

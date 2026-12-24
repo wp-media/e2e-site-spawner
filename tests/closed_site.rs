@@ -663,15 +663,181 @@ fn opened_site_that_php_keeps_closed_is_told_as_root() {
     assert_open_and_ours(&site);
 }
 
+/// Adds WordPress to `site` with `--setup`, whose `core install` works, but is reported
+/// as failed: the site stays closed, with a complete administrator `test`.
+fn interrupt_after_core_install(site: &Site) {
+    let script = format!(
+        "<?php\n\
+         $all = array_map('escapeshellarg', [PHP_BINARY, '{REAL_WP_CLI}', ...array_slice($argv, 1)]);\n\
+         passthru(implode(' ', $all), $status);\n\
+         $is_install = in_array('core', $argv, true) && in_array('install', $argv, true);\n\
+         if ($is_install && $status === 0) {{ fwrite(STDERR, \"Error: injected\\n\"); exit(1); }}\n\
+         exit($status);\n"
+    );
+    let _interrupted = FailingWpCli::replace(&script);
+    let out = e2sp(&["update", site.0, "--wp", "--setup"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(log(&out).contains(CLOSED_NOTE), "{out:?}");
+    assert_eq!(logins(site), "test");
+    assert_closed(site);
+}
+
 /// The logins of `site`, one per line.
 fn logins(site: &Site) -> String {
     wp_text(site, &["user", "list", "--field=user_login"])
+}
+
+/// Asserts that `out` refuses an interrupted installation and has not touched it.
+///
+/// # Returns
+///
+/// What it says.
+fn assert_not_completed(site: &Site, out: &Output, users: &str) -> String {
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let text = log(out);
+    assert!(text.contains("and not only by this setup"), "{text}");
+    assert_eq!(logins(site), users);
+    assert_closed(site);
+    text
 }
 
 /// Runs the shell `command`, which must work.
 fn sh(command: &str) {
     let out = Command::new("sh").args(["-c", command]).output().unwrap();
     assert!(out.status.success(), "{command}: {out:?}");
+}
+
+/// An interrupted setup is completed only by one with the same administrator. With
+/// another one e2sp names both ways out, and both work.
+#[test]
+#[ignore]
+fn interrupted_setup_of_another_profile_has_two_ways_out_as_root() {
+    let _root = root_test_lock();
+    if !e2e_image_or_skip(
+        "interrupted_setup_of_another_profile_has_two_ways_out_as_root",
+        WHY,
+    ) {
+        return;
+    }
+    // The first one with the same e-mail as the built-in profile, the second one not.
+    let profiles = "[profiles.same]\nadmin_user = \"boss\"\n\
+                    [profiles.other]\nadmin_user = \"boss\"\nadmin_email = \"boss@{site}\"\n";
+    let _config = TestFile::create(CONFIG, profiles);
+    let site = Site::fresh("closed-users.e2sp.test");
+    for (profile, starts_over) in [("same", false), ("other", true)] {
+        respawn_static(&site);
+        interrupt_after_core_install(&site);
+        let args = ["update", site.0, "--setup", "--profile", profile];
+        let text = assert_not_completed(&site, &e2sp(&args), "test");
+        assert!(text.contains("whose admin_user is 'test'"), "{text}");
+        assert!(text.contains(&format!("sudo e2sp delete {}", site.0)));
+        if starts_over {
+            assert!(e2sp(&["delete", site.0]).status.success());
+            let args = ["spawn", site.0, "--setup", "--profile", profile];
+            password_of(&e2sp(&args), "boss");
+            assert_eq!(logins(&site), "boss\nnon-admin");
+        } else {
+            password_of(&e2sp(&["update", site.0, "--setup"]), "test");
+            assert_open_and_ours(&site);
+        }
+    }
+}
+
+/// Somebody else was in: nothing is completed, whatever he has done, also under the
+/// login of the administrator. The way out is a new site.
+#[test]
+#[ignore]
+fn interrupted_setup_that_somebody_has_used_is_refused_as_root() {
+    let _root = root_test_lock();
+    if !e2e_image_or_skip(
+        "interrupted_setup_that_somebody_has_used_is_refused_as_root",
+        WHY,
+    ) {
+        return;
+    }
+    let site = Site::fresh("closed-users.e2sp.test");
+    let session = "WP_Session_Tokens::get_instance( 1 )->create( time() + 9999 );";
+    let forgotten = "is_string( get_password_reset_key( get_userdata( 1 ) ) ) || exit( 1 );";
+    for (used, undone) in [
+        (
+            &["eval", session][..],
+            &["user", "session", "destroy", "test", "--all"][..],
+        ),
+        (
+            &["user", "application-password", "create", "test", "x"],
+            &["user", "application-password", "delete", "test", "--all"],
+        ),
+        (&["eval", forgotten], &[]),
+        (
+            &[
+                "user",
+                "create",
+                "evil",
+                "evil@example.com",
+                "--role=administrator",
+            ],
+            &[],
+        ),
+    ] {
+        if !Path::new(&wp_config(&site)).exists() {
+            spawn_static(&site);
+            interrupt_after_core_install(&site);
+        }
+        wp_text(&site, used);
+        let out = e2sp(&["update", site.0, "--setup"]);
+        let users = if used.contains(&"evil") {
+            "evil\ntest"
+        } else {
+            "test"
+        };
+        let text = assert_not_completed(&site, &out, users);
+        assert!(text.contains("A person must look first"), "{text}");
+        let delete = format!("sudo e2sp delete {}", site.0);
+        assert!(text.contains(&delete), "{text}");
+        if undone.is_empty() {
+            assert!(e2sp(&["delete", site.0]).status.success());
+        } else {
+            wp_text(&site, undone);
+        }
+    }
+    password_of(&e2sp(&["spawn", site.0, "--setup"]), "test");
+    assert_open_and_ours(&site);
+}
+
+/// The login form accepts passwords with characters that PHP and WordPress quote, after
+/// a normal setup as well as after a completed one.
+#[test]
+#[ignore]
+fn passwords_with_quotes_work_after_every_setup_as_root() {
+    let _root = root_test_lock();
+    if !e2e_image_or_skip("passwords_with_quotes_work_after_every_setup_as_root", WHY) {
+        return;
+    }
+    let (admin, second) = (r#"It's a \back\ "q" $x 1"#, r#"\'\" \\ second's"#);
+    let profile = format!(
+        "[profiles.default]\nadmin_password = '''{admin}'''\nnon_admin_password = '''{second}'''\n"
+    );
+    let _config = TestFile::create(CONFIG, &profile);
+    let site = Site::fresh("closed-quotes.e2sp.test");
+    for interrupted in [false, true] {
+        respawn_static(&site);
+        if interrupted {
+            interrupt_after_core_install(&site);
+        }
+        let flags: &[&str] = if interrupted {
+            &["--setup"]
+        } else {
+            &["--wp", "--setup"]
+        };
+        let out = e2sp(&[&["update", site.0], flags].concat());
+        assert!(out.status.success(), "{out:?}");
+        let url = format!("http://{}", site.0);
+        assert!(can_log_in(&site, &url, "test", admin), "{interrupted}");
+        assert!(
+            can_log_in(&site, &url, "non-admin", second),
+            "{interrupted}"
+        );
+    }
 }
 
 /// `update --setup` of a site whose WordPress was added without `--setup`: whatever its
