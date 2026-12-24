@@ -229,7 +229,7 @@ Per site:
   - no `include` but the two of the template (its text is not seen);
   - no other config uses the site directory (`dir_use::dir_users`): one that serves the name from there renews it today although the site is deactivated.
 - **At the end:** read every registration again (race with cron) and scan `/root/.acme.sh`: a webroot under `/var/www` of something e2sp does not manage gets a warning, no change.
-- One failure does not stop the others; exit 1 at the end. No new site after 1200 s (`HOST_LOCK_WAIT` is 2400 s; check at compile time); the rest is `skipped`.
+- One failure does not stop the others; exit 1 at the end. No new site after 1200 s (`HOST_LOCK_WAIT` is 2470 s; check at compile time); the rest is `skipped`.
 
 | Stops at | Left behind | Renewal | e2sp does |
 |---|---|---|---|

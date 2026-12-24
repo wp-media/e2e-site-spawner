@@ -540,7 +540,7 @@ mod tests {
         build_cli().try_get_matches_from(std::iter::once("e2sp").chain(args.iter().copied()))
     }
 
-    /// Every subcommand with `--wait` waits 2400 s unless told otherwise, and
+    /// Every subcommand with `--wait` waits 2470 s unless told otherwise, and
     /// takes 0 to 86400 s.
     #[test]
     fn wait_has_a_default_and_limits_on_every_locking_command() {
@@ -551,7 +551,7 @@ mod tests {
                 assert_eq!(site_name(args), "x.com");
                 Ok::<_, clap::Error>(lock_wait(args).as_secs())
             };
-            assert_eq!(wait(&[]).unwrap(), 2400, "{command}");
+            assert_eq!(wait(&[]).unwrap(), 2470, "{command}");
             assert_eq!(wait(&["--wait", "0"]).unwrap(), 0);
             assert_eq!(wait(&["--wait=86400"]).unwrap(), 86_400);
             for bad in ["86401", "-1", "1.5", "5s", "", "99999999999999999999"] {

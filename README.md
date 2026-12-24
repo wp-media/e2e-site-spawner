@@ -127,7 +127,7 @@ Sites made by 0.1.2 work on without a change, unless their name has uppercase le
 | `spawn` of a WordPress site, or `update --wp`, if another site has the same database name (`a.b.com`, `a-b.com`), even one without a database or not e2sp's | done | refused, exit 1 |
 | `spawn` of a name that has only a `.conf.deactivated` | created | refused, exit 1 |
 | Name with uppercase letters | kept | lowercased; a site that has such a name is refused by every command: rename or remove it by hand |
-| Two runs at once | overlap | the second [waits](#several-runs-at-once), up to 2400 s |
+| Two runs at once | overlap | the second [waits](#several-runs-at-once), up to 2470 s |
 | `--ssl` that fails | acme.sh goes on renewing the domain | the domain is unregistered |
 | nginx hangs | e2sp hangs | exit 1 after 60 s |
 | Output that nobody reads (`\| head`) | stops the run, exit 101 | the run goes on |
@@ -177,7 +177,7 @@ Use `e2sp <command> --help` for command-specific usage text and examples.
 
 Runs that change something take turns, whatever site they are for. A run that finds another one active says so once on stderr, `Waiting for another e2sp run (pid 1234, spawn shop.example.com, running for 95 s)...`, and starts when that one has ended, its rollback included. `list` never waits.
 
-- `--wait <SECONDS>` (0 to 86400, default 2400) limits the wait; `0` does not wait. Then: `✗ Another e2sp run is …` (`busy`), exit 1, nothing changed, safe to repeat. The default covers a run whose longest step hangs and whose whole rollback hangs too.
+- `--wait <SECONDS>` (0 to 86400, default 2470) limits the wait; `0` does not wait. Then: `✗ Another e2sp run is …` (`busy`), exit 1, nothing changed, safe to repeat. The default covers a run whose longest step hangs and whose whole rollback hangs too.
 - Everything about the site is checked after the wait: of two `spawn`s of one name, the second gets `site_exists`. Only root, acme.sh, WP-CLI and the config file are checked before it.
 - Waiting runs are not served in order. Ctrl-C while waiting changes nothing.
 - The lock is on `/run/e2sp.lock` and ends with its run, even after `kill -9`. Never delete that file while an e2sp runs: two runs could then overlap. Its text is only information; `sudo lslocks` shows who really has the lock.
@@ -444,7 +444,7 @@ fi
 - **stdout** gets exactly one line, a JSON document (UTF-8), when everything else is done. **stderr** gets the usual text as a live log, without colours and passwords. Keep them apart (no `2>&1`, no `ssh -t`), and read both or send stderr to a file: a full pipe that nobody reads blocks e2sp. Never close stdout (`>&-`): the document is then lost without any notice.
 - **Nothing asks for input**; `sudo -n` fails instead of asking for a password. `--help` and `--version` print text and exit 0.
 - **Parallel calls are safe**: [runs take turns](#several-runs-at-once), also with one you gave up on, and `--wait <SECONDS>` limits how long yours waits (then `busy`). Only callers that use the same name must agree on who has it: the lock orders their runs, it does not reserve the name between two runs.
-- **Killing a run rolls nothing back.** It normally takes seconds to minutes. If you need a timeout, allow at least 40 minutes (the longest step, 900 s, and then a rollback in which everything hangs, 1320 s, take 37; an `update` in which several steps hang takes longer) **plus `--wait`**: 80 minutes by default, 45 with `--wait 300`. Send SIGTERM to `sudo`, which passes it on (`timeout` or Python's `Popen.terminate()` do). SIGKILL (`timeout -s KILL`, `Popen.kill()`, Python's `subprocess.run(timeout=…)`) ends only `sudo`: **e2sp runs on**. The next e2sp command waits for it; before you touch the site in another way, wait until `pgrep -x e2sp` finds nothing.
+- **Killing a run rolls nothing back.** It normally takes seconds to minutes. If you need a timeout, allow at least 42 minutes (the longest step, 900 s, a rollback in which everything hangs, 1320 s, the checks of nginx and PHP, 160 s, and what runs normally take 41; an `update` in which several steps hang takes longer) **plus `--wait`**: 84 minutes by default, 47 with `--wait 300`. Send SIGTERM to `sudo`, which passes it on (`timeout` or Python's `Popen.terminate()` do). SIGKILL (`timeout -s KILL`, `Popen.kill()`, Python's `subprocess.run(timeout=…)`) ends only `sudo`: **e2sp runs on**. The next e2sp command waits for it; before you touch the site in another way, wait until `pgrep -x e2sp` finds nothing.
 
 ### The document
 
