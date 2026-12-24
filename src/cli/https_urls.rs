@@ -280,6 +280,12 @@ impl UrlSwitch {
         )
     }
 
+    /// Whether e2sp's HTTPS block was there before the update, and Nginx was told
+    /// to load it if the final apply succeeds ([`UrlSwitch::Resume`] reloads only then).
+    pub(super) fn had_https(&self) -> bool {
+        self.replaces_ssl_step() && !matches!(self, Self::NotLoaded(..))
+    }
+
     /// Records what became of a replaced `--ssl` step: nothing to do, or
     /// skipped because Nginx did not load the config, which is a record too.
     pub(super) fn record_replaced_step(&self, records: &mut Records) {
@@ -441,6 +447,19 @@ fn check_site_https(
     )
 }
 
+/// [`check_site_https`] with the addresses that the config on the disk has now.
+///
+/// # Errors
+///
+/// Why HTTPS is not live; without e2sp's active block: not served.
+pub(super) fn check_https_now(nginx_config: &NginxConfig) -> Result<(), HttpsProblem> {
+    let config = std::fs::read_to_string(&nginx_config.nginx_config_file_path).unwrap_or_default();
+    match nginx_config.https_block_in(&config) {
+        HttpsBlock::Active(listens) => check_site_https(&listens, nginx_config),
+        _ => Err(HttpsProblem::NotServed),
+    }
+}
+
 /// The site's installed certificate chain.
 fn fullchain_of(nginx_config: &NginxConfig) -> PathBuf {
     Path::new(&nginx_config.ssl_dir()).join("fullchain.pem")
@@ -518,12 +537,7 @@ fn switch_urls(cli: &WpCli, plan: &UrlPlan, nginx_config: &NginxConfig) -> StepO
         }
         return StepOutcome::Unchanged;
     }
-    let config = std::fs::read_to_string(&nginx_config.nginx_config_file_path).unwrap_or_default();
-    let live = match nginx_config.https_block_in(&config) {
-        HttpsBlock::Active(listens) => check_site_https(&listens, nginx_config),
-        _ => Err(HttpsProblem::NotServed),
-    };
-    if let Err(problem) = live {
+    if let Err(problem) = check_https_now(nginx_config) {
         let headline = "✗ WordPress was not switched to https";
         error_lines(&not_live_lines(
             headline,
@@ -1141,6 +1155,7 @@ mod tests {
         let unreadable = after_load(Some(unknown.clone()), &|| Ok(()));
         assert_eq!(unreadable, UrlSwitch::UrlsUnknown("x".to_string()));
         assert!(unreadable.replaces_ssl_step(), "HTTPS itself works");
+        assert!(unreadable.had_https() && resume.had_https());
         assert_eq!(unreadable.reload(), Reload::Done);
         assert_eq!(
             after_load(Some(unknown.clone()), &expired),
@@ -1156,7 +1171,7 @@ mod tests {
         ] {
             let no_op = after_load(state.clone(), &|| Ok(()));
             assert_eq!(no_op, UrlSwitch::AlreadyEnabled(state.clone()));
-            assert!(no_op.replaces_ssl_step());
+            assert!(no_op.replaces_ssl_step() && no_op.had_https());
             assert_eq!(no_op.reload(), Reload::Done);
             let refused = after_load(state.clone(), &expired);
             assert_eq!(refused, not_live(state));
@@ -1181,6 +1196,7 @@ mod tests {
         let switch =
             UrlSwitch::for_https_site(state.clone(), || Err(not_loaded()), || panic!("asked"));
         assert_eq!(switch, UrlSwitch::NotLoaded(not_loaded(), state));
+        assert!(!switch.had_https(), "nobody knows what Nginx runs");
         assert!(switch.replaces_ssl_step());
         assert_eq!(switch.reload(), Reload::Done, "tried, and reported");
         assert_eq!(switch.announcement(SITE), None);

@@ -7159,6 +7159,28 @@ admin_user = "Non-Admin"
         renews();
     }
 
+    /// The real acme.sh cannot renew a registration without `Le_Webroot`, and does not
+    /// look for another way; e2sp tells.
+    #[test]
+    #[ignore]
+    fn test_pebble_registration_without_webroot_is_told_as_root() {
+        let _root = root_test_lock();
+        if !pebble_acme_or_skip("test_pebble_registration_without_webroot_is_told_as_root") {
+            return;
+        }
+        let mut cleanup = x67_guard("pebble-bare.e2sp.test");
+        let site = SslTestSite(cleanup.site.0);
+        let spawn = ["spawn", site.0, "--ssl", "--no-wp"];
+        pebble_ok(&mut cleanup, &spawn);
+        leave_registration(&site, &mut cleanup, "", true);
+        let (code, out) = pebble_e2sp(&mut cleanup, &spawn, &[]);
+        assert_eq!(code, Some(0), "{out}");
+        assert!(out.contains("fail: acme.sh knows no way"), "{out}");
+        let (code, out) = real_acme(&["--renew", "-d", site.0, "--force"]);
+        assert_eq!(code, Some(1), "{out}");
+        assert!(out.contains("at least one validation method"), "{out}");
+    }
+
     /// With the real acme.sh: a registration from before the move is reused
     /// without a request to the CA, and then renews without the site directory.
     #[test]
@@ -9098,7 +9120,32 @@ exit $code"#
             if std::path::Path::new(SITES_DIR_MOVED).exists() {
                 std::fs::remove_file(SITES_DIR).unwrap();
                 std::fs::rename(SITES_DIR_MOVED, SITES_DIR).unwrap();
+                replace_php_workers();
             }
+        }
+    }
+
+    /// Has the PHP-FPM masters replace their workers, and waits until the old ones are
+    /// gone. A worker that ran a script while [`SITES_DIR`] was a symlink remembers
+    /// where that led for two minutes (`realpath_cache_ttl`), and answers 404 for the
+    /// sites of later tests.
+    fn replace_php_workers() {
+        let script = r#"old=$(pgrep -f '^php-fpm: pool') || exit 0
+            kill -QUIT $old
+            for _ in $(seq 100); do
+                alive=
+                for pid in $old; do kill -0 $pid 2>/dev/null && alive=yes; done
+                [ -n "$alive" ] || exit 0
+                sleep 0.1
+            done
+            exit 1"#;
+        let out = std::process::Command::new("sh")
+            .args(["-c", script])
+            .output();
+        let done = out.is_ok_and(|out| out.status.success());
+        // Not a panic: this also runs on drop.
+        if !done {
+            eprintln!("PHP-FPM workers may remember another {SITES_DIR}");
         }
     }
 

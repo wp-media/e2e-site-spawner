@@ -980,7 +980,10 @@ struct Rerun {
 /// fail again); another failed or skipped step is repeated; a successful one
 /// is repeated only when a restore of the pre-update config undid it
 /// ([`NginxApply::Restored`] / [`NginxApply::RestoreFailed`]; never `--wp`,
-/// which leaves the config alone and whose files remain). An `--ssl` step
+/// which leaves the config alone and whose files remain), and `--ssl` also when
+/// Nginx did not load its block: it then finds that done, but still has to settle
+/// the renewals (`cli::renewal`), and checks that HTTPS works before WordPress gets
+/// `https://` URLs. An `--ssl` step
 /// that wrote certificates the restore kept (succeeded, or failed with
 /// [`StepFailure::ConfigLeftModified`]) adds
 /// [`RerunPrerequisite::RemoveSslDirectory`], or
@@ -1008,7 +1011,9 @@ fn rerun_plan(records: &Records, apply: NginxApply, ssl_dir_referenced: bool) ->
         // After a failed restore the change is still on disk, but broken.
         let undone = outcome == StepOutcome::Undone
             || restored && outcome == StepOutcome::Changed && step.changes_config();
-        if outcome.is_missing() || undone {
+        let unfinished =
+            *step == UpdateStep::Ssl && outcome == StepOutcome::Changed && !apply.succeeded();
+        if outcome.is_missing() || undone || unfinished {
             rerun.flags.push(step.flag());
         }
         let certs_kept = undone || failure == Some(StepFailure::ConfigLeftModified);
@@ -2388,9 +2393,9 @@ mod tests {
     }
 
     #[test]
-    fn test_rerun_plan_never_repeats_a_step_left_live_after_a_failed_reload() {
-        // The config is valid and on disk: reloading makes --php/--ssl live,
-        // and `update --ssl` would refuse the HTTPS block it finds.
+    fn test_rerun_plan_repeats_only_ssl_after_a_failed_reload() {
+        // The config is valid and on disk: reloading makes --php/--ssl live. But
+        // `--ssl` had no chance to settle the renewals; it accepts its own block.
         let plan = plan_after(
             &all_steps(),
             &[RAN_CHANGED, RAN_CHANGED, RAN_CHANGED],
@@ -2401,7 +2406,7 @@ mod tests {
             plan,
             Rerun {
                 prerequisites: vec![RerunPrerequisite::ReloadNginx],
-                flags: vec![],
+                flags: vec!["--ssl".to_string()],
                 already_present: vec![],
             }
         );

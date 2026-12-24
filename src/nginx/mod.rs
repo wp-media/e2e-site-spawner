@@ -24,7 +24,11 @@ pub mod dir_use;
 /// searched).
 pub mod https_block;
 
-/// On which addresses the CA of a certificate can reach Nginx (parsed).
+/// The files that Nginx loads, each where it is included.
+mod includes;
+
+/// On which addresses the CA of a certificate can reach Nginx, and which `server`
+/// blocks answer there (parsed).
 pub mod listen;
 
 /// Managed-marker guard deciding what lifecycle commands may do to a site's
@@ -33,6 +37,9 @@ pub mod managed;
 
 /// Detection and rewriting of the PHP-FPM version in existing site configs.
 pub mod php_fpm;
+
+/// Whether the text of a `server` block has to do with a site.
+pub mod site_tie;
 
 /// Names of the temporary files through which a config is replaced, and those
 /// that a killed run left.

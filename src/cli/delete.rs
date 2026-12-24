@@ -527,8 +527,9 @@ fn rerun_command(e2sp: &str, site_name: &str) -> String {
     format!("{e2sp} delete {site_name} --force")
 }
 
-/// The word that starts this very program in a shell of the same user.
-fn own_command() -> String {
+/// The word that starts this very program in a shell of the same user. For
+/// `recovery`.
+pub(super) fn own_command() -> String {
     let path = std::env::var_os("PATH").unwrap_or_default();
     command_word(std::env::current_exe().ok(), &path)
 }

@@ -232,7 +232,7 @@ codes! {
 /// What a failed run left behind (`error.state`). Ordered: the greatest of
 /// several states is that of all of them together.
 ///
-/// Four harmless leftovers never count, whatever the command:
+/// Five harmless leftovers never count, whatever the command:
 /// - the shared WP-CLI state directory ([`crate::constants::WP_CLI_STATE_DIR`]),
 ///   which `--setup` creates on first use and nothing removes;
 /// - the directory for HTTP-01 tokens ([`crate::constants::ACME_CHALLENGE_ROOT`]),
@@ -241,6 +241,8 @@ codes! {
 /// - an acme.sh registration from before the run: its updated settings (install
 ///   paths, reload command), and the locations for challenges that `update --ssl`
 ///   has added to an old config, as its renewals may need them;
+/// - the webroot of such a registration, once an `update --ssl` has moved it out of the
+///   site, which is wanted, and another part fails;
 /// - what acme.sh keeps under `/root/.acme.sh` once a failed `--ssl` has
 ///   unregistered the domain: `<site>_ecc/` (key, certificates,
 ///   `<site>.conf.removed`), which a later `--ssl` reuses or replaces, and its

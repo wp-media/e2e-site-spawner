@@ -243,6 +243,8 @@ fn nginx_state(apply: NginxApply, running: RunningNginx) -> SiteState {
 /// * `nginx_config` - The updated site.
 /// * `fallback` - What the config becomes if the result cannot be used.
 /// * `reload` - See [`FinalNginxAction::after`].
+/// * `ssl_rerun` - The command that finishes `--ssl` after a failed reload
+///   ([`needs_ssl_again`]); `None` if somebody else prints it.
 /// * `records` - Of the steps; see [`record_result`] for what is added.
 ///
 /// # Returns
@@ -253,6 +255,7 @@ pub(super) fn finish_update(
     nginx_config: &NginxConfig,
     fallback: &Fallback,
     reload: Reload,
+    ssl_rerun: Option<&str>,
     records: &mut Records,
 ) -> NginxApply {
     let running = RunningNginx::after_steps(records);
@@ -272,9 +275,26 @@ pub(super) fn finish_update(
         }
         FinalNginxAction::RestorePreUpdate => retry_restore(nginx_config, fallback, running),
     };
+    if let Some(command) = ssl_rerun.filter(|_| needs_ssl_again(records, apply)) {
+        error_line(&format!(
+            "  Then finish the renewals of the certificate: {command}"
+        ));
+    }
     record_result(records, apply, running, take_error_lines());
     records.add_undone(take_undone());
     apply
+}
+
+/// Whether `--ssl` must be repeated once Nginx is reloaded (pure): the HTTPS block is
+/// written, but Nginx did not load it, so nobody could check how acme.sh renews the
+/// certificate, or move an earlier registration out of the site.
+///
+/// # Arguments
+///
+/// * `records` - Of the steps.
+/// * `apply` - Where Nginx was left.
+pub(super) fn needs_ssl_again(records: &Records, apply: NginxApply) -> bool {
+    apply == NginxApply::ReloadFailed && records.ssl() == Some(StepOutcome::Changed)
 }
 
 /// What it means if Nginx cannot load a config that no step changed (pure).
@@ -895,6 +915,7 @@ mod tests {
             &config,
             &fallback(ORIGINAL_CONFIG),
             Reload::Quietly,
+            None,
             &mut records,
         );
         assert_eq!(
@@ -912,7 +933,7 @@ mod tests {
         let tmp = nginx_writable_tmp();
         let config = config_in(tmp.path());
         fs::write(&config.nginx_config_file_path, "on disk").unwrap();
-        let apply = finish_update(host, &config, &fallback("before"), reload, records);
+        let apply = finish_update(host, &config, &fallback("before"), reload, None, records);
         let on_disk = fs::read_to_string(&config.nginx_config_file_path).unwrap();
         assert_eq!(on_disk, "on disk");
         assert_eq!(take_error_lines(), [""; 0]);
@@ -974,6 +995,51 @@ mod tests {
         );
     }
 
+    /// Else nobody would move an earlier registration out of the site.
+    #[test]
+    fn a_failed_reload_after_a_new_https_block_tells_to_repeat_ssl() {
+        let tmp = nginx_writable_tmp();
+        let config = config_in(tmp.path());
+        fs::write(&config.nginx_config_file_path, "changed").unwrap();
+        for (ssl, works, command, expected) in [
+            (
+                Changed,
+                false,
+                Some("sudo e2sp update x --ssl"),
+                (true, true),
+            ),
+            // The setup prints its own.
+            (Changed, false, None, (true, false)),
+            (
+                Changed,
+                true,
+                Some("sudo e2sp update x --ssl"),
+                (false, false),
+            ),
+            (
+                Unchanged,
+                false,
+                Some("sudo e2sp update x --ssl"),
+                (false, false),
+            ),
+        ] {
+            let host = FakeNginx {
+                check: Ok(()),
+                reload: if works { Ok(()) } else { Err(refused()) },
+            };
+            let steps = [UpdateStep::Php(ver("8.3")), UpdateStep::Ssl];
+            let mut records = Records::of(&steps, &[Changed, ssl]);
+            let fallback = fallback("before");
+            let quietly = Reload::Quietly;
+            let apply = finish_update(&host, &config, &fallback, quietly, command, &mut records);
+            let told = records.failures().any(|(record, _)| {
+                let last = record.lines.last().unwrap();
+                last.ends_with("certificate: sudo e2sp update x --ssl")
+            });
+            assert_eq!((needs_ssl_again(&records, apply), told), expected);
+        }
+    }
+
     /// Nothing to change: success only if Nginx runs what is on the disk. The
     /// config is not touched, whatever fails.
     #[test]
@@ -1002,7 +1068,14 @@ mod tests {
             let mut records = Records::of(&[UpdateStep::Php(ver("8.3"))], &[Unchanged]);
             let host = FakeNginx { check, reload };
             let quietly = Reload::Quietly;
-            let apply = finish_update(&host, &config, &fallback("before"), quietly, &mut records);
+            let apply = finish_update(
+                &host,
+                &config,
+                &fallback("before"),
+                quietly,
+                None,
+                &mut records,
+            );
             assert_eq!(apply, expected);
             let on_disk = fs::read_to_string(&config.nginx_config_file_path).unwrap();
             assert_eq!(on_disk, "on disk");

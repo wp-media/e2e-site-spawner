@@ -68,6 +68,12 @@ impl ChallengeLocations {
         }
     }
 
+    /// Whether both blocks of e2sp are there and look for tokens in
+    /// [`ACME_CHALLENGE_ROOT`].
+    pub fn are_current(self) -> bool {
+        self.http == LocationText::New && self.https == Some(LocationText::New)
+    }
+
     /// The state to migrate to: every old text becomes the new one. An HTTPS
     /// block that is unknown or not e2sp's stays as it is, and tokens in
     /// [`ACME_CHALLENGE_ROOT`] are not served there: a renewal that reaches it
@@ -328,6 +334,8 @@ mod tests {
             for (https_state, https) in &https {
                 let config = joined(http, https.as_deref());
                 let state = locations(*http_state, *https_state);
+                let is_current = (http_state, https_state) == (&New, &Some(New));
+                assert_eq!(state.are_current(), is_current, "{state:?}");
                 assert_eq!(ChallengeLocations::of(&config, ROOT), state);
                 assert_eq!(with_locations(&config, ROOT, state).as_ref(), Some(&config));
                 let Some(wanted) = state.migrated() else {

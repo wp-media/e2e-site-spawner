@@ -1248,6 +1248,383 @@ fn only_an_address_of_the_site_can_refuse_it_as_root() {
     assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
 }
 
+/// A directory in which anybody could write, with a symlink that makes it serve the
+/// challenges of `site`.
+fn open_directory_linked_to(site: &Site) -> tempfile::TempDir {
+    let open = tempfile::tempdir().unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o777);
+    std::fs::set_permissions(open.path(), mode).unwrap();
+    std::fs::create_dir(open.path().join(".well-known")).unwrap();
+    let in_site = format!("/var/www/html/{}/.well-known/acme-challenge", site.0);
+    let link = open.path().join(".well-known/acme-challenge");
+    std::os::unix::fs::symlink(in_site, link).unwrap();
+    open
+}
+
+/// A default block whose directory is open to everybody, as Debian's, serves the
+/// site's files once any local user has made a symlink there: a warning. Not so a
+/// block whose own text leads into the site: the CA may be sent there.
+#[test]
+#[ignore]
+fn a_symlink_of_somebody_else_cannot_refuse_a_site_as_root() {
+    let _root = root_test_lock();
+    if !may_run("a_symlink_of_somebody_else_cannot_refuse_a_site_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-linked.e2sp.test");
+    let ssl = update_args(&site, &["--ssl"]);
+    let root = format!("/var/www/html/{}", site.0);
+    respawn_legacy(&site);
+    register_with_site_directory(&site, &[]);
+    for block in [
+        format!("server_name *.e2sp.test; root {root};"),
+        "root /var/www/html/$host;".to_string(),
+    ] {
+        let _other = OtherConfig::load(&format!("server {{ listen 127.0.0.8:80; {block} }}\n"));
+        let (error, _) = failed(&e2sp(&ssl), "challenge_not_served", "rolled_back");
+        assert!(error.message.contains("on 127.0.0.8"), "{block}: {error:?}");
+        assert_eq!(webroot_of(&site).as_ref(), Some(&root));
+    }
+
+    let open = open_directory_linked_to(&site);
+    let default = format!(
+        "server {{ listen 127.0.0.8:80; server_name _; root {}; }}\n",
+        open.path().display()
+    );
+    let _other = OtherConfig::load(&default);
+    let document = document(&e2sp(&ssl));
+    assert_eq!(document.error, None);
+    assert_eq!(document.result.expect("result").ssl, Some(true));
+    let warnings = document.warnings;
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0].code, "challenge_not_served");
+    let text = &warnings[0].message;
+    assert!(
+        text.contains("on 127.0.0.8") && text.contains("symbolic link"),
+        "{text}"
+    );
+    // Else the attacker could go on redirecting what root writes into the site.
+    assert_eq!(webroot_of(&site).as_deref(), Some(CHALLENGE_ROOT));
+}
+
+/// What makes a block the site's can be in another file, or the block can be one that
+/// only has port 443 of the address.
+#[test]
+#[ignore]
+fn a_block_of_the_site_is_found_wherever_its_text_is_as_root() {
+    let _root = root_test_lock();
+    if !may_run("a_block_of_the_site_is_found_wherever_its_text_is_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-text.e2sp.test");
+    let root = format!("/var/www/html/{}", site.0);
+    let old = respawn_legacy(&site);
+    register_with_site_directory(&site, &[]);
+    let of_site = format!("server_name {}; root {root};", site.0);
+    let snippet = "e2sp-test-snippet.conf";
+    let certificate = tempfile::tempdir().unwrap();
+    let [key, cert] = ["key", "cert"].map(|name| certificate.path().join(name));
+    let mut openssl = Command::new("openssl");
+    let made = openssl
+        .args([
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=x",
+        ])
+        .arg("-keyout")
+        .arg(&key)
+        .arg("-out")
+        .arg(&cert);
+    assert!(made.output().unwrap().status.success());
+    let tls = format!(
+        "ssl_certificate {}; ssl_certificate_key {};",
+        cert.display(),
+        key.display()
+    );
+    for (included, blocks) in [
+        (
+            "listen 127.0.0.8:80;",
+            format!("server {{ include {snippet}; {of_site} }}"),
+        ),
+        (
+            &of_site,
+            "server { listen 127.0.0.8:80; include 'e2sp-test-*[t].conf'; }".to_string(),
+        ),
+        (
+            "",
+            format!(
+                "server {{ listen 127.0.0.8:80; server_name _; return 301 https://$host$request_uri; }}
+                 server {{ listen 443 ssl; {tls} {of_site} }}"
+            ),
+        ),
+        (
+            "",
+            "server { listen 127.0.0.8:80; server_name ~^(?<d>.+)$; root /var/www/html;
+                 location / { try_files /$d$uri =404; } }"
+                .to_string(),
+        ),
+    ] {
+        let _snippet = TestFile::create(format!("/etc/nginx/{snippet}"), included);
+        let _other = OtherConfig::load(&blocks);
+        let out = e2sp(&update_args(&site, &["--ssl"]));
+        let (error, _) = failed(&out, "challenge_not_served", "rolled_back");
+        assert!(error.message.contains("on 127.0.0.8"), "{blocks}: {error:?}");
+        assert_eq!(webroot_of(&site).as_ref(), Some(&root));
+        assert_eq!(std::fs::read_to_string(config_of(&site)).unwrap(), old);
+    }
+}
+
+/// `$host` is common in blocks that never look into the site. With it a symlink
+/// must not be more than a warning, either.
+#[test]
+#[ignore]
+fn common_texts_do_not_let_a_symlink_refuse_a_site_as_root() {
+    let _root = root_test_lock();
+    if !may_run("common_texts_do_not_let_a_symlink_refuse_a_site_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-common.e2sp.test");
+    let cache_key = "set $cache_key \"$scheme$host$request_uri\";";
+    let snippet = "e2sp-test-snippet.conf";
+    let _snippet = TestFile::create(format!("/etc/nginx/{snippet}"), cache_key);
+    for (default, more) in [
+        (
+            "location = /old { rewrite ^ https://$host/ permanent; }",
+            "",
+        ),
+        (cache_key, ""),
+        (
+            "",
+            "server { listen 80; server_name other.e2sp.test; include e2sp-test-snippet.conf; }",
+        ),
+        (
+            "",
+            "server { listen 127.0.0.8:80; server_name *.dev.e2sp.test; root /srv/$host; }",
+        ),
+    ] {
+        respawn_legacy(&site);
+        register_with_site_directory(&site, &[]);
+        let open = open_directory_linked_to(&site);
+        let _other = OtherConfig::load(&format!(
+            "server {{ listen 127.0.0.8:80; server_name _; root {}; {default} }}\n{more}\n",
+            open.path().display()
+        ));
+        let out = e2sp(&update_args(&site, &["--ssl"]));
+        let document = document(&out);
+        assert_eq!(document.error, None, "{default}{more}");
+        let warnings: Vec<_> = document.warnings.iter().map(|w| &w.code).collect();
+        assert_eq!(warnings, ["challenge_not_served"], "{default}{more}");
+        // Also after the HTTPS block has port 443 of all addresses.
+        assert_eq!(webroot_of(&site).as_deref(), Some(CHALLENGE_ROOT));
+    }
+}
+
+/// A neighbour with the rules of WP Super Cache, which also has the IPv6 address: its
+/// path has `$http_host`, but its directory cannot lead to the site. So neither a
+/// symlink of the site nor one of the neighbour is more than a warning.
+#[test]
+#[ignore]
+fn a_neighbour_with_a_cache_plugin_cannot_refuse_a_site_as_root() {
+    let _root = root_test_lock();
+    if !may_run("a_neighbour_with_a_cache_plugin_cannot_refuse_a_site_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-cache.e2sp.test");
+    let well_known = format!("/var/www/html/{}/.well-known", site.0);
+    let load = |root: &Path| {
+        OtherConfig::load(&format!(
+            // By its wildcard it answers for the site, else Debian's default block would.
+            "server {{ listen 80; listen [::]:80; server_name other.e2sp.test *.e2sp.test; root {};
+                 location / {{ try_files /wp-content/cache/supercache/$http_host/$uri/index.html
+                     $uri $uri/ =404; }} }}\n",
+            root.display()
+        ))
+    };
+    let is_warned = |expected: &str| {
+        let document = document(&e2sp(&update_args(&site, &["--ssl"])));
+        assert_eq!(document.error, None);
+        assert_eq!(document.result.expect("result").ssl, Some(true));
+        let warnings = document.warnings;
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].code, "challenge_not_served");
+        let text = &warnings[0].message;
+        assert!(text.contains("on ::1") && text.contains(expected), "{text}");
+        assert_eq!(webroot_of(&site).as_deref(), Some(CHALLENGE_ROOT));
+    };
+    {
+        // Nobody can tell what is served.
+        respawn_legacy(&site);
+        register_with_site_directory(&site, &[]);
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), &well_known).unwrap();
+        let neighbour = tempfile::tempdir_in("/var/www/html").unwrap();
+        let _other = load(neighbour.path());
+        is_warned("nobody can tell");
+    }
+    // The site's files are served, by a symlink in the neighbour.
+    respawn_legacy(&site);
+    register_with_site_directory(&site, &[]);
+    let open = open_directory_linked_to(&site);
+    let _other = load(open.path());
+    is_warned("symbolic link");
+}
+
+/// nginx whose last reload of an `--ssl` on an old site fails: after that for the
+/// challenge locations, and acme.sh's.
+fn last_reload_fails() -> Stubs {
+    Stubs::nginx("-s reload", 3, NGINX_FAILS)
+}
+
+/// Gives the registration of `site` another line for the webroot.
+fn set_webroot_line(site: &Site, line: &str) {
+    let now = format!("Le_Webroot='{}'", webroot_of(site).unwrap());
+    let conf = registration_of(site).unwrap();
+    let path = format!("{}/{}.conf", Site::acme_dir(site.0), site.0);
+    std::fs::write(path, conf.replace(&now, line)).unwrap();
+}
+
+/// An `--ssl` that ended before it could move the registration out of the site: the
+/// next one does it, although it has nothing else to do. It asks nginx for nothing
+/// once that is done.
+#[test]
+#[ignore]
+fn a_repeated_ssl_settles_what_is_left_of_the_renewals_as_root() {
+    let _root = root_test_lock();
+    if !may_run("a_repeated_ssl_settles_what_is_left_of_the_renewals_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-again.e2sp.test");
+    let ssl = update_args(&site, &["--ssl"]);
+    let root = format!("/var/www/html/{}", site.0);
+    let moves = |out: &Output| log(out).contains("not through the site directory");
+    respawn_legacy(&site);
+    register_with_site_directory(&site, &[]);
+    let out = last_reload_fails().e2sp(&ssl);
+    failed(&out, "nginx_reload_failed", "partial");
+    reload_nginx();
+    assert_eq!(webroot_of(&site).as_ref(), Some(&root));
+
+    let asking = || {
+        let script = "touch \"$dir/asked\"\nexec /usr/bin/curl \"$@\"";
+        Stubs::new().with("curl", script)
+    };
+    for is_left in [true, false] {
+        let stubs = asking();
+        let out = stubs.e2sp(&ssl);
+        let result = updated(&out);
+        assert_eq!(endings(&result), [("ssl", "unchanged")]);
+        assert_eq!(webroot_of(&site).as_deref(), Some(CHALLENGE_ROOT));
+        let asked = stubs.0.path().join("asked").exists();
+        assert_eq!((moves(&out), asked), (is_left, is_left));
+    }
+
+    // Another way to prove the domain is somebody else's choice.
+    set_webroot_line(&site, "Le_Webroot='dns_cf'");
+    updated(&e2sp(&ssl));
+    assert_eq!(webroot_of(&site).as_deref(), Some("dns_cf"));
+
+    // The config of an older e2sp must not get such a registration. The site can
+    // make nginx's answer look right.
+    let current = std::fs::read_to_string(config_of(&site)).unwrap();
+    let https = &current[current.find("######E2SP-HTTPS").unwrap()..];
+    let mixed = format!("{}\n{https}", legacy_config_of(&site, "8.5"));
+    load_config(&site, &mixed);
+    set_webroot_line(&site, &format!("Le_Webroot='{root}'"));
+    std::fs::create_dir(format!("{root}/.well-known")).unwrap();
+    let outside = format!("{CHALLENGE_ROOT}/.well-known/acme-challenge");
+    let link = format!("{root}/.well-known/acme-challenge");
+    std::os::unix::fs::symlink(outside, link).unwrap();
+    updated(&e2sp(&ssl));
+    assert_eq!(webroot_of(&site).as_ref(), Some(&root));
+    assert_eq!(std::fs::read_to_string(config_of(&site)).unwrap(), mixed);
+}
+
+/// What is told after a last reload that failed is enough, in that order.
+#[test]
+#[ignore]
+fn recovery_after_the_last_reload_failed_finishes_the_renewals_as_root() {
+    let _root = root_test_lock();
+    if !may_run("recovery_after_the_last_reload_failed_finishes_the_renewals_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-finish.e2sp.test");
+    let command = format!("update {} --ssl", site.0);
+    for flags in [&["--ssl"][..], &["--php", "8.3", "--ssl"]] {
+        respawn_legacy(&site);
+        register_with_site_directory(&site, &[]);
+        let out = last_reload_fails().e2sp(&update_args(&site, flags));
+        let (error, _) = failed(&out, "nginx_reload_failed", "partial");
+        assert_eq!(error.recovery, [RELOAD, &format!("{E2SP} {command}")]);
+        let hint = format!("  Then finish the renewals of the certificate: sudo e2sp {command}\n");
+        assert!(log(&out).contains(&hint), "{out:?}");
+        assert_ne!(webroot_of(&site).as_deref(), Some(CHALLENGE_ROOT));
+        recover(&error);
+        assert_eq!(webroot_of(&site).as_deref(), Some(CHALLENGE_ROOT));
+    }
+}
+
+/// The command printed for a setup that was skipped because nginx did not load the
+/// HTTPS block finishes the renewals, too.
+#[test]
+#[ignore]
+fn update_setup_after_a_failed_reload_settles_the_renewals_as_root() {
+    let _root = root_test_lock();
+    if !may_run("update_setup_after_a_failed_reload_settles_the_renewals_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-rerun.e2sp.test");
+    respawn_wordpress(&site);
+    load_config(&site, &legacy_config_of(&site, "8.5"));
+    register_with_site_directory(&site, &[]);
+    let _wp_cli = SimulatedWpCli::install();
+    let args = update_args(&site, &["--ssl", "--setup"]);
+    let out = last_reload_fails().e2sp(&args);
+    failed(&out, "nginx_reload_failed", "partial");
+    let command = format!("Run: sudo e2sp update {} --ssl --setup", site.0);
+    assert!(log(&out).contains(&command), "{out:?}");
+    let renewals = "Then finish the renewals";
+    assert!(!log(&out).contains(renewals), "one command is enough");
+    reload_nginx();
+    let result = updated(&e2sp(&args));
+    assert_eq!(
+        endings(&result),
+        [("ssl", "unchanged"), ("setup", "changed")]
+    );
+    assert_site(&result, &format!("https://{}", site.0), "8.5", true);
+    assert_eq!(webroot_of(&site).as_deref(), Some(CHALLENGE_ROOT));
+}
+
+/// The wizard stores the address it is opened with: `https` once that works, whether
+/// this update enabled it or an earlier one, and not before.
+#[test]
+#[ignore]
+fn the_printed_address_of_the_wizard_works_as_root() {
+    let _root = root_test_lock();
+    if !may_run("the_printed_address_of_the_wizard_works_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-wizard.e2sp.test");
+    let both = &["--wp", "--ssl"][..];
+    for (is_https, flags, failing_reload, scheme) in [
+        (false, both, None, "https"),
+        (true, &["--wp"], None, "https"),
+        (false, both, Some(2), "http"),
+    ] {
+        respawn_static(&site);
+        if is_https {
+            updated(&update(&site, &["--ssl"]));
+        }
+        let mut stubs = Stubs::new().wordpress(&WORDPRESS_FILES, "");
+        if let Some(run) = failing_reload {
+            stubs = stubs.with_nginx("-s reload", run, NGINX_FAILS);
+        }
+        let out = stubs.e2sp(&update_args(&site, flags));
+        let code = document(&out).error.map(|error| error.code);
+        let expected = failing_reload.map(|_| "nginx_reload_failed".to_string());
+        assert_eq!(code, expected, "{out:?}");
+        let expected = format!("Navigate to {scheme}://{} to", site.0);
+        assert!(log(&out).contains(&expected), "{flags:?}: {out:?}");
+    }
+}
+
 /// An edited config is never changed: refused with the lines to add, and once a
 /// person has added them it works.
 #[test]
