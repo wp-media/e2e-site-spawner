@@ -16,7 +16,7 @@
 //! a PHP-FPM, but each remembers for itself where a symlink led to
 //! (`realpath_cache_ttl`). So if the old `wp-config.php` was a symlink to a file that is
 //! still there, the answers make it unlikely, but do not prove, that PHP stays with the
-//! new file (open gap, see `docs/plans/wp-auto-setup.md`).
+//! new file (known limit, see `docs/plans/wp-auto-setup.md`).
 
 use std::cell::Cell;
 use std::fmt;
