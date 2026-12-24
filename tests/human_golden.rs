@@ -1266,6 +1266,51 @@ fn golden_update_ssl_old_site_as_root() {
     });
 }
 
+/// `migrate-acme` on sites with the config and registration of e2sp 0.1.x: all sites,
+/// where one is edited and one deactivated, a repeat, one site, and each failure.
+#[test]
+#[ignore]
+fn golden_migrate_acme_as_root() {
+    let _root = root_test_lock();
+    let test = "golden_migrate_acme_as_root";
+    if !image_or_skip(test) || !fake_acme_or_skip(test) {
+        return;
+    }
+    let fixture = fixture_or_skip(test).expect("fixture in the e2e image");
+    assert_only_fixture_configured(&fixture.site);
+    let old = Site::fresh("golden-move-a.e2sp.test");
+    let edited = Site::fresh("golden-move-b.e2sp.test");
+    let off = Site::fresh("golden-move-c.e2sp.test");
+    for site in [&old, &edited, &off] {
+        respawn_legacy_https(site);
+    }
+    let text = legacy_https_config_of(&edited);
+    let mine = text.replace("# Serve ACME challenges", "# Mine");
+    load_config(&edited, &mine);
+    assert!(e2sp(&["deactivate", off.0]).status.success());
+    let one = ["migrate-acme", old.0];
+    golden_test(&golden_dir(), E2SP, |golden| {
+        golden.check("migrate-acme-all", 1, &e2sp(&["migrate-acme"]));
+        golden.check("migrate-acme-again", 0, &e2sp(&one));
+        make_legacy_https(&old);
+        golden.check("migrate-acme-one", 0, &e2sp(&one));
+
+        make_legacy_https(&old);
+        let refused = Stubs::nginx("-s reload", 1, NGINX_FAILS).e2sp(&one);
+        golden.check("migrate-acme-not-begun", 1, &refused);
+        let invalid = Stubs::nginx("-t", 2, NGINX_FAILS).e2sp(&one);
+        golden.check("migrate-acme-config-invalid", 1, &invalid);
+        let refused = Stubs::nginx("-s reload", 2, NGINX_FAILS).e2sp(&one);
+        golden.check("migrate-acme-reload-fails", 1, &refused);
+        let lost = Stubs::nginx("-s reload", 2, "exit 0").e2sp(&one);
+        golden.check("migrate-acme-not-loaded", 1, &lost);
+        set_webroot_line(&old, "Le_Webroot='/srv/golden'");
+        golden.check("migrate-acme-foreign", 0, &e2sp(&one));
+        let unknown = e2sp(&["migrate-acme", "golden-move-none.e2sp.test"]);
+        golden.check("migrate-acme-unknown-site", 1, &unknown);
+    });
+}
+
 /// Runs a shell command; returns whether it succeeded.
 fn run_shell(command: &str) -> bool {
     let status = Command::new("sh").args(["-c", command]).status();

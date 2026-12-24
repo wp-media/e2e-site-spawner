@@ -1,0 +1,4 @@
+Attempting to revert Nginx configuration...
+✓ Successfully reverted Nginx configuration to original state
+
+Sites: 1 (0 changed, 0 unchanged, 1 failed, 0 skipped)

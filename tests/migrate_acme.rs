@@ -1,0 +1,602 @@
+//! `migrate-acme` (`docs/plans/acme-challenge-dir.md`, P5) on real sites with the
+//! config and the registration of e2sp 0.1.x: every end that a stub can cause, and
+//! kills in between. After each of them the CA gets the files of whichever directory
+//! acme.sh writes to. The output is pinned by `golden_migrate_acme_as_root`
+//! (`human_golden.rs`), renewals by the real acme.sh are in `integration_tests.rs`.
+
+/// Runs, guards and failures shared with the other test files.
+#[path = "support/spawn_env.rs"]
+mod spawn_env;
+/// Root-test gates shared with `tests/integration_tests.rs`.
+mod support;
+
+use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
+use std::process::{Command, Output};
+
+use nix::sys::signal::Signal;
+
+use spawn_env::*;
+use support::{
+    CHALLENGE_PARENT, CHALLENGE_ROOT, WithoutChallengeDir, e2e_image_or_skip, fake_acme_or_skip,
+    reload_completely, root_test_lock, wait_for_pending_reloads,
+};
+
+/// [`e2e_image_or_skip`] and [`fake_acme_or_skip`].
+fn may_run(test: &str) -> bool {
+    e2e_image_or_skip(test, "it breaks nginx for a moment and moves every site")
+        && fake_acme_or_skip(test)
+}
+
+/// Everything `out` printed.
+fn text(out: &Output) -> String {
+    let [stdout, stderr] = [&out.stdout, &out.stderr].map(|bytes| String::from_utf8_lossy(bytes));
+    format!("{stdout}{stderr}")
+}
+
+/// `e2sp migrate-acme <site>` with `stubs` ended with this exit code; its output.
+fn migrate_with(stubs: &Stubs, site: &Site, code: i32) -> String {
+    let out = stubs.e2sp(&["migrate-acme", site.0]);
+    let text = text(&out);
+    assert_eq!(out.status.code(), Some(code), "{text}");
+    text
+}
+
+/// [`migrate_with`] without stubs.
+fn migrate(site: &Site, code: i32) -> String {
+    migrate_with(&Stubs::new(), site, code)
+}
+
+/// The site directory.
+fn root_of(site: &Site) -> String {
+    format!("/var/www/html/{}", site.0)
+}
+
+/// The config on the disk.
+fn config(site: &Site) -> String {
+    std::fs::read_to_string(config_of(site)).unwrap()
+}
+
+/// What the CA gets for a file that acme.sh puts into its webroot for `site`: the HTTP
+/// status, over HTTP and HTTPS.
+fn answers_to_ca(site: &Site) -> [String; 2] {
+    let dir = format!("{}/.well-known/acme-challenge", webroot_of(site).unwrap());
+    let is_new = !Path::new(&dir).exists();
+    std::fs::create_dir_all(&dir).unwrap();
+    let token = TestFile::create(format!("{dir}/token-of-the-ca"), "token");
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o644);
+    std::fs::set_permissions(&token.0, mode).unwrap();
+    let ask = |scheme: &str| {
+        let mut curl = Command::new("curl");
+        for port in [80, 443] {
+            curl.args(["--resolve", &format!("{}:{port}:127.0.0.1", site.0)]);
+        }
+        let url = format!("{scheme}://{}/.well-known/acme-challenge", site.0);
+        curl.args(["-ksS", "-o", "/dev/null", "-w", "%{http_code}"]);
+        let out = curl.arg(format!("{url}/token-of-the-ca")).output().unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let answers = ["http", "https"].map(ask);
+    drop(token);
+    if is_new {
+        support::remove_test_path(&format!("{}/.well-known", webroot_of(site).unwrap()));
+    }
+    answers
+}
+
+/// Asserts that `site` is moved, and that a repeat has nothing to do and leaves nginx
+/// alone but for the reload at its start.
+fn assert_moved(site: &Site, new: &str) {
+    assert_eq!(config(site), new);
+    assert_eq!(webroot_of(site).as_deref(), Some(CHALLENGE_ROOT));
+    assert_eq!(answers_to_ca(site), ["200", "200"]);
+    let stubs = Stubs::nginx("-s reload", 2, "echo again >\"$dir/again\"");
+    let out = migrate_with(&stubs, site, 0);
+    assert!(out.contains("nothing to change"), "{out}");
+    assert!(out.contains("(0 changed, 1 unchanged, "), "{out}");
+    assert!(!stubs.0.path().join("again").exists(), "reloaded again");
+    assert_eq!(config(site), new);
+    assert!(!Path::new(&format!("{}/.well-known", root_of(site))).exists());
+}
+
+/// Asserts that nothing of `site` is moved, and that renewals over HTTP work.
+fn assert_not_moved(site: &Site, old: &str, why: &str) {
+    assert_eq!(config(site), old, "{why}");
+    assert_eq!(webroot_of(site), Some(root_of(site)), "{why}");
+    wait_for_pending_reloads();
+    assert_eq!(answers_to_ca(site)[0], "200", "{why}");
+}
+
+/// The certificate is kept, and the CA is not asked for another one.
+#[test]
+#[ignore]
+fn an_old_site_is_moved_once_as_root() {
+    let _root = root_test_lock();
+    if !may_run("an_old_site_is_moved_once_as_root") {
+        return;
+    }
+    let site = Site::fresh("migrate-old.e2sp.test");
+    let new = respawn_legacy_https(&site);
+    let certificate = || std::fs::read(format!("{}/{}/fullchain.pem", NoSslParent::PATH, site.0));
+    let before = certificate().unwrap();
+    let registration = registration_of(&site).unwrap();
+    let stubs = Stubs::new().with(
+        "acme.sh",
+        "echo \"$1\" >>\"$dir/acme\"; exec /usr/local/bin/acme.sh \"$@\"",
+    );
+    let out = migrate_with(&stubs, &site, 0);
+    assert!(out.contains("not through the site directory"), "{out}");
+    let asked = std::fs::read_to_string(stubs.0.path().join("acme")).unwrap();
+    assert_eq!(asked, "--version\n--info\n");
+    assert_eq!(certificate().unwrap(), before);
+    let moved = registration.replace(&root_of(&site), CHALLENGE_ROOT);
+    assert_eq!(registration_of(&site), Some(moved));
+    assert_moved(&site, &new);
+}
+
+/// Every failure before the registration: config and registration are as before, and
+/// renewals work.
+#[test]
+#[ignore]
+fn a_failed_move_changes_nothing_as_root() {
+    let _root = root_test_lock();
+    if !may_run("a_failed_move_changes_nothing_as_root") {
+        return;
+    }
+    let site = Site::fresh("migrate-fails.e2sp.test");
+    let new = respawn_legacy_https(&site);
+    let old = legacy_https_config_of(&site);
+    // As if the disk was full, etc.: before any site.
+    for (stubs, says) in [
+        (
+            Stubs::nginx("-t", 1, NGINX_FAILS),
+            "validation failed before",
+        ),
+        (
+            Stubs::nginx("-s reload", 1, NGINX_FAILS),
+            "No site was changed",
+        ),
+        // It exits 0, but nginx never gets the signal.
+        (
+            Stubs::new().with(
+                "nginx",
+                "[ \"$1\" != -s ] || exit 0\nexec /usr/sbin/nginx \"$@\"",
+            ),
+            "goes on with an older one",
+        ),
+    ] {
+        let out = migrate_with(&stubs, &site, 1);
+        assert!(
+            out.contains(says) && out.contains("injected") != out.contains("older"),
+            "{out}"
+        );
+        assert!(!out.contains("Sites: "), "{out}");
+        assert_not_moved(&site, &old, says);
+    }
+    for (stubs, says) in [
+        (Stubs::nginx("-t", 2, NGINX_FAILS), "injected"),
+        (Stubs::nginx("-s reload", 2, NGINX_FAILS), "injected"),
+        // Lost, as if nginx could not open a port.
+        (
+            Stubs::nginx("-s reload", 2, "exit 0"),
+            "goes on with an older one",
+        ),
+    ] {
+        let out = migrate_with(&stubs, &site, 1);
+        assert!(out.contains(says) && out.contains(", 1 failed, "), "{out}");
+        assert!(out.contains("Successfully reverted"), "{out}");
+        assert_not_moved(&site, &old, says);
+    }
+    {
+        // `nginx -t` makes an empty one.
+        let _pid = MovedAway::hide("/run/nginx.pid");
+        let out = migrate(&site, 1);
+        assert!(out.contains("has lost its pid file"), "{out}");
+    }
+    assert_not_moved(&site, &old, "no pid file");
+    migrate(&site, 0);
+    assert_moved(&site, &new);
+}
+
+/// The directory outside the sites can be somebody else's: nothing is changed.
+#[test]
+#[ignore]
+fn an_unsafe_directory_stops_the_move_as_root() {
+    let _root = root_test_lock();
+    if !may_run("an_unsafe_directory_stops_the_move_as_root") {
+        return;
+    }
+    let site = Site::fresh("migrate-dir.e2sp.test");
+    let new = respawn_legacy_https(&site);
+    let old = legacy_https_config_of(&site);
+    let elsewhere = tempfile::tempdir().unwrap();
+    {
+        let _dir = WithoutChallengeDir::new();
+        std::os::unix::fs::symlink(elsewhere.path(), CHALLENGE_PARENT).unwrap();
+        let out = migrate(&site, 1);
+        assert!(out.contains(CHALLENGE_PARENT), "{out}");
+        assert!(out.contains("No site was changed"), "{out}");
+        assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+    }
+    assert_not_moved(&site, &old, "symlink");
+    // One that is not there is made.
+    let _dir = WithoutChallengeDir::new();
+    migrate(&site, 0);
+    assert_moved(&site, &new);
+}
+
+/// Another block answers for the site on an address of its own: the CA may be sent
+/// there, so the site stays as it is, with the lines to add.
+#[test]
+#[ignore]
+fn an_address_that_does_not_serve_the_directory_refuses_the_site_as_root() {
+    let _root = root_test_lock();
+    if !may_run("an_address_that_does_not_serve_the_directory_refuses_the_site_as_root") {
+        return;
+    }
+    let site = Site::fresh("migrate-where.e2sp.test");
+    let new = respawn_legacy_https(&site);
+    let old = legacy_https_config_of(&site);
+    {
+        let block = format!(
+            "server {{ listen 127.0.0.7:80; server_name {}; root {}; }}\n",
+            site.0,
+            root_of(&site)
+        );
+        let _other = OtherConfig::load(&block);
+        let out = migrate(&site, 1);
+        assert!(out.contains("on 127.0.0.7, where files"), "{out}");
+        assert!(out.contains("another `server` block"), "{out}");
+        assert!(out.contains(&format!("root {CHALLENGE_ROOT};")), "{out}");
+        assert_not_moved(&site, &old, "other address");
+    }
+    migrate(&site, 0);
+    assert_moved(&site, &new);
+}
+
+/// Killed at every program that runs once the config has changed: renewals work, also
+/// after a reload by somebody else, and a repeat finishes the site.
+#[test]
+#[ignore]
+fn a_killed_move_can_renew_and_is_finished_by_a_repeat_as_root() {
+    let _root = root_test_lock();
+    if !may_run("a_killed_move_can_renew_and_is_finished_by_a_repeat_as_root") {
+        return;
+    }
+    let site = Site::fresh("migrate-killed.e2sp.test");
+    let new = respawn_legacy_https(&site);
+    let hang = "{ : >\"$dir/hangs\"; exec sleep 600; }";
+    let asking =
+        format!("case \" $* \" in *acme-challenge*) {hang} ;; esac\nexec /usr/bin/curl \"$@\"");
+    for (at, stubs) in [
+        ("the check", Stubs::nginx("-t", 2, hang)),
+        ("the reload", Stubs::nginx("-s reload", 2, hang)),
+        ("the question", Stubs::new().with("curl", &asking)),
+    ] {
+        make_legacy_https(&site);
+        let mut killed = Command::new(E2SP);
+        killed
+            .args(["migrate-acme", site.0])
+            .env("PATH", stubs.path());
+        let hangs = stubs.0.path().join("hangs");
+        let (status, _) = stop_when(killed, &hangs, Signal::SIGKILL);
+        assert_eq!(status.signal(), Some(Signal::SIGKILL as i32));
+        assert_eq!(config(&site), new, "{at}");
+        assert_eq!(webroot_of(&site), Some(root_of(&site)), "{at}");
+        assert_eq!(answers_to_ca(&site)[0], "200", "{at}");
+        reload_completely(reload_nginx);
+        assert_eq!(answers_to_ca(&site), ["200", "200"], "{at}");
+
+        let out = migrate(&site, 0);
+        assert!(out.contains("(1 changed, "), "{at}: {out}");
+        assert_moved(&site, &new);
+    }
+}
+
+/// A registration that e2sp cannot write: the config stays, as it serves both
+/// directories. One in another form is told, and nothing is changed for it.
+#[test]
+#[ignore]
+fn a_registration_that_stays_fails_the_site_but_renews_as_root() {
+    let _root = root_test_lock();
+    if !may_run("a_registration_that_stays_fails_the_site_but_renews_as_root") {
+        return;
+    }
+    let site = Site::fresh("migrate-stuck.e2sp.test");
+    let new = respawn_legacy_https(&site);
+    let old = legacy_https_config_of(&site);
+    let conf = format!("{}/{}.conf", Site::acme_dir(site.0), site.0);
+    let moved = format!("{conf}.elsewhere");
+    std::fs::rename(&conf, &moved).unwrap();
+    {
+        let _link = TestLink::create(&moved, &conf);
+        let out = migrate(&site, 1);
+        assert!(out.contains("cannot be changed: it is a symlink"), "{out}");
+        assert!(out.contains("keeps the new lines"), "{out}");
+        assert_eq!(config(&site), new);
+        assert_eq!(webroot_of(&site), Some(root_of(&site)));
+        assert_eq!(answers_to_ca(&site), ["200", "200"]);
+    }
+    std::fs::rename(&moved, &conf).unwrap();
+
+    load_config(&site, &old);
+    let root = root_of(&site);
+    set_webroot_line(&site, &format!("Le_Webroot='{root},{root}'"));
+    let registration = registration_of(&site);
+    let out = migrate(&site, 1);
+    assert!(
+        out.contains("not written the way e2sp can change it"),
+        "{out}"
+    );
+    assert_eq!((config(&site), registration_of(&site)), (old, registration));
+
+    // Another way to prove the domain is somebody else's choice.
+    set_webroot_line(&site, "Le_Webroot='dns_cf'");
+    let out = migrate(&site, 0);
+    assert!(out.contains("nothing to change"), "{out}");
+    assert_eq!(webroot_of(&site).as_deref(), Some("dns_cf"));
+    set_webroot_line(&site, &format!("Le_Webroot='{root}'"));
+    migrate(&site, 0);
+    assert_moved(&site, &new);
+}
+
+/// An old config from a backup, whose renewals fail.
+#[test]
+#[ignore]
+fn an_old_config_with_a_moved_registration_is_repaired_as_root() {
+    let _root = root_test_lock();
+    if !may_run("an_old_config_with_a_moved_registration_is_repaired_as_root") {
+        return;
+    }
+    let site = Site::fresh("migrate-backup.e2sp.test");
+    let new = respawn_legacy_https(&site);
+    migrate(&site, 0);
+    load_config(&site, &legacy_https_config_of(&site));
+    assert_ne!(answers_to_ca(&site)[0], "200");
+    // The site can make nginx's answer look right, which is no reason to stop.
+    let outside = format!("{CHALLENGE_ROOT}/.well-known");
+    let link = TestLink::create(&outside, &format!("{}/.well-known", root_of(&site)));
+    assert_eq!(answers_to_ca(&site)[0], "200");
+    let out = migrate(&site, 0);
+    assert!(out.contains("(1 changed, "), "{out}");
+    drop(link);
+    assert_moved(&site, &new);
+}
+
+/// Never changed: refused with the lines, and once a person has added them, the
+/// registration moves.
+#[test]
+#[ignore]
+fn an_edited_config_moves_once_it_has_the_lines_as_root() {
+    let _root = root_test_lock();
+    if !may_run("an_edited_config_moves_once_it_has_the_lines_as_root") {
+        return;
+    }
+    let site = Site::fresh("migrate-edited.e2sp.test");
+    let new = respawn_legacy_https(&site);
+    let edited = legacy_https_config_of(&site).replace("# Serve ACME challenges", "# mine");
+    load_config(&site, &edited);
+    let out = migrate(&site, 1);
+    assert!(
+        out.contains("was edited, so e2sp does not change it"),
+        "{out}"
+    );
+    assert!(out.contains("    # Serve ACME challenges\n"), "{out}");
+    assert_not_moved(&site, &edited, "edited");
+
+    // Not reloaded by hand: the run does that.
+    let by_hand = new.replace("# Serve ACME challenges", "# mine");
+    std::fs::write(config_of(&site), &by_hand).unwrap();
+    let out = migrate(&site, 0);
+    assert!(out.contains("(1 changed, "), "{out}");
+    assert!(out.contains("written or edited by hand"), "{out}");
+    assert_eq!(config(&site), by_hand);
+    assert_eq!(webroot_of(&site).as_deref(), Some(CHALLENGE_ROOT));
+}
+
+/// A certificate for several names moves only if each of them serves the directory.
+#[test]
+#[ignore]
+fn every_name_of_the_certificate_is_asked_for_as_root() {
+    let _root = root_test_lock();
+    if !may_run("every_name_of_the_certificate_is_asked_for_as_root") {
+        return;
+    }
+    let site = Site::fresh("migrate-names.e2sp.test");
+    let new = respawn_legacy_https(&site);
+    let old = legacy_https_config_of(&site);
+    let other = "migrate-other-name.e2sp.test";
+    let conf = format!("{}/{}.conf", Site::acme_dir(site.0), site.0);
+    // The fake acme.sh writes no `Le_Alt`.
+    let registration = std::fs::read_to_string(&conf).unwrap();
+    let two = format!("{registration}Le_Alt='{other}'\n");
+    std::fs::write(&conf, &two).unwrap();
+    let out = migrate(&site, 1);
+    assert!(out.contains(&format!("challenges for '{other}'")), "{out}");
+    assert_not_moved(&site, &old, "a name of nobody");
+
+    let name = format!("server_name {};", site.0);
+    let both = |config: &str| config.replace(&name, &format!("server_name {} {other};", site.0));
+    assert_ne!(both(&old), old);
+    load_config(&site, &both(&old));
+    migrate(&site, 0);
+    assert_moved(&site, &both(&new));
+}
+
+/// Nginx goes on with an old config although the reload exits 0, and the site makes that
+/// one look right: without the proof the registration would move, and renewals stop with
+/// that symlink.
+#[test]
+#[ignore]
+fn a_config_that_nginx_has_not_loaded_proves_nothing_as_root() {
+    let _root = root_test_lock();
+    if !may_run("a_config_that_nginx_has_not_loaded_proves_nothing_as_root") {
+        return;
+    }
+    let site = Site::fresh("migrate-taken.e2sp.test");
+    let new = respawn_legacy_https(&site);
+    let outside = format!("{CHALLENGE_ROOT}/.well-known");
+    let link = TestLink::create(&outside, &format!("{}/.well-known", root_of(&site)));
+    {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = taken.local_addr().unwrap().port();
+        let block = format!("server {{ listen 127.0.0.1:{port}; return 404; }}\n");
+        let _other = TestFile::create(format!("{CONF_D}/e2sp-test-other.conf"), &block);
+        std::fs::write(config_of(&site), &new).unwrap();
+        for args in [&["migrate-acme", site.0][..], &["update", site.0, "--ssl"]] {
+            let out = text(&e2sp(args));
+            assert!(out.contains("goes on with an older one"), "{args:?}: {out}");
+            assert_eq!(webroot_of(&site), Some(root_of(&site)), "{args:?}");
+        }
+    }
+    drop(link);
+    migrate(&site, 0);
+    assert_moved(&site, &new);
+}
+
+/// A deactivated site is left as it is and told; one without a certificate is in order.
+#[test]
+#[ignore]
+fn a_deactivated_site_must_be_activated_first_as_root() {
+    let _root = root_test_lock();
+    if !may_run("a_deactivated_site_must_be_activated_first_as_root") {
+        return;
+    }
+    let site = Site::fresh("migrate-off.e2sp.test");
+    let new = respawn_legacy_https(&site);
+    assert!(e2sp(&["deactivate", site.0]).status.success());
+    let deactivated = format!("{}.deactivated", config_of(&site));
+    let old = std::fs::read(&deactivated).unwrap();
+    let out = migrate(&site, 1);
+    let command = format!(
+        "sudo e2sp activate {0} && sudo e2sp migrate-acme {0}",
+        site.0
+    );
+    assert!(out.contains(&command), "{out}");
+    assert_eq!(std::fs::read(&deactivated).unwrap(), old);
+    assert_eq!(webroot_of(&site), Some(root_of(&site)));
+    // As told.
+    assert!(e2sp(&["activate", site.0]).status.success());
+    migrate(&site, 0);
+    assert_moved(&site, &new);
+
+    let plain = Site::fresh("migrate-off-plain.e2sp.test");
+    spawn_static(&plain);
+    assert!(e2sp(&["deactivate", plain.0]).status.success());
+    let out = migrate(&plain, 0);
+    assert!(out.contains("nothing to change"), "{out}");
+}
+
+/// Without a name: every site of e2sp in order of the names, whatever became of the one
+/// before; nobody else's.
+#[test]
+#[ignore]
+fn all_sites_are_moved_and_a_failure_stops_none_as_root() {
+    let _root = root_test_lock();
+    if !may_run("all_sites_are_moved_and_a_failure_stops_none_as_root") {
+        return;
+    }
+    let [a, b, c] = [
+        "migrate-a.e2sp.test",
+        "migrate-b.e2sp.test",
+        "migrate-c.e2sp.test",
+    ]
+    .map(Site::fresh);
+    let new = respawn_legacy_https(&a);
+    respawn_legacy_https(&c);
+    respawn_legacy_https(&b);
+    let edited = legacy_https_config_of(&b).replace("# Serve ACME challenges", "# mine");
+    load_config(&b, &edited);
+    let foreign = "server { listen 80; server_name migrate-d.e2sp.test; }\n";
+    let _foreign = OtherConfig::load(foreign);
+
+    // The fixture of the test run can be there, too.
+    let out = e2sp(&["migrate-acme"]);
+    let text = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("(2 changed, ") && text.contains(" 1 failed, 0 skipped)"),
+        "{text}"
+    );
+    assert!(text.contains(&format!("Not in order: {}.", b.0)), "{text}");
+    assert!(
+        !text.contains("migrate-d") && !text.contains("e2sp-test-other"),
+        "{text}"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let at = |site: &Site| stdout.find(&format!("✓ Site '{}'", site.0));
+    assert!(
+        at(&a).unwrap() < at(&c).unwrap() && at(&b).is_none(),
+        "{stdout}"
+    );
+    assert_not_moved(&b, &edited, "edited");
+    assert_eq!(webroot_of(&c).as_deref(), Some(CHALLENGE_ROOT));
+    assert_moved(&a, &new);
+}
+
+/// It takes turns with every other run, for all sites or one, and is named there.
+#[test]
+#[ignore]
+fn it_has_the_host_lock_as_root() {
+    let _root = root_test_lock();
+    if !may_run("it_has_the_host_lock_as_root") {
+        return;
+    }
+    let site = Site::fresh("migrate-lock.e2sp.test");
+    spawn_static(&site);
+    let stubs = Stubs::hanging_reload();
+    let hangs = stubs.0.path().join("hangs");
+    std::thread::scope(|scope| {
+        let mut hanging = Command::new(E2SP);
+        hanging
+            .args(["migrate-acme", site.0])
+            .env("PATH", stubs.path());
+        let next = scope.spawn(|| {
+            let started = std::time::Instant::now();
+            while !hangs.exists() && started.elapsed().as_secs() < 60 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            e2sp(&["migrate-acme", "--wait", "0"])
+        });
+        let mut hanging = hanging.spawn().unwrap();
+        let next = next.join().unwrap();
+        let pid = nix::unistd::Pid::from_raw(hanging.id().try_into().unwrap());
+        nix::sys::signal::kill(pid, Signal::SIGKILL).unwrap();
+        hanging.wait().unwrap();
+        assert_eq!(next.status.code(), Some(1), "{next:?}");
+        let run = format!("migrate-acme {}", site.0);
+        assert!(text(&next).contains(&run), "{next:?}");
+    });
+}
+
+/// What is refused before anything is looked at.
+#[test]
+#[ignore]
+fn a_name_that_is_no_site_of_e2sp_is_refused_as_root() {
+    let _root = root_test_lock();
+    if !may_run("a_name_that_is_no_site_of_e2sp_is_refused_as_root") {
+        return;
+    }
+    let refused = |name: &str, says: &str| {
+        let out = e2sp(&["migrate-acme", name]);
+        let text = text(&out);
+        assert_eq!(out.status.code(), Some(1), "{text}");
+        assert!(text.contains(says), "{name}: {text}");
+    };
+    refused("migrate-none.e2sp.test", "does not exist");
+    refused("a b", "Invalid site name");
+    let by_hand = |name: &str, text| TestFile::create(format!("{CONF_D}/{name}.conf"), text);
+    let _foreign = by_hand(
+        "migrate-theirs.e2sp.test",
+        "server { listen 80; server_name x; }\n",
+    );
+    refused("migrate-theirs.e2sp.test", "is not managed by e2sp");
+    let _capital = by_hand(
+        "Migrate-Old.e2sp.test",
+        "server { listen 80; server_name y; }\n",
+    );
+    refused("migrate-old.e2sp.test", "differs only in letter case");
+    let path = [("PATH", PATH_WITHOUT_ACME)];
+    let out = e2sp_with(&["migrate-acme"], &path);
+    assert!(text(&out).contains("'acme.sh' is not usable"), "{out:?}");
+}

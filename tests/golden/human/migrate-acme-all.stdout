@@ -1,0 +1,4 @@
+✓ Site 'golden-move-a.e2sp.test': acme.sh renews the certificate through '/var/lib/e2sp/acme' now, not through the site directory
+✓ Site 'qa-fixture.e2sp.test': nothing to change
+
+Sites: 4 (1 changed, 1 unchanged, 2 failed, 0 skipped)

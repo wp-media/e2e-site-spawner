@@ -741,30 +741,6 @@ fn update_ssl_as_root() {
 
 // ===== --ssl on a site of e2sp 0.1.x (docs/plans/acme-challenge-dir.md, P4) =====
 
-/// acme.sh's record of `site`, if it tracks the site.
-fn registration_of(site: &Site) -> Option<String> {
-    let conf = format!("{}/{}.conf", Site::acme_dir(site.0), site.0);
-    std::fs::read_to_string(conf).ok()
-}
-
-/// Where acme.sh puts the challenge files of `site`, if it tracks the site.
-fn webroot_of(site: &Site) -> Option<String> {
-    let conf = registration_of(site)?;
-    let line = conf.lines().find_map(|l| l.strip_prefix("Le_Webroot="))?;
-    Some(line.trim_matches('\'').to_string())
-}
-
-/// Issues a certificate for `site` as an older e2sp did, with the site directory;
-/// `env` can make it fail, which leaves the registration.
-fn register_with_site_directory(site: &Site, env: &[(&str, &str)]) {
-    let root = format!("/var/www/html/{}", site.0);
-    let issue = ["--issue", "-d", site.0, "--webroot", &root];
-    let mut acme = Command::new("acme.sh");
-    acme.args(issue).args(["--server", "letsencrypt"]);
-    acme.envs(env.iter().copied()).output().unwrap();
-    assert_eq!(webroot_of(site), Some(root));
-}
-
 /// What e2sp writes for the port 80 block of `site` today, with PHP 8.5.
 fn current_config_of(site: &Site) -> String {
     respawn_static(site);
@@ -1095,30 +1071,6 @@ fn an_old_site_without_certificate_is_as_before_as_root() {
     assert_eq!(rollback(&error), locations);
     assert_eq!((config(), webroot_of(&site)), (old, None));
     assert!(error.recovery.is_empty() && Path::new(&ssl_dir).exists());
-}
-
-/// Another config of the host, which nginx has loaded; gone on drop.
-struct OtherConfig(Option<TestFile>);
-
-impl OtherConfig {
-    /// Loads it.
-    fn load(text: &str) -> Self {
-        let path = format!("{CONF_D}/e2sp-test-other.conf");
-        let mut file = None;
-        support::reload_completely(|| {
-            file = Some(TestFile::create(path, text));
-            reload_nginx();
-        });
-        Self(file)
-    }
-}
-
-impl Drop for OtherConfig {
-    /// Has nginx forget it.
-    fn drop(&mut self) {
-        self.0.take();
-        reload_nginx();
-    }
 }
 
 /// Every address on which nginx serves the site must serve the challenges; what
@@ -1471,14 +1423,6 @@ fn a_neighbour_with_a_cache_plugin_cannot_refuse_a_site_as_root() {
 /// challenge locations, and acme.sh's.
 fn last_reload_fails() -> Stubs {
     Stubs::nginx("-s reload", 3, NGINX_FAILS)
-}
-
-/// Gives the registration of `site` another line for the webroot.
-fn set_webroot_line(site: &Site, line: &str) {
-    let now = format!("Le_Webroot='{}'", webroot_of(site).unwrap());
-    let conf = registration_of(site).unwrap();
-    let path = format!("{}/{}.conf", Site::acme_dir(site.0), site.0);
-    std::fs::write(path, conf.replace(&now, line)).unwrap();
 }
 
 /// An `--ssl` that ended before it could move the registration out of the site: the

@@ -1,0 +1,19 @@
+✗ Site 'golden-move-b.e2sp.test': Nginx does not serve ACME challenges for 'golden-move-b.e2sp.test' from '/var/lib/e2sp/acme': on 127.0.0.1, where files in the site directory are served, 'http://golden-move-b.e2sp.test/.well-known/acme-challenge/<FILE>' answers with HTTP status 404
+  The site's Nginx config was edited, so e2sp does not change it.
+  Every `server` block that answers for the site needs these lines, in place of any other location for '/.well-known/acme-challenge/':
+    # Serve ACME challenges
+    location ^~ /.well-known/acme-challenge/ {
+        default_type "text/plain";
+        root /var/lib/e2sp/acme;
+        try_files $uri @e2sp_site_challenge;
+    }
+    # For a certificate registered with the site directory, and tools of the site itself
+    location @e2sp_site_challenge {
+        default_type "text/plain";
+        root /var/www/html/golden-move-b.e2sp.test;
+    }
+  Add them, run `sudo nginx -t && sudo systemctl reload nginx`, then retry.
+✗ Site 'golden-move-c.e2sp.test': it is deactivated, so Nginx cannot be asked about it.
+  acme.sh still tries to renew its certificate, and writes into the site directory, where local users can redirect it.
+  Activate it, then run this again: sudo e2sp activate golden-move-c.e2sp.test && sudo e2sp migrate-acme golden-move-c.e2sp.test
+✗ Not in order: golden-move-b.e2sp.test, golden-move-c.e2sp.test. Fix the causes above, then run this again.

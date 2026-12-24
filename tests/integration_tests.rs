@@ -5480,6 +5480,13 @@ admin_user = "Non-Admin"
         assert!(missing.is_empty(), "{missing:?}");
     }
 
+    /// The same for the root tests in `migrate_acme.rs`.
+    #[test]
+    fn test_every_ignored_migrate_acme_test_takes_the_root_lock() {
+        let missing = ignored_tests_without_root_lock(include_str!("migrate_acme.rs"));
+        assert!(missing.is_empty(), "{missing:?}");
+    }
+
     /// The same for the root tests in `readme_examples.rs`.
     #[test]
     fn test_every_ignored_readme_test_takes_the_root_lock() {
@@ -7262,6 +7269,133 @@ admin_user = "Non-Admin"
         assert_eq!(site.site_leftovers(), Vec::<String>::new());
     }
 
+    /// Gives `site`, which has HTTPS, the config and the webroot of e2sp 0.1.x again.
+    fn make_legacy_https(site: &SslTestSite) {
+        let [http, https] =
+            [LEGACY_HTTP, LEGACY_HTTPS].map(|template| legacy_config(template, site, "8.5"));
+        set_webroot(&site.acme_conf(), &site.root());
+        reload_completely(|| {
+            std::fs::write(site.conf(), format!("{http}\n{https}")).unwrap();
+            reload_nginx_checked();
+        });
+    }
+
+    /// Has the real acme.sh renew `site` with a CA that never answers the challenge
+    /// request, and kills it then: what it has put into its webroot stays there.
+    fn kill_stalled_renewal(site: &SslTestSite) {
+        let ca = StalledCa::start();
+        let mut acme = std::process::Command::new(INSTALLED_ACME)
+            .args(["--renew", "-d", site.0, "--force"])
+            .env("CURL_HOME", ca.curl_home.path())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let stalled_curl = || pid_of_command(&["curl", "/chalZ/"]);
+        let stalled = poll_for(60, || stalled_curl().is_some());
+        acme.kill().unwrap();
+        acme.wait().unwrap();
+        assert!(stalled, "acme.sh never sent the challenge request");
+        let curl = stalled_curl().unwrap();
+        // SAFETY: plain `kill` of the child that acme.sh has left.
+        unsafe { libc::kill(curl.parse().unwrap(), libc::SIGKILL) };
+        assert!(poll_for(5, || pid_dead(&curl)), "curl {curl} survived");
+    }
+
+    /// The attack that needs no race: the site's challenge directory is a symlink to one
+    /// that only root can open. Before the move acme.sh, as root, writes into it; after
+    /// it, nothing gets there, and renewals work.
+    #[test]
+    #[ignore]
+    fn test_pebble_migration_ends_the_redirected_write_as_root() {
+        let _root = root_test_lock();
+        if !pebble_acme_or_skip("test_pebble_migration_ends_the_redirected_write_as_root") {
+            return;
+        }
+        let _dir = WithoutChallengeDir::new();
+        let mut cleanup = x67_guard("pebble-attack.e2sp.test");
+        let site = SslTestSite(cleanup.site.0);
+        pebble_ok(&mut cleanup, &["spawn", site.0, "--ssl", "--no-wp"]);
+        let new = std::fs::read_to_string(site.conf()).unwrap();
+        make_legacy_https(&site);
+        let victim = tempfile::TempDir::new().unwrap(); // root's, 0700
+        let in_victim = || std::fs::read_dir(victim.path()).unwrap().count();
+        let link = format!("{}/.well-known/acme-challenge", site.root());
+        plant_link_as_web_user(&link, victim.path().to_str().unwrap());
+
+        kill_stalled_renewal(&site);
+        assert_eq!(in_victim(), 1, "the attack does not work any more");
+        let token = std::fs::read_dir(victim.path()).unwrap().next().unwrap();
+        std::fs::remove_file(token.unwrap().path()).unwrap();
+        let changed = || {
+            std::fs::metadata(victim.path())
+                .unwrap()
+                .modified()
+                .unwrap()
+        };
+        let untouched = changed();
+
+        let certificate = installed_serial(&site);
+        let requests = std::fs::read(PEBBLE_REQUESTS).unwrap();
+        pebble_ok(&mut cleanup, &["migrate-acme", site.0]);
+        assert_eq!(std::fs::read(PEBBLE_REQUESTS).unwrap(), requests);
+        assert_eq!(installed_serial(&site), certificate);
+        assert_eq!(std::fs::read_to_string(site.conf()).unwrap(), new);
+        assert_renewable_registration(&site, CHALLENGE_ROOT);
+
+        kill_stalled_renewal(&site);
+        assert_eq!(challenge_tokens(CHALLENGE_ROOT).len(), 1);
+        assert_renews(&site, CHALLENGE_ROOT);
+        redirect_http_to_https(&site);
+        assert_renews(&site, CHALLENGE_ROOT);
+        assert_eq!((in_victim(), changed()), (0, untouched));
+    }
+
+    /// Port 80 redirects to an HTTPS block written by hand, which only looks into the
+    /// site: with the new webroot every renewal would fail. So the site stays as it is and
+    /// renews, until somebody has added the lines.
+    #[test]
+    #[ignore]
+    fn test_pebble_migration_refuses_an_https_block_without_the_lines_as_root() {
+        let _root = root_test_lock();
+        let test = "test_pebble_migration_refuses_an_https_block_without_the_lines_as_root";
+        if !pebble_acme_or_skip(test) {
+            return;
+        }
+        let mut cleanup = x67_guard("pebble-by-hand.e2sp.test");
+        let site = SslTestSite(cleanup.site.0);
+        pebble_ok(&mut cleanup, &["spawn", site.0, "--ssl", "--no-wp"]);
+        set_webroot(&site.acme_conf(), &site.root());
+        let http = legacy_config(LEGACY_HTTP, &site, "8.5");
+        let by_hand = |lines: &str| {
+            let (root, ssl) = (site.root(), site.ssl_root());
+            format!(
+                "{http}\nserver {{\n  listen 443 ssl;\n  server_name {};\n  root {root};\n  \
+                 ssl_certificate {ssl}/fullchain.pem;\n  ssl_certificate_key {ssl}/privkey.pem;\n\
+                 {lines}}}\n",
+                site.0
+            )
+        };
+        std::fs::write(site.conf(), by_hand("")).unwrap();
+        redirect_http_to_https(&site);
+        let redirecting = std::fs::read_to_string(site.conf()).unwrap();
+        assert_renews(&site, &site.root());
+
+        let (code, out) = pebble_e2sp(&mut cleanup, &["migrate-acme", site.0], &[]);
+        assert_eq!(code, Some(1), "{out}");
+        assert!(out.contains("written or edited by hand"), "{out}");
+        assert_eq!(std::fs::read_to_string(site.conf()).unwrap(), redirecting);
+        assert_renews(&site, &site.root());
+
+        let start = out.find("    # Serve ACME challenges").unwrap();
+        let lines = &out[start..out.find("  Add them, run").unwrap()];
+        std::fs::write(site.conf(), by_hand(lines)).unwrap();
+        redirect_http_to_https(&site);
+        pebble_ok(&mut cleanup, &["migrate-acme", site.0]);
+        assert_renews(&site, CHALLENGE_ROOT);
+    }
+
     // ===== END ACME challenge directory =====
 
     // ===== BEGIN two acme.sh directories: RSA (`<d>`) and ECC (`<d>_ecc`) =====
@@ -7476,6 +7610,30 @@ admin_user = "Non-Admin"
         pebble_ok(&mut cleanup, &["delete", site.0]);
         cleanup.delete_site = false;
         assert_eq!(registered(&site), [false, false]);
+    }
+
+    /// `migrate-acme` moves both, as acme.sh renews both.
+    #[test]
+    #[ignore]
+    fn test_two_keys_migration_moves_both_registrations_as_root() {
+        let _root = root_test_lock();
+        let test = "test_two_keys_migration_moves_both_registrations_as_root";
+        if !fake_or_pebble_acme_or_skip(test) {
+            return;
+        }
+        let (mut cleanup, _rsa) = two_keys_guard("two-keys-move.e2sp.test");
+        let site = SslTestSite(cleanup.site.0);
+        pebble_ok(&mut cleanup, &["spawn", site.0, "--ssl", "--no-wp"]);
+        make_legacy_https(&site);
+        let confs = domain_confs(&site);
+        put_certificate(&site, &rsa_dir(&site), &confs[0], &site.root(), true);
+        pebble_ok(&mut cleanup, &["migrate-acme", site.0]);
+        for conf in &confs {
+            let text = std::fs::read_to_string(conf).unwrap();
+            assert!(text.contains(&webroot_line(CHALLENGE_ROOT)), "{text}");
+        }
+        let out = pebble_ok(&mut cleanup, &["migrate-acme", site.0]);
+        assert!(out.contains("nothing to change"), "{out}");
     }
 
     /// Two earlier registrations with expired certificates: a refused `spawn` keeps

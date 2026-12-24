@@ -86,7 +86,12 @@ pub fn run_into(args: &[&str], env: &[(&str, &str)], stdout: impl Into<Stdio>) -
 ///
 /// # Panics
 /// If it ends before that, or the file does not appear within 60 s.
-pub fn interrupt_when(mut command: Command, hangs: &Path) -> (ExitStatus, Vec<u8>) {
+pub fn interrupt_when(command: Command, hangs: &Path) -> (ExitStatus, Vec<u8>) {
+    stop_when(command, hangs, Signal::SIGINT)
+}
+
+/// [`interrupt_when`] with any `stop` signal.
+pub fn stop_when(mut command: Command, hangs: &Path, stop: Signal) -> (ExitStatus, Vec<u8>) {
     wait_for_pending_reloads();
     command.stdout(Stdio::piped()).stderr(Stdio::null());
     // The tests may have been started with SIGINT ignored.
@@ -105,7 +110,7 @@ pub fn interrupt_when(mut command: Command, hangs: &Path) -> (ExitStatus, Vec<u8
     }
     let hung = hangs.exists();
     let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id()).unwrap());
-    kill(pid, Signal::SIGINT).unwrap();
+    kill(pid, stop).unwrap();
     let status = child.wait().unwrap();
     let mut stdout = Vec::new();
     child.stdout.unwrap().read_to_end(&mut stdout).unwrap();
@@ -1014,4 +1019,94 @@ pub fn e2sp_losing_nginx(args: &[&str]) -> Output {
     let stubs = Stubs::new().with("nginx", script);
     let only = stubs.0.path().to_str().unwrap().to_string();
     e2sp_with(args, &[("PATH", &only)])
+}
+
+// ===== Registrations in acme.sh, and other configs =====
+
+/// acme.sh's record of `site`, if it tracks the site.
+pub fn registration_of(site: &Site) -> Option<String> {
+    let conf = format!("{}/{}.conf", Site::acme_dir(site.0), site.0);
+    std::fs::read_to_string(conf).ok()
+}
+
+/// Where acme.sh puts the challenge files of `site`, if it tracks the site.
+pub fn webroot_of(site: &Site) -> Option<String> {
+    let conf = registration_of(site)?;
+    let line = conf.lines().find_map(|l| l.strip_prefix("Le_Webroot="))?;
+    Some(line.trim_matches('\'').to_string())
+}
+
+/// Issues a certificate for `site` as an older e2sp did, with the site directory;
+/// `env` can make it fail, which leaves the registration.
+pub fn register_with_site_directory(site: &Site, env: &[(&str, &str)]) {
+    let root = format!("/var/www/html/{}", site.0);
+    let issue = ["--issue", "-d", site.0, "--webroot", &root];
+    let mut acme = Command::new("acme.sh");
+    acme.args(issue).args(["--server", "letsencrypt"]);
+    acme.envs(env.iter().copied()).output().unwrap();
+    assert_eq!(webroot_of(site), Some(root));
+}
+
+/// Another config of the host, which nginx has loaded; gone on drop.
+pub struct OtherConfig(Option<TestFile>);
+
+impl OtherConfig {
+    /// Loads it.
+    pub fn load(text: &str) -> Self {
+        let path = format!("{CONF_D}/e2sp-test-other.conf");
+        let mut file = None;
+        reload_completely(|| {
+            file = Some(TestFile::create(path, text));
+            reload_nginx();
+        });
+        Self(file)
+    }
+}
+
+impl Drop for OtherConfig {
+    /// Has nginx forget it.
+    fn drop(&mut self) {
+        self.0.take();
+        reload_nginx();
+    }
+}
+
+/// Gives the registration of `site` another line for the webroot.
+pub fn set_webroot_line(site: &Site, line: &str) {
+    let now = format!("Le_Webroot='{}'", webroot_of(site).unwrap());
+    let conf = registration_of(site).unwrap();
+    let path = format!("{}/{}.conf", Site::acme_dir(site.0), site.0);
+    std::fs::write(path, conf.replace(&now, line)).unwrap();
+}
+
+/// The config that e2sp 0.1.x wrote for `site` with HTTPS and PHP 8.5.
+pub fn legacy_https_config_of(site: &Site) -> String {
+    let https = include_str!("legacy/https.conf.template")
+        .replace("!{{site_name}}!", site.0)
+        .replace("!{{site_path}}!", &format!("/var/www/html/{}", site.0))
+        .replace(
+            "!{{ssl_path}}!",
+            &format!("{}/{}", NoSslParent::PATH, site.0),
+        )
+        .replace("!{{php_fpm_socket}}!", "/var/run/php/php8.5-fpm.sock");
+    format!("{}\n{https}", legacy_config_of(site, "8.5"))
+}
+
+/// Makes the static `site` one that e2sp 0.1.x gave HTTPS: config and registration
+/// look into the site directory. Returns the config that this version writes. Needs
+/// the fake acme.sh.
+pub fn respawn_legacy_https(site: &Site) -> String {
+    drop(Site(site.0));
+    Site::assert_absent(site.0);
+    let out = e2sp(&["spawn", site.0, "--no-wp", "--ssl"]);
+    assert!(out.status.success(), "{out:?}");
+    let new = std::fs::read_to_string(config_of(site)).unwrap();
+    make_legacy_https(site);
+    new
+}
+
+/// Gives a site with HTTPS the config and the webroot of e2sp 0.1.x again.
+pub fn make_legacy_https(site: &Site) {
+    set_webroot_line(site, &format!("Le_Webroot='/var/www/html/{}'", site.0));
+    load_config(site, &legacy_https_config_of(site));
 }
