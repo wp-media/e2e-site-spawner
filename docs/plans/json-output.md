@@ -378,11 +378,11 @@ The numbers are those of the phases; code and tests refer to them.
 | Rollback, acme.sh: `--remove`, once per kind of key (a run registers one) | 2 × `ACME_LOCAL_TIMEOUT` | 600 |
 | Rollback, database: connect, `DROP`, `REVOKE`, then connect and `KILL` | 5 × `DB_IO_TIMEOUT` (it also limits each connect as a whole) | 600 |
 | Rollback, nginx: `-t`, reload | 2 × `NGINX_TIMEOUT` | 120 |
-| Check for challenges, before `--setup` | `CHALLENGE_CHECK_TIMEOUT` + 30 | 90 |
+| Check for challenges, before WordPress | `CHALLENGE_CHECK_TIMEOUT` + 30 | 90 |
 | **Sum** | | **2310** |
 | Room for the steps that ran normally | | 90 |
 
-This is the worst case: a language download that hangs after the database exists. A hung certificate request has no database yet: 900 + 600 + 120 = 1620 s for `spawn`, 2070 s for `update --ssl` (up to 8 nginx commands and the check for challenges; also in `constants.rs`). The non-admin user is one local step (300 s). The rollback also reloads after a *first* reload killed at its limit, but then those 60 s replace the longest step. A run in which every step hits its limit needs about two hours; waiting for that helps nobody. `delete` alone stays below it even if everything hangs: nginx 4 × 60 s, acme.sh 3 × 300 s (`--info`, two `--remove`), MySQL 10 × 120 s (look for leftovers: connect, `SELECT`, connect, `KILL`; drop: the five of the table and a `SELECT`), 2340 s in all.
+This is the worst case: a language download that hangs after the database exists. A hung certificate request has no database yet: 900 + 600 + 120 = 1620 s for `spawn`, 2220 s for `update --ssl` (up to 9 nginx commands and two checks for challenges; also in `constants.rs`). The non-admin user is one local step (300 s). The rollback also reloads after a *first* reload killed at its limit, but then those 60 s replace the longest step. A run in which every step hits its limit needs about two hours; waiting for that helps nobody. `delete` alone stays below it even if everything hangs: nginx 4 × 60 s, acme.sh 3 × 300 s (`--info`, two `--remove`), MySQL 10 × 120 s (look for leftovers: connect, `SELECT`, connect, `KILL`; drop: the five of the table and a `SELECT`), 2340 s in all.
 
 - **Tests of the 60 s nginx limit** overlap on purpose, or their hangs would add up (six runs: 60 s → 6 min). They delete the lock file as soon as a run has it (`let_the_next_run_overlap`), so the next run locks a new file: no switch in e2sp, and it shows why nobody else may delete the file.
 - **Not covered:** see the README. New for callers: two runs of one name no longer collide, but the lock does not reserve a name, so "it was free before my run" proves nothing if another caller may use it too.
@@ -438,7 +438,7 @@ This is the worst case: a language download that hangs after the database exists
 
 ### J5.2: `update --json`
 
-- **One list** (`Records`, `cli::update_steps`), one record per part in execution order. The final nginx action, re-run hints, exit code, error and `steps` come only from it. A retried restore belongs to the step that left the config modified. A replaced `--ssl` step has a record in front of the others: it is decided before them.
+- **One list** (`Records`, `cli::update_steps`), one record per part in execution order: `--php`, `--ssl`, the final nginx action if it failed, `--wp`, the URL switch, `--setup`. Nothing about nginx or acme.sh may come between `--wp` and `--setup`: a WordPress that nobody has installed belongs to whoever opens it first. The final nginx action, re-run hints, exit code, error and `steps` come only from it. A retried restore belongs to the step that left the config modified. A replaced `--ssl` step has a record in front of the others: it is decided before them.
 - **Error text:** `diag::error_line` prints and records. Of a failed setup in human mode only the cause is recorded: the lines after it can hold a password.
 - **What was taken back** is recorded where it happens (`diag::record_undone`: the one function that restores a config, and the removal of the SSL directory, the registration and the database), so the order is that of the run and no caller can forget it. `Records` collects it after each part.
 - **Registration:** if an `ssl` step is undone at the end, the acme.sh registration stays, like the certificates. `recovery` removes both, with the commands of `spawn` (`Left`), but the registration only if there was none before the run (`check_ssl_fits`). An older one now has this run's paths (README).
@@ -456,6 +456,7 @@ This is the worst case: a language download that hangs after the database exists
 | `php` | config cannot be rewritten (`set_php_version`) | `php_undetectable` | unchanged |
 | `php` | `nginx -t` fails after the switch | `nginx_config_failed` | rolled_back; partial if the restore failed |
 | `wordpress` | `wp-config.php` exists | `already_enabled` | unchanged |
+| `wordpress` | `--setup` was given, and a part before it failed: nobody would finish the installation, and anybody could | none: `skipped` | unchanged |
 | `wordpress` | the uploads directory would be created through a symlink | `filesystem_failed` | unchanged |
 | `wordpress` | database exists | `database_exists` | unchanged; partial if it appeared after the check |
 | `wordpress` | database cannot be checked; its name is too long | `database_failed`; `invalid_site_name` | unchanged |

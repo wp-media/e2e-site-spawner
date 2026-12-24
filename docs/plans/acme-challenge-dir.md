@@ -122,8 +122,9 @@ What later phases use:
   - Redirects reach only ports 80 and 443 of `address`, for every host; at most 5 (Let's Encrypt: 10, same ports). Not checked: where the DNS really sends the CA.
 - **Success proves that the directory is served now, not by what.** The site's PHP runs as nginx's user and can read the file; a symlink in the site to the new directory works as well (root test). So for an `Unknown` config a local user can fake it and later take it away: the renewal then fails. They could always break it, as the site directory is theirs to replace. Where the text can prove it (`ChallengeLocations`), the text decides.
 - <a id="addresses"></a>**Which addresses to probe:** every address with a `listen` for port 80 **or 443** in `nginx -T`. Reproduced: port 80 redirects, e2sp's block has `listen 443`, a hand-written one for the same name `listen <server IP>:443` with the old location: 127.0.0.1 is served, the server's address gives 404. A wildcard is asked at the first `127.0.0.N` that no `listen` names (a status page on `127.0.0.1:80` hides it there), `[::]` at `::1`. Skip an address where port 80 accepts no TCP connection: the CA cannot start there.
-  - **Not every address must serve the directory** (corrected in P4): Debian's default block on `[::]:80` or a status page would then refuse every site. Where it is not served, a file in the site's own challenge directory decides: served → the site is there, refuse; not served → another site's address, ignore, but warn if a block there names this site. None serves it → not served.
-- A killed run leaves a file of 43 random characters, like the token of a killed acme.sh.
+  - **Not every address must serve the directory** (corrected in P4): Debian's default block on `[::]:80` or a status page would then refuse every site. Where it is not served, a file in the site's own challenge directory decides: served → the site is there, refuse; not served → another site's address, ignore, but warn if a block there names this site. Nobody can tell (`.well-known` is a symlink, 429, 503) → refuse only if a block there names the site, else warn: any PHP of the site can make that symlink. None serves it → not served.
+  - **Refused on purpose:** `listen … proxy_protocol` on an address of the site, and so many addresses without an answer that the time ends.
+- A killed run leaves a file of 43 random characters, like the token of a killed acme.sh. In the site (only asked where the other directory is not served) its directory belongs to `www-data`, which can remove it.
 
 ### P3: new webroot of `spawn --ssl` (done)
 
@@ -134,11 +135,11 @@ What each end of a `spawn --ssl` leaves (tested, but for the last row; * with th
 | End | Config | Webroot |
 |---|---|---|
 | success, new certificate * | new | new |
-| success, reused old registration, active or removed * | new | new, after the probe: after the final reload, before `--setup` |
+| success, reused old registration, active or removed * | new | new, after the probe: after the final reload, before WordPress |
 | the same, but only the site directory is served, record not writable, or `Le_Alt` names other domains or the line has another form (unit tests) | new | **site** (the fallback serves it); warning `challenge_dir_exposed` |
 | the same, but neither directory is served | new | **site**; warning `challenge_not_served` |
 | probe fails, registration is new already | new | new; warning `challenge_not_served` |
-| foreign webroot: active / removed | new | unchanged / re-issued, new. As before |
+| foreign webroot: active / removed | new | unchanged, with a warning if it is a directory and the only registration / re-issued, new |
 | directory for tokens refused | gone | acme.sh not asked; error `filesystem_failed` |
 | refused, timed out or later failure; no earlier registration * | gone | `<site>.conf.removed`: not renewed, reused by the next `--ssl` |
 | the same with an earlier one * | gone | the earlier `Le_Webroot`, put back **before** the config goes |
@@ -180,10 +181,11 @@ What each end of `update --ssl` leaves on a site with an old config (all tested;
 What later phases use:
 
 - `cli::update::challenge`: `serve_challenges`, `AddedLocations`. Undo order: unregister, then take the locations back.
-- `utils::challenge_check::check_served_to_ca(name, site_root)`: the probe on [all addresses](#addresses), for active sites. Normally 1 s per address; no new address after `CHALLENGE_CHECK_TIMEOUT` (60 s), so at most 90 s. Measured: 50 addresses that serve the site take 54 s. `NotServed` says which of "only the site directory", "neither" and "cannot tell" it is; `Served::unless`: another block names the site and serves neither.
-- `nginx::listen::WebAddresses::in_dump`: every `listen` for ports 80 and 443, anywhere. `/proc/net/tcp` cannot replace it: nginx binds one `0.0.0.0:80` for all.
+- `utils::challenge_check::check_served_to_ca(name, site_root, patience)`: the probe on [all addresses](#addresses), for active sites. Normally 1 s per address; no new address after `CHALLENGE_CHECK_TIMEOUT` (60 s), so at most 90 s, plus `nginx -T`. Measured: 50 addresses that serve the site take 54 s. `NotServed` says which of "only the site directory", "neither" and "cannot tell" it is; `Served::unless`: another block names the site and serves neither, or nobody can tell whose an address is.
+- `nginx::listen::web_addresses`: every `listen` for ports 80 and 443, anywhere. `/proc/net/tcp` cannot replace it: nginx binds one `0.0.0.0:80` for all.
 - **No proof of the reload here:** if nginx kept its old config, the probe gets a 404, and the change is taken back. P5 needs that proof for a text that is `New` already.
-- `settle_renewals` runs before `--setup`, so that a kill during the probe loses no password. An old registration with neither directory served: `challenge_not_served`, not "work".
+- **Order, because of takeovers:** nginx serves the site while it is made, and whoever finds a WordPress that nobody has installed becomes its administrator (reproduced: 10 of 10 while `settle_renewals` lay in between). So everything about nginx and acme.sh comes before the files of WordPress, in `spawn` and `update` (`--php`, `--ssl`, final reload, `settle_renewals`, `--wp`, `--setup`), and nothing that takes time between them and `core install`; root tests watch it (`e2sp_with_nothing_slow_before_setup`). After it comes nothing, either, or a kill loses the passwords.
+  - **Open: the order does not close the gap** (measured, a stranger asks for `install.php` every 20 ms, 12 runs each): `update --wp --ssl --setup` was taken over 12 of 12 times, as before P4 (12 of 12); `spawn --ssl --setup` never, but it failed 12 of 12 times (before P4: 11 of 12), as the stranger's tables make `core install` refuse. About 0.1 s between `wp-config.php` and `core install` is enough. Before `wp-config.php` exists, `setup-config.php` may be a second way in (not tested). It needs a WordPress that answers no web request until `core install` is done, also after a failure or a kill. An old registration with neither directory served: `challenge_not_served`, not "work".
 - `legacy_config_of`, `respawn_legacy`, `load_config` (`tests/support/spawn_env.rs`).
 
 ### P5: `e2sp migrate-acme [SITE_NAME]`
@@ -194,7 +196,7 @@ At the start also a quiet reload (`cli::catch_up`): nginx may run an older confi
 
 - **Proof of a reload: new worker processes.** The master (`/run/nginx.pid`) must have a child that was not there before the reload; without one it kept its old config (reproduced). Wait up to `CHALLENGE_LIVE_TIMEOUT`, also at the start. None there: nothing is done, "nginx did not load its configuration, see its error log". None after step 3: like a failed reload.
 - **Text says what is on the disk, a probe what runs: an active site needs both.** `Old` text cannot pass wrongly after step 3 (an old config still running gives 404: refused). `New` text can, without a probe: renewals fail until nginx loads it. So never `unchanged`, and never step 5, without a successful probe.
-- **Time:** the first probe after a reload has patience `CHALLENGE_LIVE_TIMEOUT`, all others zero, so one takes at most 21 s and 11 s. After step 3 the first failure ends the site. No probe starts more than 300 s after the site began: then it is handled like a failed probe. Check at compile time that `HOST_LOCK_WAIT` covers 1200 s (below) + 300 s + 23 s + 5 `NGINX_TIMEOUT` (`-T`, twice `-t` and reload).
+- **Time:** the first probe after a reload has patience `CHALLENGE_LIVE_TIMEOUT`, all others zero (`check_served_to_ca` takes it as an argument). One check asks every address: normally 1 s each, at most 90 s (`CHALLENGE_CHECK_TIMEOUT` + 30), plus `nginx -T` and the look-up of names in `listen` (60 s each). After step 3 the first failure ends the site. No check starts more than 300 s after the site began: then it is handled like a failed one. Check at compile time that `HOST_LOCK_WAIT` covers 1200 s (below) + 300 s + 90 s + 7 `NGINX_TIMEOUT` (`-T` and names, `-T` of `dir_users`, twice `-t` and reload).
 
 Per site:
 1. Registrations `<site>` and `<site>_ecc` (cron renews both; `ssl::registrations`). None → `unchanged`. Webroot already new → `unchanged` if the probe of step 4 works; if not, go on with 3 (e.g. an old config from a backup), or, if the text is `New` already: `failed`, nginx does not serve what is on the disk. Never `unchanged` for a deactivated site whose text does not prove it (below): `failed`, with the lines.
