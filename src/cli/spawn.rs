@@ -111,11 +111,12 @@ use crate::utils::wp_setup::SiteUrl;
 ///
 /// 6. **Finalization**
 ///    - Re-applies web server ownership to every file just written
-///    - With `setup`: runs `wp core install` and the profile's options as
-///      `www-data` (URL `https://` iff `ssl`); a failure reverts the spawn
 ///    - Reloads Nginx service
 ///    - With `ssl`: checks that renewals will work without the site directory
 ///      ([`crate::cli::renewal`]); never fails the spawn
+///    - With `setup`: runs `wp core install` and the profile's options as
+///      `www-data` (URL `https://` iff `ssl`); a failure reverts the spawn. Last,
+///      so that nothing comes between the generated passwords and their output
 ///
 /// # Rollback Behavior
 ///
@@ -559,13 +560,14 @@ fn provision(plan: &SpawnPlan, steps: &mut Vec<SpawnSteps>) -> Result<(), Provis
         None => create_default_page(config),
     }
     hand_over_files(config)?;
-    if let Some(setup) = &plan.setup {
-        set_up_wordpress(setup, config)?;
-    }
     reload_nginx().map_err(|e| reload_failed(&e))?;
-    // Last: whatever fails before leaves a reused registration as it was.
+    // A later failure puts a reused registration back.
     if config.ssl_root.is_some() {
         settle_renewals(config);
+    }
+    // Last: it generates passwords, which nobody has seen until this ends.
+    if let Some(setup) = &plan.setup {
+        set_up_wordpress(setup, config)?;
     }
     Ok(())
 }

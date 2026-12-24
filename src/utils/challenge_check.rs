@@ -1,0 +1,477 @@
+//! Whether the CA gets the files of
+//! [`crate::constants::ACME_CHALLENGE_ROOT`] for a site, on whichever address of
+//! this host it asks.
+//!
+//! Every address on which the *site* is served must serve them: another `server`
+//! block with a `listen` of its own may answer there
+//! ([`crate::nginx::listen`]). An address on which not even a file in the site
+//! directory is served has nothing to do with the site (Debian's default block on
+//! `[::]:80`, a status page on `127.0.0.1:80`): the CA cannot have used it before
+//! either, so it does not count. If a block there names the site, though, the caller
+//! is told (`Served::unless`). To find that out, a file is put into the site for a
+//! moment, but only where the other one was not served.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::io;
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use crate::constants::{
+    CHALLENGE_CHECK_TIMEOUT, CHALLENGE_LIVE_TIMEOUT, CHALLENGE_REQUEST_TIMEOUT,
+};
+use crate::nginx::config::dump_nginx_configuration;
+use crate::nginx::listen::WebAddresses;
+use crate::utils::challenge_dir::ensure_challenge_dir;
+use crate::utils::challenge_probe::{
+    ProbeFailure, Scheme, Target, ask_for_challenge, check_challenge_served,
+};
+use crate::utils::safe_dir::SafeDir;
+
+/// The directory outside the sites is served wherever the site is.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Served {
+    /// Another address where a block names the site, but serves neither directory
+    /// (what it answers): the CA must not be sent there.
+    pub unless: Option<String>,
+}
+
+/// Why the directory outside the sites is not known to be served for the site.
+/// [`fmt::Display`] is a part of a sentence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotServed {
+    /// On some address only files in the site directory are.
+    OnlySite(String),
+    /// Neither is, on no address.
+    Neither(String),
+    /// Nobody can tell: this is not about Nginx's answers.
+    Unknown(String),
+}
+
+impl fmt::Display for NotServed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (Self::OnlySite(why) | Self::Neither(why) | Self::Unknown(why)) = self;
+        f.write_str(why)
+    }
+}
+
+/// Checks that the running Nginx serves the directory outside the sites for a site
+/// (see the module docs; for what that does not prove:
+/// [`crate::utils::challenge_probe`]). Prints nothing.
+///
+/// # Arguments
+///
+/// * `name` - Validated name of the site.
+/// * `site_root` - The site directory.
+///
+/// Waits up to [`CHALLENGE_LIVE_TIMEOUT`] for a reload that was just asked for.
+/// Normally takes a second per address, and ends within
+/// [`CHALLENGE_CHECK_TIMEOUT`] + 30 s, plus `nginx -T`.
+///
+/// # Errors
+///
+/// See [`NotServed`].
+pub fn check_served_to_ca(name: &str, site_root: &Path) -> Result<Served, NotServed> {
+    let outside = ensure_challenge_dir().map_err(|e| NotServed::Unknown(e.to_string()))?;
+    let host = Host {
+        name,
+        site_root,
+        outside,
+        addresses: addresses_of_nginx(name).map_err(NotServed::Unknown)?,
+        began: Instant::now(),
+    };
+    check(&host, CHALLENGE_LIVE_TIMEOUT)
+}
+
+/// The addresses that count, looked up in what Nginx loads, each with whether a
+/// block there names the site.
+///
+/// # Errors
+///
+/// `nginx -T` failed, or a host name is unknown.
+fn addresses_of_nginx(site: &str) -> Result<Vec<(IpAddr, bool)>, String> {
+    let found = WebAddresses::in_dump(&dump_nginx_configuration()?, site);
+    let mut addresses: BTreeMap<IpAddr, bool> = found.ips;
+    for (host, names_site) in found.hosts {
+        // `nginx -T` has just looked it up, within its own time limit.
+        let resolved = (&*host, 0)
+            .to_socket_addrs()
+            .map_err(|e| format!("'{host}', on which Nginx listens, cannot be looked up: {e}"))?;
+        for address in resolved {
+            *addresses.entry(address.ip()).or_default() |= names_site;
+        }
+    }
+    Ok(addresses.into_iter().collect())
+}
+
+/// What [`check`] asks. A trait, so that the tests can answer.
+trait Asked {
+    /// Where Nginx listens on port 80 or 443, and whether a block there names the
+    /// site.
+    fn addresses(&self) -> &[(IpAddr, bool)];
+    /// Time since the check began.
+    fn elapsed(&self) -> Duration;
+    /// Whether port 80 of `address` accepts connections. The CA begins there.
+    fn accepts(&self, address: IpAddr) -> bool;
+    /// Whether the directory outside the sites is served
+    /// ([`check_challenge_served`]).
+    fn outside(&self, address: IpAddr, patience: Duration) -> Result<(), ProbeFailure>;
+    /// Whether the site directory is served; an error if nobody can tell.
+    fn site(&self, address: IpAddr) -> Result<bool, String>;
+}
+
+/// [`check_served_to_ca`] without its I/O.
+///
+/// # Arguments
+///
+/// * `host` - Answers.
+/// * `patience` - For the first address; by the second the reload is over.
+///
+/// # Errors
+///
+/// See [`check_served_to_ca`].
+fn check(host: &impl Asked, mut patience: Duration) -> Result<Served, NotServed> {
+    let mut is_served = false;
+    let mut result = Served::default();
+    let mut refusal = None;
+    for &(address, names_site) in host.addresses() {
+        if host.elapsed() > CHALLENGE_CHECK_TIMEOUT {
+            let limit = CHALLENGE_CHECK_TIMEOUT.as_secs();
+            return Err(NotServed::Unknown(format!(
+                "not all addresses of Nginx could be asked within {limit} s"
+            )));
+        }
+        if !host.accepts(address) {
+            continue;
+        }
+        let Err(failure) = host.outside(address, std::mem::take(&mut patience)) else {
+            is_served = true;
+            continue;
+        };
+        if host.site(address).map_err(NotServed::Unknown)? {
+            return Err(NotServed::OnlySite(format!(
+                "on {address}, where files in the site directory are served, {failure}"
+            )));
+        }
+        let why = format!("on {address}, {failure}");
+        if names_site {
+            result.unless.get_or_insert_with(|| why.clone());
+        }
+        refusal.get_or_insert(why);
+    }
+    let nowhere = || "Nginx accepts no connection on port 80".to_string();
+    is_served
+        .then_some(result)
+        .ok_or_else(|| NotServed::Neither(refusal.unwrap_or_else(nowhere)))
+}
+
+/// This host and the site.
+struct Host<'a> {
+    /// See [`check_served_to_ca`].
+    name: &'a str,
+    /// See [`check_served_to_ca`].
+    site_root: &'a Path,
+    /// From [`ensure_challenge_dir`].
+    outside: SafeDir,
+    /// From [`addresses_of_nginx`].
+    addresses: Vec<(IpAddr, bool)>,
+    /// When the check began.
+    began: Instant,
+}
+
+impl Host<'_> {
+    /// The first request goes to port 80, like the CA's.
+    fn target(&self, address: IpAddr) -> Target<'_> {
+        Target {
+            name: self.name,
+            scheme: Scheme::Http,
+            address,
+        }
+    }
+}
+
+impl Asked for Host<'_> {
+    fn addresses(&self) -> &[(IpAddr, bool)] {
+        &self.addresses
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.began.elapsed()
+    }
+
+    fn accepts(&self, address: IpAddr) -> bool {
+        let address = SocketAddr::new(address, 80);
+        TcpStream::connect_timeout(&address, CHALLENGE_REQUEST_TIMEOUT).is_ok()
+    }
+
+    fn outside(&self, address: IpAddr, patience: Duration) -> Result<(), ProbeFailure> {
+        check_challenge_served(&self.outside, &self.target(address), patience)
+    }
+
+    fn site(&self, address: IpAddr) -> Result<bool, String> {
+        let unknown = |why: String| {
+            format!(
+                "on {address}, nobody can tell whether files in the site directory are served: {why}"
+            )
+        };
+        let inside = SiteChallengeDir::open(self.site_root).map_err(|e| unknown(e.to_string()))?;
+        match ask_for_challenge(&inside.dir, &self.target(address)) {
+            Ok(()) => Ok(true),
+            Err(failure) if failure.is_final() => Err(unknown(failure.to_string())),
+            Err(_) => Ok(false),
+        }
+    }
+}
+
+/// The challenge directory of a site. What of it had to be created is removed on
+/// drop.
+struct SiteChallengeDir {
+    /// `<site>/.well-known/acme-challenge`.
+    dir: SafeDir,
+    /// The new levels, with the directory that holds each.
+    created: Vec<(SafeDir, &'static str)>,
+}
+
+impl SiteChallengeDir {
+    /// Opens it, creating what is missing. Follows no symlink inside the site.
+    ///
+    /// # Errors
+    ///
+    /// The site or a level cannot be opened or created.
+    fn open(site_root: &Path) -> io::Result<Self> {
+        let mut opened = Self {
+            dir: SafeDir::open(site_root)?,
+            created: Vec::new(),
+        };
+        for name in [".well-known", "acme-challenge"] {
+            let is_new = opened.dir.lacks(name);
+            let level = opened.dir.subdir_or_create(name)?;
+            let holder = std::mem::replace(&mut opened.dir, level);
+            if is_new {
+                opened.created.push((holder, name));
+            }
+        }
+        Ok(opened)
+    }
+}
+
+impl Drop for SiteChallengeDir {
+    /// Best effort: an empty directory does no harm, and one that somebody has put
+    /// something into stays.
+    fn drop(&mut self) {
+        for (holder, name) in self.created.iter().rev() {
+            let _ = holder.remove_empty_dir(name.as_ref());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::challenge_probe::ProbeCause;
+    use std::cell::RefCell;
+    use std::fs;
+    use tempfile::TempDir;
+
+    /// What one address answers.
+    #[derive(Clone, Copy)]
+    struct Answers {
+        /// See [`Asked::accepts`].
+        accepts: bool,
+        /// Whether [`Asked::outside`] succeeds.
+        outside: bool,
+        /// See [`Asked::site`]; `None`: nobody can tell.
+        site: Option<bool>,
+        /// Whether a block there names the site.
+        named: bool,
+    }
+
+    /// The new directory is served.
+    const SERVED: Answers = Answers {
+        accepts: true,
+        outside: true,
+        site: None,
+        named: false,
+    };
+    /// Only the site directory is.
+    const OLD: Answers = Answers {
+        outside: false,
+        site: Some(true),
+        ..SERVED
+    };
+    /// Neither is.
+    const OTHER: Answers = Answers {
+        site: Some(false),
+        ..OLD
+    };
+    /// No connection.
+    const CLOSED: Answers = Answers {
+        accepts: false,
+        ..OLD
+    };
+
+    /// `10.0.0.1`, `10.0.0.2`, … with their answers.
+    struct FakeHost {
+        addresses: Vec<(IpAddr, bool)>,
+        answers: Vec<Answers>,
+        /// How long each address takes.
+        pace: Duration,
+        /// The patience each address was asked with.
+        asked: RefCell<Vec<Duration>>,
+    }
+
+    impl FakeHost {
+        fn new(answers: &[Answers]) -> Self {
+            let address = |i| IpAddr::from([10, 0, 0, i as u8 + 1]);
+            let addresses = answers.iter().enumerate();
+            Self {
+                addresses: addresses.map(|(i, a)| (address(i), a.named)).collect(),
+                answers: answers.to_vec(),
+                pace: Duration::from_secs(1),
+                asked: RefCell::default(),
+            }
+        }
+
+        fn at(&self, address: IpAddr) -> Answers {
+            let index = self.addresses.iter().position(|(a, _)| *a == address);
+            self.answers[index.unwrap()]
+        }
+    }
+
+    impl Asked for FakeHost {
+        fn addresses(&self) -> &[(IpAddr, bool)] {
+            &self.addresses
+        }
+
+        fn elapsed(&self) -> Duration {
+            self.pace * self.asked.borrow().len() as u32
+        }
+
+        fn accepts(&self, address: IpAddr) -> bool {
+            self.at(address).accepts
+        }
+
+        fn outside(&self, address: IpAddr, patience: Duration) -> Result<(), ProbeFailure> {
+            assert!(self.accepts(address));
+            self.asked.borrow_mut().push(patience);
+            self.at(address).outside.then_some(()).ok_or(ProbeFailure {
+                cause: ProbeCause::Status(404),
+                url: "http://a.test/x".into(),
+            })
+        }
+
+        fn site(&self, address: IpAddr) -> Result<bool, String> {
+            self.at(address).site.ok_or("nobody can tell".into())
+        }
+    }
+
+    /// The result for these answers.
+    fn result(answers: &[Answers]) -> Result<Served, NotServed> {
+        check(&FakeHost::new(answers), Duration::ZERO)
+    }
+
+    #[test]
+    fn every_address_that_serves_the_site_must_serve_the_directory() {
+        for answers in [
+            &[SERVED][..],
+            &[SERVED, SERVED],
+            // These do not serve the site.
+            &[OTHER, SERVED],
+            &[SERVED, OTHER],
+            &[CLOSED, SERVED, CLOSED],
+        ] {
+            assert_eq!(result(answers), Ok(Served::default()));
+        }
+        for answers in [[SERVED, OLD], [OTHER, OLD], [CLOSED, OLD]] {
+            let why = "on 10.0.0.2, where files in the site directory are served, \
+                       'http://a.test/x' answers with HTTP status 404";
+            assert_eq!(result(&answers), Err(NotServed::OnlySite(why.into())));
+        }
+    }
+
+    #[test]
+    fn served_nowhere_is_an_error_with_the_first_reason() {
+        let neither = |why: &str| Err(NotServed::Neither(why.into()));
+        let nothing = "Nginx accepts no connection on port 80";
+        assert_eq!(result(&[]), neither(nothing));
+        assert_eq!(result(&[CLOSED]), neither(nothing));
+        let first = "on 10.0.0.2, 'http://a.test/x' answers with HTTP status 404";
+        assert_eq!(result(&[CLOSED, OTHER, OTHER]), neither(first));
+    }
+
+    /// The CA may be sent there by the DNS, which e2sp does not ask.
+    #[test]
+    fn another_answer_for_the_name_is_told_although_the_site_is_served() {
+        let other = Answers {
+            named: true,
+            ..OTHER
+        };
+        let served = result(&[SERVED, OTHER, other, other]).unwrap();
+        let why = "on 10.0.0.3, 'http://a.test/x' answers with HTTP status 404";
+        assert_eq!(served.unless.as_deref(), Some(why));
+        let named = Answers {
+            named: true,
+            ..SERVED
+        };
+        assert_eq!(result(&[named, OTHER]), Ok(Served::default()));
+    }
+
+    #[test]
+    fn it_is_an_error_if_nobody_can_tell_whose_the_address_is() {
+        let unknown = Answers { site: None, ..OLD };
+        let expected = NotServed::Unknown("nobody can tell".into());
+        assert_eq!(result(&[SERVED, unknown]), Err(expected));
+    }
+
+    /// The reload is over by the time the first address has answered.
+    #[test]
+    fn only_the_first_open_address_gets_the_patience() {
+        let host = FakeHost::new(&[CLOSED, OTHER, SERVED, SERVED]);
+        let patience = Duration::from_secs(9);
+        assert!(check(&host, patience).is_ok());
+        let zero = Duration::ZERO;
+        assert_eq!(*host.asked.borrow(), [patience, zero, zero]);
+    }
+
+    #[test]
+    fn many_slow_addresses_end_at_the_limit() {
+        let mut host = FakeHost::new(&[SERVED; 50]);
+        assert!(check(&host, Duration::ZERO).is_ok());
+        host.asked.take();
+        host.pace = Duration::from_secs(11);
+        let error = check(&host, Duration::ZERO).unwrap_err();
+        assert!(error.to_string().contains("within 60 s"), "{error}");
+        assert!(matches!(error, NotServed::Unknown(_)));
+        assert_eq!(host.asked.borrow().len(), 6);
+    }
+
+    #[test]
+    fn what_was_created_in_the_site_is_removed_again() {
+        let site = TempDir::new().unwrap();
+        let names = |path: &Path| fs::read_dir(path).unwrap().count();
+        let opened = SiteChallengeDir::open(site.path()).unwrap();
+        assert!(site.path().join(".well-known/acme-challenge").is_dir());
+        drop(opened);
+        assert_eq!(names(site.path()), 0);
+        // What was there stays, and so does what others put there meanwhile.
+        fs::create_dir(site.path().join(".well-known")).unwrap();
+        drop(SiteChallengeDir::open(site.path()).unwrap());
+        assert_eq!(names(&site.path().join(".well-known")), 0);
+        let opened = SiteChallengeDir::open(site.path()).unwrap();
+        let theirs = site.path().join(".well-known/acme-challenge/token");
+        fs::write(&theirs, "").unwrap();
+        drop(opened);
+        assert!(theirs.exists());
+    }
+
+    #[test]
+    fn a_planted_symlink_is_not_followed() {
+        let (site, victim) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let link = site.path().join(".well-known");
+        std::os::unix::fs::symlink(victim.path(), &link).unwrap();
+        assert!(SiteChallengeDir::open(site.path()).is_err());
+        assert_eq!(fs::read_dir(victim.path()).unwrap().count(), 0);
+        assert!(link.is_symlink());
+    }
+}

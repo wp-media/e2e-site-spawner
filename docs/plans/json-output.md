@@ -378,8 +378,9 @@ The numbers are those of the phases; code and tests refer to them.
 | Rollback, acme.sh: `--info`, `--remove` | 2 × `ACME_LOCAL_TIMEOUT` | 600 |
 | Rollback, database: connect, `DROP`, `REVOKE`, then connect and `KILL` | 5 × `DB_IO_TIMEOUT` (it also limits each connect as a whole) | 600 |
 | Rollback, nginx: `-t`, reload | 2 × `NGINX_TIMEOUT` | 120 |
-| **Sum** | | **2220** |
-| Room for the steps that ran normally | | 180 |
+| Check for challenges, before `--setup` | `CHALLENGE_CHECK_TIMEOUT` + 30 | 90 |
+| **Sum** | | **2310** |
+| Room for the steps that ran normally | | 90 |
 
 This is the worst case: a language download that hangs after the database exists. A hung certificate request has no database yet: 900 + 600 + 120 = 1620 s. The non-admin user is one local step (300 s). The rollback also reloads after a *first* reload killed at its limit, but then those 60 s replace the longest step. A run in which every step hits its limit needs about two hours; waiting for that helps nobody. `delete` alone stays below it even if everything hangs: nginx 4 × 60 s, acme.sh 2 × 300 s, MySQL 10 × 120 s (look for leftovers: connect, `SELECT`, connect, `KILL`; drop: the five of the table and a `SELECT`), 2040 s in all.
 

@@ -594,8 +594,8 @@ done || { echo "not cleaned up, a person must look" >&2; exit 1; }
 | `ssl_ownership_failed` | `spawn`, `update` | The certificate directory belongs to root alone. Harmless |
 | `grant_not_revoked` | `spawn`, `update`, `delete` | The database is gone, but the MySQL user keeps its grant on the name; `message` has the statement |
 | `mysql_session_not_ended` | `spawn`, `update`, `delete` | A MySQL statement that e2sp gave up on may still take effect |
-| `challenge_dir_exposed` | `spawn --ssl` | HTTPS works and renews, but acme.sh still writes the challenge files of the renewals into the site directory, where local users can redirect them. `message` says why; `path` is acme.sh's record of the domain, `null` if acme.sh did not answer |
-| `challenge_not_served` | `spawn --ssl` | HTTPS works, but **its renewal may fail**: nginx does not serve a test file from `/var/lib/e2sp/acme`. `message` says what it answered; `path` as above |
+| `challenge_dir_exposed` | `spawn --ssl` | HTTPS works, and nothing speaks against its renewal, but acme.sh still writes the challenge files into the site directory, where local users can redirect them. `message` says why; `path` is acme.sh's record of the domain, `null` if acme.sh did not answer |
+| `challenge_not_served` | `spawn --ssl` | HTTPS works, but **its renewal may fail**: on some address nginx does not serve the challenge files for the site, or e2sp could not check it. `message` says what it answered; `path` as above |
 | `acme_unusable` | `delete` | acme.sh cannot be asked, but nothing on the disk says that it knows the domain |
 | `wordpress_url_kept` | `update --ssl` | One per WordPress URL that was left alone: another host, a custom port, or set by a constant; `message` says which |
 | `wordpress_multisite` | `update --ssl` | The URLs of a multisite are never changed |

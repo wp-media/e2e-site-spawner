@@ -204,8 +204,9 @@ impl ProbeFailure {
         }
     }
 
-    /// Whether asking again is pointless, as Nginx is not the problem.
-    fn is_final(&self) -> bool {
+    /// Whether asking again is pointless, as Nginx is not the problem: nothing is
+    /// known about it.
+    pub fn is_final(&self) -> bool {
         matches!(self.cause, ProbeCause::NoFile(_) | ProbeCause::NoCurl(_))
     }
 }
@@ -238,6 +239,20 @@ pub fn check_challenge_served(
 ) -> Result<(), ProbeFailure> {
     let clock = SystemClock(Instant::now());
     wait_until_stable(patience, &clock, || ask_once(dir, target, &STANDARD))
+}
+
+/// Asks once, without waiting: for a directory of which it only matters whether
+/// Nginx serves it at all.
+///
+/// # Arguments
+///
+/// * `dir`, `target` - See [`check_challenge_served`].
+///
+/// # Errors
+///
+/// The [`ProbeFailure`].
+pub fn ask_for_challenge(dir: &SafeDir, target: &Target) -> Result<(), ProbeFailure> {
+    ask_once(dir, target, &STANDARD)
 }
 
 /// The time of one check; tests have their own.

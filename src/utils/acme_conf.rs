@@ -54,6 +54,11 @@ pub fn webroot(conf: &str) -> Option<&str> {
     value(conf, WEBROOT)
 }
 
+/// Whether `line` mentions the setting with the webroot, in whatever form.
+pub fn is_about_webroot(line: &str) -> bool {
+    line.contains(WEBROOT)
+}
+
 /// Replaces the webroot `from` by `to` in the file `conf`, atomically.
 ///
 /// # Arguments

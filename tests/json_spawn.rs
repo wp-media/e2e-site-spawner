@@ -536,10 +536,21 @@ fn spawn_setup_returns_working_logins_as_root() {
     }
     let http = Site::fresh("json-setup.e2sp.test");
     let https = Site::fresh("json-setup-ssl.e2sp.test");
+    // So the log shows that the renewals are settled before there is a password: a
+    // run that is killed meanwhile loses none.
+    assert!(
+        e2sp(&["spawn", https.0, "--no-wp", "--ssl"])
+            .status
+            .success()
+    );
+    leave_certificate(&https, &format!("/var/www/html/{}", https.0));
     golden_test(&golden_dir(), E2SP, |golden| {
         golden.check("setup", 0, &spawn_with_logins(&http, &[]));
         let with_ssl = spawn_with_logins(&https, &["--ssl"]);
         golden.check("setup-ssl", 0, &with_ssl);
+        let log = log(&with_ssl);
+        let at = |text| log.find(text).expect(text);
+        assert!(at("acme.sh renews the certificate through") < at("Setting up WordPress"));
         let result = created(document(&with_ssl));
         assert_eq!(result.url, "https://json-setup-ssl.e2sp.test");
     });
@@ -924,6 +935,16 @@ fn register_earlier(site: &Site, webroot: &str) {
     assert_eq!(webroot_lines(&domain_conf(site)), [webroot_line(webroot)]);
 }
 
+/// Deletes `site` with e2sp, which leaves its certificate and a removed
+/// registration; that has `webroot` then.
+fn leave_certificate(site: &Site, webroot: &str) {
+    assert!(e2sp(&["delete", site.0]).status.success());
+    let removed = format!("{}.removed", domain_conf(site));
+    let text = std::fs::read_to_string(&removed).unwrap();
+    let old = webroot_lines(&removed).pop().unwrap();
+    std::fs::write(&removed, text.replace(&old, &webroot_line(webroot))).unwrap();
+}
+
 /// The fake acme.sh that, after a run with `command`, moves the domain conf of
 /// `site` away and leaves a symlink to it: e2sp never writes through one.
 fn acme_linking_conf_after(command: &str, site: &Site) -> Stubs {
@@ -1009,14 +1030,7 @@ fn spawn_warns_about_renewals_as_root() {
     let args = ["spawn", site.0, "--no-wp", "--ssl", "--json"];
     let conf = domain_conf(&site);
     let docroot = format!("/var/www/html/{}", site.0);
-    // Leaves only the certificate and a removed registration with `webroot`.
-    let leave_certificate = |webroot: &str| {
-        assert!(e2sp(&["delete", site.0]).status.success());
-        let removed = format!("{conf}.removed");
-        let text = std::fs::read_to_string(&removed).unwrap();
-        let old = webroot_lines(&removed).pop().unwrap();
-        std::fs::write(&removed, text.replace(&old, &webroot_line(webroot))).unwrap();
-    };
+    let leave_certificate = |webroot: &str| leave_certificate(&site, webroot);
     let warned = |out: &Output, code: &str, cause: &str| {
         let document = document(out);
         assert_eq!(warning_codes(&document), [code]);
@@ -1029,18 +1043,53 @@ fn spawn_warns_about_renewals_as_root() {
     let out = e2sp(&args);
     assert_eq!(document(&out).warnings, []);
 
+    // Something else on an address of its own does not matter.
     leave_certificate(&docroot);
-    let blocker = TestFile::create(
-        format!("{CONF_D}/e2sp-test-blocker.conf"),
-        "server { listen 127.0.0.1:80; return 410; }\n",
+    let blocker = |site: &str| {
+        let text = format!("server {{ listen 127.0.0.1:80; {site} }}\n");
+        TestFile::create(format!("{CONF_D}/e2sp-test-blocker.conf"), &text)
+    };
+    let other = blocker("return 410;");
+    assert_eq!(document(&e2sp(&args)).warnings, []);
+    assert_eq!(webroot_lines(&conf), [webroot_line(CHALLENGE_ROOT)]);
+    drop(other);
+
+    // It matters if it answers for the site: the CA may be sent there.
+    leave_certificate(&docroot);
+    let named = blocker(&format!("server_name {}; return 410;", site.0));
+    warned(&e2sp(&args), "challenge_not_served", "HTTP status 410");
+    drop(named);
+
+    // Nothing says that renewals work if no address serves the site.
+    leave_certificate(&docroot);
+    let everywhere = "listen 80; listen [::]:80";
+    let text = format!(
+        "server {{ {everywhere}; server_name {}; return 410; }}\n",
+        site.0
     );
+    let first = TestFile::create(format!("{CONF_D}/0-e2sp-test-blocker.conf"), &text);
+    warned(&e2sp(&args), "challenge_not_served", "HTTP status 410");
+    assert_eq!(webroot_lines(&conf), [webroot_line(&docroot)]);
+    drop(first);
+
+    // There the site is served as before the move, without the directory outside.
+    leave_certificate(&docroot);
+    // `delete` does not see that this uses the site directory.
+    let blocker = blocker(&format!(
+        "server_name {}; root /var/www/html/$server_name;",
+        site.0
+    ));
     let out = e2sp(&args);
-    warned(&out, "challenge_dir_exposed", "HTTP status 410");
+    warned(
+        &out,
+        "challenge_dir_exposed",
+        "on 127.0.0.1, where files in the site",
+    );
     assert_eq!(webroot_lines(&conf), [webroot_line(&docroot)]);
 
     leave_certificate(CHALLENGE_ROOT);
     let out = e2sp(&args);
-    warned(&out, "challenge_not_served", "HTTP status 410");
+    warned(&out, "challenge_not_served", "HTTP status 404");
     assert_eq!(webroot_lines(&conf), [webroot_line(CHALLENGE_ROOT)]);
     drop(blocker);
 

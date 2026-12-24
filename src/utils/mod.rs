@@ -15,6 +15,10 @@ pub mod acme_conf;
 /// on expiry (WP-CLI, acme.sh, WordPress download/extraction).
 pub mod bounded_process;
 
+/// Whether the CA gets the challenge files outside the sites for a site, on every
+/// address on which the site is served.
+pub mod challenge_check;
+
 /// The root-owned directory outside the sites for ACME HTTP-01 tokens.
 pub mod challenge_dir;
 

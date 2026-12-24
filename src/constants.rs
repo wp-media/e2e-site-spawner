@@ -627,6 +627,11 @@ pub const CHALLENGE_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// [`HTTPS_LIVE_TIMEOUT`]).
 pub const CHALLENGE_LIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// No further address of Nginx is asked for a challenge file later than this after
+/// the first ([`crate::utils::challenge_check`]). Normally an address takes a
+/// second, so this is enough for about 50; the last one can take 30 s more.
+pub const CHALLENGE_CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Lock file that keeps e2sp runs apart ([`crate::utils::host_lock`]). `/run`
 /// belongs to root and is emptied at boot; the file itself is never deleted.
 pub const HOST_LOCK_PATH: &str = "/run/e2sp.lock";
@@ -634,7 +639,7 @@ pub const HOST_LOCK_PATH: &str = "/run/e2sp.lock";
 /// How long a run waits for the host lock unless `--wait` says otherwise.
 ///
 /// Covers a run that hangs in its longest step and then hits every limit of
-/// the rollback (2220 s, checked below), plus 180 s for what ran normally. A
+/// the rollback (2310 s, checked below), plus 90 s for what ran normally. A
 /// run in which every step hangs needs about two hours: not worth waiting for.
 pub const HOST_LOCK_WAIT: Duration = Duration::from_secs(2400);
 
@@ -653,13 +658,16 @@ const fn longer_secs(a: Duration, b: Duration) -> u64 {
 // A limit that outgrows the wait must not go unnoticed. The rollback runs
 // acme.sh twice (`--info`, `--remove`), waits for MySQL at most five times
 // (connect, `DROP`, `REVOKE`, then connect and `KILL`) and runs nginx twice
-// (`-t`, reload).
+// (`-t`, reload). The check for challenges can take its whole time without a fault,
+// on a host with many addresses.
 const _: () = assert!(
     HOST_LOCK_WAIT.as_secs()
         >= longer_secs(ACME_ISSUE_TIMEOUT, WP_CLI_NETWORK_TIMEOUT)
             + 2 * ACME_LOCAL_TIMEOUT.as_secs()
             + 5 * DB_IO_TIMEOUT.as_secs()
             + 2 * NGINX_TIMEOUT.as_secs()
+            + CHALLENGE_CHECK_TIMEOUT.as_secs()
+            + 30
 );
 
 // ===== WordPress setup profile defaults (`--setup`, built-in `default` profile) =====

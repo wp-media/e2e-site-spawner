@@ -18,7 +18,7 @@ SSL will be enabled for this site.
 🔐 Generating SSL certificate for 'json-setup-ssl.e2sp.test'
 ────────────────────────────────────────────────────────────
   1. Requesting certificate from Let's Encrypt...
-  ✓ Certificate issued successfully
+  ℹ️ Valid certificate found, restored its acme.sh registration, skipping issuance
   2. Installing certificate to nginx directories...
 ────────────────────────────────────────────────────────────
 🎉 SSL certificate generated and installed successfully!
@@ -37,6 +37,9 @@ Creating database 'wp_json_setup_ssl_e2sp_test'...
 ✓ WordPress configuration file created successfully
 ✓ WordPress uploads directory created successfully
 ✓ Site files ownership set to www-data
+<DATE> [warn] <PID>: the "listen ... http2" directive is deprecated, use the "http2" directive instead in /etc/nginx/conf.d/json-setup-ssl.e2sp.test.conf:40
+<DATE> [notice] <PID>: signal process started
+✓ acme.sh renews the certificate through '/var/lib/e2sp/acme' now, not through the site directory
 Setting up WordPress with WP-CLI (profile 'default')...
 ✓ install WordPress
 ✓ set option timezone_string
@@ -44,8 +47,6 @@ Setting up WordPress with WP-CLI (profile 'default')...
 ✓ set permalink structure
 ✓ set option blog_public
 ✓ create user non-admin
-<DATE> [warn] <PID>: the "listen ... http2" directive is deprecated, use the "http2" directive instead in /etc/nginx/conf.d/json-setup-ssl.e2sp.test.conf:40
-<DATE> [notice] <PID>: signal process started
 
 ✓ WordPress is installed and configured:
   Login: see the JSON result
