@@ -9113,7 +9113,32 @@ exit $code"#
             if std::path::Path::new(SITES_DIR_MOVED).exists() {
                 std::fs::remove_file(SITES_DIR).unwrap();
                 std::fs::rename(SITES_DIR_MOVED, SITES_DIR).unwrap();
+                replace_php_workers();
             }
+        }
+    }
+
+    /// Has the PHP-FPM masters replace their workers, and waits until the old ones are
+    /// gone. A worker that ran a script while [`SITES_DIR`] was a symlink remembers
+    /// where that led for two minutes (`realpath_cache_ttl`), and answers 404 for the
+    /// sites of later tests.
+    fn replace_php_workers() {
+        let script = r#"old=$(pgrep -f '^php-fpm: pool') || exit 0
+            kill -QUIT $old
+            for _ in $(seq 100); do
+                alive=
+                for pid in $old; do kill -0 $pid 2>/dev/null && alive=yes; done
+                [ -n "$alive" ] || exit 0
+                sleep 0.1
+            done
+            exit 1"#;
+        let out = std::process::Command::new("sh")
+            .args(["-c", script])
+            .output();
+        let done = out.is_ok_and(|out| out.status.success());
+        // Not a panic: this also runs on drop.
+        if !done {
+            eprintln!("PHP-FPM workers may remember another {SITES_DIR}");
         }
     }
 
