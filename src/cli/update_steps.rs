@@ -38,7 +38,8 @@ impl UpdateStep {
     /// # Returns
     ///
     /// The requested steps: PHP first (so the HTTPS block appended later uses
-    /// the new version), then WordPress, then SSL.
+    /// the new version), then SSL, then WordPress (see
+    /// [`UpdateStep::changes_config`]).
     pub(super) fn requested(
         wordpress: Option<DownloadUrl>,
         ssl: bool,
@@ -46,8 +47,8 @@ impl UpdateStep {
     ) -> Vec<Self> {
         php.map(Self::Php)
             .into_iter()
-            .chain(wordpress.map(Self::WordPress))
             .chain(ssl.then_some(Self::Ssl))
+            .chain(wordpress.map(Self::WordPress))
             .collect()
     }
 
@@ -77,7 +78,7 @@ impl UpdateStep {
     }
 
     /// Whether this step can change the site's Nginx config; Nginx must then be
-    /// validated and reloaded.
+    /// validated and reloaded, before the steps that do not.
     pub(super) fn changes_config(&self) -> bool {
         match self {
             Self::Php(_) | Self::Ssl => true,
@@ -311,6 +312,11 @@ impl Records {
     /// Adds what was taken back since the last call.
     pub(super) fn add_undone(&mut self, steps: Vec<RollbackStep>) {
         self.rollback.extend(steps);
+    }
+
+    /// Whether any part so far failed or was not done.
+    pub(super) fn any_missing(&self) -> bool {
+        self.iter().any(|record| record.outcome.is_missing())
     }
 
     /// Everything that was taken back, in order.
@@ -564,7 +570,7 @@ mod tests {
         );
         assert_eq!(
             UpdateStep::requested(Some(DownloadUrl::default()), true, None),
-            vec![wp_step(), UpdateStep::Ssl]
+            vec![UpdateStep::Ssl, wp_step()]
         );
     }
 
@@ -595,7 +601,7 @@ mod tests {
         );
         assert_eq!(
             UpdateStep::requested(Some(DownloadUrl::default()), true, php),
-            vec![UpdateStep::Php(ver("8.3")), wp_step(), UpdateStep::Ssl]
+            vec![UpdateStep::Php(ver("8.3")), UpdateStep::Ssl, wp_step()]
         );
     }
 

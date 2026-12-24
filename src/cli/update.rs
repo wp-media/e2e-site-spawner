@@ -83,7 +83,7 @@ use wordpress::{WpNextSteps, refuse_existing_wordpress, update_with_wordpress};
 /// With `setup` it also resolves the profile and runs the WP-CLI preflight
 /// (PHP CLI of the resolved version) and, without `wp`, refuses a site that
 /// has no `wp-config.php` or is already installed — all before any step.
-/// Then it runs the requested steps in order PHP → WordPress → SSL:
+/// Then it runs the requested steps in order PHP → SSL → WordPress:
 ///
 /// - `php` → `update_with_php` rewrites the config's socket paths (skipped when
 ///   the site already uses that version), validates it and reverts on failure.
@@ -97,8 +97,9 @@ use wordpress::{WpNextSteps, refuse_existing_wordpress, update_with_wordpress};
 ///   as failed) when the PHP step failed, since its block would then disagree
 ///   with the HTTP block.
 ///
-/// Otherwise each step reports its own errors and runs even if another failed.
-/// Afterwards, if any successful step changed the Nginx config, the combined
+/// Otherwise each step reports its own errors and runs even if another failed, but
+/// `wp` with `setup` does not: nobody would finish its installation.
+/// Before `wp`, if any successful step changed the Nginx config, the combined
 /// result is validated (`nginx -t`) and Nginx is reloaded so the change takes
 /// effect — even when another step failed. If that final validation fails,
 /// or a failed step could not restore its own change, the config is restored
@@ -331,8 +332,8 @@ fn with_lost_logins(mut output: CommandOutput, setup: Option<&EndedSetup>) -> Co
 /// The parts of an `update` that change something. A trait, so that the tests
 /// can let each of them end in any way.
 trait UpdateParts {
-    /// Runs a requested step.
-    fn run_step(&mut self, step: &UpdateStep) -> StepOutcome;
+    /// Runs a requested step. `records`: of everything before it.
+    fn run_step(&mut self, step: &UpdateStep, records: &Records) -> StepOutcome;
     /// Applies the changes of the Nginx config, and records a failure
     /// ([`finish_update`]).
     fn finish_nginx(&mut self, records: &mut Records) -> NginxApply;
@@ -350,8 +351,19 @@ trait UpdateParts {
 /// * `steps` - The requested steps, from [`UpdateStep::requested`].
 /// * `records` - Gets a record per part that applies.
 fn run_parts(parts: &mut impl UpdateParts, steps: &[UpdateStep], records: &mut Records) {
-    run_steps(steps, records, |step| parts.run_step(step));
+    // Anybody who asks for `install.php` between `--wp` and `--setup` can become the
+    // administrator: nothing that takes time may come in between. So everything about
+    // Nginx, which can take minutes, comes first.
+    let split = steps
+        .iter()
+        .take_while(|step| step.changes_config())
+        .count();
+    let (of_nginx, others) = steps.split_at(split);
+    run_steps(of_nginx, records, |step, before| {
+        parts.run_step(step, before)
+    });
     let apply = parts.finish_nginx(records);
+    run_steps(others, records, |step, before| parts.run_step(step, before));
     let urls = parts.switch_urls(records, apply);
     record(records, UpdatePart::WordpressUrls, urls);
     let setup = parts.run_setup(records, apply);
@@ -367,11 +379,11 @@ fn run_parts(parts: &mut impl UpdateParts, steps: &[UpdateStep], records: &mut R
 ///
 /// * `steps` - The requested steps, in execution order.
 /// * `records` - Gets one record per step.
-/// * `run` - Runs one step.
+/// * `run` - Runs one step; also gets the records so far.
 fn run_steps(
     steps: &[UpdateStep],
     records: &mut Records,
-    mut run: impl FnMut(&UpdateStep) -> StepOutcome,
+    mut run: impl FnMut(&UpdateStep, &Records) -> StepOutcome,
 ) {
     for step in steps {
         let php_failed = records.php().is_some_and(StepOutcome::is_missing);
@@ -381,7 +393,7 @@ fn run_steps(
             );
             StepOutcome::Skipped
         } else {
-            run(step)
+            run(step, records)
         };
         record(records, UpdatePart::Step(step.clone()), Some(outcome));
     }
@@ -401,6 +413,9 @@ fn record(records: &mut Records, part: UpdatePart, outcome: Option<StepOutcome>)
         records.push(part, outcome, lines);
     }
 }
+
+/// Why `--wp --setup` adds no WordPress after a failure.
+const NOBODY_WOULD_FINISH: &str = "✗ Skipping WordPress: an earlier step failed, so --setup would not finish its installation, and anybody could.";
 
 /// The parts as they really are.
 struct SiteUpdate<'a> {
@@ -428,12 +443,21 @@ struct SiteUpdate<'a> {
 }
 
 impl UpdateParts for SiteUpdate<'_> {
-    fn run_step(&mut self, step: &UpdateStep) -> StepOutcome {
+    fn run_step(&mut self, step: &UpdateStep, records: &Records) -> StepOutcome {
         let changed = match step {
             UpdateStep::Php(version) => {
                 update_with_php(self.config, *version, validate_nginx_configuration)
             }
-            UpdateStep::WordPress(url) => self.add_wordpress(url).map(|()| true),
+            UpdateStep::WordPress(url) => {
+                if let Err(error) = refuse_existing_wordpress(self.config) {
+                    return StepOutcome::Failed(error);
+                }
+                if self.setup.is_some() && records.any_missing() {
+                    error_line(NOBODY_WOULD_FINISH);
+                    return StepOutcome::Skipped;
+                }
+                update_with_wordpress(&Host, self.config, self.next, url).map(|()| true)
+            }
             UpdateStep::Ssl => self.add_ssl().map(|()| true),
         };
         match changed {
@@ -448,8 +472,7 @@ impl UpdateParts for SiteUpdate<'_> {
         let site_root = &self.config.root;
         let fallback = self.locations.fallback(self.pre_update_config, site_root);
         let apply = finish_update(&Host, self.config, &fallback, reload, records);
-        // From here on nothing takes the config back.
-        if apply == NginxApply::Reloaded && records.ssl() == Some(StepOutcome::Changed) {
+        if has_new_https(records, apply) {
             settle_renewals(self.config);
         }
         apply
@@ -471,17 +494,6 @@ impl UpdateParts for SiteUpdate<'_> {
 }
 
 impl SiteUpdate<'_> {
-    /// The `--wp` step.
-    ///
-    /// # Errors
-    ///
-    /// Already reported: [`refuse_existing_wordpress`],
-    /// [`update_with_wordpress`].
-    fn add_wordpress(&self, url: &DownloadUrl) -> Result<(), StepError> {
-        refuse_existing_wordpress(self.config)?;
-        update_with_wordpress(&Host, self.config, self.next, url)
-    }
-
     /// The `--ssl` step.
     ///
     /// # Errors
@@ -496,6 +508,12 @@ impl SiteUpdate<'_> {
         let before = self.registrations.insert(before);
         update_with_ssl(&Host, self.config, before, locations)
     }
+}
+
+/// Whether Nginx runs an HTTPS block of this update (pure). From then on nothing takes
+/// the config back.
+fn has_new_https(records: &Records, apply: NginxApply) -> bool {
+    apply == NginxApply::Reloaded && records.ssl() == Some(StepOutcome::Changed)
 }
 
 /// Prints the update's final status line and returns its outcome, without the
@@ -822,7 +840,7 @@ mod tests {
     ) -> (Vec<StepOutcome>, Vec<UpdateStep>, Vec<String>) {
         let mut ran = Vec::new();
         let mut records = Records::default();
-        run_steps(steps, &mut records, |step| {
+        run_steps(steps, &mut records, |step, _| {
             ran.push(step.clone());
             stub(step)
         });
@@ -848,7 +866,7 @@ mod tests {
                 UpdateStep::Php(_) => php_failure,
                 _ => StepOutcome::Changed,
             });
-            let expected = [php_failure, StepOutcome::Changed, StepOutcome::Skipped];
+            let expected = [php_failure, StepOutcome::Skipped, StepOutcome::Changed];
             assert_eq!(outcomes, expected);
             assert_eq!(ran, vec![UpdateStep::Php(ver("8.3")), wp_step()]);
             assert_eq!(skips.len(), 1);
@@ -865,6 +883,28 @@ mod tests {
         assert_eq!(skips.len(), 0);
     }
 
+    /// A registration must not be moved for a config that Nginx does not run.
+    #[test]
+    fn https_is_new_only_if_nginx_has_loaded_it() {
+        use NginxApply::*;
+        let ssl = |outcome| Records::of(&[UpdateStep::Ssl], &[outcome]);
+        let changed = ssl(StepOutcome::Changed);
+        assert!(has_new_https(&changed, Reloaded));
+        for apply in [
+            NotNeeded,
+            CheckFailed,
+            ReloadFailed,
+            Restored,
+            RestoreFailed,
+        ] {
+            assert!(!has_new_https(&changed, apply), "{apply:?}");
+        }
+        for outcome in [StepOutcome::Unchanged, StepOutcome::Undone, FAILED] {
+            assert!(!has_new_https(&ssl(outcome), Reloaded), "{outcome:?}");
+        }
+        assert!(!has_new_https(&Records::default(), Reloaded));
+    }
+
     /// Parts that end as given. Each prints one error line with its name.
     struct FakeParts {
         /// How every step ends.
@@ -877,15 +917,19 @@ mod tests {
         setup: Option<StepOutcome>,
         /// What the switch and the setup were told: number of records, Nginx.
         told: Vec<(usize, NginxApply)>,
+        /// The parts in the order in which they ran.
+        ran: Vec<String>,
     }
 
     impl UpdateParts for FakeParts {
-        fn run_step(&mut self, step: &UpdateStep) -> StepOutcome {
+        fn run_step(&mut self, step: &UpdateStep, _: &Records) -> StepOutcome {
+            self.ran.push(step.flag());
             error_line(&format!("✗ {}", step.flag()));
             self.step
         }
 
         fn finish_nginx(&mut self, records: &mut Records) -> NginxApply {
+            self.ran.push("nginx".into());
             if !self.nginx.succeeded() {
                 let error = StepError::partial(ErrorCode::NginxReloadFailed);
                 let lines = vec!["✗ nginx".to_string()];
@@ -896,12 +940,14 @@ mod tests {
 
         fn switch_urls(&mut self, records: &Records, apply: NginxApply) -> Option<StepOutcome> {
             self.told.push((records.iter().count(), apply));
+            self.ran.push("urls".into());
             error_line("✗ urls");
             self.urls
         }
 
         fn run_setup(&mut self, records: &Records, apply: NginxApply) -> Option<StepOutcome> {
             self.told.push((records.iter().count(), apply));
+            self.ran.push("setup".into());
             error_line("✗ setup");
             self.setup
         }
@@ -915,7 +961,21 @@ mod tests {
             urls: None,
             setup: None,
             told: vec![],
+            ran: vec![],
         }
+    }
+
+    /// Between the files of WordPress and its setup anybody could install it, so
+    /// nothing about Nginx comes there.
+    #[test]
+    fn wordpress_comes_after_everything_about_nginx() {
+        let mut parts = parts();
+        let steps = UpdateStep::requested(Some(DownloadUrl::default()), true, Some(ver("8.3")));
+        run_parts(&mut parts, &steps, &mut Records::default());
+        // No URLs are switched with `--setup`.
+        let expected = ["--php 8.3", "--ssl", "nginx", "--wp", "urls", "setup"];
+        assert_eq!(parts.ran, expected);
+        take_error_lines();
     }
 
     /// The outcome of `update --ssl` with `parts`.
@@ -1205,14 +1265,14 @@ mod tests {
         let both = update_site(site, wordpress(), true, None, None).unwrap_err();
         let file = format!("{}/wp-config.php", config.root);
         let text = [
-            format!("✗ WordPress seems to already exist for site '{site}'. Cannot update."),
-            format!("  Found existing wp-config.php at: {file}"),
             format!(
                 "✗ SSL seems to already exist for site '{site}': certificate files are in '{ssl_root}' but its config has no HTTPS block. Cannot update."
             ),
             format!(
                 "  If they are left over (e.g. kept by a restored update), remove them, then retry: sudo rm -r {ssl_root}"
             ),
+            format!("✗ WordPress seems to already exist for site '{site}'. Cannot update."),
+            format!("  Found existing wp-config.php at: {file}"),
         ];
         let expected = CommandError::new(ErrorCode::UpdateFailed, unchanged, &text.join("\n"));
         assert_eq!(both.with_output(CommandOutput::default()), expected);

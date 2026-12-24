@@ -4,6 +4,7 @@ WordPress will be installed on this site (downloaded from wordpress.org).
 ✓ Nginx configuration file for HTTP created successfully
 ✓ Site directory created successfully
 <DATE> [notice] <PID>: signal process started
+<DATE> [notice] <PID>: signal process started
 Installing WordPress on the site.
 ✓ WordPress installed successfully in site directory
 Creating database 'wp_json_wizard_e2sp_test'...
@@ -11,4 +12,3 @@ Creating database 'wp_json_wizard_e2sp_test'...
 ✓ WordPress configuration file created successfully
 ✓ WordPress uploads directory created successfully
 ✓ Site files ownership set to www-data
-<DATE> [notice] <PID>: signal process started

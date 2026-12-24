@@ -1,6 +1,6 @@
 Preparing to update site: json-up-wp.e2sp.test
-✗ WordPress seems to already exist for site 'json-up-wp.e2sp.test'. Cannot update.
-  Found existing wp-config.php at: /var/www/html/json-up-wp.e2sp.test/wp-config.php
 ✗ SSL seems to already exist for site 'json-up-wp.e2sp.test': certificate files are in '/etc/nginx/ssl/json-up-wp.e2sp.test' but its config has no HTTPS block. Cannot update.
   If they are left over (e.g. kept by a restored update), remove them, then retry: sudo rm -r /etc/nginx/ssl/json-up-wp.e2sp.test
+✗ WordPress seems to already exist for site 'json-up-wp.e2sp.test'. Cannot update.
+  Found existing wp-config.php at: /var/www/html/json-up-wp.e2sp.test/wp-config.php
 ✗ Update of site 'json-up-wp.e2sp.test' finished with errors.

@@ -537,7 +537,7 @@ fn update_wordpress_as_root() {
     let uploads = Stubs::new().wordpress(&["index.php", "wp-config-sample.php", "wp-content"], "");
     let both = uploads.e2sp(&update_args(&site, &["--wp", "--ssl"]));
     let (_, result) = failed(&both, "filesystem_failed", "partial");
-    let expected = [("wordpress", "failed"), ("ssl", "changed")];
+    let expected = [("ssl", "changed"), ("wordpress", "failed")];
     assert_eq!(endings(&result), expected);
     assert_eq!(document(&both).warnings, vec![]);
     assert_eq!(installed(&result), Some(Some(false)));
@@ -559,13 +559,13 @@ fn update_wordpress_as_root() {
         let (error, result) = failed(&out, "update_failed", "unchanged");
         assert_eq!(
             endings(&result),
-            [("wordpress", "failed"), ("ssl", "failed")]
+            [("ssl", "failed"), ("wordpress", "failed")]
         );
         let codes = result
             .steps
             .iter()
             .map(|step| step.code.as_deref().unwrap());
-        assert!(codes.eq(["already_enabled", "leftovers_found"]));
+        assert!(codes.eq(["leftovers_found", "already_enabled"]));
         assert_eq!((error.recovery.len(), &error.rollback), (0, &None));
         // It was there before, and nobody asked whether it is installed.
         assert_eq!(installed(&result), Some(None));
@@ -584,48 +584,12 @@ fn update_wordpress_as_root() {
             ),
         ] {
             let (error, result) = failed(&nginx.e2sp(&args), "update_failed", "partial");
-            let expected = [("wordpress", "failed"), ("nginx_reload", "failed")];
+            let expected = [("nginx_reload", "failed"), ("wordpress", "failed")];
             assert_eq!(endings(&result), expected);
-            assert_eq!(result.steps[1].code.as_deref(), Some(code));
+            assert_eq!(result.steps[0].code.as_deref(), Some(code));
             assert_eq!((error.recovery, error.rollback), (recovery, None));
         }
     });
-}
-
-/// The config that `--php` could not restore is restored at the end, when that
-/// works again: `--wp` runs in between.
-#[test]
-#[ignore]
-fn update_restore_retried_as_root() {
-    let _root = root_test_lock();
-    if !may_run("update_restore_retried_as_root") {
-        return;
-    }
-    let site = Site::fresh("json-up-retry.e2sp.test");
-    spawn_static(&site);
-    let before = std::fs::read(config_of(&site)).unwrap();
-    let stubs = nginx_blocking_restore(2).wordpress(&WORDPRESS_FILES, &unblock_restore());
-    let out = e2sp_with_modes(
-        &stubs,
-        &update_args(&site, &["--php", "8.3", "--wp", "--ssl"]),
-    );
-    let (error, result) = failed(&out, "nginx_config_failed", "partial");
-    assert_eq!(
-        endings(&result),
-        [
-            ("php", "failed"),
-            ("wordpress", "changed"),
-            ("ssl", "skipped")
-        ]
-    );
-    assert_eq!(result.steps[2].messages.len(), 1, "it says why");
-    assert_eq!(
-        rollback(&error),
-        [("nginx_config", false), ("nginx_config", true)]
-    );
-    assert!(error.recovery.is_empty());
-    assert_eq!(result.php_version.as_deref(), Some("8.5"));
-    assert_eq!(std::fs::read(config_of(&site)).unwrap(), before);
 }
 
 /// `--ssl` from a refused certificate to a site that serves HTTPS, also with
@@ -1218,6 +1182,70 @@ fn every_address_of_an_old_site_must_serve_challenges_as_root() {
     assert_eq!(updated(&out).ssl, Some(true));
     assert_eq!(document(&out).warnings, []);
     assert_eq!(webroot_of(&site).as_deref(), Some(CHALLENGE_ROOT));
+}
+
+/// As for `spawn`: nothing that takes time comes between WordPress and its setup.
+#[test]
+#[ignore]
+fn update_runs_nothing_slow_before_setup_as_root() {
+    let _root = root_test_lock();
+    if !may_run("update_runs_nothing_slow_before_setup_as_root") {
+        return;
+    }
+    let _wp_cli = SimulatedWpCli::install();
+    let site = Site::fresh("json-up-open.e2sp.test");
+    respawn_legacy(&site);
+    let args = ["update", site.0, "--php", "8.3", "--wp", "--ssl", "--setup"];
+    Stubs::new()
+        .wordpress(&WORDPRESS_FILES, "")
+        .e2sp_with_nothing_slow_before_setup(&site, &args);
+}
+
+/// Neither a symlink that the site can make nor another `server` block prevents a
+/// certificate. A block that names the site, but answers too rarely to be judged,
+/// does.
+#[test]
+#[ignore]
+fn only_an_address_of_the_site_can_refuse_it_as_root() {
+    let _root = root_test_lock();
+    if !may_run("only_an_address_of_the_site_can_refuse_it_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-others.e2sp.test");
+    let ssl = update_args(&site, &["--ssl"]);
+    let root = format!("/var/www/html/{}", site.0);
+    respawn_legacy(&site);
+    {
+        let limited = format!(
+            "limit_req_zone $binary_remote_addr zone=e2sp_test:1m rate=1r/m;\n\
+             server {{ listen 127.0.0.9:80; server_name {}; root {root}; limit_req zone=e2sp_test; }}\n",
+            site.0
+        );
+        let _other = OtherConfig::load(&limited);
+        let out = e2sp(&ssl);
+        let (error, _) = failed(&out, "challenge_not_served", "rolled_back");
+        assert!(error.message.contains("could not check"), "{error:?}");
+        assert!(error.message.contains("HTTP status 503"), "{error:?}");
+    }
+    // The fake CA would ask the other block, so there is a certificate already.
+    register_with_site_directory(&site, &[]);
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), format!("{root}/.well-known")).unwrap();
+    let _other = OtherConfig::load("server { listen localhost:80; return 404; }\n");
+    let out = e2sp(&ssl);
+    let document = document(&out);
+    assert_eq!(document.error, None);
+    assert_eq!(document.result.expect("result").ssl, Some(true));
+    let warnings = document.warnings;
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0].code, "challenge_not_served");
+    let text = &warnings[0].message;
+    assert!(
+        text.contains("on 127.0.0.1") && text.contains("nobody can tell"),
+        "{text}"
+    );
+    assert_eq!(webroot_of(&site).as_deref(), Some(CHALLENGE_ROOT));
+    assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
 }
 
 /// An edited config is never changed: refused with the lines to add, and once a
@@ -1934,7 +1962,7 @@ fn update_setup_with_other_flags_as_root() {
         assert_eq!(wordpress(result).users, []);
     };
     golden_test(&golden_dir(), E2SP, |golden| {
-        // One step fails after WordPress was added.
+        // One step fails before WordPress is added.
         spawn_static(&site);
         let all = update_args(&site, &["--php", "8.3", "--wp", "--ssl", "--setup"]);
         let stubs = || Stubs::new().wordpress(&WORDPRESS_FILES, "");
@@ -1944,15 +1972,20 @@ fn update_setup_with_other_flags_as_root() {
         let (error, result) = failed(&out, "ssl_failed", "partial");
         let skipped = [
             ("php", "changed"),
-            ("wordpress", "changed"),
             ("ssl", "failed"),
+            ("wordpress", "skipped"),
             ("setup", "skipped"),
         ];
         assert_eq!(endings(&result), skipped);
+        assert!(!result.steps[2].messages.is_empty(), "it says why");
         assert!(!result.steps[3].messages.is_empty(), "it says why");
         assert!(error.recovery.is_empty());
-        not_installed(&result);
-        // WordPress is there now, so `--wp` fails.
+        // Nobody would finish it, but anybody could.
+        assert_eq!(result.wordpress, None);
+        // If WordPress is there, `--wp` fails.
+        let out = path.e2sp(&update_args(&site, &["--wp"]));
+        let added = updated(&out).wordpress.expect("wordpress");
+        assert_eq!(added.installed, Some(false));
         let out = update(&site, &["--wp", "--setup"]);
         let (_, result) = failed(&out, "already_enabled", "unchanged");
         let skipped = [("wordpress", "failed"), ("setup", "skipped")];
@@ -2012,8 +2045,8 @@ fn update_setup_with_other_flags_as_root() {
         let result = updated(&stubs().e2sp(&all));
         let done = [
             ("php", "changed"),
-            ("wordpress", "changed"),
             ("ssl", "changed"),
+            ("wordpress", "changed"),
             ("setup", "changed"),
         ];
         assert_eq!(endings(&result), done);

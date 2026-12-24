@@ -103,17 +103,19 @@ use crate::utils::wp_setup::SiteUrl;
 ///    - Generates Let's Encrypt certificates
 ///    - Updates Nginx config with HTTPS
 ///
-/// 5. **WordPress Installation** (unless disabled)
+/// 5. **Going live**, before WordPress, which anybody could install meanwhile
+///    - Reloads Nginx service
+///    - With `ssl`: checks that renewals will work without the site directory
+///      ([`crate::cli::renewal`]); never fails the spawn
+///
+/// 6. **WordPress Installation** (unless disabled)
 ///    - Downloads and extracts WordPress
 ///    - Creates MySQL database
 ///    - Generates wp-config.php (debug logging on, `FS_METHOD` direct)
 ///    - Creates the `wp-content/uploads` directory WordPress does not ship
 ///
-/// 6. **Finalization**
+/// 7. **Finalization**
 ///    - Re-applies web server ownership to every file just written
-///    - Reloads Nginx service
-///    - With `ssl`: checks that renewals will work without the site directory
-///      ([`crate::cli::renewal`]); never fails the spawn
 ///    - With `setup`: runs `wp core install` and the profile's options as
 ///      `www-data` (URL `https://` iff `ssl`); a failure reverts the spawn. Last,
 ///      so that nothing comes between the generated passwords and their output
@@ -555,17 +557,19 @@ fn provision(plan: &SpawnPlan, steps: &mut Vec<SpawnSteps>) -> Result<(), Provis
     if let Some(ssl_root) = &config.ssl_root {
         enable_https(config, ssl_root, steps)?;
     }
-    match &plan.wordpress {
-        Some(url) => install_wordpress(config, url, steps)?,
-        None => create_default_page(config),
-    }
-    hand_over_files(config)?;
     reload_nginx().map_err(|e| reload_failed(&e))?;
     // A later failure puts a reused registration back.
     if config.ssl_root.is_some() {
         settle_renewals(config);
     }
-    // Last: it generates passwords, which nobody has seen until this ends.
+    // From here to the end of the setup anybody who asks for `install.php` can become
+    // the administrator, as Nginx serves the site already: nothing that takes time
+    // may come in between. Nor after the setup, whose passwords nobody has seen yet.
+    match &plan.wordpress {
+        Some(url) => install_wordpress(config, url, steps)?,
+        None => create_default_page(config),
+    }
+    hand_over_files(config)?;
     if let Some(setup) = &plan.setup {
         set_up_wordpress(setup, config)?;
     }

@@ -7,5 +7,5 @@ Nginx configuration validation failed:
 Attempting to revert Nginx configuration...
 ✓ Successfully reverted Nginx configuration to original state
   Nginx was not reloaded; all Nginx changes of this update were undone.
-  Files the successful steps created (certificates, WordPress) were kept.
+  Files the successful steps created (certificates) were kept.
 ✗ Update of site 'json-up-php.e2sp.test' finished with errors.

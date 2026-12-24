@@ -1,17 +1,6 @@
 ✓ WordPress setup preflight passed (WP-CLI <VERSION>)
 Preparing to update site: json-up-with.e2sp.test
 ✓ Site 'json-up-with.e2sp.test' switched to PHP 8.3
-Attempting to install WordPress on this site...
-  Site directory: /var/www/html/json-up-with.e2sp.test
-  Database name: wp_json_up_with_e2sp_test
-  Download from: wordpress.org
-✓ WordPress files installed successfully in site directory
-✓ Database 'wp_json_up_with_e2sp_test' created successfully
-✓ WordPress configuration file (wp-config.php) created successfully
-✓ WordPress uploads directory created successfully
-✓ Site files ownership set to www-data
-✓ WordPress successfully installed on site 'json-up-with.e2sp.test'
-  WordPress setup (--setup) runs once the update is applied.
 Attempting to enable SSL for this site...
 ✓ SSL directory created successfully
 
@@ -32,6 +21,7 @@ Error output:
 ✓ Removed 'json-up-with.e2sp.test' from acme.sh (no renewals)
 <DATE> [notice] <PID>: signal process started
 ✓ Nginx reloaded successfully
+✗ Skipping WordPress: an earlier step failed, so --setup would not finish its installation, and anybody could.
 ✗ setup skipped: a requested update step failed
-  Fix the cause, then run: sudo e2sp update json-up-with.e2sp.test --ssl --setup
+  Fix the cause, then run: sudo e2sp update json-up-with.e2sp.test --ssl --wp --setup
 ✗ Update of site 'json-up-with.e2sp.test' finished with errors.

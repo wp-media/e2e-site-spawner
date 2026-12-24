@@ -55,10 +55,10 @@ src/
 │   ├── delete.rs            # delete: check_delete (changes nothing) → remove_everything → final nginx -t + reload; error and recovery
 │   ├── spawn.rs             # spawn: check_spawn (changes nothing), provision (never rolls back), transact (the one rollback)
 │   ├── toggle.rs            # deactivate / activate: rename, `nginx -t` (else undo), reload, as one transaction
-│   ├── update.rs            # update: check_update (changes nothing) → run_parts: steps, final nginx result, URL switch, setup; a record per part
+│   ├── update.rs            # update: check_update (changes nothing) → run_parts: PHP, SSL, final nginx result, WordPress, URL switch, setup; a record per part
 │   ├── update/              # php.rs, ssl.rs, wordpress.rs: the steps and their undo; challenge.rs: old config gets the challenge locations before acme.sh runs, and keeps them while a registration may need them; nginx.rs: final nginx result; failure.rs: error and `recovery` (pure); report.rs: `result` of --json, read from the disk
 │   ├── catch_up.rs          # nothing to change on the disk: check and reload nginx before saying so (delete, toggles, update)
-│   ├── renewal.rs           # after spawn/update --ssl, before any password exists: moves reused registrations out of the site once Nginx serves the outside directory, else a warning
+│   ├── renewal.rs           # after spawn/update --ssl, before WordPress is there: moves reused registrations out of the site once Nginx serves the outside directory, else a warning
 │   ├── recovery.rs          # what a failed spawn leaves: `state`, `recovery` commands (`update` shares them), rollback report (pure)
 │   ├── https_urls.rs        # update --ssl beyond the certificate: already-on-https no-op, WordPress URLs to https, resume, messages
 │   ├── spawn_checks.rs      # spawn preflight: existing SSL dir / database, DB name length (nothing changed)
@@ -373,9 +373,9 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 1462 unit + 73 integration + 38 golden + 205 JSON + 27 README + 33 e2e-shard
-pass; 352 are `#[ignore]`d (55 unit + 157 integration + 33 golden + 101 JSON + 6 README: root / Nginx / MySQL / WP-CLI /
-network / acme.sh), all green in the Docker e2e stack on both databases (the 17
+**zero warnings**. `cargo test --locked`: 1469 unit + 73 integration + 38 golden + 205 JSON + 27 README + 33 e2e-shard
+pass; 353 are `#[ignore]`d (55 unit + 157 integration + 32 golden + 103 JSON + 6 README: root / Nginx / MySQL / WP-CLI /
+network / acme.sh), all green in the Docker e2e stack on both databases (the 18
 `test_pebble_*` ones in its Pebble leg, skipped elsewhere).
 **Keep it green — do not introduce new fmt/clippy violations, test failures, or
 rustdoc warnings.**

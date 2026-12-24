@@ -560,28 +560,9 @@ fn golden_spawn_rollback_fails_as_root() {
         return;
     }
     let site = Site::fresh("golden-stuck.e2sp.test");
-    let _socket = DbSocket;
-    // Restores the modes the script changes.
-    let parents = ["/var/www/html", "/etc/nginx/ssl", CONF_D];
-    let _modes = parents.map(|path| TestMode::set(path, 0o755));
-    let _logs = NGINX_LOGS.map(|path| TestMode::set(path, 0o666));
-    let _socket_dir = TestMode::set("/var/run/mysqld", 0o777);
-    let read_only = parents.join(" ");
-    // Reloads: first, by acme.sh, final.
-    let stubs = Stubs::nginx(
-        "-s reload",
-        3,
-        &format!("{{ {BREAK_DB} && chmod 0555 {read_only}; false; }}"),
-    )
-    .with(
-        "acme.sh",
-        "[ \"$1\" != --remove ] || { echo 'acme.sh: injected' >&2; exit 1; }\n\
-         exec /usr/local/bin/acme.sh \"$@\"",
-    )
-    .wordpress(&WORDPRESS_FILES, "");
+    let _parents = ParentModes::keep();
     golden_test(&golden_dir(), E2SP, |golden| {
-        let args = ["spawn", site.0, "--ssl"];
-        let out = e2sp_limited(&WITHOUT_DAC, &args, &[("PATH", &stubs.path())]);
+        let out = e2sp_whose_rollback_fails(Stubs::new(), &["spawn", site.0, "--ssl", "--setup"]);
         golden.check("spawn-rollback-fails", 1, &out);
         // It names a deleted certificate, so nginx and `delete` would refuse
         // to work. Its presence proves that the removal really failed.
@@ -1283,31 +1264,6 @@ fn golden_update_ssl_old_site_as_root() {
         load_config(&site, &old);
         golden.check("update-ssl-old", 0, &e2sp(&ssl));
     });
-}
-
-/// A failed step whose config is only restored at the end, when that works
-/// again: `--wp` runs in between.
-#[test]
-#[ignore]
-fn golden_update_restore_retried_as_root() {
-    let _root = root_test_lock();
-    if !image_or_skip("golden_update_restore_retried_as_root") {
-        return;
-    }
-    let site = Site::fresh("golden-up-retry.e2sp.test");
-    spawn_static(&site);
-    let before = std::fs::read(config_of(&site)).unwrap();
-    let _wp_cli = SimulatedWpCli::install();
-    // Made by this run or not: root needs its right to ignore file modes to
-    // look into an existing one.
-    let _ = std::fs::remove_dir_all("/var/cache/e2sp/wp-cli");
-    let stubs = nginx_blocking_restore(2).wordpress(&WORDPRESS_FILES, &unblock_restore());
-    golden_test(&golden_dir(), E2SP, |golden| {
-        let args = ["update", site.0, "--php", "8.3", "--wp", "--setup"];
-        let out = e2sp_with_modes(&stubs, &args);
-        golden.check("update-restore-retried", 1, &out);
-    });
-    assert_eq!(std::fs::read(config_of(&site)).unwrap(), before);
 }
 
 /// Runs a shell command; returns whether it succeeded.

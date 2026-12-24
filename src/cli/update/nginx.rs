@@ -204,8 +204,7 @@ pub(super) fn may_run_undone_php(records: &Records) -> bool {
 
 /// Which files outlive a restore of the pre-update config. A failed step
 /// cleans up after itself and reports what it could not remove.
-const FILES_KEPT: &str =
-    "  Files the successful steps created (certificates, WordPress) were kept.";
+const FILES_KEPT: &str = "  Files the successful steps created (certificates) were kept.";
 
 /// The code of the final Nginx result, if that is a failure (pure).
 fn nginx_code(apply: NginxApply) -> Option<ErrorCode> {
@@ -453,7 +452,7 @@ fn restore_fallback(
 /// Validates the combined Nginx configuration and reloads Nginx.
 ///
 /// On validation failure the site's config becomes the fallback and Nginx is not
-/// reloaded; files the successful steps created (certificates, WordPress files) are
+/// reloaded; files the successful steps created (certificates) are
 /// kept.
 ///
 /// # Arguments
@@ -662,7 +661,7 @@ mod tests {
             old.restored_lines(false),
             [
                 "  Nginx was not reloaded; all Nginx changes of this update were undone.",
-                "  Files the successful steps created (certificates, WordPress) were kept.",
+                "  Files the successful steps created (certificates) were kept.",
             ]
         );
         assert!(old.restore_failed_lines(false)[0].contains("still runs the pre-update"));
@@ -813,6 +812,23 @@ mod tests {
         assert_eq!(error.map(|e| e.state), Some(SiteState::Partial));
     }
 
+    /// The config that a step could not restore is tried again, and may work now.
+    #[test]
+    fn a_config_left_modified_is_restored_at_the_end() {
+        let host = FakeNginx {
+            check: Ok(()),
+            reload: Ok(()),
+        };
+        for (writable, apply, content) in [
+            (true, Restored, ORIGINAL_CONFIG),
+            (false, RestoreFailed, "changed"),
+        ] {
+            let (ended, records, on_disk) = finish_after(LEFT_MODIFIED, &host, writable);
+            assert_eq!((ended, &*on_disk), (apply, content));
+            assert_eq!(records.iter().count(), 1);
+        }
+    }
+
     /// nginx, as one test wants it.
     struct FakeNginx {
         /// Answer to [`NginxHost::check`].
@@ -854,6 +870,15 @@ mod tests {
     /// [`finish_update`] after a `--php` step that changed the config: the
     /// result, the records, and the config on the disk.
     fn finish(host: &FakeNginx, writable: bool) -> (NginxApply, Records, String) {
+        finish_after(Changed, host, writable)
+    }
+
+    /// [`finish`] after a `--php` step with another `outcome`.
+    fn finish_after(
+        outcome: StepOutcome,
+        host: &FakeNginx,
+        writable: bool,
+    ) -> (NginxApply, Records, String) {
         let tmp = nginx_writable_tmp();
         let conf_d = tmp.path().join("conf.d");
         fs::create_dir(&conf_d).unwrap();
@@ -863,7 +888,7 @@ mod tests {
         if !writable {
             config.nginx_config_file_path = format!("{on_disk}/missing");
         }
-        let mut records = Records::of(&[UpdateStep::Php(ver("8.3"))], &[Changed]);
+        let mut records = Records::of(&[UpdateStep::Php(ver("8.3"))], &[outcome]);
         take_undone(); // Of another test, if all run in one thread.
         let apply = finish_update(
             host,

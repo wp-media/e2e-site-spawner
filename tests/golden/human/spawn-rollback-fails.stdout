@@ -1,5 +1,6 @@
 Preparing to create site: golden-stuck.e2sp.test
 
+✓ WordPress setup preflight passed (WP-CLI <VERSION>)
 
 ⚠️  SSL CONFIGURATION WARNING ⚠️
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -35,6 +36,7 @@ Creating database 'wp_golden_stuck_e2sp_test'...
 ✓ WordPress configuration file created successfully
 ✓ WordPress uploads directory created successfully
 ✓ Site files ownership set to www-data
+Setting up WordPress with WP-CLI (profile 'default')...
 Reverting: Deleting site directory for site: golden-stuck.e2sp.test
 Reverting: Dropping database: wp_golden_stuck_e2sp_test
 Reverting: Deleting Nginx config for site: golden-stuck.e2sp.test

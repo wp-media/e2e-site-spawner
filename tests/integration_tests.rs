@@ -8211,7 +8211,8 @@ run="$key$(wc -l < "$dir/$key")"
 case " $NGINX_PLAN " in
     *" $run:served-fail "*)
         for _ in $(seq 50); do
-            curl -s -H "Host: $NGINX_SITE" http://127.0.0.1/ | grep -q 'Welcome to Your New Site!' && exit 1
+            code=$(curl -s -o /dev/null -w '%{http_code}' -H "Host: $NGINX_SITE" http://127.0.0.1/)
+            [ "$code" = 403 ] && exit 1
             sleep 0.1
         done
         echo 'SITE NEVER SERVED' >&2; exit 1 ;;

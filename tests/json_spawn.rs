@@ -556,6 +556,22 @@ fn spawn_setup_returns_working_logins_as_root() {
     });
 }
 
+/// Nginx serves the site while it is made, and whoever finds a WordPress that nobody
+/// has installed can take it over.
+#[test]
+#[ignore]
+fn spawn_runs_nothing_slow_before_setup_as_root() {
+    let _root = root_test_lock();
+    if !image_with_acme_or_skip("spawn_runs_nothing_slow_before_setup_as_root") {
+        return;
+    }
+    let _wp_cli = SimulatedWpCli::install();
+    let site = Site::fresh("json-open.e2sp.test");
+    Stubs::new()
+        .wordpress(&WORDPRESS_FILES, "")
+        .e2sp_with_nothing_slow_before_setup(&site, &["spawn", site.0, "--ssl", "--setup"]);
+}
+
 /// Passwords of a profile come back unchanged, whatever is in them, and work.
 /// A profile can also leave one to e2sp, or the second user out. A title that is
 /// WP-CLI's answer for an installed WordPress is only a title. Downloads
@@ -999,6 +1015,23 @@ fn spawn_failure_keeps_an_earlier_webroot_as_root() {
     assert_rolled_back(&out, "nginx_config_failed", &undone);
     assert_eq!(webroot_lines(&domain_conf(&late)), [webroot_line(earlier)]);
 
+    // The registration has been moved already.
+    let moved = Site::fresh("json-acme-moved.e2sp.test");
+    assert!(
+        e2sp(&["spawn", moved.0, "--no-wp", "--ssl"])
+            .status
+            .success()
+    );
+    let docroot = format!("/var/www/html/{}", moved.0);
+    leave_certificate(&moved, &docroot);
+    let conf = domain_conf(&moved);
+    std::fs::rename(format!("{conf}.removed"), &conf).unwrap();
+    let download = Stubs::new().damaged_wordpress_only();
+    let out = download.e2sp(&["spawn", moved.0, "--ssl", "--json"]);
+    assert_rolled_back(&out, "wordpress_download_failed", &undone);
+    assert!(log(&out).contains("acme.sh renews the certificate through"));
+    assert_eq!(webroot_lines(&conf), [webroot_line(&docroot)]);
+
     let stuck = Site::fresh("json-acme-stuck.e2sp.test");
     register_earlier(&stuck, earlier);
     let stubs = acme_linking_conf_after("--issue", &stuck);
@@ -1092,6 +1125,12 @@ fn spawn_warns_about_renewals_as_root() {
     warned(&out, "challenge_not_served", "HTTP status 404");
     assert_eq!(webroot_lines(&conf), [webroot_line(CHALLENGE_ROOT)]);
     drop(blocker);
+
+    // Somebody else's registration is reused as it is.
+    leave_certificate("/srv/elsewhere");
+    std::fs::rename(format!("{conf}.removed"), &conf).unwrap();
+    warned(&e2sp(&args), "challenge_not_served", "'/srv/elsewhere'");
+    assert_eq!(webroot_lines(&conf), [webroot_line("/srv/elsewhere")]);
 
     leave_certificate(&docroot);
     let out = acme_linking_conf_after("--install-cert", &site).e2sp(&args);
@@ -1247,23 +1286,10 @@ fn spawn_rollback_fails_as_root() {
         return;
     }
     let site = Site::fresh("json-stuck.e2sp.test");
-    let args = ["spawn", site.0, "--ssl", "--json"];
     let out = {
-        let _socket = DbSocket;
-        // Restores the modes the script changes.
-        let parents = ["/var/www/html", "/etc/nginx/ssl", CONF_D];
-        let _modes = parents.map(|path| TestMode::set(path, 0o755));
-        let _logs = NGINX_LOGS.map(|path| TestMode::set(path, 0o666));
-        let _socket_dir = TestMode::set("/var/run/mysqld", 0o777);
-        let read_only = parents.join(" ");
-        // Reloads: first, by acme.sh, final.
-        let fail = format!("{{ {BREAK_DB} && chmod 0555 {read_only}; false; }}");
-        let stubs = Stubs::at_fixed_path().with_nginx("-s reload", 3, &fail);
-        let stubs = stubs.wordpress(&WORDPRESS_FILES, "");
-        let refuse = "[ \"$1\" != --remove ] || { echo 'acme.sh: injected' >&2; exit 1; }\n\
-                      exec /usr/local/bin/acme.sh \"$@\"";
-        let stubs = stubs.with("acme.sh", refuse);
-        e2sp_limited(&WITHOUT_DAC, &args, &[("PATH", &stubs.path())])
+        let _parents = ParentModes::keep();
+        let args = ["spawn", site.0, "--ssl", "--setup", "--json"];
+        e2sp_whose_rollback_fails(Stubs::at_fixed_path(), &args)
     };
     golden_test(&golden_dir(), E2SP, |golden| {
         golden.check("rollback-fails", 1, &out);
@@ -1271,7 +1297,7 @@ fn spawn_rollback_fails_as_root() {
     let error = document(&out).error.expect("error");
     assert_eq!(
         (&*error.code, &*error.state),
-        ("nginx_reload_failed", "partial")
+        ("wordpress_setup_failed", "partial")
     );
     let steps = error.rollback.expect("rollback");
     let names: Vec<&str> = steps.iter().map(|s| s.step.as_str()).collect();

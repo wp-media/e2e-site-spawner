@@ -5,5 +5,5 @@ Nginx configuration validation failed:
   All Nginx changes of this update were undone, except the lines for ACME challenges: acme.sh may need them to renew a certificate.
   Nginx has already been reloaded with the new PHP version.
   Once the Nginx configuration is valid, run: sudo nginx -t && sudo systemctl reload nginx
-  Files the successful steps created (certificates, WordPress) were kept.
+  Files the successful steps created (certificates) were kept.
 ✗ Update of site 'golden-up-old.e2sp.test' finished with errors.
