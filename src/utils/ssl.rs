@@ -82,7 +82,8 @@ enum AcmeCertificateState {
     Absent,
     /// A certificate directory exists but holds no usable certificate, because a
     /// previous issuance failed or was interrupted before the certificate was
-    /// downloaded — or the certificate is fine but the domain is no longer
+    /// downloaded — or a refused re-issue replaced the key, so that the older
+    /// certificate no longer matches it — or the certificate is fine but the domain is no longer
     /// registered (`<domain>.conf` missing) and its registration cannot be
     /// restored (see [`AcmeCertificateState::Restorable`]).
     ///
@@ -312,18 +313,26 @@ fn ensure_certificate_issued(
         out!("  {} {}", "ℹ️".bright_yellow(), reason);
     }
 
+    let old_chains = full_chains(&dirs);
     let acme_output = run_acme_issue(site_name, webroot, force_reason.is_some())?;
 
     // acme.sh exits non-zero for benign reasons too, so its status alone cannot
     // tell issuance apart from a no-op. Only the certificate it wrote can. Neither
-    // directory was ready before, so the one that is now is the one it wrote.
+    // directory was ready before, so the one that is now is the one it wrote. But a
+    // refused run registers the domain, too, which can make an old one ready.
     let (state, dir) = most_useful(&dirs, site_root);
-    if state != AcmeCertificateState::Ready {
+    if state != AcmeCertificateState::Ready || full_chains(&dirs) == old_chains {
         return Err(describe_issuance_failure(site_name, webroot, &acme_output));
     }
 
     out!("  {} Certificate issued successfully", "✓".bright_green());
     Ok(dir.clone())
+}
+
+/// The full chains in a domain's directories; `None` for one that cannot be read.
+fn full_chains(dirs: &[AcmeDir; 2]) -> [Option<Vec<u8>>; 2] {
+    dirs.each_ref()
+        .map(|dir| fs::read(dir.path.join(ACME_FULLCHAIN_FILE)).ok())
 }
 
 /// Gives a registration that is about to be reused the site directory again, if
@@ -684,6 +693,9 @@ struct AcmeCertDirFacts {
     /// The full chain expires within [`MIN_CERTIFICATE_VALIDITY_SECS`] (or is
     /// unreadable); only meaningful with `has_cert_and_key`.
     expiring: bool,
+    /// The full chain is for that key ([`certificate_matches_key`]); only
+    /// meaningful with `has_cert_and_key` and without `expiring`.
+    matches_key: bool,
     /// `<domain>.conf` exists: acme.sh tracks the domain.
     registered: bool,
     /// Contents of `<domain>.conf.removed`, if it exists and is readable.
@@ -709,13 +721,15 @@ fn classify_acme_cert_dir(
     site_root: &str,
 ) -> AcmeCertificateState {
     let fullchain = cert_dir.join(ACME_FULLCHAIN_FILE);
-    let has_cert_and_key =
-        fullchain.is_file() && cert_dir.join(format!("{}.key", site_name)).is_file();
+    let key = cert_dir.join(format!("{}.key", site_name));
+    let has_cert_and_key = fullchain.is_file() && key.is_file();
+    // Only run openssl when there is a certificate to check.
+    let expiring =
+        has_cert_and_key && is_certificate_expiring(&fullchain, MIN_CERTIFICATE_VALIDITY_SECS);
     let facts = AcmeCertDirFacts {
         has_cert_and_key,
-        // Only run openssl when there is a certificate to check.
-        expiring: has_cert_and_key
-            && is_certificate_expiring(&fullchain, MIN_CERTIFICATE_VALIDITY_SECS),
+        expiring,
+        matches_key: has_cert_and_key && !expiring && certificate_matches_key(&fullchain, &key),
         registered: cert_dir.join(format!("{}.conf", site_name)).is_file(),
         removed_conf: fs::read_to_string(cert_dir.join(format!("{}.conf.removed", site_name))).ok(),
     };
@@ -725,7 +739,8 @@ fn classify_acme_cert_dir(
 /// Decides the [`AcmeCertificateState`] of a certificate directory.
 ///
 /// Both the full chain and the domain key are required, because
-/// `acme.sh --install-cert` copies both and fails on whichever is missing. A
+/// `acme.sh --install-cert` copies both and fails on whichever is missing; and
+/// Nginx refuses a pair that does not match. A
 /// registration is required too, since without one acme.sh cannot renew:
 /// either `<domain>.conf`, or a removed one this site can safely restore.
 ///
@@ -738,6 +753,7 @@ fn classify_acme_cert_dir(
 /// # Returns
 ///
 /// `Incomplete` without cert + key, `Expired` for an expiring certificate,
+/// `Incomplete` if the key is another one, else
 /// `Ready` when registered, `Restorable` when the removed registration
 /// matches the site ([`removed_registration_matches`]), else `Incomplete`.
 fn decide_cert_dir_state(
@@ -750,6 +766,9 @@ fn decide_cert_dir_state(
     }
     if facts.expiring {
         return AcmeCertificateState::Expired;
+    }
+    if !facts.matches_key {
+        return AcmeCertificateState::Incomplete;
     }
     if facts.registered {
         return AcmeCertificateState::Ready;
@@ -995,6 +1014,71 @@ fn run_expiry_check(openssl: Command, limit: Duration) -> CertificateExpiry {
 /// * `within_secs` - Look-ahead window in seconds
 fn is_certificate_expiring(cert_path: &Path, within_secs: u64) -> bool {
     certificate_expiry(cert_path, within_secs) == CertificateExpiry::Expiring
+}
+
+/// Whether the certificate is for this private key, RSA or EC: only then can Nginx
+/// load the pair. acme.sh replaces the key before the CA answers, so a refused
+/// re-issue leaves the older certificate next to a new key.
+///
+/// openssl reads both files itself and gives out public keys only, so the private
+/// key is in no argument, output or message.
+///
+/// # Arguments
+///
+/// * `cert_path` - Path to a PEM certificate or full chain (the first one counts)
+/// * `key_path` - Path to the private key
+///
+/// # Returns
+///
+/// `false` also if openssl cannot read one of them, as Nginx could not either.
+/// `true` if openssl could not run or finish: then nothing is known, and a
+/// certificate that worked so far must not be issued again. acme.sh needs openssl,
+/// too, so it cannot have issued one then, and `nginx -t` still checks the pair
+/// before the site uses it.
+fn certificate_matches_key(cert_path: &Path, key_path: &Path) -> bool {
+    let read = |args: &[&str], path: &Path| {
+        let mut openssl = Command::new("openssl");
+        openssl.args(args).arg("-in").arg(path);
+        public_key(openssl, NGINX_TIMEOUT)
+    };
+    let of_cert = read(&["x509", "-noout", "-pubkey"], cert_path);
+    // The empty password: an encrypted key fails instead of asking the terminal.
+    let of_key = read(&["pkey", "-pubout", "-passin", "pass:"], key_path);
+    same_public_key(&of_cert, &of_key)
+}
+
+/// What openssl says about the public key of a file.
+#[derive(Debug, PartialEq, Eq)]
+enum PublicKey {
+    /// The key, as PEM.
+    Known(Vec<u8>),
+    /// openssl cannot read the file.
+    Unreadable,
+    /// openssl could not start, or was killed.
+    Unknown,
+}
+
+/// Runs the prepared `openssl` that prints a public key, within `limit`. Its error
+/// output is dropped.
+fn public_key(openssl: Command, limit: Duration) -> PublicKey {
+    let Ok(output) = bounded_process::run("openssl", openssl, Input::Null, limit) else {
+        return PublicKey::Unknown;
+    };
+    match output.status.code() {
+        Some(0) => PublicKey::Known(output.stdout),
+        Some(_) => PublicKey::Unreadable,
+        // Ended by a signal: says nothing about the file.
+        None => PublicKey::Unknown,
+    }
+}
+
+/// See [`certificate_matches_key`] (pure).
+fn same_public_key(of_cert: &PublicKey, of_key: &PublicKey) -> bool {
+    match (of_cert, of_key) {
+        (PublicKey::Unreadable, _) | (_, PublicKey::Unreadable) => false,
+        (PublicKey::Unknown, _) | (_, PublicKey::Unknown) => true,
+        (PublicKey::Known(cert), PublicKey::Known(key)) => cert == key,
+    }
 }
 
 /// Builds the error reported when an acme.sh run failed before producing a
@@ -1923,6 +2007,17 @@ mod tests {
             .unwrap_or(false)
     }
 
+    /// [`generate_self_signed_cert`] in acme.sh's directory `cert_dir`, with its key.
+    fn generate_pair(cert_dir: &Path) -> bool {
+        let chain = cert_dir.join(ACME_FULLCHAIN_FILE);
+        let made = generate_self_signed_cert(&chain, 90);
+        if made {
+            let key = chain.with_extension("tmpkey");
+            fs::rename(key, cert_dir.join("example.com.key")).unwrap();
+        }
+        made
+    }
+
     /// Creates an acme.sh-style certificate directory holding the given files.
     fn make_acme_cert_dir(config_home: &Path, dir_name: &str, files: &[&str]) -> PathBuf {
         let cert_dir = config_home.join(dir_name);
@@ -2003,7 +2098,7 @@ mod tests {
             Incomplete => {}
             // Unreadable counts as expired.
             Expired => fs::write(cert, "no certificate").unwrap(),
-            _ => assert!(generate_self_signed_cert(&cert, 90), "openssl failed"),
+            _ => assert!(generate_pair(&dir.path), "openssl failed"),
         }
         let conf = match state {
             Restorable => dir.removed_conf(),
@@ -2083,7 +2178,7 @@ mod tests {
             &["example.com.key", "example.com.conf"],
         );
 
-        if !generate_self_signed_cert(&cert_dir.join(ACME_FULLCHAIN_FILE), 90) {
+        if !generate_pair(&cert_dir) {
             println!("openssl is not installed - skipping certificate validity assertions");
             return;
         }
@@ -2106,7 +2201,7 @@ mod tests {
             &["example.com.key", "example.com.conf.removed"],
         );
 
-        if !generate_self_signed_cert(&cert_dir.join(ACME_FULLCHAIN_FILE), 90) {
+        if !generate_pair(&cert_dir) {
             println!("openssl is not installed - skipping certificate validity assertions");
             return;
         }
@@ -2131,6 +2226,7 @@ mod tests {
         AcmeCertDirFacts {
             has_cert_and_key: true,
             expiring: false,
+            matches_key: true,
             registered: false,
             removed_conf: removed_conf.map(str::to_string),
         }
@@ -2288,7 +2384,7 @@ mod tests {
         let cert_dir = make_acme_cert_dir(temp_dir.path(), "example.com_ecc", &["example.com.key"]);
         fs::write(cert_dir.join("example.com.conf.removed"), REMOVED_CONF).unwrap();
 
-        if !generate_self_signed_cert(&cert_dir.join(ACME_FULLCHAIN_FILE), 90) {
+        if !generate_pair(&cert_dir) {
             println!("openssl is not installed - skipping certificate validity assertions");
             return;
         }
@@ -2533,6 +2629,116 @@ mod tests {
             classify_acme_cert_dir(&cert_dir, "example.com", TEST_WEBROOT),
             AcmeCertificateState::Expired
         );
+    }
+
+    /// Makes a private key `name.key` and its certificate `name.cer` in `dir`.
+    fn make_pair(dir: &Path, name: &str, algorithm: &[&str]) -> [PathBuf; 2] {
+        let [cert, key] = ["cer", "key"].map(|end| dir.join(format!("{name}.{end}")));
+        let made = Command::new("openssl")
+            .args(["req", "-x509", "-nodes", "-subj", "/CN=a.test", "-newkey"])
+            .args(algorithm)
+            .arg("-keyout")
+            .arg(&key)
+            .arg("-out")
+            .arg(&cert)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        [cert, key]
+    }
+
+    #[test]
+    fn test_certificate_matches_only_its_own_key() {
+        if !command_exists("openssl") {
+            println!("openssl is not installed - skipping");
+            return;
+        }
+        let dir = TempDir::new().unwrap();
+        let ec = |curve: &'static str| ["ec", "-pkeyopt", curve];
+        let p256 = ec("ec_paramgen_curve:prime256v1");
+        let p384 = ec("ec_paramgen_curve:secp384r1");
+        let pairs = [
+            make_pair(dir.path(), "rsa1", &["rsa:2048"]),
+            make_pair(dir.path(), "rsa2", &["rsa:2048"]),
+            make_pair(dir.path(), "p256a", &p256),
+            make_pair(dir.path(), "p256b", &p256),
+            make_pair(dir.path(), "p384", &p384),
+        ];
+        for (i, [cert, _]) in pairs.iter().enumerate() {
+            for (j, [_, key]) in pairs.iter().enumerate() {
+                assert_eq!(certificate_matches_key(cert, key), i == j, "{i} {j}");
+            }
+        }
+        let [cert, key] = &pairs[2];
+        // As acme.sh writes it (`openssl ecparam -genkey`): parameters first.
+        let old_format = dir.path().join("ecparam.key");
+        let converted = Command::new("openssl")
+            .args(["ec", "-param_enc", "named_curve", "-in"])
+            .arg(key)
+            .output()
+            .unwrap();
+        let params =
+            b"-----BEGIN EC PARAMETERS-----\nBggqhkjOPQMBBw==\n-----END EC PARAMETERS-----\n";
+        fs::write(&old_format, [&params[..], &converted.stdout].concat()).unwrap();
+        assert!(certificate_matches_key(cert, &old_format));
+        // Of a chain, the first certificate counts.
+        let chain = dir.path().join("chain.cer");
+        let certs = [cert, &pairs[0][0]].map(|path| fs::read(path).unwrap());
+        fs::write(&chain, certs.concat()).unwrap();
+        assert!(certificate_matches_key(&chain, key));
+        assert!(!certificate_matches_key(&chain, &pairs[0][1]));
+
+        let garbage = dir.path().join("garbage");
+        fs::write(&garbage, "no key").unwrap();
+        for unusable in [&garbage, &dir.path().join("missing"), dir.path()] {
+            assert!(!certificate_matches_key(cert, unusable), "{unusable:?}");
+            assert!(!certificate_matches_key(unusable, key), "{unusable:?}");
+        }
+    }
+
+    /// Nothing known is no reason for a new certificate; but one file that openssl
+    /// cannot read is, whatever became of the other.
+    #[test]
+    fn test_public_key_tells_unknown_from_unreadable() {
+        use PublicKey::*;
+        let ample = Duration::from_secs(10);
+        let run = |script| public_key(fake_acme(script), ample);
+        assert_eq!(run("echo key; echo note >&2"), Known(b"key\n".to_vec()));
+        assert_eq!(run("echo key; exit 1"), Unreadable);
+        assert_eq!(run("kill -KILL $$"), Unknown);
+        let hangs = public_key(fake_acme("sleep 60"), Duration::from_millis(200));
+        assert_eq!(hangs, Unknown);
+        let missing = public_key(Command::new("/nonexistent/e2sp-openssl"), ample);
+        assert_eq!(missing, Unknown);
+
+        let known = || Known(b"key".to_vec());
+        for (cert, key, same) in [
+            (known(), known(), true),
+            (known(), Known(b"other".to_vec()), false),
+            (known(), Unknown, true),
+            (Unknown, known(), true),
+            (Unknown, Unknown, true),
+            (Unreadable, Unknown, false),
+            (Unknown, Unreadable, false),
+            (known(), Unreadable, false),
+        ] {
+            assert_eq!(same_public_key(&cert, &key), same, "{cert:?} {key:?}");
+        }
+    }
+
+    /// Whether registered, removed or neither: only a new certificate helps.
+    #[test]
+    fn test_decide_cert_dir_state_reissues_if_the_key_does_not_match() {
+        for registered in [false, true] {
+            let facts = AcmeCertDirFacts {
+                matches_key: false,
+                registered,
+                ..unregistered_facts(Some(REMOVED_CONF))
+            };
+            let state = decide_cert_dir_state(&facts, "example.com", TEST_WEBROOT);
+            assert_eq!(state, AcmeCertificateState::Incomplete);
+            assert!(state.forced_issuance_reason().is_some());
+        }
     }
 
     #[test]

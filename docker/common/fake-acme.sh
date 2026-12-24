@@ -25,9 +25,11 @@
 #
 # Like acme.sh 3.x `issue()`, --issue creates <D>_ecc/ and saves <D>.conf
 # (Le_Domain, Le_Webroot, Le_API) BEFORE verifying, and keeps them when
-# verification fails (`_on_issue_err` does not remove them). Then, like its
-# `createDomainKey`, it refuses an existing <D>.key without --force ("Domain
-# key exists"), e.g. after --remove kept the key and cert.
+# verification fails (`_on_issue_err` does not remove them). Then, still before it
+# verifies, it makes a new <D>.key, unless there is one and Le_Keylength in the conf is
+# that of an ECC key (--remove takes the conf away, so not after that). Without --force
+# it refuses to replace one ("Domain key exists"). So a refused --force leaves the
+# older certificate next to a new key, like the real one.
 #
 # Env: E2SP_FAKE_ACME_FAIL  inject a failure: `issue` (verification fails
 #                           after the domain conf is saved, no cert),
@@ -188,19 +190,34 @@ save_issue_conf() {
     save_conf Le_API "https://acme-v02.api.letsencrypt.org/directory"
 }
 
-# issue_self_signed — write an ECC P-256 key and a 90-day self-signed cert
-# for the domain in acme.sh's layout.
+# create_domain_key — a new ECC P-256 key, if needed (see the head comment).
+create_domain_key() {
+    if [ -s "$DOMAIN_PATH/$opt_d.key" ]; then
+        grep -q "^Le_Keylength='ec-256'$" "$DOMAIN_CONF" && return 0
+        if [ -z "${opt_force+x}" ]; then
+            err "Domain key exists, do you want to overwrite it?"
+            err "If so, add '--force' and try again."
+            return 1
+        fi
+    fi
+    (umask 077 && openssl ecparam -name prime256v1 -genkey -out "$DOMAIN_PATH/$opt_d.key" 2>/dev/null) \
+        || { err "openssl failed to create the key"; return 1; }
+    save_conf Le_Keylength ec-256
+}
+
+# issue_self_signed — write a 90-day self-signed cert for the domain's key in
+# acme.sh's layout.
 issue_self_signed() {
-    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    openssl req -x509 -key "$DOMAIN_PATH/$opt_d.key" \
         -days 90 -subj "/CN=$opt_d" -addext "subjectAltName=DNS:$opt_d" \
-        -keyout "$DOMAIN_PATH/$opt_d.key" -out "$DOMAIN_PATH/$opt_d.cer" 2>/dev/null \
+        -out "$DOMAIN_PATH/$opt_d.cer" 2>/dev/null \
         || { err "openssl failed to create the certificate"; return 1; }
     chmod 600 "$DOMAIN_PATH/$opt_d.key"
     cp "$DOMAIN_PATH/$opt_d.cer" "$DOMAIN_PATH/ca.cer"
     cp "$DOMAIN_PATH/$opt_d.cer" "$DOMAIN_PATH/fullchain.cer"
 }
 
-# cmd_issue — save the domain conf, refuse an existing key without --force,
+# cmd_issue — save the domain conf, make a key (or refuse to replace one),
 # HTTP-01 check, then issue; exit 2 if already issued (no --force). A failure
 # leaves the conf behind (like acme.sh).
 cmd_issue() {
@@ -210,11 +227,7 @@ cmd_issue() {
         return 2
     fi
     save_issue_conf
-    if [ -z "${opt_force+x}" ] && [ -s "$DOMAIN_PATH/$opt_d.key" ]; then
-        err "Domain key exists, do you want to overwrite it?"
-        err "If so, add '--force' and try again."
-        return 1
-    fi
+    create_domain_key
     if [ "$FAIL" = issue ]; then
         err "$opt_d: Invalid status. Verification error details: injected by E2SP_FAKE_ACME_FAIL=issue"
         return 1
