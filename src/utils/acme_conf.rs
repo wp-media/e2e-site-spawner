@@ -14,6 +14,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::nginx::conf_scan::normalize_config_path;
 use crate::nginx::temp_files::temp_file_name;
 use crate::utils::fs_atomic::replace_contents;
 use crate::utils::untrusted::inline;
@@ -64,6 +65,15 @@ pub fn active_webroot_lines(conf: &str) -> impl Iterator<Item = &str> {
     conf.lines()
         .filter(|line| !line.trim_start().starts_with('#'))
         .filter(|line| is_about_webroot(line))
+}
+
+/// Every directory that the lines about the webroot name, in whatever form, in its
+/// shortest spelling (pure): no `//`, `.` or `..`. Symlinks are not looked up.
+pub fn webroot_dirs(conf: &str) -> impl Iterator<Item = String> {
+    active_webroot_lines(conf)
+        .flat_map(|line| line.split([',', '=', '\'', '"', ' ', '\t']))
+        .filter(|word| word.starts_with('/'))
+        .filter_map(|dir| normalize_config_path(dir, "/"))
 }
 
 /// Whether acme.sh has nothing to validate the domain with (pure): no
@@ -277,6 +287,20 @@ mod tests {
         fs::write(&path, conf(webroot)).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         path
+    }
+
+    #[test]
+    fn every_directory_of_a_webroot_is_found() {
+        for (line, expected) in [
+            ("Le_Webroot='/a//b/./c/'", &["/a/b/c"][..]),
+            ("export Le_Webroot=\"/a,dns_cf,/b/../c\"", &["/a", "/c"]),
+            ("Le_Webroot=/a", &["/a"]),
+            ("Le_Webroot='dns_cf'", &[]),
+            ("# Le_Webroot='/a'", &[]),
+            ("Le_Other='/a'", &[]),
+        ] {
+            assert!(webroot_dirs(line).eq(expected.iter().copied()), "{line}");
+        }
     }
 
     #[test]

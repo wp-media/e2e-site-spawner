@@ -245,6 +245,10 @@ impl<'a, H: MigrationHost> SiteRun<'a, H> {
             site_failed(self.site, why);
             self.failure = self.failure.or(Some(ErrorCode::FilesystemFailed));
         }
+        for why in &self.found.misplaced {
+            site_failed(self.site, &format!("{why}."));
+            self.failure = self.failure.or(Some(ErrorCode::ChallengeDirExposed));
+        }
         if end == End::FailedWithNewConfig {
             error_line(
                 "  Its Nginx config keeps the new lines for ACME challenges: they serve the site directory, too.",
@@ -1159,6 +1163,26 @@ pub(super) mod tests {
         let host = FakeHost::new(&(new_config() + "\n" + &second), IN_SITE);
         assert_eq!(host.run().0, changed());
         assert_eq!(take().len(), 1);
+    }
+
+    /// Whatever else is in order, also if the site is deactivated.
+    #[test]
+    fn a_registration_in_another_open_directory_fails_the_site() {
+        let open = ("/var/www/html", "no");
+        let host = FakeHost::new(&old_config(), &[open]);
+        for host in [host, FakeHost::new(&new_config(), &[open]).deactivated()] {
+            let before = host.config();
+            let (ended, lines) = host.run();
+            assert_eq!(ended, failed(ChallengeDirExposed, Unchanged), "{lines}");
+            assert_eq!((host.config(), host.webroot(0)), (before, open.0.into()));
+            assert_eq!(host.calls(), [""; 0]);
+        }
+        let host = FakeHost::new(&old_config(), &[(ROOT, "no"), open]);
+        assert_eq!(host.run().0, failed(ChallengeDirExposed, Partial));
+        assert_eq!(
+            [host.webroot(0), host.webroot(1)],
+            [ACME_CHALLENGE_ROOT, open.0]
+        );
     }
 
     #[test]

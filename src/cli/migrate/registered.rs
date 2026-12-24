@@ -2,9 +2,10 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::cli::renewal::{OTHER_FORM, Webroot};
+use crate::constants::SITES_PATH;
 use crate::utils::acme_conf;
 use crate::utils::untrusted::inline;
 use crate::utils::validators::validate_site_name;
@@ -20,6 +21,8 @@ pub(super) struct Registered {
     pub(super) names: BTreeSet<String>,
     /// Why one that e2sp should move or check cannot be: lines for people.
     pub(super) stuck: Vec<String>,
+    /// Those that write into another directory below [`open_dir`]: lines for people.
+    pub(super) misplaced: Vec<String>,
     /// What was left alone, as it is somebody else's choice: lines for people.
     pub(super) left_alone: Vec<String>,
 }
@@ -47,12 +50,12 @@ impl Registered {
 
     /// Whether none concerns e2sp.
     pub(super) fn is_empty(&self) -> bool {
-        !self.outside && self.to_move.is_empty() && self.stuck.is_empty()
+        !self.outside && !self.is_exposed()
     }
 
-    /// Whether acme.sh writes into the site, or may.
+    /// Whether acme.sh writes into the site or another open directory, or may.
     pub(super) fn is_exposed(&self) -> bool {
-        !self.to_move.is_empty() || !self.stuck.is_empty()
+        !self.to_move.is_empty() || !self.stuck.is_empty() || !self.misplaced.is_empty()
     }
 
     /// Sorts in the registration with this `text` (pure).
@@ -63,6 +66,11 @@ impl Registered {
             Webroot::InSite(webroot) => Some(webroot),
             Webroot::InSiteOtherwise => {
                 self.stuck.push(format!("'{file}': {OTHER_FORM}"));
+                return;
+            }
+            Webroot::Foreign(_) | Webroot::NoDirectory if writes_into_open_dir(text) => {
+                self.misplaced
+                    .push(misplaced(&file.to_string(), text, site_root));
                 return;
             }
             Webroot::Missing => {
@@ -91,6 +99,35 @@ impl Registered {
             None => self.outside = true,
         }
     }
+}
+
+/// `/var/www`: it and what is below it may be open to every local user.
+pub(super) fn open_dir() -> &'static Path {
+    let sites = Path::new(SITES_PATH);
+    sites.parent().unwrap_or(sites)
+}
+
+/// Whether a domain conf names a webroot in [`open_dir`], in whatever form (pure).
+pub(super) fn writes_into_open_dir(conf: &str) -> bool {
+    acme_conf::webroot_dirs(conf).any(|dir| Path::new(&dir).starts_with(open_dir()))
+}
+
+/// What to say about a registration of a site that writes into [`open_dir`], but not
+/// into the site directory (pure). e2sp's config of the site serves only the latter, so
+/// that is the way back.
+///
+/// # Arguments
+///
+/// * `file` - Its domain conf.
+/// * `text` - Content of that.
+/// * `site_root` - The site directory.
+fn misplaced(file: &str, text: &str, site_root: &str) -> String {
+    let dirs: Vec<_> = acme_conf::webroot_dirs(text).collect();
+    format!(
+        "'{file}': acme.sh writes into '{}', which is not the site directory, but where local users can redirect it, too. If the certificate is for this site alone, set {} there, then run this again",
+        inline(&dirs.join("', '")),
+        acme_conf::webroot_line(site_root)
+    )
 }
 
 /// The names of a certificate, if Nginx can be asked for all of them (pure).
@@ -187,6 +224,32 @@ mod tests {
             assert!(found.is_exposed() && !found.is_empty());
             assert!(found.to_move.is_empty() && !found.outside);
         }
+    }
+
+    /// Local users can redirect what acme.sh writes there as well.
+    #[test]
+    fn another_open_directory_is_no_choice_of_somebody_else() {
+        for webroot in [
+            "/var/www/html",
+            "/var/www",
+            "/var/www/html/b.test",
+            "/var/www/html/b.test,/srv",
+            "/srv/../var/www/x",
+            "/var//www/x",
+        ] {
+            let found = registered(&[(webroot, "no")]);
+            assert_eq!(found.misplaced.len(), 1, "{webroot}");
+            assert!(found.is_exposed() && !found.is_empty());
+            assert!(found.left_alone.is_empty() && found.to_move.is_empty());
+            let set = format!("set Le_Webroot='{SITE}'");
+            assert!(found.misplaced[0].contains(&set), "{:?}", found.misplaced);
+        }
+        for webroot in ["/var/www2", "/srv/var/www", "dns_cf"] {
+            assert!(registered(&[(webroot, "no")]).is_empty(), "{webroot}");
+        }
+        let spelled = "/var/www//html/./a.test/";
+        let found = registered(&[(spelled, "no")]);
+        assert_eq!(found.to_move, [("/acme/a.conf".into(), spelled.into())]);
     }
 
     #[test]

@@ -367,9 +367,10 @@ acme.sh runs as root, and for a site that got HTTPS from e2sp 0.1.x or an early 
 
 For each site: the challenge lines in its nginx config are replaced, nginx must accept and load it, every name of the certificate must be served from the new directory, on every address where nginx serves the site ([as for `--ssl`](#ssl-requirements)), and only then acme.sh's record is changed. So renewals work at every moment, also after `kill -9`; a repeat finishes the site. If a step fails, the config is taken back.
 
-- One line per site: `✓ … acme.sh renews the certificate through '/var/lib/e2sp/acme' now`, `✓ … nothing to change` (also for a site without a certificate, or whose acme.sh record names a DNS API or another directory) or `✗ …` with the cause. A failure does not stop the others. Exit 0 only if no site failed or was skipped.
+- One line per site: `✓ … acme.sh renews the certificate through '/var/lib/e2sp/acme' now`, `✓ … nothing to change` (also for a site without a certificate, or whose acme.sh record names a DNS API or a directory outside `/var/www`) or `✗ …` with the cause. A failure does not stop the others. Exit 0 only if no site failed or was skipped.
 - **Edited config:** never changed. If nginx does not serve the new directory with it, the lines to add are printed; add them and run the command again. An HTTPS block written by hand without these lines is a warning even if the site is moved: once port 80 redirects to it, renewals fail.
 - **Deactivated site:** nginx cannot be asked about it, so it moves only if its config proves that renewals will work: every `server` block in it has the challenge lines and every name of the certificate, no other file is included, no redirect leads elsewhere, and no other nginx config uses the site directory or answers for the site. Else it stays as it is (✗, with the reason), and acme.sh still writes into its directory: activate it, then run the command again.
+- **Another directory below `/var/www`** in the record of a site, e.g. `/var/www/html` itself: just as open to local users, but e2sp does not know what it is for. The site is a failure, with the line to set in acme.sh's record.
 - **At the end** acme.sh's records are read once more. If acme.sh renewed a site at the same moment and wrote its old record back, the site is a failure: run the command again. Without `<site>`, a warning also names every other domain for which acme.sh writes below `/var/www`, e.g. that of a hand-written config; e2sp leaves it as it is, and the exit code does not change.
 - **`Nginx is not seen to have loaded its configuration`:** its error log says why, e.g. a port that another program uses. `nginx -t` and `systemctl reload nginx` do not notice that.
 - It begins with no further site 20 minutes after its start; those are `skipped`. Run it again.
@@ -605,7 +606,7 @@ done || { echo "not cleaned up, a person must look" >&2; exit 1; }
 | `update_failed` | `update` | Several parts failed, each with its code in `steps` |
 | `ssl_failed`, `wordpress_setup_failed`, `database_failed` | `spawn`, `update` | That step failed |
 | `wordpress_download_failed` | `spawn`, `update --wp` | WordPress could not be downloaded, or the archive is damaged; also if `curl`, `tar` or `runuser` is missing, where a retry does not help |
-| `challenge_dir_exposed` | `migrate-acme` | Of a site: it was in order, but acme.sh has written the site directory into its record again: repeat the command. Never in a document yet, like the next one |
+| `challenge_dir_exposed` | `migrate-acme` | Of a site: acme.sh writes into another directory below `/var/www` (`messages` say what to do), or it has written the site directory into its record again (repeat the command). Never in a document yet, like the next one |
 | `migration_incomplete` | `migrate-acme` | A site failed or was skipped. Never in a document yet: the command has no `--json` |
 | `delete_incomplete` | `delete` | At least one part is left |
 

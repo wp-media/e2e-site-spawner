@@ -340,6 +340,43 @@ fn a_registration_that_stays_fails_the_site_but_renews_as_root() {
     assert_moved(&site, &new);
 }
 
+/// The site directory in another spelling is the site directory. Any other one below
+/// `/var/www` is open to local users as well: never "nothing to change", for an active
+/// site or a deactivated one.
+#[test]
+#[ignore]
+fn a_webroot_in_another_open_directory_fails_the_site_as_root() {
+    let _root = root_test_lock();
+    if !may_run("a_webroot_in_another_open_directory_fails_the_site_as_root") {
+        return;
+    }
+    let site = Site::fresh("migrate-open.e2sp.test");
+    let new = respawn_legacy_https(&site);
+    let old = legacy_https_config_of(&site);
+    let set = |webroot: &str| set_webroot_line(&site, &format!("Le_Webroot='{webroot}'"));
+    for is_active in [true, false] {
+        if !is_active {
+            deactivate_with(&site, &old);
+        }
+        for webroot in ["/var/www/html", "/var/www/html/migrate-other.e2sp.test"] {
+            set(webroot);
+            let out = migrate(&site, 1);
+            assert!(out.contains(&format!("writes into '{webroot}'")), "{out}");
+            assert!(!out.contains("nothing to change"), "{out}");
+            // As told.
+            let line = format!("Le_Webroot='{}'", root_of(&site));
+            assert!(out.contains(&line), "{out}");
+            assert_eq!(webroot_of(&site).as_deref(), Some(webroot));
+        }
+        set(&format!("/var/www//html/./{}/", site.0));
+        let out = migrate(&site, 0);
+        assert!(out.contains("(1 changed, "), "{out}");
+        assert_eq!(webroot_of(&site).as_deref(), Some(CHALLENGE_ROOT));
+    }
+    activate(&site);
+    assert_moved(&site, &new);
+}
+
 /// An old config from a backup, whose renewals fail.
 #[test]
 #[ignore]

@@ -10,11 +10,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::registered::Registered;
+use super::registered::{Registered, open_dir, writes_into_open_dir};
 use crate::cli::outcome::{ErrorCode, MigrationReport, SiteState, StepStatus, WarningCode};
-use crate::constants::SITES_PATH;
-use crate::nginx::conf_scan::config_references_path;
-use crate::utils::acme_conf;
 use crate::utils::acme_dir::{AcmeDir, registered_domains};
 use crate::utils::diag::{self, error_line, take_error_lines};
 
@@ -57,7 +54,7 @@ fn exposed_again(site: &str, found: &Registered) -> Vec<String> {
             conf.display()
         )
     });
-    let stuck = found.stuck.iter();
+    let stuck = found.stuck.iter().chain(&found.misplaced);
     let stuck = stuck.map(|why| format!("✗ Site '{site}': {why}. It was in order before."));
     back.chain(stuck).collect()
 }
@@ -103,12 +100,6 @@ struct Foreign {
     conf: PathBuf,
 }
 
-/// `/var/www`: it and what is below it may be open to every local user.
-fn open_dir() -> &'static Path {
-    let sites = Path::new(SITES_PATH);
-    sites.parent().unwrap_or(sites)
-}
-
 /// The registrations that [`warn_about_foreign`] is about, sorted.
 ///
 /// # Errors
@@ -132,16 +123,11 @@ fn foreign_confs(cert_home: &Path, sites: &[&str]) -> Result<Vec<Foreign>, Strin
     Ok(found)
 }
 
-/// Whether a domain conf names a webroot below [`open_dir`], in whatever form (pure).
-fn writes_into_open_dir(conf: &str) -> bool {
-    let open = open_dir().to_string_lossy();
-    acme_conf::active_webroot_lines(conf).any(|line| config_references_path(line, &open))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::constants::ACME_CHALLENGE_ROOT;
+    use crate::constants::{ACME_CHALLENGE_ROOT, SITES_PATH};
+    use crate::utils::acme_conf;
     use crate::utils::diag::take;
     use tempfile::TempDir;
 

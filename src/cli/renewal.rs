@@ -25,7 +25,7 @@ use std::time::Duration;
 use crate::cli::outcome::WarningCode;
 use crate::constants::{ACME_CHALLENGE_ROOT, CHALLENGE_LIVE_TIMEOUT};
 use crate::nginx::challenge::{ChallengeLocations, lines_to_add};
-use crate::nginx::conf_scan::config_references_path;
+use crate::nginx::conf_scan::{config_references_path, normalize_config_path};
 use crate::nginx::config::NginxConfig;
 use crate::nginx::reload_proof::reload_nginx_proven;
 use crate::utils::acme_conf;
@@ -272,7 +272,8 @@ enum Proof {
 pub(super) enum Webroot<'a> {
     /// [`ACME_CHALLENGE_ROOT`].
     Outside,
-    /// The site directory, in the form that e2sp can change; its value.
+    /// The site directory, in the form that e2sp can change; its value, which may be
+    /// another spelling of the path.
     InSite(&'a str),
     /// The site directory in any other form: in a list, with other quotes, twice.
     InSiteOtherwise,
@@ -294,13 +295,21 @@ impl<'a> Webroot<'a> {
     pub(super) fn of(conf: &'a str, site_root: &str) -> Self {
         match acme_conf::webroot(conf) {
             Some(ACME_CHALLENGE_ROOT) => Self::Outside,
-            Some(webroot) if webroot.trim_end_matches('/') == site_root => Self::InSite(webroot),
+            Some(webroot) if is_spelling_of(webroot, site_root) => Self::InSite(webroot),
             _ if names_site_directory(conf, site_root) => Self::InSiteOtherwise,
             _ if acme_conf::lacks_validation(conf) => Self::Missing,
             Some(webroot) if webroot.starts_with('/') => Self::Foreign(webroot),
             _ => Self::NoDirectory,
         }
     }
+}
+
+/// Whether `path` is `dir` (absolute, in its shortest spelling), maybe with `//`, `/./`
+/// or a `/` at the end (pure). Not with `..`, which a symlink can lead elsewhere.
+fn is_spelling_of(path: &str, dir: &str) -> bool {
+    path.starts_with('/')
+        && !path.split('/').any(|level| level == "..")
+        && normalize_config_path(path, "/").as_deref() == Some(dir)
 }
 
 /// [`settle_renewals`] on the file `conf`.
@@ -513,7 +522,16 @@ mod tests {
         for (value, expected) in [
             (ACME_CHALLENGE_ROOT, Webroot::Outside),
             (&*inside, Webroot::InSite(&inside)),
+            (
+                "/var/www//html/./a.test",
+                Webroot::InSite("/var/www//html/./a.test"),
+            ),
             (&*format!("/srv/x,{SITE}"), Webroot::InSiteOtherwise),
+            (
+                "/var/www/html/x/../a.test",
+                Webroot::Foreign("/var/www/html/x/../a.test"),
+            ),
+            ("/var/www/html", Webroot::Foreign("/var/www/html")),
             ("", Webroot::Missing),
             ("/srv/x", Webroot::Foreign("/srv/x")),
             ("dns_cf", Webroot::NoDirectory),

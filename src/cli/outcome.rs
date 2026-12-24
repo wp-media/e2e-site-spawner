@@ -124,8 +124,8 @@ codes! {
         /// Nginx does not serve the directory in which acme.sh would put the
         /// challenge files, so no certificate was asked for.
         ChallengeNotServed = "challenge_not_served",
-        /// `migrate-acme` had the site in order, but acme.sh has written the site
-        /// directory into its record again.
+        /// `migrate-acme`: acme.sh still writes into an open directory: one that is not
+        /// the site's, or the site's again, as acme.sh has written its old record back.
         ChallengeDirExposed = "challenge_dir_exposed",
         /// WordPress was not downloaded or not extracted.
         WordpressDownloadFailed = "wordpress_download_failed",
