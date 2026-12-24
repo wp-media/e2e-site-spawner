@@ -140,9 +140,24 @@ COPY --chmod=0755 docker/common/shims/sudo docker/common/shims/systemctl /usr/lo
 FROM stack AS acme-fake
 COPY --chmod=0755 docker/common/fake-acme.sh /usr/local/bin/acme.sh
 
-# Pebble and its test DNS server: the official multi-arch images, static
-# binaries. The digests pin the content (bump tag and digest together, both).
-FROM ghcr.io/letsencrypt/pebble:2.10.3@sha256:0c81f05db371f436c97fb894bd6d2ab8fc9c8e2ce40f8bef8a8e15941bcd75ef AS pebble-dist
+# Pebble 2.10.3 (the commit of its tag) with one character more: it compares
+# `rand.Intn(100) > PEBBLE_AUTHZREUSE`, so with 0 it still reuses a valid
+# authorization for 1 % of the orders. It then validates nothing, and a test
+# whose domain must be refused gets a certificate. No setting avoids that: a
+# negative value means the default, 50 %. The build fails unless the line is
+# there exactly once. Once a release compares with `>=`, use the official image
+# (ghcr.io/letsencrypt/pebble) again. The sources include all dependencies.
+FROM golang:1.27.5-alpine3.25@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS pebble-dist
+ADD https://github.com/letsencrypt/pebble.git#5caaab384f267491d407b1ecaf2286cb69078fc4 /src
+WORKDIR /src
+RUN --network=none set -eu; \
+    compare='rand.Intn(100) > wfe.authzReusePercent'; \
+    [ "$(grep -cF "$compare" wfe/wfe.go)" = 1 ]; \
+    sed -i "s/$compare/rand.Intn(100) >= wfe.authzReusePercent/" wfe/wfe.go; \
+    CGO_ENABLED=0 go build -mod=vendor -trimpath -o /app ./cmd/pebble
+
+# Its test DNS server: the official multi-arch image, a static binary. The digest
+# pins the content (bump tag and digest together, and Pebble's commit with them).
 FROM ghcr.io/letsencrypt/pebble-challtestsrv:2.10.3@sha256:0152c8cb506e2ecba2900ed47d23932e27e3e6575a7d2c8ef93c7719ee3dea4c AS challtestsrv-dist
 
 FROM stack AS acme-pebble

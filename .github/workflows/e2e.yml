@@ -10,7 +10,8 @@ name: E2E
 # External dependencies: every run downloads WordPress from
 # wordpress.org (retried once below, only on a network error of that download),
 # and an uncached image rebuild pulls live Debian/sury packages (the Pebble
-# variant also Pebble's images from ghcr.io and acme.sh from GitHub, pinned).
+# variant also its test DNS server from ghcr.io, and Pebble's sources and
+# acme.sh from GitHub, pinned).
 # No run contacts Let's Encrypt: the Pebble image blocks every real CA.
 # Callers must grant `contents: read` and `actions: read` (see the job).
 on:
