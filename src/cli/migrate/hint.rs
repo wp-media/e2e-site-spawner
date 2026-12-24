@@ -4,7 +4,8 @@
 //! Only a hint. It reads small files that belong to root, asks neither acme.sh nor
 //! Nginx, and ends in a warning or in nothing: no command fails, waits or refuses a site
 //! because of it. So it can miss a registration
-//! ([`crate::utils::ssl::registrations_on_disk`]); `migrate-acme` itself does not.
+//! ([`crate::utils::ssl::registrations_on_disk`]), and a rule for all sites in another
+//! file of Nginx that is in the way of the CA; `migrate-acme` itself does not.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -162,9 +163,14 @@ fn not_proven(
         }
     };
     let site = &config.site_name;
+    let certificate = format!("the certificate of '{site}' ('{}')", conf.display());
+    let doubt = if is_old {
+        format!("Renewals of {certificate} may fail")
+    } else {
+        format!("e2sp cannot tell whether renewals of {certificate} work")
+    };
     Some(format!(
-        "⚠ Renewals of the certificate of '{site}' ('{}') may fail: acme.sh puts the challenge files into '{ACME_CHALLENGE_ROOT}', and the site's Nginx config does not prove that they are served from there: {why}. To check and repair that, run: sudo e2sp migrate-acme {site}",
-        conf.display()
+        "⚠ {doubt}: acme.sh puts the challenge files into '{ACME_CHALLENGE_ROOT}', and the site's Nginx config does not prove that they are served from there: {why}. To check and repair that, run: sudo e2sp migrate-acme {site}"
     ))
 }
 
@@ -283,6 +289,56 @@ mod tests {
             let (_dir, config, confs) = site(&config, &[(webroot, alt)]);
             let found = warnings(&config, Doubt::Always, confs);
             assert!(found[0].2.contains(says), "{found:?}");
+        }
+    }
+
+    /// A line that is not known to be harmless is no proof that renewals fail.
+    #[test]
+    fn a_config_that_proves_nothing_is_not_said_to_fail() {
+        let new = new_config();
+        for (line, why) in [
+            ("deny all;", "in spite of this line: `deny all`"),
+            (
+                "include /etc/x.conf;",
+                "what this line adds: `include /etc/x.conf`",
+            ),
+            ("return 301 https://b.test/;", "sends the CA: `return"),
+        ] {
+            let config = new.replacen("   index ", &format!("   {line}\n   index "), 1);
+            assert_ne!(config, new);
+            let (_dir, config, confs) = site(&config, &[(ACME_CHALLENGE_ROOT, "no")]);
+            let [(code, _, text)] = &warnings(&config, Doubt::Always, confs.clone())[..] else {
+                panic!("{line}")
+            };
+            assert_eq!(*code, ChallengeNotServed);
+            assert!(text.contains("e2sp cannot tell whether renewals"), "{text}");
+            assert!(text.contains(why) && !text.contains(" fail"), "{text}");
+            // `update --ssl` leaves it to migrate-acme, which has asked Nginx.
+            assert_eq!(warnings(&config, Doubt::IfOld, confs), []);
+        }
+    }
+
+    /// With the lines that `migrate-acme` puts in; `nginx::challenge_proof` has every
+    /// version of PHP.
+    #[test]
+    fn a_config_as_any_e2sp_has_written_it_gets_no_warning_once_it_is_moved() {
+        let (old, new) = (old_config(), new_config());
+        let https = |text: &str| text.find("######E2SP-HTTPS").unwrap();
+        let (old_end, new_end) = (https(&old), https(&new));
+        for written in [
+            old.clone(),
+            old[..old_end].to_string(),
+            // `update --ssl` on an old site.
+            format!("{}{}", &old[..old_end], &new[new_end..]),
+            new[..new_end].to_string(),
+            new.clone(),
+        ] {
+            let moved = with_new_locations(&written, ROOT).unwrap();
+            for spelling in [ACME_CHALLENGE_ROOT, "/var/lib//e2sp/acme/"] {
+                for doubt in [Doubt::Always, Doubt::IfOld] {
+                    assert_eq!(codes(&moved, doubt, &[(spelling, "no")]), [], "{moved}");
+                }
+            }
         }
     }
 
