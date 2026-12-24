@@ -13,4 +13,4 @@
         root /var/www/html/golden-move-b.e2sp.test;
     }
   Activate it, then run this again: sudo e2sp activate golden-move-b.e2sp.test && sudo e2sp migrate-acme golden-move-b.e2sp.test
-✗ Not in order: golden-move-b.e2sp.test. Fix the causes above, then run this again.
+✗ Not in order: golden-move-b.e2sp.test. The cause is given for each site: solve it, then run this again.

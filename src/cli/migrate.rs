@@ -357,7 +357,7 @@ fn incomplete(sites: &[MigrationReport]) -> Option<String> {
     let mut lines = Vec::new();
     if !failed.is_empty() {
         lines.push(format!(
-            "✗ Not in order: {}. Fix the causes above, then run this again.",
+            "✗ Not in order: {}. The cause is given for each site: solve it, then run this again.",
             failed.join(", ")
         ));
     }
@@ -482,7 +482,7 @@ mod tests {
         );
         assert_eq!(
             incomplete(&failed).unwrap(),
-            "✗ Not in order: b, c. Fix the causes above, then run this again."
+            "✗ Not in order: b, c. The cause is given for each site: solve it, then run this again."
         );
         let both = incomplete(&[report("b", Failed), report("d", Skipped)]).unwrap();
         assert!(both.contains("\n  Not begun"), "{both}");

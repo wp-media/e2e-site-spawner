@@ -958,7 +958,7 @@ jq -e .ok result.json >/dev/null || { jq -r '"not done: \(.error.code)"' result.
   },
   "error": {
     "code": "migration_incomplete",
-    "message": "Not in order: blog.example.com. Fix the causes above, then run this again.",
+    "message": "Not in order: blog.example.com. The cause is given for each site: solve it, then run this again.",
     "details": ["Not begun, as there was no time left: www.example.com. Run this again."],
     "state": "partial",
     "recovery": ["e2sp migrate-acme"],
