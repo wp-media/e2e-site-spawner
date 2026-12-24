@@ -5480,6 +5480,13 @@ admin_user = "Non-Admin"
         assert!(missing.is_empty(), "{missing:?}");
     }
 
+    /// The same for the root tests in `json_migrate.rs`.
+    #[test]
+    fn test_every_ignored_json_migrate_test_takes_the_root_lock() {
+        let missing = ignored_tests_without_root_lock(include_str!("json_migrate.rs"));
+        assert!(missing.is_empty(), "{missing:?}");
+    }
+
     /// The same for the root tests in `migrate_acme.rs`.
     #[test]
     fn test_every_ignored_migrate_acme_test_takes_the_root_lock() {

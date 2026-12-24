@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use nix::sys::signal::{SigHandler, Signal, kill, killpg, signal};
 use nix::unistd::{Pid, getpgid};
 
-use json::{DeleteResult, Document, ErrorObject, SpawnResult, UpdateResult};
+use json::{DeleteResult, Document, ErrorObject, MigrationResult, SpawnResult, UpdateResult};
 use spawn_env::*;
 use support::{e2e_image_or_skip, fake_acme_or_skip, root_test_lock};
 
@@ -35,12 +35,13 @@ const LOCK: &str = "/run/e2sp.lock";
 const PATIENCE: Duration = Duration::from_secs(60);
 
 /// Every command that takes the lock, with a site name.
-const LOCKING: [&[&str]; 5] = [
+const LOCKING: [&[&str]; 6] = [
     &["spawn", "lock-none.e2sp.test", "--no-wp"],
     &["delete", "lock-none.e2sp.test"],
     &["deactivate", "lock-none.e2sp.test"],
     &["activate", "lock-none.e2sp.test"],
     &["update", "lock-none.e2sp.test", "--ssl"],
+    &["migrate-acme"],
 ];
 
 /// [`e2e_image_or_skip`]: on a real host these tests would block e2sp.
@@ -302,6 +303,10 @@ fn wait_zero_gives_up_at_once_as_root() {
     let error = update.error.expect("error");
     assert_eq!((&*error.code, &*error.state), ("busy", "unchanged"));
     assert_eq!((&*error.message, update.result), (active, None));
+    let out = e2sp(&[LOCKING[5], &["--wait", "0", "--json"]].concat());
+    let migration: Document<MigrationResult> = json::document(&out);
+    assert_eq!(migration.command.as_deref(), Some("migrate-acme"));
+    assert_eq!((migration.error, migration.result), (Some(error), None));
     Site::assert_absent("lock-none.e2sp.test");
     for args in [&["list"][..], &["list", "--json"]] {
         assert!(e2sp(args).status.success());

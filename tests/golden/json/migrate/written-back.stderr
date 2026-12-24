@@ -1,0 +1,7 @@
+✓ Site 'json-move-back-a.e2sp.test': acme.sh renews the certificate through '/var/lib/e2sp/acme' now, not through the site directory
+✓ Site 'json-move-back-b.e2sp.test': acme.sh renews the certificate through '/var/lib/e2sp/acme' now, not through the site directory
+✓ Site 'qa-fixture.e2sp.test': nothing to change
+✗ Site 'json-move-back-a.e2sp.test': '/root/.acme.sh/json-move-back-a.e2sp.test_ecc/json-move-back-a.e2sp.test.conf' names the site directory again: acme.sh must have renewed the certificate at the same moment and written back what it had read before. Run this again.
+
+Sites: 3 (1 changed, 1 unchanged, 1 failed, 0 skipped)
+✗ Not in order: json-move-back-a.e2sp.test. Fix the causes above, then run this again.

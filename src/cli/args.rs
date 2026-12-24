@@ -143,7 +143,7 @@ const WAIT_ARG: &str = "wait";
 /// Has acme.sh put its challenge files outside the site directory, for sites that got
 /// HTTPS from an older e2sp:
 /// - **Optional**: Site name; without it every site that e2sp manages
-/// - No `--json` yet (`docs/plans/acme-challenge-dir.md`, P6)
+/// - **Options**: `--json` (machine-readable)
 ///
 /// #### `list`
 /// Shows every configured site with its status, SSL, WordPress, PHP version
@@ -398,12 +398,19 @@ pub fn build_cli() -> Command {
                 .long_about(format!("Has acme.sh put the challenge files for certificate renewals into {ACME_CHALLENGE_ROOT} instead of the site directory, where local users can redirect what it writes as root. Only sites that got HTTPS from an older e2sp need it: run it once after the upgrade. Changes the site's Nginx config, checks that Nginx serves the new directory, and only then changes acme.sh's record. No certificate is requested, and renewals work at every moment. An edited Nginx config is never changed: the lines to add are printed unless it serves the directory already. A deactivated site moves only if its config proves that renewals will work; else activate it first. At the end acme.sh's records are read again, and other domains for which acme.sh writes below /var/www are named (not with a site name). One failure does not stop the other sites (exit 1 at the end). Safe to repeat: a site that is in order is only checked. Begins with no further site after {} minutes; run it again for the rest", MIGRATION_TIMEOUT.as_secs() / 60))
                 .after_help("EXAMPLES:\n    \
                     e2sp migrate-acme                                 # Every site that e2sp manages\n    \
-                    e2sp migrate-acme example.e2e.rocketlabsqa.ovh    # Only this one\n\n\
+                    e2sp migrate-acme example.e2e.rocketlabsqa.ovh    # Only this one\n    \
+                    e2sp migrate-acme --json                          # For scripts: one JSON document on stdout\n\n\
                     OUTPUT FORMAT:\n    \
-                    One line per site: moved, nothing to change, or what is wrong; then how many ended how")
+                    One line per site: moved, nothing to change, or what is wrong; then how many ended how\n\n\
+                    JSON OUTPUT (--json):\n    \
+                    result.sites    site, status (changed, unchanged, failed, skipped), code, state, messages of each\n    \
+                    error.recovery  the command to run again, if that is all it takes; else a person must look at the failed sites\n    \
+                    warnings        renewals that may fail, and other domains for which acme.sh writes below /var/www; ok can be true\n    \
+                    Full reference: README, \"Use from scripts and agents\"")
                 .arg(
                     site_name_arg("The only site to move; all sites if it is not given").required(false),
                 )
+                .arg(json_arg())
                 .arg(wait_arg()),
         )
         .subcommand(
@@ -1010,15 +1017,11 @@ mod tests {
     }
 
     /// Every command says the same about `--json`: a block of its own that ends
-    /// with where the rest is. `migrate-acme` has no `--json` yet.
+    /// with where the rest is.
     #[test]
     fn every_command_documents_its_json_output() {
         for command in build_cli().get_subcommands_mut() {
             let name = command.get_name().to_string();
-            if name == "migrate-acme" {
-                assert!(parse(&["migrate-acme", "--json"]).is_err());
-                continue;
-            }
             let json = command.get_arguments().find(|arg| arg.get_id() == JSON_ARG);
             assert!(json.is_some(), "{name}");
             let help = command.render_long_help().to_string();

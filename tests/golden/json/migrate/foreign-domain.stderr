@@ -1,0 +1,5 @@
+✓ Site 'json-move-ours.e2sp.test': acme.sh renews the certificate through '/var/lib/e2sp/acme' now, not through the site directory
+✓ Site 'qa-fixture.e2sp.test': nothing to change
+⚠ 'json-move-theirs.e2sp.test' is no site that e2sp manages, but acme.sh writes the challenge files for its certificate below '/var/www', where local users may redirect them ('/root/.acme.sh/json-move-theirs.e2sp.test_ecc/json-move-theirs.e2sp.test.conf'). e2sp leaves it as it is: give it a webroot that only root can change.
+
+Sites: 2 (1 changed, 1 unchanged, 0 failed, 0 skipped)

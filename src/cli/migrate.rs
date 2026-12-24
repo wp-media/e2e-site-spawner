@@ -18,6 +18,7 @@ use crate::cli::catch_up::catch_up;
 use crate::cli::commands::{
     check_case_variant, check_nginx_configuration, check_site_name, unmanaged_refusal,
 };
+use crate::cli::delete::own_command;
 use crate::cli::outcome::{
     CommandError, CommandOutput, ErrorCode, MigrationReport, Outcome, Report, SiteState, StepStatus,
 };
@@ -30,7 +31,7 @@ use crate::utils::challenge_dir::ensure_challenge_dir;
 use crate::utils::diag::{record_error_line, take_error_lines, take_undone};
 use crate::utils::term::{err, out};
 use crate::utils::validators::validate_site_name;
-use last_look::{read_again, warn_about_foreign};
+use last_look::{note_waiting, read_again, warn_about_foreign};
 use registered::Registered;
 use site::{Ended, MigrationHost, Moved, ThisHost, move_site, site_failed};
 
@@ -81,12 +82,40 @@ pub fn migrate_acme(only: Option<&str>) -> Outcome {
     // `None`: acme.sh has not answered, which failed every site.
     if let Some(cert_home) = host.cert_home() {
         read_again(&mut ended, &cert_home, |name| site_config(name).root);
+        note_waiting(&mut ended, &cert_home, |name| site_config(name).root);
         if only.is_none() {
             let names: Vec<_> = sites.iter().map(|(name, _)| name.as_str()).collect();
             warn_about_foreign(&cert_home, &names);
         }
     }
-    finish(ended)
+    let repeat = repeat_command(&own_command(), &ended, only);
+    finish(ended).map_err(|e| e.with_recovery(repeat))
+}
+
+/// The command that brings further sites in order without anything else having to be
+/// done (pure). It is the same as this run, so its success means that all are.
+///
+/// # Arguments
+///
+/// * `e2sp` - How to start this program.
+/// * `ended` - How the sites ended.
+/// * `only` - See [`migrate_acme`].
+///
+/// # Returns
+///
+/// Empty if every site that is not in order needs a person first.
+fn repeat_command(
+    e2sp: &str,
+    ended: &[(MigrationReport, SiteState)],
+    only: Option<&str>,
+) -> Vec<String> {
+    let mut reports = ended.iter().map(|(report, _)| report);
+    let helps = reports.any(|site| site.needs_repeat || site.status == StepStatus::Skipped);
+    let command = || {
+        let site = only.map_or(String::new(), |name| format!(" {name}"));
+        format!("{e2sp} migrate-acme{site}")
+    };
+    helps.then(command).into_iter().collect()
 }
 
 /// Makes sure that what follows can be judged: the directory is there, and Nginx runs
@@ -104,10 +133,10 @@ fn prepare_host() -> Result<(), CommandError> {
         CommandError::refusal(ErrorCode::FilesystemFailed, &lines)
     })?;
     let problem = "No site was changed: Nginx must run the configuration on the disk first.";
-    // It was checked just before.
-    catch_up(problem, (|| Ok(()), reload_nginx_proven)).map_err(|e| {
-        CommandError::new(e.code, SiteState::Unchanged, &e.text).with_recovery(e.recovery)
-    })
+    // It was checked just before. No `recovery`: the reload is what has just failed, a
+    // repeat does it again, and nothing of this run is left.
+    catch_up(problem, (|| Ok(()), reload_nginx_proven))
+        .map_err(|e| CommandError::new(e.code, SiteState::Unchanged, &e.text))
 }
 
 /// The paths of a site.
@@ -284,7 +313,11 @@ fn refuse_capital_letters(site: &NginxConfig) -> Ended {
 fn finish(ended: Vec<(MigrationReport, SiteState)>) -> Outcome {
     let state = ended.iter().map(|(_, state)| *state).max();
     let state = state.unwrap_or(SiteState::Unchanged);
-    let sites: Vec<_> = ended.into_iter().map(|(report, _)| report).collect();
+    let with_state = |(mut report, state): (MigrationReport, _)| {
+        report.state = (report.status == StepStatus::Failed).then_some(state);
+        report
+    };
+    let sites: Vec<_> = ended.into_iter().map(with_state).collect();
     out!("{}", summary(&sites));
     let Some(text) = incomplete(&sites) else {
         return Ok(output(sites));
@@ -455,6 +488,41 @@ mod tests {
         let skipped = incomplete(&[report("d", Skipped)]).unwrap();
         assert!(skipped.starts_with("✗ Not begun"), "{skipped}");
         assert_eq!(incomplete(&[report("a", Changed)]), None);
+    }
+
+    /// Only the repeat itself, and only if it helps.
+    #[test]
+    fn a_repeat_is_offered_if_it_is_all_that_a_site_needs() {
+        use StepStatus::{Changed, Failed, Skipped};
+        let report = |status| MigrationReport::new("a.test", status, None, "");
+        let of = |report, only| repeat_command("/x/e2sp", &[(report, SiteState::Unchanged)], only);
+        assert_eq!(of(report(Skipped), None), ["/x/e2sp migrate-acme"]);
+        assert_eq!(
+            of(report(Skipped), Some("a.test")),
+            ["/x/e2sp migrate-acme a.test"]
+        );
+        for status in [Changed, Failed] {
+            assert_eq!(of(report(status), None), [""; 0]);
+        }
+        let mut again = report(Failed);
+        again.needs_repeat = true;
+        assert_eq!(of(again, None), ["/x/e2sp migrate-acme"]);
+    }
+
+    /// The state of the error is that of all sites together.
+    #[test]
+    fn only_a_failed_site_has_a_state() {
+        let report = |name, status| MigrationReport::new(name, status, None, "");
+        let ended = vec![
+            (report("a", StepStatus::Changed), SiteState::Partial),
+            (report("b", StepStatus::Failed), SiteState::RolledBack),
+            (report("c", StepStatus::Skipped), SiteState::Unchanged),
+        ];
+        let error = finish(ended).unwrap_err();
+        assert_eq!(error.state(), SiteState::Partial);
+        let document = crate::cli::outcome::document(Some("migrate-acme"), &Err(error)).unwrap();
+        let sites = r#""result":{"sites":[{"site":"a","status":"changed","code":null,"state":null,"messages":[]},{"site":"b","status":"failed","code":null,"state":"rolled_back","messages":[]},{"site":"c","status":"skipped","code":null,"state":null,"messages":[]}]}"#;
+        assert!(document.contains(sites), "{document}");
     }
 
     /// Whatever its registration is: nothing is changed, and Nginx is not asked.

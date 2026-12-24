@@ -1,0 +1,1 @@
+{"schema_version":1,"e2sp_version":"<VERSION>","command":"migrate-acme","ok":false,"result":null,"error":{"code":"site_not_found","message":"Site 'json-move-none.e2sp.test' does not exist. Nothing to move.","details":[],"state":"unchanged","recovery":[],"rollback":null},"warnings":[]}

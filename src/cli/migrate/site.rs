@@ -474,7 +474,8 @@ impl<'a, H: MigrationHost> SiteRun<'a, H> {
         let text = format!(
             "⚠ Renewals of the certificate of '{site}' may fail if the DNS sends the CA there: '{name}': {why}"
         );
-        diag::warn(WarningCode::ChallengeNotServed, None, &text);
+        let path = Path::new(&self.site.nginx_config_file_path);
+        diag::warn(WarningCode::ChallengeNotServed, Some(path), &text);
     }
 
     /// [`Step::MoveRegistrations`]: all that can be.

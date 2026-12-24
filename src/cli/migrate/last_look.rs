@@ -43,6 +43,32 @@ pub(super) fn read_again(
         }
         let text = take_error_lines().join("\n");
         report.fail(ErrorCode::ChallengeDirExposed, &text);
+        report.needs_repeat = found.stuck.is_empty() && found.misplaced.is_empty();
+    }
+}
+
+/// Marks each site that nginx did not serve because its certificate is also for a site
+/// that this run has moved only later: a repeat is all it needs. Call it after
+/// [`read_again`], whose arguments it takes.
+pub(super) fn note_waiting(
+    ended: &mut [(MigrationReport, SiteState)],
+    cert_home: &Path,
+    root_of: impl Fn(&str) -> String,
+) {
+    for at in 0..ended.len() {
+        let (waiting, later) = ended[at..].split_at_mut(1);
+        let report = &mut waiting[0].0;
+        if report.code != Some(ErrorCode::ChallengeNotServed) {
+            continue;
+        }
+        let dirs = AcmeDir::both(cert_home, &report.site);
+        let registered = dirs.iter().filter(|dir| dir.is_registered());
+        let confs = registered.map(AcmeDir::conf).collect();
+        let names = Registered::read(confs, &root_of(&report.site)).names;
+        let moved = |(other, _): &(MigrationReport, SiteState)| {
+            other.status == StepStatus::Changed && names.contains(&other.site)
+        };
+        report.needs_repeat = later.iter().any(moved);
     }
 }
 
@@ -197,12 +223,75 @@ mod tests {
             (Same, None),
         ];
         assert_eq!(results, expected);
+        // Only `b.test`: a person must change the line of `c.test`.
+        let repeats = sites.iter().filter(|(r, _)| r.needs_repeat);
+        let repeats: Vec<_> = repeats.map(|(r, _)| &*r.site).collect();
+        assert_eq!(repeats, ["b.test"]);
         let states: Vec<_> = sites.iter().map(|(_, state)| *state).collect();
         assert_eq!(states[..3], [Partial, Partial, Unchanged]);
         // What was said before stays.
         let document = serde_json::to_string(&sites[1].0).unwrap();
         assert!(document.contains("\"before\""), "{document}");
         assert!(document.contains("Run this again"), "{document}");
+    }
+
+    /// The other site was moved after it: only then a repeat finds something new.
+    #[test]
+    fn a_site_that_waited_for_a_later_one_needs_a_repeat() {
+        let two = format!("{}\nLe_Alt='b.test'", webroot(&root_of("a.test")));
+        let one = webroot(&root_of("a.test"));
+        let not_served = Some(ErrorCode::ChallengeNotServed);
+        for (conf, code, order, status, expected) in [
+            (
+                &two,
+                not_served,
+                ["a.test", "b.test"],
+                StepStatus::Changed,
+                true,
+            ),
+            (
+                &two,
+                not_served,
+                ["b.test", "a.test"],
+                StepStatus::Changed,
+                false,
+            ),
+            (
+                &two,
+                not_served,
+                ["a.test", "b.test"],
+                StepStatus::Unchanged,
+                false,
+            ),
+            (
+                &two,
+                Some(ErrorCode::NginxConfigFailed),
+                ["a.test", "b.test"],
+                StepStatus::Changed,
+                false,
+            ),
+            (
+                &one,
+                not_served,
+                ["a.test", "b.test"],
+                StepStatus::Changed,
+                false,
+            ),
+        ] {
+            let home = home(&[("a.test_ecc", "a.test", conf)]);
+            let mut sites = order.map(|site| match site {
+                "a.test" => (
+                    MigrationReport::new(site, StepStatus::Failed, code, "why"),
+                    SiteState::RolledBack,
+                ),
+                _ => ended(site, status, SiteState::Partial),
+            });
+            note_waiting(&mut sites, home.path(), root_of);
+            for (report, _) in &sites {
+                let is_waiting = expected && report.site == "a.test";
+                assert_eq!(report.needs_repeat, is_waiting, "{order:?} {status:?}");
+            }
+        }
     }
 
     #[test]

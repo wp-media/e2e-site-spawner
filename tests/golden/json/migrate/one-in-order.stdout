@@ -1,0 +1,1 @@
+{"schema_version":1,"e2sp_version":"<VERSION>","command":"migrate-acme","ok":true,"result":{"sites":[{"site":"json-move-a.e2sp.test","status":"unchanged","code":null,"state":null,"messages":[]}]},"error":null,"warnings":[]}

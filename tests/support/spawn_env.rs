@@ -1047,6 +1047,49 @@ pub fn register_with_site_directory(site: &Site, env: &[(&str, &str)]) {
     assert_eq!(webroot_of(site), Some(root));
 }
 
+/// A host on which acme.sh's cron writes the old record of the moved `site` back while
+/// `migrate-acme` checks a later one: a renewal that began before the run ends then.
+/// Once only. The later site must be one with a registration.
+pub fn cron_writes_back(site: &Site) -> Stubs {
+    let conf = format!("{}/{}.conf", Site::acme_dir(site.0), site.0);
+    let stubs = Stubs::new();
+    let before = registration_of(site).unwrap();
+    std::fs::write(stubs.0.path().join("before"), before).unwrap();
+    let outside = crate::support::CHALLENGE_ROOT;
+    stubs.with(
+        "nginx",
+        &format!(
+            "[ \"$1\" != -T ] || ! grep -q '{outside}' {conf} || [ -e \"$dir/done\" ] || {{ cp \"$dir/before\" {conf}; : >\"$dir/done\"; }}\nexec /usr/sbin/nginx \"$@\""
+        ),
+    )
+}
+
+/// A registration in acme.sh for a domain that is no site, with a webroot below
+/// `/var/www`; gone on drop.
+pub struct ForeignRegistration(pub &'static str);
+
+impl ForeignRegistration {
+    /// Registers `domain`, which must not be there.
+    pub fn create(domain: &'static str) -> Self {
+        let foreign = Self(domain);
+        let text = format!("Le_Domain='{domain}'\nLe_Webroot='/var/www/html/{domain}'\n");
+        std::fs::create_dir(Site::acme_dir(domain)).unwrap();
+        std::fs::write(foreign.conf(), text).unwrap();
+        foreign
+    }
+
+    /// Its domain conf.
+    pub fn conf(&self) -> String {
+        format!("{}/{}.conf", Site::acme_dir(self.0), self.0)
+    }
+}
+
+impl Drop for ForeignRegistration {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(Site::acme_dir(self.0));
+    }
+}
+
 /// Another config of the host, which nginx has loaded; gone on drop.
 pub struct OtherConfig(Option<TestFile>);
 
