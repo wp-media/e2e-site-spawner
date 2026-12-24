@@ -300,8 +300,10 @@ impl Drop for SiteChallengeDir {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::root_test_lock;
     use std::cell::RefCell;
     use std::fs;
+    use std::os::unix::fs::MetadataExt;
     use tempfile::TempDir;
 
     /// What one address answers.
@@ -551,6 +553,27 @@ mod tests {
         fs::write(&theirs, "").unwrap();
         drop(opened);
         assert!(theirs.exists());
+    }
+
+    /// What a killed run leaves must not be root's: neither could the site remove it,
+    /// nor its own tools put challenges there. What was there keeps its owner.
+    #[test]
+    #[ignore]
+    fn what_is_created_in_the_site_belongs_to_the_web_server_as_root() {
+        let _root = root_test_lock();
+        let user = nix::unistd::User::from_name(WEB_SERVER_USER);
+        let web_server = user.unwrap().unwrap().uid.as_raw();
+        let site = TempDir::new().unwrap();
+        let outer = site.path().join(".well-known");
+        let inner = outer.join("acme-challenge");
+        let owner = |path: &Path| fs::metadata(path).unwrap().uid();
+        let opened = SiteChallengeDir::open(site.path()).unwrap();
+        assert_eq!([&outer, &inner].map(|path| owner(path)), [web_server; 2]);
+        assert_eq!(owner(site.path()), 0);
+        drop(opened);
+        fs::create_dir(&outer).unwrap();
+        let _opened = SiteChallengeDir::open(site.path()).unwrap();
+        assert_eq!((owner(&outer), owner(&inner)), (0, web_server));
     }
 
     #[test]
