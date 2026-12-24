@@ -33,6 +33,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::constants::{CHALLENGE_CHECK_TIMEOUT, CHALLENGE_REQUEST_TIMEOUT, WEB_SERVER_USER};
+use crate::nginx::challenge_proof::lifted_rule_for_all_sites;
 use crate::nginx::config::dump_nginx_configuration;
 use crate::nginx::dir_use::dir_users;
 use crate::nginx::listen::WebServers;
@@ -42,6 +43,7 @@ use crate::utils::challenge_probe::{
     ProbeCause, ProbeFailure, Scheme, Target, ask_for_challenge, check_challenge_served,
 };
 use crate::utils::safe_dir::SafeDir;
+use crate::utils::untrusted::inline;
 
 /// The directory outside the sites is served wherever the site is.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -110,6 +112,8 @@ pub fn check_served_to_ca(
 /// config uses the site directory, active or not, or the block that answers for one of
 /// the names has to do with the site (e.g. `root /var/www/html/$host`). Then renewals may
 /// work today, by something that need not look into the directory outside the sites.
+/// Or whether a rule for all sites would count for the CA only after a move
+/// ([`lifted_rule_for_all_sites`]).
 ///
 /// Reads what Nginx loads and `conf.d`; asks Nginx nothing.
 ///
@@ -118,6 +122,7 @@ pub fn check_served_to_ca(
 /// * `site_name` - Validated site name; its own configs do not count.
 /// * `site_root` - The site directory.
 /// * `names` - All names of the certificates.
+/// * `config` - The site's deactivated config.
 ///
 /// # Returns
 ///
@@ -130,6 +135,7 @@ pub fn who_serves_deactivated<'a>(
     site_name: &str,
     site_root: &Path,
     names: impl IntoIterator<Item = &'a str>,
+    config: &str,
 ) -> Result<Option<String>, String> {
     let dump = dump_nginx_configuration();
     for dir in names_of_dir(site_root).map_err(|e| format!("the site directory: {e}"))? {
@@ -148,7 +154,13 @@ pub fn who_serves_deactivated<'a>(
             )));
         }
     }
-    Ok(None)
+    let rule = lifted_rule_for_all_sites(&dump, config)?;
+    Ok(rule.map(|rule| {
+        format!(
+            "Nginx has this line for all sites, and a location in the site's config has another rule for itself, which e2sp's lines for ACME challenges would not have: `{}`",
+            inline(&rule)
+        )
+    }))
 }
 
 /// `dir`, and where it is if it is a symlink or below one: a config can use either.

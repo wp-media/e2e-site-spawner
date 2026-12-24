@@ -4,15 +4,32 @@
 //!
 //! The proof holds for **every** `server` block, as each may answer the CA, some only
 //! after a redirect: each has e2sp's two locations, word by word, and names every name
-//! of the certificate; nothing brings in text that is not seen here, and nothing sends
-//! the request elsewhere before Nginx picks the location. Comments and spaces do not
-//! count, so lines that a person has added are as good as e2sp's. Whatever is not
-//! understood is no proof.
+//! of the certificate; nothing brings in text that is not seen here; and whatever else is
+//! in the block or around it is known not to matter:
+//!
+//! - **Directives** that a location inherits: only those of [`crate::nginx::harmless`].
+//! - **`rewrite` and `return`**, which run before Nginx picks the location: only to the
+//!   same path of a block in this file.
+//! - **`if`:** only if both its condition and what it does are the same wherever the token
+//!   is. One that refuses requests did so before, too, unless an `error_page` answers in
+//!   its place, maybe from the site directory.
+//! - **What is inside of other locations** does not matter (tried with nginx 1.24 and
+//!   1.26): `^~` keeps regular expressions out, a nested location is only looked for in the
+//!   one that Nginx has picked, and only a path that begins with that of e2sp's location,
+//!   which is refused, is picked before it.
+//!
+//! Comments and spaces do not count, so lines that a person has added are as good as
+//! e2sp's. Whatever is not understood is no proof. What the other files of Nginx say for
+//! all sites is not in the text: see
+//! [`crate::nginx::challenge_proof::lifted_rule_for_all_sites`].
 
 use std::fmt;
 
 use crate::nginx::challenge::lines_to_add;
-use crate::nginx::includes::{Directive, parse};
+use crate::nginx::harmless::{
+    is_harmless, is_harmless_around_servers, is_lifted_in, is_predictable_condition,
+};
+use crate::nginx::includes::{ConfigFiles, Directive, parse};
 use crate::utils::untrusted::inline;
 
 /// The files that e2sp's templates include: for PHP only.
@@ -20,6 +37,19 @@ const TEMPLATE_INCLUDES: [&str; 2] = ["snippets/fastcgi-php.conf", "fastcgi_para
 
 /// The path of all tokens.
 const CHALLENGE_PATH: &str = "/.well-known/acme-challenge/";
+
+/// Regular expressions of a `rewrite` that match every path, and how the new URL has to
+/// end to have that path again.
+const WHOLE_PATHS: [(&str, &str); 4] = [
+    ("^(.*)$", "$1"),
+    ("^(.*)", "$1"),
+    ("^/(.*)$", "/$1"),
+    ("^/(.*)", "/$1"),
+];
+
+/// Variables with the path that was asked for. For a token there is no difference: its
+/// path has only letters, digits, `/`, `.`, `-` and `_`, and no arguments.
+const PATH_VARIABLES: [&str; 3] = ["$request_uri", "$uri", "$document_uri"];
 
 /// Why the text proves nothing. [`fmt::Display`] is a sentence without its full stop,
 /// clean for people.
@@ -36,6 +66,8 @@ pub enum Unproven {
     Unseen(String),
     /// This directive answers or changes the request before Nginx picks the location.
     Redirected(String),
+    /// This directive may keep the token from the CA after a move, but not before.
+    Doubtful(String),
     /// A `server` block does not have this name of the certificate.
     Name(String),
 }
@@ -57,6 +89,11 @@ impl fmt::Display for Unproven {
             Self::Redirected(directive) => write!(
                 f,
                 "e2sp cannot tell where this line sends the CA: `{}`",
+                inline(directive)
+            ),
+            Self::Doubtful(directive) => write!(
+                f,
+                "e2sp cannot tell whether the CA gets the challenge files in spite of this line: `{}`",
                 inline(directive)
             ),
             Self::Name(name) => write!(
@@ -92,21 +129,62 @@ pub fn prove_challenges_served<'a>(
     if servers.is_empty() {
         return Err(Unproven::NoServer);
     }
-    let names: Vec<&str> = names.into_iter().collect();
-    let any_tls = servers.iter().any(Server::has_tls);
+    let around = || config.iter().filter(|directive| !is_server(directive));
+    if let Some(doubtful) = around().find(|directive| !is_harmless_around_servers(directive)) {
+        return Err(Unproven::Doubtful(doubtful.words.join(" ")));
+    }
+    let file = SiteFile {
+        names: names.into_iter().collect(),
+        any_tls: servers.iter().any(Server::has_tls),
+        error_pages: around().filter_map(error_page).collect(),
+    };
     for server in &servers {
         if !server.has_locations(site_root) {
             let tls = server.has_tls();
             return Err(Unproven::Locations { tls });
         }
-        if let Some(name) = names.iter().find(|name| !server.is_named(name)) {
+        if let Some(name) = file.names.iter().find(|name| !server.is_named(name)) {
             return Err(Unproven::Name(name.to_string()));
         }
-        if let Some(redirect) = server.unknown_redirect(&names, any_tls) {
-            return Err(Unproven::Redirected(redirect.words.join(" ")));
-        }
+        server.check_directives(&file)?;
     }
     Ok(())
+}
+
+/// A rule for all sites in the files that Nginx loads (e.g. `deny all;` in `http`) that a
+/// location of the site may lift for itself: the new location for challenges would inherit
+/// it. A rule that no location lifts counted for the CA before, too. Pure.
+///
+/// # Arguments
+///
+/// * `dump` - From [`crate::nginx::config::dump_nginx_configuration`], without the site.
+/// * `config` - The site's Nginx config.
+///
+/// # Returns
+///
+/// The first one, as it is written there.
+///
+/// # Errors
+///
+/// The files cannot be read: see [`ConfigFiles::included`].
+pub fn lifted_rule_for_all_sites(dump: &str, config: &str) -> Result<Option<String>, String> {
+    let config = parse(config);
+    // What answers for one path only does not answer for the tokens.
+    let is_for_tokens = |inner: &&Directive| matches!(&inner.words[..], [name, how, ..] if name == "location" && how != "=");
+    let locations: Vec<_> = Server::all_in(&config)
+        .iter()
+        .flat_map(|server| server.0)
+        .filter(is_for_tokens)
+        .collect();
+    let files = ConfigFiles::of(dump);
+    let rules = files.for_all_sites()?.into_iter();
+    let mut doubtful = rules.filter(|rule| !is_server(rule) && !is_harmless_around_servers(rule));
+    let found = doubtful.find(|rule| {
+        locations
+            .iter()
+            .any(|location| is_lifted_in(location, rule))
+    });
+    Ok(found.map(|rule| rule.words.join(" ")))
 }
 
 /// Whether a `server` block with TLS in `config` does not have e2sp's locations for
@@ -165,9 +243,7 @@ struct Server<'a>(&'a [Directive]);
 impl<'a> Server<'a> {
     /// Every one in a config file.
     fn all_in(config: &'a [Directive]) -> Vec<Self> {
-        let servers = config
-            .iter()
-            .filter(|directive| directive.words == ["server"]);
+        let servers = config.iter().filter(|directive| is_server(directive));
         servers
             .filter_map(|directive| directive.block.as_deref().map(Self))
             .collect()
@@ -224,52 +300,82 @@ impl<'a> Server<'a> {
             && !rest.any(|directive| find(std::slice::from_ref(directive), &is_other).is_some())
     }
 
-    /// The first `rewrite` or `return` that runs before Nginx picks the location and does
-    /// not certainly lead to the same path of a block in this file. An `if` that only
-    /// refuses requests is no such thing: it did so before, whatever the directory.
+    /// Checks everything in it but its locations and names (see the module docs).
+    ///
+    /// # Errors
+    ///
+    /// The first directive that may matter.
+    fn check_directives(&self, file: &SiteFile) -> Result<(), Unproven> {
+        for directive in self.0 {
+            match (directive.words.as_slice(), &directive.block) {
+                ([name, ..], _) if name == "location" => {}
+                ([name, condition @ ..], Some(block))
+                    if name == "if" && is_predictable_condition(condition) =>
+                {
+                    for inner in block {
+                        self.check_directive(inner, false, file)?;
+                    }
+                }
+                _ => self.check_directive(directive, true, file)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::check_directives`] for one that is no `location` and no `if`.
     ///
     /// # Arguments
     ///
-    /// * `names` - See [`prove_challenges_served`].
-    /// * `any_tls` - Whether a block in this file serves HTTPS.
-    fn unknown_redirect(&self, names: &[&str], any_tls: bool) -> Option<&'a Directive> {
-        let is_if = |directive: &&Directive| directive.words.first().is_some_and(|w| w == "if");
-        let conditional = self.0.iter().filter(is_if);
-        let conditional = conditional.filter_map(|directive| directive.block.as_deref());
-        let always = self.0.iter().map(|directive| (directive, true));
-        let sometimes = conditional.flatten().map(|directive| (directive, false));
-        let leads_away = |directive: &Directive, is_always: bool| {
-            let words: Vec<&str> = directive.words.iter().map(String::as_str).collect();
-            let url = match words[..] {
-                ["rewrite", _, url, ..] => url,
-                ["return", code, url] if code.starts_with('3') => url,
-                ["return", url] if !url.starts_with(|c: char| c.is_ascii_digit()) => url,
-                ["rewrite", ..] => return true,
-                // Nobody gets a token there.
-                ["return", ..] => return is_always,
-                _ => return false,
-            };
-            !self.is_same_path_here(url, names, any_tls)
+    /// * `is_always` - It is not in an `if`.
+    fn check_directive(
+        &self,
+        directive: &Directive,
+        is_always: bool,
+        file: &SiteFile,
+    ) -> Result<(), Unproven> {
+        let words: Vec<&str> = directive.words.iter().map(String::as_str).collect();
+        let text = || words.join(" ");
+        let (is_fine, doubt): (_, fn(String) -> Unproven) = match words[..] {
+            ["rewrite" | "return", ..] => {
+                let answer = Answer::of(&words);
+                let is_fine = answer.is_some_and(|answer| self.is_fine(&answer, is_always, file));
+                (is_fine, Unproven::Redirected)
+            }
+            _ => (is_harmless(directive), Unproven::Doubtful),
         };
-        let mut early = always.chain(sometimes);
-        let found = early.find(|&(directive, is_always)| leads_away(directive, is_always));
-        found.map(|(directive, _)| directive)
+        is_fine.then_some(()).ok_or_else(|| doubt(text()))
     }
 
-    /// Whether `url` is the path that was asked for, on a host that the blocks of this
-    /// file have in their names.
-    fn is_same_path_here(&self, url: &str, names: &[&str], any_tls: bool) -> bool {
-        let Some((scheme, rest)) = url.split_once("://") else {
+    /// Whether the CA gets the same with this answer, wherever the token is.
+    ///
+    /// # Arguments
+    ///
+    /// See [`Self::check_directive`].
+    fn is_fine(&self, answer: &Answer, is_always: bool, file: &SiteFile) -> bool {
+        let leads_back = match answer.origin {
+            Some(origin) => self.is_served_here(origin, file),
+            // Nobody gets a token there.
+            None => !is_always,
+        };
+        leads_back && !self.has_error_page(answer.code, file)
+    }
+
+    /// Whether an `error_page` for `code`, here or around the block, answers instead.
+    fn has_error_page(&self, code: &str, file: &SiteFile) -> bool {
+        let own = self.0.iter().filter_map(error_page);
+        let mut all = own.chain(file.error_pages.iter().copied());
+        all.any(|arguments| arguments.iter().any(|argument| argument == code))
+    }
+
+    /// Whether `origin` (scheme and host) is one that the blocks of this file serve.
+    fn is_served_here(&self, origin: &str, file: &SiteFile) -> bool {
+        let Some((scheme, host)) = origin.split_once("://") else {
             return false;
         };
         let is_scheme = match scheme {
             "http" | "$scheme" => true,
-            "https" => any_tls,
+            "https" => file.any_tls,
             _ => false,
-        };
-        let path = rest.strip_suffix('?').unwrap_or(rest);
-        let Some(host) = path.strip_suffix("$request_uri") else {
-            return false;
         };
         // Nginx puts the first name of the block there.
         let own = self.arguments("server_name").flatten().next();
@@ -278,8 +384,72 @@ impl<'a> Server<'a> {
             "$server_name" => own.map_or("", String::as_str),
             host => host,
         };
-        is_scheme && names.iter().any(|name| name.eq_ignore_ascii_case(host))
+        let mut names = file.names.iter();
+        is_scheme && names.any(|name| name.eq_ignore_ascii_case(host))
     }
+}
+
+/// What all `server` blocks of a site config have in common.
+struct SiteFile<'a> {
+    /// See [`prove_challenges_served`].
+    names: Vec<&'a str>,
+    /// Whether one of them serves HTTPS.
+    any_tls: bool,
+    /// The arguments of each `error_page` around them.
+    error_pages: Vec<&'a [String]>,
+}
+
+/// Whether `directive` is a `server` block.
+fn is_server(directive: &Directive) -> bool {
+    directive.words == ["server"] && directive.block.is_some()
+}
+
+/// The arguments of an `error_page`.
+fn error_page(directive: &Directive) -> Option<&[String]> {
+    let (name, arguments) = directive.words.split_first()?;
+    (name == "error_page").then_some(arguments)
+}
+
+/// What a `return`, or a `rewrite` to another URL, answers.
+struct Answer<'a> {
+    /// The HTTP status.
+    code: &'a str,
+    /// If it is a redirect: scheme and host of the new URL, whose path is the one that
+    /// was asked for.
+    origin: Option<&'a str>,
+}
+
+impl<'a> Answer<'a> {
+    /// Reads it (pure); `None` if it leads to another path, or nobody knows where.
+    fn of(words: &[&'a str]) -> Option<Self> {
+        let redirect = |code, origin: Option<_>| origin.map(|_| Self { code, origin });
+        match *words {
+            ["return", code, url] if code.starts_with('3') => {
+                redirect(code, origin_of(url, &PATH_VARIABLES))
+            }
+            ["return", url] if !url.starts_with(|c: char| c.is_ascii_digit()) => {
+                redirect("302", origin_of(url, &PATH_VARIABLES))
+            }
+            ["return", code, ..] => Some(Self { code, origin: None }),
+            ["rewrite", regex, url, ref flag @ ..] => {
+                let is_permanent = flag.contains(&"permanent");
+                let whole = WHOLE_PATHS.iter().find(|(whole, _)| *whole == regex);
+                let by_regex = whole.and_then(|(_, path)| origin_of(url, &[path]));
+                redirect(
+                    if is_permanent { "301" } else { "302" },
+                    by_regex.or_else(|| origin_of(url, &PATH_VARIABLES)),
+                )
+            }
+            _ => None,
+        }
+    }
+}
+
+/// What is before the path in `url`, if that is one of `paths` (pure). A `?` at the end
+/// only drops the arguments, and the CA sends none.
+fn origin_of<'a>(url: &'a str, paths: &[&str]) -> Option<&'a str> {
+    let url = url.strip_suffix('?').unwrap_or(url);
+    paths.iter().find_map(|path| url.strip_suffix(path))
 }
 
 #[cfg(test)]
@@ -287,6 +457,8 @@ mod tests {
     use super::*;
     use crate::nginx::challenge::{ChallengeLocations, with_locations};
     use crate::nginx::config::{NginxConfig, NginxProtocol};
+    use crate::nginx::php_fpm::set_php_version;
+    use crate::utils::php::PhpVersion;
 
     const ROOT: &str = "/var/www/html/a.test";
 
@@ -346,7 +518,8 @@ mod tests {
         assert_eq!(prove(http), Ok(()));
         // Harmless changes.
         assert_eq!(prove(&with_http("allow all; # .well-known")), Ok(()));
-        assert_eq!(prove(&with_https("if ($bad) { return 403; }")), Ok(()));
+        let refuses_bots = "if ($http_user_agent ~* bot) { return 403; }";
+        assert_eq!(prove(&with_https(refuses_bots)), Ok(()));
         let map = format!("map $a $b {{ default 1; }}\n{}", current());
         assert_eq!(prove(&map), Ok(()));
         // Comments are not a part of the proof.
@@ -424,7 +597,14 @@ mod tests {
             "return 302 $scheme://$http_host$request_uri;",
             "if ($scheme = http) { return 301 https://$server_name$request_uri; }",
             "rewrite ^ https://$host$request_uri? permanent;",
-            "if ($bad) { return 404; }",
+            "if ($host != a.test) { return 404; }",
+            // The path of a token is the same in all of these.
+            "return 301 https://$host$uri;",
+            "return 301 https://$host$document_uri;",
+            "rewrite ^(.*)$ https://$host$1 permanent;",
+            "rewrite ^/(.*) https://a.test/$1? redirect;",
+            "if ($scheme = http) { rewrite ^/(.*)$ https://$server_name/$1; }",
+            "rewrite ^(.*) https://$host$1 last;",
             // Nginx has picked another location then.
             "location /x { rewrite ^ /y last; return 301 /z; }",
         ] {
@@ -441,6 +621,15 @@ mod tests {
             "rewrite ^/(.*)$ /a.test/$1 last;",
             "if ($scheme = http) { rewrite ^ /x; }",
             "return 301 ftp://$host$request_uri;",
+            // `$1` is something else, or there is one `/` too few or too many.
+            "return 301 https://$host$1;",
+            "rewrite ^/(.*)$ https://$host$1 permanent;",
+            "rewrite ^(.*)$ https://$host/$1 permanent;",
+            "rewrite ^/x(.*)$ https://$host$1 permanent;",
+            "rewrite ^(.*)$ https://$host$2 permanent;",
+            "rewrite ^(.*)$ $1 last;",
+            "rewrite ^/(.*)$ https://b.test/$1 permanent;",
+            "rewrite ^ https://$host;",
         ] {
             let refused = prove(&with_http(line));
             let expected = matches!(refused, Err(Unproven::Redirected(_)));
@@ -450,6 +639,163 @@ mod tests {
         let redirecting = with_http("return 301 https://$host$request_uri;");
         let http = &redirecting[..redirecting.find("######E2SP-HTTPS").unwrap()];
         assert!(matches!(prove(http), Err(Unproven::Redirected(_))));
+    }
+
+    /// Nginx puts the first name of the block there, whatever name was asked for. That one
+    /// can be anywhere.
+    #[test]
+    fn the_first_name_of_the_block_must_be_in_the_certificate() {
+        let line = "return 301 https://$server_name$request_uri;";
+        let named = |names: &str| {
+            let names = format!("server_name {names};");
+            with_http(line).replacen("server_name a.test;", &names, 1)
+        };
+        assert_eq!(prove(&named("a.test www.a.test")), Ok(()));
+        let refused = Err(Unproven::Redirected(line.trim_end_matches(';').into()));
+        assert_eq!(prove(&named("www.a.test a.test")), refused);
+        let both = |config: &str| prove_challenges_served(config, ROOT, ["a.test", "www.a.test"]);
+        let config = named("www.a.test a.test");
+        let config = config.replacen("server_name a.test;", "server_name a.test www.a.test;", 1);
+        assert_eq!(both(&config), Ok(()));
+    }
+
+    /// Each of these let a renewal through that the new location refuses: found with the
+    /// real acme.sh.
+    #[test]
+    fn a_line_that_only_other_locations_lift_is_no_proof() {
+        for (line, named) in [
+            (
+                "if (!-f $request_filename) { return 404; }",
+                "if (!-f $request_filename)",
+            ),
+            (
+                "if (!-e $request_filename) { return 404; }",
+                "if (!-e $request_filename)",
+            ),
+            ("deny all;", "deny all"),
+            ("auth_basic QA; satisfy any; deny all;", "auth_basic QA"),
+        ] {
+            let refused = Err(Unproven::Doubtful(named.into()));
+            assert_eq!(prove(&with_http(line)), refused, "{line}");
+            let lifted = "location / {\n        allow all; auth_basic off;";
+            let https = with_https(line).replace("location / {", lifted);
+            assert_eq!(prove(&https), refused, "{line}");
+        }
+        // Around the blocks it counts for both.
+        for line in [
+            "deny all;",
+            "limit_req zone=x;",
+            "http { }",
+            "if ($uri) { }",
+        ] {
+            let refused = prove(&format!("{line}\n{}", current()));
+            assert!(matches!(refused, Err(Unproven::Doubtful(_))), "{line}");
+        }
+    }
+
+    /// Both what an `if` asks and what it does must be the same wherever the token is.
+    #[test]
+    fn an_if_is_judged_with_all_that_is_in_it() {
+        for line in [
+            "if ($request_method = POST) { set $skip 1; break; }",
+            "if ($request_method = POST) { }",
+        ] {
+            assert_eq!(prove(&with_https(line)), Ok(()), "{line}");
+        }
+        for (line, named) in [
+            ("if ($bad) { return 403; }", "if ($bad)"),
+            (
+                "if ($uri) { set $x $request_filename; }",
+                "set $x $request_filename",
+            ),
+            ("if ($uri) { limit_rate 1; }", "limit_rate 1"),
+            ("if ($uri) { if ($uri) { break; } }", "if ($uri)"),
+            ("if ($uri);", "if ($uri)"),
+        ] {
+            let refused = Err(Unproven::Doubtful(named.into()));
+            assert_eq!(prove(&with_https(line)), refused, "{line}");
+        }
+    }
+
+    /// An `error_page` can turn a refusal or a redirect into the file of the site
+    /// directory, but not one outside.
+    #[test]
+    fn an_error_page_for_what_an_if_or_a_redirect_answers_is_no_proof() {
+        let page = "error_page 404 418 = @x; location @x { try_files $uri =404; }";
+        let redirect = page.replace("418", "301");
+        for (lines, code) in [
+            (page, "418"),
+            (&*redirect, "301"),
+            ("error_page 302 = @x;", "302"),
+        ] {
+            let early = match code {
+                "418" => "if ($uri) { return 418; }",
+                "301" => "return 301 https://$host$request_uri;",
+                _ => "rewrite ^ https://$host$request_uri;",
+            };
+            let (inside, _) = lines.split_once(" location").unwrap_or((lines, ""));
+            for config in [
+                with_http(&format!("{lines} {early}")),
+                format!("{inside}\n{}", with_http(early)),
+            ] {
+                let refused = prove(&config);
+                assert!(
+                    matches!(refused, Err(Unproven::Redirected(_))),
+                    "{refused:?}"
+                );
+            }
+            assert_eq!(prove(&with_http(early)), Ok(()));
+            assert_eq!(prove(&with_http(lines)), Ok(()));
+        }
+    }
+
+    /// What is in other locations is not for the CA: seen with the real nginx by
+    /// `harmless_lines_let_the_ca_through_as_root` (`tests/migrate_acme.rs`).
+    #[test]
+    fn what_other_locations_say_does_not_matter() {
+        for line in [
+            "location ~ /\\. { deny all; }",
+            "location ^~ /x { deny all; return 403; auth_basic x; }",
+            "location /y { location ~ . { deny all; } if (-f $request_filename) { return 403; } }",
+            "location @x { internal; }",
+        ] {
+            assert_eq!(prove(&with_http(line)), Ok(()), "{line}");
+            assert_eq!(prove(&with_https(line)), Ok(()), "{line}");
+        }
+    }
+
+    /// Whatever e2sp has ever written, brought up to date as `migrate-acme` does it.
+    #[test]
+    fn every_config_that_e2sp_has_written_is_a_proof() {
+        const LEGACY_HTTP: &str = include_str!("../../tests/support/legacy/http.conf.template");
+        const LEGACY_HTTPS: &str = include_str!("../../tests/support/legacy/https.conf.template");
+        let legacy = |template: &str| {
+            template
+                .replace("!{{site_name}}!", "a.test")
+                .replace("!{{site_path}}!", ROOT)
+                .replace("!{{ssl_path}}!", "/etc/nginx/ssl/a.test")
+                .replace("!{{php_fpm_socket}}!", "/var/run/php/php8.1-fpm.sock")
+        };
+        let now = current();
+        let end = now.find("######E2SP-HTTPS").unwrap();
+        let (http, https) = (legacy(LEGACY_HTTP), legacy(LEGACY_HTTPS));
+        for (written, is_old) in [
+            (http.clone(), true),
+            (format!("{http}\n{https}"), true),
+            // `update --ssl` on an old site.
+            (format!("{http}\n{}", &now[end..]), true),
+            (now[..end].to_string(), false),
+            (now.clone(), false),
+        ] {
+            for php in ["5.6", "7.0", "7.4", "8.1", "8.3", "8.5", "10.12"] {
+                let php = PhpVersion::parse(php).unwrap();
+                let written = set_php_version(&written, php).unwrap();
+                assert_eq!(prove(&written).is_err(), is_old, "{php}: {written}");
+                let wanted = ChallengeLocations::of(&written, ROOT).migrated().unwrap();
+                let new = with_locations(&written, ROOT, wanted).unwrap();
+                assert_eq!(prove(&new), Ok(()), "{php}: {written}");
+            }
+        }
     }
 
     #[test]
@@ -487,6 +833,40 @@ mod tests {
     }
 
     #[test]
+    fn a_rule_for_all_sites_matters_if_a_location_lifts_it() {
+        let find = |rule: &str, config: &str| {
+            let main = "events { } http { include conf.d/*.conf; server { deny all; } }";
+            let dump = format!(
+                "# configuration file /etc/nginx/nginx.conf:\n{main}\n# configuration file /etc/nginx/conf.d/0.conf:\n{rule}\n"
+            );
+            lifted_rule_for_all_sites(&dump, config).unwrap()
+        };
+        let lifting =
+            |line: &str| current().replace("location / {", &format!("location / {{ {line}"));
+        for (rule, line) in [
+            ("deny all;", "allow all;"),
+            ("auth_basic QA;", "auth_basic off;"),
+            ("auth_basic QA;", "satisfy any; allow all;"),
+            ("limit_req zone=x;", "limit_req zone=x burst=9;"),
+        ] {
+            let found = find(rule, &lifting(line));
+            assert_eq!(found.as_deref(), rule.strip_suffix(';'), "{line}");
+            // It counts today, too: `location = /robots.txt` is not for the CA.
+            assert_eq!(find(rule, &current()), None, "{rule}");
+        }
+        for rule in ["", "gzip on;", "allow all;", "map $a $b { }", "brotli on;"] {
+            assert_eq!(find(rule, &lifting("allow all; gzip off;")), None, "{rule}");
+        }
+        let own = |line: &str| format!("server {{ {line} }}");
+        assert_eq!(
+            find("brotli on;", &own("location / { brotli off; }")),
+            Some("brotli on".into())
+        );
+        let itself = "# configuration file /n/n.conf:\nhttp { include n.conf; }\n";
+        assert!(lifted_rule_for_all_sites(itself, "").is_err());
+    }
+
+    #[test]
     fn every_block_is_looked_at() {
         let has = |config: &str| every_block_has_locations(config, ROOT);
         let lines = lines_to_add(ROOT);
@@ -510,6 +890,7 @@ mod tests {
             (Unproven::Locations { tls: false }, "block that was"),
             (Unproven::Unseen("include a\u{1b}[1m".into()), "`include a"),
             (Unproven::Redirected("rewrite ^ /".into()), "`rewrite ^ /`"),
+            (Unproven::Doubtful("deny\u{1b} all".into()), " line: `deny"),
             (Unproven::Name("b.test".into()), "'b.test'"),
         ] {
             let text = why.to_string();

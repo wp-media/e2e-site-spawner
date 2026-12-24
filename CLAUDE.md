@@ -75,6 +75,7 @@ src/
 │   ├── config.rs            # NginxConfig, NginxProtocol, config generation & `nginx -t`
 │   ├── challenge.rs         # where a config looks for ACME tokens: old / new / unknown text, replace and exact undo (pure)
 │   ├── challenge_proof.rs   # does the text of a config alone prove that renewals work? For a site that nginx does not serve: every `server` block must (pure)
+│   ├── harmless.rs          # for that: the list of directives that cannot keep a token from the CA; all others refuse (pure)
 │   ├── conf_scan.rs         # cross-site checks: shared DB names, letter-case variants, `nginx -T` dump / path references
 │   ├── dir_use.rs           # which configs use a directory (nginx -T, conf.d): before one is removed, or a person is told to
 │   ├── includes.rs          # `nginx -T` as nginx reads it: each file where it is `include`d (pure)
@@ -141,6 +142,7 @@ tests/
 ├── golden/json/{spawn,delete,toggle,update}/ # whole documents and their logs; regenerate like golden/human
 ├── golden/human/            # golden files; regenerate, never edit by hand (docker/README.md)
 └── support/
+    ├── harmless/            # every directive that nginx::harmless accepts: the real nginx is tried with them, so a new one goes in here, too
     ├── legacy/              # nginx templates of e2sp 0.1.x / early 0.2.0, as they were; never edit
     ├── json.rs              # strict reader of the --json document
     ├── mod.rs               # root-test safety gates, shared with unit tests (crate::test_support)

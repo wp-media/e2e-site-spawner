@@ -100,8 +100,10 @@ impl MigrationHost for ThisHost {
         site: &NginxConfig,
         names: &BTreeSet<String>,
     ) -> Result<Option<String>, String> {
+        let path = &site.nginx_config_file_path;
+        let config = fs::read_to_string(path).map_err(|e| format!("'{path}': {e}"))?;
         let names = names.iter().map(String::as_str);
-        who_serves_deactivated(&site.site_name, Path::new(&site.root), names)
+        who_serves_deactivated(&site.site_name, Path::new(&site.root), names, &config)
     }
 }
 
@@ -303,8 +305,8 @@ impl<'a, H: MigrationHost> SiteRun<'a, H> {
         }
     }
 
-    /// [`Step::Prove`]: the config with the new locations is one, and no other config
-    /// serves the site meanwhile.
+    /// [`Step::Prove`]: the config with the new locations is one, no other config serves
+    /// the site meanwhile, and no rule for all sites stands against it.
     ///
     /// # Errors
     ///

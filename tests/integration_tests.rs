@@ -7477,6 +7477,69 @@ admin_user = "Non-Admin"
         assert_renews(&site, CHALLENGE_ROOT);
     }
 
+    /// A deactivated site renews today only because its other locations lift what the
+    /// `server` block says, or because the token is in the site directory. The new location
+    /// inherits that rule, so the site stays as it is, and renews once it is active.
+    #[test]
+    #[ignore]
+    fn test_pebble_migration_refuses_a_deactivated_site_with_a_rule_for_all_as_root() {
+        let _root = root_test_lock();
+        let test = "test_pebble_migration_refuses_a_deactivated_site_with_a_rule_for_all_as_root";
+        if !pebble_acme_or_skip(test) {
+            return;
+        }
+        let mut cleanup = x67_guard("pebble-off-rule.e2sp.test");
+        let site = SslTestSite(cleanup.site.0);
+        pebble_ok(&mut cleanup, &["spawn", site.0, "--ssl", "--no-wp"]);
+        // In the port 80 block, or in that for HTTPS, to which port 80 then redirects.
+        for (is_https, rule, lifted, named) in [
+            (
+                false,
+                "if (!-f $request_filename) { return 404; }",
+                "",
+                "`if (!-f $request_filename)`",
+            ),
+            (true, "deny all;", "allow all;", "`deny all`"),
+            (
+                true,
+                "auth_basic \"QA\"; auth_basic_user_file /none; satisfy any; deny all;",
+                "auth_basic off; allow all;",
+                "`auth_basic QA`",
+            ),
+        ] {
+            make_legacy_https(&site);
+            let old = std::fs::read_to_string(site.conf()).unwrap();
+            let (listen, location) = if is_https {
+                ("    listen 443 ssl http2;\n", "\n    location / {\n")
+            } else {
+                ("   listen 80;\n", "\n   location / {\n")
+            };
+            assert!(old.matches(listen).count() == 1 && old.matches(location).count() == 1);
+            let edited = old
+                .replace(listen, &format!("{listen}{rule}\n"))
+                .replace(location, &format!("{location}{lifted}\n"));
+            std::fs::write(site.conf(), edited).unwrap();
+            if is_https {
+                redirect_http_to_https(&site);
+            } else {
+                reload_completely(reload_nginx_checked);
+            }
+            assert_renews(&site, &site.root());
+            toggle(&site, "deactivate");
+            let off = format!("{}.deactivated", site.conf());
+            let before = std::fs::read(&off).unwrap();
+            let registration = std::fs::read(site.acme_conf()).unwrap();
+
+            let (code, out) = pebble_e2sp(&mut cleanup, &["migrate-acme", site.0], &[]);
+            assert_eq!(code, Some(1), "{out}");
+            assert!(out.contains(named), "{out}");
+            assert_eq!(std::fs::read(&off).unwrap(), before);
+            assert_eq!(std::fs::read(site.acme_conf()).unwrap(), registration);
+            toggle(&site, "activate");
+            assert_renews(&site, &site.root());
+        }
+    }
+
     // ===== END ACME challenge directory =====
 
     // ===== BEGIN two acme.sh directories: RSA (`<d>`) and ECC (`<d>_ecc`) =====
