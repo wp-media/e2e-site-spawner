@@ -7040,7 +7040,14 @@ exec /usr/sbin/nginx "$@"
         std::fs::remove_file(HOST_LOCK).unwrap();
     }
 
-    /// An e2sp run with [`HANGING_NGINX`] first on `PATH`.
+    /// Longest wait of [`HangingRun::start`]: the whole WordPress download of a
+    /// `spawn` (665 s, `WORDPRESS_DOWNLOAD_LIMITS.backstop()` in
+    /// `utils::sites`, out of reach here) and 60 s for the rest. So e2sp's own
+    /// download error comes first, which CI looks for to repeat the run.
+    const HANG_WAIT_SECS: u64 = 665 + 60;
+
+    /// An e2sp run with [`HANGING_NGINX`] first on `PATH`. Dropped before its
+    /// end, it is stopped: a failing test leaves no e2sp behind.
     struct HangingRun {
         /// e2sp's arguments, for messages.
         args: String,
@@ -7048,13 +7055,14 @@ exec /usr/sbin/nginx "$@"
         hang_args: &'static str,
         /// Holds the stub and its records.
         dir: tempfile::TempDir,
-        child: std::process::Child,
-        started: std::time::Instant,
+        /// `None` once waited for.
+        child: Option<std::process::Child>,
     }
 
     impl HangingRun {
         /// Starts `e2sp <args>` and returns once its nginx hangs, so that all it
-        /// does before is over. The next run may then start.
+        /// does before is over. The next run may then start. Panics with e2sp's
+        /// stderr if it ends without a hang.
         ///
         /// # Arguments
         ///
@@ -7063,7 +7071,6 @@ exec /usr/sbin/nginx "$@"
         /// * `gone_first` - Configs whose removal nginx waits for after the hang.
         fn start(args: &[&str], hang: (&'static str, u32), gone_first: &[String]) -> Self {
             let (dir, path) = urls_path_shim("nginx", HANGING_NGINX);
-            let started = std::time::Instant::now();
             let child = std::process::Command::new(env!("CARGO_BIN_EXE_e2sp"))
                 .args(args)
                 .env("PATH", path)
@@ -7074,16 +7081,48 @@ exec /usr/sbin/nginx "$@"
                 .stderr(std::process::Stdio::piped())
                 .spawn()
                 .unwrap();
-            let_the_next_run_overlap(&child);
-            let hangs = || dir.path().join("hang.pid").exists();
-            assert!(poll_for(30, hangs), "{args:?}: nginx never hung");
-            Self {
+            let mut run = Self {
                 args: args.join(" "),
                 hang_args: hang.0,
                 dir,
-                child,
-                started,
+                child: Some(child),
+            };
+            let_the_next_run_overlap(run.child.as_ref().unwrap());
+            poll_for(HANG_WAIT_SECS, || run.hangs() || run.ended());
+            if !run.hangs() {
+                run.terminate();
+                let stderr = run.output().1;
+                panic!("{}: nginx never hung: {stderr}", run.args);
             }
+            run
+        }
+
+        /// Whether nginx hangs, or did.
+        fn hangs(&self) -> bool {
+            self.dir.path().join("hang.pid").exists()
+        }
+
+        /// Whether e2sp has ended.
+        fn ended(&mut self) -> bool {
+            let child = self.child.as_mut();
+            child.is_none_or(|child| child.try_wait().unwrap().is_some())
+        }
+
+        /// Sends SIGTERM to an e2sp that still runs: it kills the program it
+        /// waits for, then dies.
+        fn terminate(&mut self) {
+            if !self.ended() {
+                let pid = self.child.as_ref().unwrap().id();
+                // SAFETY: plain `kill` of our own child, not yet waited for.
+                unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+            }
+        }
+
+        /// Waits for the end. Returns e2sp's exit code and stderr.
+        fn output(&mut self) -> (Option<i32>, String) {
+            let out = self.child.take().unwrap().wait_with_output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            (out.status.code(), stderr)
         }
 
         /// Waits for the end. Asserts that e2sp exits 1 because of the 60 s
@@ -7092,22 +7131,35 @@ exec /usr/sbin/nginx "$@"
         /// # Returns
         ///
         /// e2sp's stderr.
-        fn finish(self) -> String {
-            let args = self.args;
-            let out = self.child.wait_with_output().unwrap();
-            let elapsed = self.started.elapsed().as_secs();
-            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-            assert_eq!(out.status.code(), Some(1), "{args}: {stderr}");
+        fn finish(mut self) -> String {
+            let (code, stderr) = self.output();
+            let args = &self.args;
+            let pid_file = self.dir.path().join("hang.pid");
+            // Since the hang: a slow download before it does not count.
+            let hung_at = std::fs::metadata(&pid_file).unwrap().modified().unwrap();
+            let elapsed = hung_at.elapsed().unwrap().as_secs();
+            assert_eq!(code, Some(1), "{args}: {stderr}");
             let expected = format!(
                 "nginx {} timed out after 60 s and was killed",
                 self.hang_args
             );
             assert!(stderr.contains(&expected), "{args}: {stderr}");
             assert!(stderr.contains("stub hangs"), "{args}: {stderr}");
-            assert!((60..150).contains(&elapsed), "{args} took {elapsed} s");
-            let sleep = std::fs::read_to_string(self.dir.path().join("hang.pid")).unwrap();
+            // The limit starts with the stub, a moment before it hangs.
+            assert!((55..150).contains(&elapsed), "{args} took {elapsed} s");
+            let sleep = std::fs::read_to_string(pid_file).unwrap();
             assert!(poll_for(5, || pid_dead(sleep.trim())), "{args}: {sleep}");
             stderr
+        }
+    }
+
+    impl Drop for HangingRun {
+        /// Stops e2sp if it still runs.
+        fn drop(&mut self) {
+            if self.child.is_some() {
+                self.terminate();
+                self.output();
+            }
         }
     }
 
@@ -7121,16 +7173,17 @@ exec /usr/sbin/nginx "$@"
     /// their limits do not add up. But none removes a config while another one
     /// runs the real nginx, which lists `conf.d/*.conf` before it opens the
     /// files and would fail on the missing one (the host lock prevents that
-    /// outside of this test): each starts once the one before hangs, the two
-    /// whose undo removes a config last, and after a hang nginx waits for these
-    /// removals (`$GONE_FIRST`).
+    /// outside of this test): each starts once the one before hangs, the one
+    /// that downloads WordPress first (the others need seconds until their
+    /// hang, far less than its limit), and after a hang nginx waits for the
+    /// configs that an undo removes (`$GONE_FIRST`).
     #[test]
     #[ignore]
     fn test_hanging_nginx_ends_at_the_limit_and_undoes_as_root() {
         let _root = root_test_lock();
         assert!(std::path::Path::new(REAL_NGINX).exists());
-        let checked = LifecycleCleanup::fresh("nginx-hang-t.e2sp.test");
-        let reloaded = LifecycleCleanup::fresh("nginx-hang-reload.e2sp.test");
+        let mut checked = LifecycleCleanup::fresh("nginx-hang-t.e2sp.test");
+        let mut reloaded = LifecycleCleanup::fresh("nginx-hang-reload.e2sp.test");
         let mut updated = LifecycleCleanup::fresh("nginx-hang-update.e2sp.test");
         let mut dumped = LifecycleCleanup::fresh("nginx-hang-dump.e2sp.test");
         let mut deleted = LifecycleCleanup::fresh("nginx-hang-delete.e2sp.test");
@@ -7146,6 +7199,9 @@ exec /usr/sbin/nginx "$@"
         );
         let master = std::fs::read_to_string("/run/nginx.pid").unwrap();
 
+        // A spawn that is stopped, as its test failed, undoes nothing itself.
+        checked.delete_site = true;
+        reloaded.delete_site = true;
         let undone = [checked.site.conf(), reloaded.site.conf()];
         std::thread::scope(|scope| {
             // Finished in threads, so that each run's time is its own.
@@ -7153,12 +7209,12 @@ exec /usr/sbin/nginx "$@"
                 let run = HangingRun::start(args, hang, &undone);
                 scope.spawn(|| run.finish())
             };
+            let spawn_reload = start(&["spawn", reloaded.site.0], ("-s reload", 2));
             let dump = start(&["delete", dumped.site.0], ("-T", 1));
             let check = start(&["delete", unchecked.site.0], ("-t", 2));
             let delete = start(&["delete", deleted.site.0], ("-s reload", 1));
             let update = start(&["update", updated.site.0, "--php", "8.5"], ("-t", 2));
             let spawn_check = start(&["spawn", checked.site.0, "--no-wp"], ("-t", 2));
-            let spawn_reload = start(&["spawn", reloaded.site.0], ("-s reload", 2));
 
             let stderr = dump.join().unwrap();
             assert!(stderr.contains("cannot check whether"), "{stderr}");
@@ -7187,8 +7243,9 @@ exec /usr/sbin/nginx "$@"
         assert!(!pid_dead(master.trim()), "the nginx master died");
         assert_serves_static_index(updated.site.0);
         assert_serves_static_index(dumped.site.0);
-        deleted.delete_site = false;
-        unchecked.delete_site = false;
+        for gone in [&mut checked, &mut reloaded, &mut deleted, &mut unchecked] {
+            gone.delete_site = false;
+        }
         updated.delete();
         dumped.delete();
     }
