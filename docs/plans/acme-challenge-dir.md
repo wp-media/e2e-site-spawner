@@ -143,7 +143,8 @@ What each end of a `spawn --ssl` leaves (tested, but for the last row; * with th
 | the same, but only the site directory is served, record not writable, or `Le_Alt` names other domains or the line has another form (unit tests) | new | **site** (the fallback serves it); warning `challenge_dir_exposed` |
 | the same, but neither directory is served | new | **site**; warning `challenge_not_served` |
 | probe fails, registration is new already | new | new; warning `challenge_not_served` |
-| foreign webroot: active / removed | new | unchanged, with a warning if it is a directory and the only registration / re-issued, new |
+| foreign webroot: active / removed | new | unchanged, with a warning if it is a directory and no other registration renews the certificate / re-issued, new |
+| active without `Le_Webroot`, or an empty one (every renewal fails, with the real acme.sh *) | new | unchanged; warning `challenge_not_served` as in the row above |
 | directory for tokens refused | gone | acme.sh not asked; error `filesystem_failed` |
 | refused, timed out or later failure; no earlier registration * | gone | `<site>.conf.removed`: not renewed, reused by the next `--ssl` |
 | the same with an earlier one * | gone | the earlier `Le_Webroot`, put back **before** the config goes |

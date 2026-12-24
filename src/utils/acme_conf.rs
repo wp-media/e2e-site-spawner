@@ -59,6 +59,24 @@ pub fn is_about_webroot(line: &str) -> bool {
     line.contains(WEBROOT)
 }
 
+/// Whether acme.sh has nothing to validate the domain with (pure): no
+/// `Le_Webroot`, or only empty ones. It keeps every mode there, `dns_cf` or `no`
+/// (its own server), too, so every renewal fails then (seen with 3.1.8).
+///
+/// # Arguments
+///
+/// * `conf` - The domain conf.
+pub fn lacks_validation(conf: &str) -> bool {
+    let is_empty = |line: &str| {
+        let value = line.split_once('=').map(|(_, value)| value);
+        value.is_some_and(|value| value.trim_matches(['\'', '"', ' ', '\t', '\r']).is_empty())
+    };
+    conf.lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .filter(|line| is_about_webroot(line))
+        .all(is_empty)
+}
+
 /// Replaces the webroot `from` by `to` in the file `conf`, atomically.
 ///
 /// # Arguments

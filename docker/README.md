@@ -109,6 +109,7 @@ Build arg `ACME=pebble` replaces the fake by the real acme.sh, whose `--server l
 | `issue_and_renew` | chain up to Pebble's root, conf, no token left; `--renew` skips, `--renew --force` (what e2sp tells users) installs, reloads and serves the new certificate; `update --ssl` no-op |
 | `respawn_reuses_or_reissues` | `delete` → `--remove`; re-spawn restores the registration without any CA request; foreign webroot → `--issue --force` |
 | `respawn_moves_old_registration` (`pebble-move.e2sp.test`) | a registration with the site directory, removed or active: reused without any CA request, then renewed through `/var/lib/e2sp/acme` |
+| `registration_without_webroot_is_told` (`pebble-bare.e2sp.test`) | acme.sh cannot renew an active registration with an empty `Le_Webroot`; `spawn --ssl` reuses it with a warning |
 | `refused_validation_reverts_{spawn,update}` | DNS failure: checklist shown, rollback, unregistered (or an older registration kept); re-run works |
 | `recovery_unregisters_an_undone_certificate` (`json-up-pebble.e2sp.test`) | `recovery` of an `update --ssl` that was taken back: `acme.sh --list` has the domain no more; a later `--ssl` works |
 | `failed_reload_reverts_spawn` | failing reload command: rollback; re-run reuses the certificate |
@@ -125,7 +126,7 @@ Not covered: public DNS, Let's Encrypt's own limits and wording, IPv6 validation
 
 `test_challenge_*_as_root` (domains `challenge-*.e2sp.test`): `locations_serve_tokens` (fake acme.sh, `E2SP_E2E=1` only, as it replaces `/var/lib/e2sp`): both server blocks serve a token from `/var/lib/e2sp/acme` or else from the site (`text/plain`, as tokens have no extension); a missing one is a 404 and PHP files are sent, not run, also without that directory and behind a redirect of port 80. `dir_is_created_once` and `probe_*` (unit tests, `E2SP_E2E=1` only, `challenge-probe.e2sp.test`): the directory is created, then left as it is, and refused with a foreign owner; the probe tells current from old configs over HTTP, HTTPS and a redirect, names each failure, and is not fooled by old workers right after a reload. `legacy_site_keeps_working` (also in the Pebble leg): `update --ssl`, `--php`, `deactivate`, `activate` and `delete` on configs of e2sp 0.1.x. `respawn_moves_old_registration`: a reused registration gets `/var/lib/e2sp/acme` without `--issue`. `update_of_old_config_moves_it` (also in the Pebble leg): `update --ssl` on such a config adds the new locations, whichever directory the registration names, and renewals use the new directory.
 
-`json_spawn`: `spawn_failure_keeps_an_earlier_webroot`, `spawn_warns_about_renewals` (another config answers for the site, on one address or all, or serves only the site directory, the domain conf is a symlink, or the registration is somebody else's) and `spawn_refuses_an_unsafe_challenge_directory`.
+`json_spawn`: `spawn_failure_keeps_an_earlier_webroot`, `spawn_warns_about_renewals` (another config answers for the site, on one address or all, or serves only the site directory, the domain conf is a symlink, the registration is somebody else's, or has no webroot) and `spawn_refuses_an_unsafe_challenge_directory`.
 
 ## Tests of acme.sh's two directories
 

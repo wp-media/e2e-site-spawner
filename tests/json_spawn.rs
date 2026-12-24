@@ -1132,6 +1132,12 @@ fn spawn_warns_about_renewals_as_root() {
     warned(&e2sp(&args), "challenge_not_served", "'/srv/elsewhere'");
     assert_eq!(webroot_lines(&conf), [webroot_line("/srv/elsewhere")]);
 
+    // Nor does acme.sh say that it cannot renew this one.
+    leave_certificate("");
+    std::fs::rename(format!("{conf}.removed"), &conf).unwrap();
+    warned(&e2sp(&args), "challenge_not_served", "'Le_Webroot'");
+    assert_eq!(webroot_lines(&conf), [webroot_line("")]);
+
     leave_certificate(&docroot);
     let out = acme_linking_conf_after("--install-cert", &site).e2sp(&args);
     warned(&out, "challenge_dir_exposed", "symlink");

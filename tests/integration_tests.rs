@@ -7152,6 +7152,28 @@ admin_user = "Non-Admin"
         renews();
     }
 
+    /// The real acme.sh cannot renew a registration without `Le_Webroot`, and does not
+    /// look for another way; e2sp tells.
+    #[test]
+    #[ignore]
+    fn test_pebble_registration_without_webroot_is_told_as_root() {
+        let _root = root_test_lock();
+        if !pebble_acme_or_skip("test_pebble_registration_without_webroot_is_told_as_root") {
+            return;
+        }
+        let mut cleanup = x67_guard("pebble-bare.e2sp.test");
+        let site = SslTestSite(cleanup.site.0);
+        let spawn = ["spawn", site.0, "--ssl", "--no-wp"];
+        pebble_ok(&mut cleanup, &spawn);
+        leave_registration(&site, &mut cleanup, "", true);
+        let (code, out) = pebble_e2sp(&mut cleanup, &spawn, &[]);
+        assert_eq!(code, Some(0), "{out}");
+        assert!(out.contains("fail: acme.sh knows no way"), "{out}");
+        let (code, out) = real_acme(&["--renew", "-d", site.0, "--force"]);
+        assert_eq!(code, Some(1), "{out}");
+        assert!(out.contains("at least one validation method"), "{out}");
+    }
+
     /// With the real acme.sh: a registration from before the move is reused
     /// without a request to the CA, and then renews without the site directory.
     #[test]

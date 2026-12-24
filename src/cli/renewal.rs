@@ -11,12 +11,13 @@
 //! - What is not as it should be is a warning: the site works, and nothing is
 //!   reverted.
 //! - A registration with any other webroot belongs to somebody else's setup and is
-//!   left alone. That is a warning if it names the site directory in another form,
-//!   or if it is a directory and the only registration there is.
+//!   left alone. That is a warning if it names the site directory in another form;
+//!   also if it is a directory, or empty, and no other registration renews the
+//!   certificate.
 
 use std::cell::LazyCell;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::cli::outcome::WarningCode;
 use crate::constants::{ACME_CHALLENGE_ROOT, CHALLENGE_LIVE_TIMEOUT};
@@ -42,9 +43,18 @@ enum Concern {
     /// They write into a directory of somebody else's setup (its webroot). Whether
     /// Nginx serves that for this site was not checked.
     Foreign(String),
+    /// They fail: acme.sh knows no way to prove the domain
+    /// ([`acme_conf::lacks_validation`]).
+    NoValidation,
 }
 
 impl Concern {
+    /// Whether it is about a registration that e2sp has nothing to do with. Next to
+    /// another one the site does not use its certificate (`ssl::generate_ssl`).
+    fn is_of_somebody_else(&self) -> bool {
+        matches!(self, Self::Foreign(_) | Self::NoValidation)
+    }
+
     /// Its code, and the text for people.
     ///
     /// # Arguments
@@ -76,6 +86,12 @@ impl Concern {
                 format!(
                     "{renewals} may fail: acme.sh writes their challenge files into '{}', and e2sp has not checked that Nginx serves them for this site",
                     inline(webroot)
+                ),
+            ),
+            Self::NoValidation => (
+                WarningCode::ChallengeNotServed,
+                format!(
+                    "{renewals} fail: acme.sh knows no way to prove the domain, as 'Le_Webroot' is missing or empty"
                 ),
             ),
         }
@@ -113,6 +129,14 @@ struct Settled {
 }
 
 impl Settled {
+    /// A registration that is left alone, for this reason.
+    fn left_alone(concern: Concern) -> Self {
+        Self {
+            moved: false,
+            concern: Some(concern),
+        }
+    }
+
     /// A registration whose directory is served.
     fn of(served: Served, moved: bool) -> Self {
         Self {
@@ -147,26 +171,38 @@ pub(super) fn settle_renewals(config: &NginxConfig) {
     let served = LazyCell::new(|| {
         check_served_to_ca(site_name, Path::new(&config.root), CHALLENGE_LIVE_TIMEOUT)
     });
-    let is_only_one = registrations.len() == 1;
-    let mut any_moved = false;
     // None: acme.sh renews nothing.
-    for conf in registrations.iter().map(|registration| registration.conf()) {
-        match settle(&conf, &config.root, || (*served).clone()) {
-            Ok(Settled { moved, concern }) => {
-                any_moved |= moved;
-                // Next to another one the site does not use it (`ssl::generate_ssl`).
-                let matters = |c: &Concern| is_only_one || !matches!(c, Concern::Foreign(_));
-                let concern = concern.filter(matters);
-                concern.into_iter().for_each(|c| warn(Some(&conf), c));
-            }
-            Err(concern) => warn(Some(&conf), concern),
-        }
+    let confs = registrations.iter().map(|registration| registration.conf());
+    let settled: Vec<_> = confs
+        .map(|conf| {
+            let result = settle(&conf, &config.root, || (*served).clone());
+            (conf, result.unwrap_or_else(Settled::left_alone))
+        })
+        .collect();
+    let any_moved = settled.iter().any(|(_, settled)| settled.moved);
+    for (conf, concern) in concerns(settled) {
+        warn(Some(&conf), concern);
     }
     if any_moved {
         out!(
             "✓ acme.sh renews the certificate through '{ACME_CHALLENGE_ROOT}' now, not through the site directory"
         );
     }
+}
+
+/// What to warn about, with the conf of each (pure): not that of a registration of
+/// somebody else, unless there is no other.
+fn concerns(settled: Vec<(PathBuf, Settled)>) -> Vec<(PathBuf, Concern)> {
+    let is_of_somebody_else = |settled: &Settled| {
+        let concern = settled.concern.as_ref();
+        concern.is_some_and(Concern::is_of_somebody_else)
+    };
+    let nothing_else = settled.iter().all(|(_, s)| is_of_somebody_else(s));
+    settled
+        .into_iter()
+        .filter(|(_, settled)| nothing_else || !is_of_somebody_else(settled))
+        .filter_map(|(conf, settled)| Some((conf, settled.concern?)))
+        .collect()
 }
 
 /// [`settle_renewals`] on the file `conf`.
@@ -201,11 +237,11 @@ fn settle(
         _ if names_site_directory(&text, site_root) => Err(Concern::Exposed(
             "its webroot is not written the way e2sp can change it".to_string(),
         )),
+        _ if acme_conf::lacks_validation(&text) => Ok(Settled::left_alone(Concern::NoValidation)),
         // Anything else is no directory, e.g. a DNS API.
-        Some(webroot) if webroot.starts_with('/') => Ok(Settled {
-            moved: false,
-            concern: Some(Concern::Foreign(webroot.to_string())),
-        }),
+        Some(webroot) if webroot.starts_with('/') => {
+            Ok(Settled::left_alone(Concern::Foreign(webroot.to_string())))
+        }
         _ => Ok(Settled::default()),
     }
 }
@@ -249,7 +285,6 @@ fn move_out(conf: &Path, webroot: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
     use tempfile::TempDir;
 
     const SITE: &str = "/var/www/html/a.test";
@@ -383,7 +418,7 @@ mod tests {
             ("/srv/x", true),
             ("/var/www/html/a.test.old,/srv/x", true),
             ("dns_cf", false),
-            ("", false),
+            ("no", false),
         ] {
             let dir = TempDir::new().unwrap();
             let (path, before) = conf(&dir, webroot, "no");
@@ -394,6 +429,46 @@ mod tests {
             };
             assert_eq!(settled, Ok(expected), "{webroot}");
             assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        }
+    }
+
+    /// acme.sh cannot renew it, and only its log says so.
+    #[test]
+    fn a_registration_without_a_way_to_prove_the_domain_is_left_alone_but_told() {
+        for lines in [
+            "",
+            "Le_Webroot=''",
+            "Le_Webroot=\nLe_Webroot=\"\"",
+            "#Le_Webroot='/x'",
+        ] {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("a.test.conf");
+            let text = format!("Le_Alt='no'\n{lines}\n");
+            fs::write(&path, &text).unwrap();
+            let expected = Settled::left_alone(Concern::NoValidation);
+            assert_eq!(settle(&path, SITE, no_probe), Ok(expected), "{lines}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        }
+    }
+
+    /// The site uses the certificate that e2sp can renew.
+    #[test]
+    fn a_registration_of_somebody_else_matters_only_without_another_one() {
+        let foreign = || Settled::left_alone(Concern::Foreign("/srv/x".into()));
+        let empty = || Settled::left_alone(Concern::NoValidation);
+        let exposed = || Settled::left_alone(Concern::Exposed("why".into()));
+        for (settled, expected) in [
+            (vec![], 0),
+            (vec![foreign()], 1),
+            (vec![empty()], 1),
+            (vec![empty(), foreign()], 2),
+            (vec![empty(), Settled::default()], 0),
+            (vec![exposed(), foreign()], 1),
+            (vec![exposed(), exposed()], 2),
+        ] {
+            let case = format!("{settled:?}");
+            let with_conf = settled.into_iter().map(|s| (PathBuf::from("/x"), s));
+            assert_eq!(concerns(with_conf.collect()).len(), expected, "{case}");
         }
     }
 
@@ -451,5 +526,11 @@ mod tests {
                 "{text}"
             );
         }
+        let (code, text) = Concern::NoValidation.warning("a.test", None);
+        assert_eq!(code, ChallengeNotServed);
+        assert!(
+            text.contains(" fail: ") && text.contains("Le_Webroot"),
+            "{text}"
+        );
     }
 }
