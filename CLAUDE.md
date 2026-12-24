@@ -60,7 +60,7 @@ src/
 │   ├── catch_up.rs          # nothing to change on the disk: check and reload nginx before saying so (delete, toggles, update)
 │   ├── renewal.rs           # after spawn/update --ssl, before WordPress is there: moves reused registrations out of the site once Nginx has loaded the config (proven) and serves the outside directory, else a warning; a repeated --ssl does what a killed one did not
 │   ├── migrate.rs           # migrate-acme: sites from an older e2sp, one or all: which ones, time, summary
-│   ├── migrate/             # steps.rs: what comes next and what a failure leads to (pure; a model test covers every path and kill); site.rs: runs the steps for a site; registered.rs: what its acme.sh registrations ask for; last_look.rs: at the end, registrations that acme.sh has written back, and those of other domains below /var/www
+│   ├── migrate/             # steps.rs: what comes next and what a failure leads to (pure; a model test covers every path and kill); site.rs: runs the steps for a site; registered.rs: what its acme.sh registrations ask for; last_look.rs: at the end, registrations that acme.sh has written back, and those of other domains below /var/www; hint.rs: `update --ssl` and `activate` name the command, from files alone (never a failure, no acme.sh)
 │   ├── recovery.rs          # what a failed spawn leaves: `state`, `recovery` commands (`update` shares them), rollback report (pure)
 │   ├── https_urls.rs        # update --ssl beyond the certificate: already-on-https no-op, WordPress URLs to https, resume, messages
 │   ├── spawn_checks.rs      # spawn preflight: existing SSL dir / database, DB name length (nothing changed)
@@ -133,12 +133,13 @@ tests/
 ├── json_delete.rs           # delete --json: every ending, recovery run as given (+ #[ignore] root cases)
 ├── closed_site.rs           # #[ignore] root: with --setup nobody but e2sp can install the new WordPress, also after a kill or a failure
 ├── json_lock.rs             # host lock and --wait (+ #[ignore] root cases)
+├── json_migrate.rs          # migrate-acme --json: every ending, recovery run as given (+ #[ignore] root cases)
 ├── json_toggle.rs           # activate / deactivate --json: every ending (+ #[ignore] root cases)
 ├── migrate_acme.rs          # migrate-acme: every ending a stub can cause, SIGKILL between the steps, not loaded configs (#[ignore] root)
 ├── json_update.rs           # update --json: every kind of ending, logins of --setup, recovery run as given (+ #[ignore] root cases)
 ├── readme_examples.rs       # README guide for --json: its JSON and shell examples (+ #[ignore] root: every branch), all codes and commands named
 ├── golden/json/codes.txt    # every published --json code, append only
-├── golden/json/{spawn,delete,toggle,update}/ # whole documents and their logs; regenerate like golden/human
+├── golden/json/{spawn,delete,toggle,update,migrate}/ # whole documents and their logs; regenerate like golden/human
 ├── golden/human/            # golden files; regenerate, never edit by hand (docker/README.md)
 └── support/
     ├── legacy/              # nginx templates of e2sp 0.1.x / early 0.2.0, as they were; never edit
@@ -150,7 +151,7 @@ docker/                      # Docker e2e stack (see docker/README.md)
 ```
 
 Design and decisions of `--setup`: `docs/plans/wp-auto-setup.md`. ACME challenges
-outside the sites (open phases): `docs/plans/acme-challenge-dir.md`.
+outside the sites: `docs/plans/acme-challenge-dir.md`.
 
 ### Key patterns to preserve
 
@@ -393,8 +394,8 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 1618 unit + 75 integration + 38 golden + 206 JSON + 27 README + 18 closed-site + 18 migrate-acme + 33 e2e-shard
-pass; 409 are `#[ignore]`d (58 unit + 163 integration + 33 golden + 113 JSON + 6 README + 16 closed-site + 20 migrate-acme: root / Nginx / MySQL / WP-CLI /
+**zero warnings**. `cargo test --locked`: 1627 unit + 76 integration + 38 golden + 244 JSON + 27 README + 18 closed-site + 18 migrate-acme + 33 e2e-shard
+pass; 419 are `#[ignore]`d (58 unit + 163 integration + 33 golden + 122 JSON + 7 README + 16 closed-site + 20 migrate-acme: root / Nginx / MySQL / WP-CLI /
 network / acme.sh), all green in the Docker e2e stack on both databases (the 23
 `test_pebble_*` ones in its Pebble leg, skipped elsewhere).
 **Keep it green — do not introduce new fmt/clippy violations, test failures, or

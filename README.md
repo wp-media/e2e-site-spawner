@@ -104,9 +104,25 @@ sudo chown root:root /usr/local/bin/e2sp
 sudo chmod 755 /usr/local/bin/e2sp
 ```
 
+#### Once per server: `migrate-acme`
+
+Sites that got HTTPS from e2sp 0.1.x or an early 0.2.0 have a security hole: at every certificate renewal, root writes a file into the site directory, and any local user, or PHP of the site, can redirect that write to files of root. **Installing the new version does not close it for sites that are there already.** So after the installation, once on every server:
+
+1. Run `sudo e2sp migrate-acme`. It asks for no certificate, takes a few seconds per site, and renewals work all the time.
+2. Read the output. Each site has a line:
+   - `✓ …`: in order. Nothing is left to do for it.
+   - `✗ …`: **still exposed, or its renewals are not certain.** The lines below say why and what to do, e.g. which lines to add to a config that was edited by hand, or that a deactivated site must be activated first.
+   - `⚠ …`: something that e2sp leaves alone, e.g. a certificate for a domain that is none of its sites. Read it once; it does not change the exit code.
+3. Do what the `✗` lines say and run the command again, **until its exit code is 0** (`echo $?`). A repeat is harmless: sites in order are only checked.
+
+- **Until then the sites with `✗` stay as exposed as before.** They go on working, and so do their renewals. `update <site> --ssl` and `activate` name the command as long as such a site needs it.
+- **No way back to an older e2sp afterwards.** Do not install one on this server again: it does not know the new directory. It writes nginx configs without it, and can combine one with an acme.sh record that already names it. That site's certificate is then not renewed, and nobody notices until it expires. If it has happened, install this version again and run `sudo e2sp migrate-acme`, which repairs it. The same helps after you restored an old nginx config from a backup.
+
+Details: [`migrate-acme`](#migrate-acme). For scripts: [`migrate-acme --json`](#migrate-acme---json).
+
 #### What changed since 0.1.2
 
-Sites made by 0.1.2 work on without a change, unless their name has uppercase letters (below). Messages have changed: scripts should use [`--json`](#use-from-scripts-and-agents). Without it, this is different:
+Sites made by 0.1.2 work on without a change (with HTTPS they need [`migrate-acme`](#once-per-server-migrate-acme) to be safe), unless their name has uppercase letters (below). Messages have changed: scripts should use [`--json`](#use-from-scripts-and-agents). Without it, this is different:
 
 | Situation | 0.1.2 | Now |
 | --- | --- | --- |
