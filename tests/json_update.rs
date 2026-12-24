@@ -1592,6 +1592,54 @@ fn update_setup_after_a_failed_reload_settles_the_renewals_as_root() {
     assert_eq!(webroot_of(&site).as_deref(), Some(CHALLENGE_ROOT));
 }
 
+/// The same on a site that an interrupted `--wp --setup` has left closed: the commands
+/// of `recovery` work as given, then the printed one, and only that opens the site.
+#[test]
+#[ignore]
+fn a_failed_reload_on_a_closed_site_has_a_way_out_as_root() {
+    let _root = root_test_lock();
+    if !may_run("a_failed_reload_on_a_closed_site_has_a_way_out_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-shut.e2sp.test");
+    respawn_legacy(&site);
+    register_with_site_directory(&site, &[]);
+    let wp_cli = SimulatedWpCli::install();
+    wp_cli.set("fails", "core install");
+    let out = Stubs::new()
+        .wordpress(&WORDPRESS_FILES, "")
+        .e2sp(&update_args(&site, &["--wp", "--setup"]));
+    failed(&out, "wordpress_setup_failed", "partial");
+    wp_cli.set("fails", "");
+    let is_closed = || {
+        let config = format!("/var/www/html/{}/wp-config.php", site.0);
+        let config = std::fs::read_to_string(config).unwrap();
+        config.contains("closed until WordPress is installed")
+    };
+
+    let both = update_args(&site, &["--ssl", "--setup"]);
+    let out = last_reload_fails().e2sp(&both);
+    let (error, result) = failed(&out, "nginx_reload_failed", "partial");
+    let command = format!("update {} --ssl", site.0);
+    assert_eq!(error.recovery, [RELOAD, &format!("{E2SP} {command}")]);
+    assert_eq!(endings(&result).last(), Some(&("setup", "skipped")));
+    let log = log(&out);
+    // One command to run, and one note.
+    let printed = format!("Run: sudo e2sp {command} --setup\n");
+    assert!(log.contains(&printed), "{log}");
+    assert_eq!(log.matches("sudo e2sp ").count(), 1, "{log}");
+    assert_eq!(log.matches("the site is closed").count(), 1, "{log}");
+
+    recover(&error);
+    assert!(is_closed());
+    assert_eq!(webroot_of(&site).as_deref(), Some(CHALLENGE_ROOT));
+    let result = updated(&e2sp(&both));
+    let expected = [("ssl", "unchanged"), ("setup", "changed")];
+    assert_eq!(endings(&result), expected);
+    assert_site(&result, &format!("https://{}", site.0), "8.5", true);
+    assert!(!is_closed());
+}
+
 /// The wizard stores the address it is opened with: `https` once that works, whether
 /// this update enabled it or an earlier one, and not before.
 #[test]
