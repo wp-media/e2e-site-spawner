@@ -2,12 +2,12 @@
 //! installed: an installation that was interrupted before the site had its
 //! address in the options table leaves tables behind, and WordPress then refuses
 //! everything, its own installer included. A damaged site looks the same, so
-//! [`find_unfinished`](crate::utils::wp_tables::find_unfinished) also tells
+//! [`crate::utils::wp_tables::find_unfinished`] also tells
 //! whether a reset of the database would lose anything.
 //!
 //! Every question goes through `wp db`, which reads `wp-config.php` but loads
 //! neither WordPress nor plugins: same server, account, database and client as
-//! [`reset_step`](crate::utils::wp_tables::reset_step), which is what the answers
+//! [`crate::utils::wp_tables::reset_step`], which is what the answers
 //! are about.
 
 use std::time::Duration;

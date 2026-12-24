@@ -406,7 +406,10 @@ rustdoc warnings.**
 Notes for keeping docs warning-free:
 
 - Link items by full path — `` [`crate::utils::db::create_wordpress_database`] ``.
-  Plain `` [`some_fn`] `` only resolves inside the defining module.
+  Plain `` [`some_fn`] `` only resolves inside the defining module, and before Rust
+  1.101 not even there in the `//!` docs of a file whose `mod` line has `///` docs.
+  Never write `` [`some_fn`](crate::…::some_fn) `` instead: Rust 1.101 refuses it in
+  such `//!` docs as redundant, without a file or line.
 - rustdoc **cannot** link a private item from another module (e.g.
   `cli::update::ssl::update_with_ssl`). Link the public entry point and mention the
   helper in a plain code span instead.

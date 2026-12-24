@@ -1,5 +1,5 @@
 //! Ownership/permission rules for files root trusts (pure, over
-//! [`FileFacts`](crate::utils::trust::FileFacts)).
+//! [`crate::utils::trust::FileFacts`]).
 //!
 //! Shared by the setup config loader ([`crate::utils::setup_config`], D12),
 //! the acme.sh fallback ([`crate::utils::acme_bin`]) and the WP-CLI phar

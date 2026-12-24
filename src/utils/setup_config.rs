@@ -3,9 +3,9 @@
 //! (`[profiles.<name>]`) and the WordPress download mirror
 //! (`[wordpress] download_url`).
 //!
-//! It is read and parsed once per run ([`load_config`](crate::utils::setup_config::load_config)); profiles and the
+//! It is read and parsed once per run ([`crate::utils::setup_config::load_config`]); profiles and the
 //! download URL both come from that one
-//! [`LoadedConfig`](crate::utils::setup_config::LoadedConfig).
+//! [`crate::utils::setup_config::LoadedConfig`].
 //!
 //! The file drives what a root tool executes and may hold secrets (user
 //! passwords, option values such as license keys, a mirror URL), so it is
@@ -20,8 +20,8 @@
 //!   owned by root and not group/world-writable.
 //!
 //! The trust rules and profile selection are pure functions over
-//! [`FileFacts`](crate::utils::trust::FileFacts) / [`ConfigFile`](crate::utils::setup_config::ConfigFile); the I/O lives in
-//! [`load_config_with`](crate::utils::setup_config::load_config_with),
+//! [`crate::utils::trust::FileFacts`] / [`crate::utils::setup_config::ConfigFile`]; the I/O lives in
+//! [`crate::utils::setup_config::load_config_with`],
 //! which takes the path, parent chain and expected owner so tests can run
 //! against a `TempDir` as a regular user.
 //!

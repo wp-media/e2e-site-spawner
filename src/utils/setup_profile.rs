@@ -3,16 +3,16 @@
 //! by [`crate::utils::setup_config`]; this module only defines how a profile
 //! deserializes).
 //!
-//! A [`SetupProfile`](crate::utils::setup_profile::SetupProfile) is what a user configures (every field optional). It is
-//! turned into a [`ResolvedSetup`](crate::utils::setup_profile::ResolvedSetup) by [`resolve`](crate::utils::setup_profile::resolve), which fills unset fields
+//! A [`crate::utils::setup_profile::SetupProfile`] is what a user configures (every field optional). It is
+//! turned into a [`crate::utils::setup_profile::ResolvedSetup`] by [`crate::utils::setup_profile::resolve`], which fills unset fields
 //! from the built-in defaults (`DEFAULT_SETUP_*` in [`crate::constants`]),
-//! renders [`SITE_PLACEHOLDER`](crate::utils::setup_profile::SITE_PLACEHOLDER), generates a password per user when none is given and
+//! renders [`crate::utils::setup_profile::SITE_PLACEHOLDER`], generates a password per user when none is given and
 //! validates everything, collecting **all** errors so the user can fix them in
 //! one go. Validation exists to fail before anything is mutated; WordPress
 //! re-validates on its side.
 //!
-//! Secrets never leak through this module: [`Secret`](crate::utils::setup_profile::Secret) redacts itself in
-//! `Debug`/`Display`, and [`SetupError`](crate::utils::setup_profile::SetupError) messages name the field, never the
+//! Secrets never leak through this module: [`crate::utils::setup_profile::Secret`] redacts itself in
+//! `Debug`/`Display`, and [`crate::utils::setup_profile::SetupError`] messages name the field, never the
 //! offending value.
 
 use std::collections::BTreeMap;
