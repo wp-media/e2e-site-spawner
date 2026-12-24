@@ -3,7 +3,6 @@ Preparing to create site: golden-steps.e2sp.test
 WordPress will not be installed on this site.
 ✓ Nginx configuration file for HTTP created successfully
 ✓ Site directory created successfully
-✓ Site files ownership set to www-data
 Reverting: Deleting site directory for site: golden-steps.e2sp.test
 Reverting: Deleting Nginx config for site: golden-steps.e2sp.test
 Reverting: Reloading Nginx

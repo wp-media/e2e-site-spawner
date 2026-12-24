@@ -9,6 +9,7 @@
 //! ([`crate::cli::update_steps::StepFailure`]); `nginx::finish_update` undoes all
 //! of them if the result is not valid. Files that successful steps created stay.
 
+mod challenge;
 mod failure;
 mod nginx;
 mod php;
@@ -23,9 +24,11 @@ use crate::cli::commands::{
     NewSiteAction, build_spawn_config, check_case_variant, check_name_and_paths,
     check_name_conflict, check_nginx_configuration, check_site_name, check_way_to_site,
 };
-use crate::cli::https_urls::{UpdateRun, UrlSwitch};
+use crate::cli::delete::own_command;
+use crate::cli::https_urls::{UpdateRun, UrlSwitch, check_https_now};
 use crate::cli::outcome::{CommandError, CommandOutput, ErrorCode, Outcome, SiteState};
 use crate::cli::recovery::{Left, recovery_commands};
+use crate::cli::renewal::{settle_left_over, settle_renewals};
 use crate::cli::setup::end::EndedSetup;
 use crate::cli::setup::update::{AfterSteps, prepare_update_setup, setup_after_update};
 use crate::cli::setup::{LoginOutput, PreparedSetup};
@@ -39,14 +42,16 @@ use crate::nginx::config::{NginxConfig, validate_nginx_configuration};
 use crate::nginx::ensure_regular_nginx_file;
 use crate::nginx::managed::{SiteConfigs, UpdateRefusal, update_refusal};
 use crate::utils::acme_bin::acme_binary;
+use crate::utils::acme_dir::{AcmeDir, EarlierRegistrations};
 use crate::utils::db::create_db_name;
 use crate::utils::diag::{error_line, take_error_lines, take_undone};
 use crate::utils::download_url::DownloadUrl;
 use crate::utils::php::PhpVersion;
 use crate::utils::setup_profile::NamedProfile;
 use crate::utils::term::{err, out};
+use challenge::{AddedLocations, serve_challenges};
 use failure::{left_behind, update_error};
-use nginx::{finish_update, load_config, read_nginx_config_backup};
+use nginx::{finish_update, load_config, needs_ssl_again, read_nginx_config_backup};
 use php::{resolve_update_php, update_with_php};
 use report::{nothing_requested, update_report, with_setup};
 use ssl::{check_ssl_fits, update_with_ssl};
@@ -79,25 +84,28 @@ use wordpress::{WpNextSteps, refuse_existing_wordpress, update_with_wordpress};
 /// With `setup` it also resolves the profile and runs the WP-CLI preflight
 /// (PHP CLI of the resolved version) and, without `wp`, refuses a site that
 /// has no `wp-config.php` or is already installed — all before any step.
-/// Then it runs the requested steps in order PHP → WordPress → SSL:
+/// Then it runs the requested steps in order PHP → SSL → WordPress:
 ///
 /// - `php` → `update_with_php` rewrites the config's socket paths (skipped when
 ///   the site already uses that version), validates it and reverts on failure.
 /// - `wp` → [`update_with_wordpress`] installs WordPress into the existing site
 ///   (failing safely if WordPress or its database already exist). It does not
 ///   touch the Nginx config.
-/// - `ssl` → [`update_with_ssl`] issues Let's Encrypt certificates and appends
+/// - `ssl` → [`serve_challenges`] has Nginx serve the directory for ACME
+///   challenges, then [`update_with_ssl`] issues Let's Encrypt certificates and appends
 ///   the HTTPS server block using the resolved PHP version, so both blocks
 ///   agree; it reverts the Nginx config on failure. It is skipped (and counts
 ///   as failed) when the PHP step failed, since its block would then disagree
 ///   with the HTTP block.
 ///
-/// Otherwise each step reports its own errors and runs even if another failed.
-/// Afterwards, if any successful step changed the Nginx config, the combined
+/// Otherwise each step reports its own errors and runs even if another failed, but
+/// `wp` with `setup` does not: nobody would finish its installation.
+/// Before `wp`, if any successful step changed the Nginx config, the combined
 /// result is validated (`nginx -t`) and Nginx is reloaded so the change takes
 /// effect — even when another step failed. If that final validation fails,
 /// or a failed step could not restore its own change, the config is restored
-/// to the backup taken before any step ran, and Nginx is not reloaded. After
+/// to the backup taken before any step ran (plus the challenge locations that a
+/// registration may need, [`AddedLocations::fallback`]), and Nginx is not reloaded. After
 /// `php` and `ssl` together it may then still run the new PHP version, until
 /// its next reload: acme.sh reloads Nginx when it installs the certificate.
 /// The output says so. If no step changed the config, Nginx is reloaded
@@ -108,7 +116,9 @@ use wordpress::{WpNextSteps, refuse_existing_wordpress, update_with_wordpress};
 /// WordPress is then switched to `https://` URLs with WP-CLI
 /// (`cli::https_urls`), only once Nginx really serves HTTPS. On a site whose
 /// e2sp HTTPS block is already active, `ssl` finishes a pending switch, or is
-/// a no-op when nothing is left and HTTPS is live; else the update fails. Failing
+/// a no-op when nothing is left and HTTPS is live; else the update fails. Both finish
+/// the renewals too, if an earlier run did not get there
+/// (`cli::renewal::settle_left_over`). Failing
 /// to switch never undoes SSL; a missing WP-CLI only warns.
 ///
 /// `setup` runs last, only if every requested step succeeded and the final
@@ -294,7 +304,9 @@ fn apply_update(
         setup,
         login,
         ended_setup: None,
-        new_registration: false,
+        registrations: None,
+        locations: AddedLocations::default(),
+        needs_ssl_again: false,
     };
     run_parts(&mut parts, &steps, &mut records);
     let setup = parts.ended_setup;
@@ -302,9 +314,15 @@ fn apply_update(
     let Err(error) = update_outcome(&config.site_name, &records) else {
         return Ok(with_lost_logins(report::updated(report), setup.as_ref()));
     };
-    let left = left_behind(&records, removable(&config, parts.new_registration));
+    let before = parts.registrations.as_ref();
+    let new = before.map(EarlierRegistrations::made_since);
+    let left = left_behind(&records, removable(&config, new.as_deref()));
     let acme = acme_path(acme_binary());
     let mut recovery = recovery_commands(&left, &config, &acme);
+    // After the reload, or it finds that HTTPS does not work.
+    if parts.needs_ssl_again {
+        recovery.push(ssl_command(&own_command(), &config.site_name));
+    }
     recovery.extend_from_slice(setup.as_ref().map_or(&[], EndedSetup::recovery));
     Err(error
         .with_recovery(recovery)
@@ -322,8 +340,8 @@ fn with_lost_logins(mut output: CommandOutput, setup: Option<&EndedSetup>) -> Co
 /// The parts of an `update` that change something. A trait, so that the tests
 /// can let each of them end in any way.
 trait UpdateParts {
-    /// Runs a requested step.
-    fn run_step(&mut self, step: &UpdateStep) -> StepOutcome;
+    /// Runs a requested step. `records`: of everything before it.
+    fn run_step(&mut self, step: &UpdateStep, records: &Records) -> StepOutcome;
     /// Applies the changes of the Nginx config, and records a failure
     /// ([`finish_update`]).
     fn finish_nginx(&mut self, records: &mut Records) -> NginxApply;
@@ -341,8 +359,19 @@ trait UpdateParts {
 /// * `steps` - The requested steps, from [`UpdateStep::requested`].
 /// * `records` - Gets a record per part that applies.
 fn run_parts(parts: &mut impl UpdateParts, steps: &[UpdateStep], records: &mut Records) {
-    run_steps(steps, records, |step| parts.run_step(step));
+    // Anybody who asks for `install.php` between `--wp` and `--setup` can become the
+    // administrator: nothing that takes time may come in between. So everything about
+    // Nginx, which can take minutes, comes first.
+    let split = steps
+        .iter()
+        .take_while(|step| step.changes_config())
+        .count();
+    let (of_nginx, others) = steps.split_at(split);
+    run_steps(of_nginx, records, |step, before| {
+        parts.run_step(step, before)
+    });
     let apply = parts.finish_nginx(records);
+    run_steps(others, records, |step, before| parts.run_step(step, before));
     let urls = parts.switch_urls(records, apply);
     record(records, UpdatePart::WordpressUrls, urls);
     let setup = parts.run_setup(records, apply);
@@ -358,11 +387,11 @@ fn run_parts(parts: &mut impl UpdateParts, steps: &[UpdateStep], records: &mut R
 ///
 /// * `steps` - The requested steps, in execution order.
 /// * `records` - Gets one record per step.
-/// * `run` - Runs one step.
+/// * `run` - Runs one step; also gets the records so far.
 fn run_steps(
     steps: &[UpdateStep],
     records: &mut Records,
-    mut run: impl FnMut(&UpdateStep) -> StepOutcome,
+    mut run: impl FnMut(&UpdateStep, &Records) -> StepOutcome,
 ) {
     for step in steps {
         let php_failed = records.php().is_some_and(StepOutcome::is_missing);
@@ -372,7 +401,7 @@ fn run_steps(
             );
             StepOutcome::Skipped
         } else {
-            run(step)
+            run(step, records)
         };
         record(records, UpdatePart::Step(step.clone()), Some(outcome));
     }
@@ -393,6 +422,9 @@ fn record(records: &mut Records, part: UpdatePart, outcome: Option<StepOutcome>)
     }
 }
 
+/// Why `--wp --setup` adds no WordPress after a failure.
+const NOBODY_WOULD_FINISH: &str = "✗ Skipping WordPress: an earlier step failed, so --setup would not finish its installation, and anybody could.";
+
 /// The parts as they really are.
 struct SiteUpdate<'a> {
     /// The site being updated (built with SSL for `--ssl`, and with the
@@ -411,17 +443,34 @@ struct SiteUpdate<'a> {
     login: LoginOutput,
     /// The setup once it ended, for the report.
     ended_setup: Option<EndedSetup>,
-    /// acme.sh did not track the site before the `Ssl` step ran it.
-    new_registration: bool,
+    /// The acme.sh registrations from before the `Ssl` step ran it; `None`: it did
+    /// not run.
+    registrations: Option<EarlierRegistrations>,
+    /// The challenge locations that the `Ssl` step added.
+    locations: AddedLocations,
+    /// See [`needs_ssl_again`].
+    needs_ssl_again: bool,
 }
 
 impl UpdateParts for SiteUpdate<'_> {
-    fn run_step(&mut self, step: &UpdateStep) -> StepOutcome {
+    fn run_step(&mut self, step: &UpdateStep, records: &Records) -> StepOutcome {
         let changed = match step {
             UpdateStep::Php(version) => {
                 update_with_php(self.config, *version, validate_nginx_configuration)
             }
-            UpdateStep::WordPress(url) => self.add_wordpress(url).map(|()| true),
+            UpdateStep::WordPress(url) => {
+                if let Err(error) = refuse_existing_wordpress(self.config) {
+                    return StepOutcome::Failed(error);
+                }
+                if self.setup.is_some() && records.any_missing() {
+                    error_line(NOBODY_WOULD_FINISH);
+                    return StepOutcome::Skipped;
+                }
+                // Before the files are there: it can take a while if HTTPS does not work.
+                let serves_https = || check_https_now(self.config).is_ok();
+                let next = self.next.with_https_if(serves_https);
+                update_with_wordpress(&Host, self.config, next, url).map(|()| true)
+            }
             UpdateStep::Ssl => self.add_ssl().map(|()| true),
         };
         match changed {
@@ -433,7 +482,22 @@ impl UpdateParts for SiteUpdate<'_> {
 
     fn finish_nginx(&mut self, records: &mut Records) -> NginxApply {
         let reload = self.url_switch.reload();
-        finish_update(&Host, self.config, self.pre_update_config, reload, records)
+        let site_root = &self.config.root;
+        let fallback = self.locations.fallback(self.pre_update_config, site_root);
+        // The hints of a skipped setup have a command that does it, too.
+        let ssl_rerun = self
+            .setup
+            .is_none()
+            .then(|| ssl_command("sudo e2sp", &self.config.site_name));
+        let ssl_rerun = ssl_rerun.as_deref();
+        let apply = finish_update(&Host, self.config, &fallback, reload, ssl_rerun, records);
+        self.needs_ssl_again = needs_ssl_again(records, apply);
+        if has_new_https(records, apply) {
+            settle_renewals(self.config);
+        } else if apply.succeeded() && self.url_switch.had_https() {
+            settle_left_over(self.config);
+        }
+        apply
     }
 
     fn switch_urls(&mut self, records: &Records, apply: NginxApply) -> Option<StepOutcome> {
@@ -452,29 +516,36 @@ impl UpdateParts for SiteUpdate<'_> {
 }
 
 impl SiteUpdate<'_> {
-    /// The `--wp` step.
-    ///
-    /// # Errors
-    ///
-    /// Already reported: [`refuse_existing_wordpress`],
-    /// [`update_with_wordpress`].
-    fn add_wordpress(&self, url: &DownloadUrl) -> Result<(), StepError> {
-        refuse_existing_wordpress(self.config)?;
-        update_with_wordpress(&Host, self.config, self.next, url)
-    }
-
     /// The `--ssl` step.
     ///
     /// # Errors
     ///
     /// Already reported: [`UrlSwitch::allow_ssl_step`], [`check_ssl_fits`],
-    /// [`update_with_ssl`].
+    /// [`serve_challenges`], [`update_with_ssl`].
     fn add_ssl(&mut self) -> Result<(), StepError> {
         self.url_switch.allow_ssl_step(self.config)?;
-        let registered_before = check_ssl_fits(&Host, self.config)?;
-        self.new_registration = !registered_before;
-        update_with_ssl(&Host, self.config, registered_before)
+        let before = check_ssl_fits(&Host, self.config)?;
+        let locations = &mut self.locations;
+        serve_challenges(&Host, self.config, locations)?;
+        let before = self.registrations.insert(before);
+        update_with_ssl(&Host, self.config, before, locations)
     }
+}
+
+/// The command that finishes what an earlier `--ssl` could not (pure).
+///
+/// # Arguments
+///
+/// * `e2sp` - How to start this program.
+/// * `site_name` - The site, a valid name.
+fn ssl_command(e2sp: &str, site_name: &str) -> String {
+    format!("{e2sp} update {site_name} --ssl")
+}
+
+/// Whether Nginx runs an HTTPS block of this update (pure). From then on nothing takes
+/// the config back.
+fn has_new_https(records: &Records, apply: NginxApply) -> bool {
+    apply == NginxApply::Reloaded && records.ssl() == Some(StepOutcome::Changed)
 }
 
 /// Prints the update's final status line and returns its outcome, without the
@@ -555,17 +626,20 @@ fn ssl_dir_referenced(nginx_config: &NginxConfig) -> bool {
 /// # Arguments
 ///
 /// * `nginx_config` - The updated site.
-/// * `new_registration` - acme.sh did not track the site before this run.
+/// * `new` - The site's acme.sh registrations that this run made; `None`: it did not
+///   ask acme.sh for a certificate.
 ///
 /// # Returns
 ///
 /// The certificate is left out while the config refers to it: acme.sh must go
 /// on renewing it then.
-fn removable(nginx_config: &NginxConfig, new_registration: bool) -> Vec<Left> {
+fn removable(nginx_config: &NginxConfig, new: Option<&[&AcmeDir]>) -> Vec<Left> {
     let mut removable = vec![Left::Database(create_db_name(&nginx_config.site_name))];
-    if !ssl_dir_referenced(nginx_config) {
+    if let Some(new) = new
+        && !ssl_dir_referenced(nginx_config)
+    {
         removable.push(Left::SslDirectory);
-        removable.extend(new_registration.then_some(Left::AcmeRegistration));
+        removable.extend(new.iter().map(|dir| Left::AcmeRegistration(dir.key_type)));
     }
     removable
 }
@@ -713,6 +787,7 @@ mod tests {
     use crate::cli::update_steps::{FAILED, LEFT_MODIFIED, ver, wp_step};
     use crate::nginx::conf_scan::config_references_path;
     use crate::test_support::{e2e_image_or_skip, root_test_lock};
+    use crate::utils::acme_dir::KeyType;
     use crate::utils::diag;
     use tempfile::TempDir;
 
@@ -797,7 +872,7 @@ mod tests {
     ) -> (Vec<StepOutcome>, Vec<UpdateStep>, Vec<String>) {
         let mut ran = Vec::new();
         let mut records = Records::default();
-        run_steps(steps, &mut records, |step| {
+        run_steps(steps, &mut records, |step, _| {
             ran.push(step.clone());
             stub(step)
         });
@@ -823,7 +898,7 @@ mod tests {
                 UpdateStep::Php(_) => php_failure,
                 _ => StepOutcome::Changed,
             });
-            let expected = [php_failure, StepOutcome::Changed, StepOutcome::Skipped];
+            let expected = [php_failure, StepOutcome::Skipped, StepOutcome::Changed];
             assert_eq!(outcomes, expected);
             assert_eq!(ran, vec![UpdateStep::Php(ver("8.3")), wp_step()]);
             assert_eq!(skips.len(), 1);
@@ -840,6 +915,28 @@ mod tests {
         assert_eq!(skips.len(), 0);
     }
 
+    /// A registration must not be moved for a config that Nginx does not run.
+    #[test]
+    fn https_is_new_only_if_nginx_has_loaded_it() {
+        use NginxApply::*;
+        let ssl = |outcome| Records::of(&[UpdateStep::Ssl], &[outcome]);
+        let changed = ssl(StepOutcome::Changed);
+        assert!(has_new_https(&changed, Reloaded));
+        for apply in [
+            NotNeeded,
+            CheckFailed,
+            ReloadFailed,
+            Restored,
+            RestoreFailed,
+        ] {
+            assert!(!has_new_https(&changed, apply), "{apply:?}");
+        }
+        for outcome in [StepOutcome::Unchanged, StepOutcome::Undone, FAILED] {
+            assert!(!has_new_https(&ssl(outcome), Reloaded), "{outcome:?}");
+        }
+        assert!(!has_new_https(&Records::default(), Reloaded));
+    }
+
     /// Parts that end as given. Each prints one error line with its name.
     struct FakeParts {
         /// How every step ends.
@@ -852,15 +949,19 @@ mod tests {
         setup: Option<StepOutcome>,
         /// What the switch and the setup were told: number of records, Nginx.
         told: Vec<(usize, NginxApply)>,
+        /// The parts in the order in which they ran.
+        ran: Vec<String>,
     }
 
     impl UpdateParts for FakeParts {
-        fn run_step(&mut self, step: &UpdateStep) -> StepOutcome {
+        fn run_step(&mut self, step: &UpdateStep, _: &Records) -> StepOutcome {
+            self.ran.push(step.flag());
             error_line(&format!("✗ {}", step.flag()));
             self.step
         }
 
         fn finish_nginx(&mut self, records: &mut Records) -> NginxApply {
+            self.ran.push("nginx".into());
             if !self.nginx.succeeded() {
                 let error = StepError::partial(ErrorCode::NginxReloadFailed);
                 let lines = vec!["✗ nginx".to_string()];
@@ -871,12 +972,14 @@ mod tests {
 
         fn switch_urls(&mut self, records: &Records, apply: NginxApply) -> Option<StepOutcome> {
             self.told.push((records.iter().count(), apply));
+            self.ran.push("urls".into());
             error_line("✗ urls");
             self.urls
         }
 
         fn run_setup(&mut self, records: &Records, apply: NginxApply) -> Option<StepOutcome> {
             self.told.push((records.iter().count(), apply));
+            self.ran.push("setup".into());
             error_line("✗ setup");
             self.setup
         }
@@ -890,7 +993,21 @@ mod tests {
             urls: None,
             setup: None,
             told: vec![],
+            ran: vec![],
         }
+    }
+
+    /// Between the files of WordPress and its setup anybody could install it, so
+    /// nothing about Nginx comes there.
+    #[test]
+    fn wordpress_comes_after_everything_about_nginx() {
+        let mut parts = parts();
+        let steps = UpdateStep::requested(Some(DownloadUrl::default()), true, Some(ver("8.3")));
+        run_parts(&mut parts, &steps, &mut Records::default());
+        // No URLs are switched with `--setup`.
+        let expected = ["--php 8.3", "--ssl", "nginx", "--wp", "urls", "setup"];
+        assert_eq!(parts.ran, expected);
+        take_error_lines();
     }
 
     /// The outcome of `update --ssl` with `parts`.
@@ -1098,15 +1215,19 @@ mod tests {
         let config = config_in(tmp.path());
         let write = |text: &str| fs::write(&config.nginx_config_file_path, text).unwrap();
         let database = || Left::Database("wp_example_com".into());
+        let [_, new] = &AcmeDir::both(tmp.path(), "example.com");
         // Unreadable: nobody knows.
-        assert_eq!(removable(&config, true), [database()]);
+        assert_eq!(removable(&config, Some(&[new])), [database()]);
         write("# /etc/nginx/ssl/example.com/fullchain.pem");
-        assert_eq!(removable(&config, true), [database()]);
+        assert_eq!(removable(&config, Some(&[new])), [database()]);
         write(ORIGINAL_CONFIG);
+        // acme.sh was not asked for one.
+        assert_eq!(removable(&config, None), [database()]);
         let directory = || Left::SslDirectory;
-        assert_eq!(removable(&config, false), [database(), directory()]);
-        let all = [database(), directory(), Left::AcmeRegistration];
-        assert_eq!(removable(&config, true), all);
+        assert_eq!(removable(&config, Some(&[])), [database(), directory()]);
+        let registration = Left::AcmeRegistration(KeyType::Ecc);
+        let all = [database(), directory(), registration];
+        assert_eq!(removable(&config, Some(&[new])), all);
     }
 
     #[test]
@@ -1176,14 +1297,14 @@ mod tests {
         let both = update_site(site, wordpress(), true, None, None).unwrap_err();
         let file = format!("{}/wp-config.php", config.root);
         let text = [
-            format!("✗ WordPress seems to already exist for site '{site}'. Cannot update."),
-            format!("  Found existing wp-config.php at: {file}"),
             format!(
                 "✗ SSL seems to already exist for site '{site}': certificate files are in '{ssl_root}' but its config has no HTTPS block. Cannot update."
             ),
             format!(
                 "  If they are left over (e.g. kept by a restored update), remove them, then retry: sudo rm -r {ssl_root}"
             ),
+            format!("✗ WordPress seems to already exist for site '{site}'. Cannot update."),
+            format!("  Found existing wp-config.php at: {file}"),
         ];
         let expected = CommandError::new(ErrorCode::UpdateFailed, unchanged, &text.join("\n"));
         assert_eq!(both.with_output(CommandOutput::default()), expected);

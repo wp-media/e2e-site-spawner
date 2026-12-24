@@ -335,6 +335,9 @@ pub(super) fn refuse_existing_wordpress(nginx_config: &NginxConfig) -> Result<()
 pub(super) enum WpNextSteps {
     /// No `--setup`: finish the install in the browser wizard.
     Wizard,
+    /// The same on a site that is served over HTTPS: the wizard stores the URL
+    /// it was opened with.
+    HttpsWizard,
     /// `--setup`: WP-CLI finishes it after the update; the login summary
     /// replaces the wizard hint.
     AutomaticSetup,
@@ -354,25 +357,36 @@ impl WpNextSteps {
         }
     }
 
+    /// The wizard's HTTPS address instead of the other one, if `serves_https` says
+    /// that it works; not asked if no address is printed.
+    pub(super) fn with_https_if(self, serves_https: impl FnOnce() -> bool) -> Self {
+        match self {
+            Self::Wizard if serves_https() => Self::HttpsWizard,
+            other => other,
+        }
+    }
+
     /// Lines printed after the WordPress files are installed (pure).
     ///
     /// # Arguments
     ///
     /// * `site_name` - The updated site.
     fn lines(self, site_name: &str) -> Vec<String> {
-        match self {
-            Self::Wizard => vec![
-                String::new(),
-                "  Next steps:".to_string(),
-                format!("  1. Navigate to http://{site_name} to complete WordPress setup"),
-                "  2. Follow the installation wizard to set up your admin account".to_string(),
-                "  3. Configure your site settings and install themes/plugins as needed"
-                    .to_string(),
-            ],
+        let scheme = match self {
+            Self::Wizard => "http",
+            Self::HttpsWizard => "https",
             Self::AutomaticSetup => {
-                vec!["  WordPress setup (--setup) runs once the update is applied.".to_string()]
+                let text = "  WordPress setup (--setup) runs once the update is applied.";
+                return vec![text.to_string()];
             }
-        }
+        };
+        vec![
+            String::new(),
+            "  Next steps:".to_string(),
+            format!("  1. Navigate to {scheme}://{site_name} to complete WordPress setup"),
+            "  2. Follow the installation wizard to set up your admin account".to_string(),
+            "  3. Configure your site settings and install themes/plugins as needed".to_string(),
+        ]
     }
 
     /// Prints [`WpNextSteps::lines`].
@@ -418,6 +432,17 @@ mod tests {
                 "  3. Configure your site settings and install themes/plugins as needed",
             ]
         );
+    }
+
+    #[test]
+    fn the_wizard_is_opened_over_https_only_if_that_works() {
+        let wizard = WpNextSteps::Wizard;
+        assert_eq!(wizard.with_https_if(|| false), wizard);
+        let https = wizard.with_https_if(|| true);
+        assert!(https.lines("x.com")[2].contains(" https://x.com "));
+        let with_setup = WpNextSteps::AutomaticSetup;
+        let unasked = with_setup.with_https_if(|| panic!("asked"));
+        assert_eq!(unasked, with_setup);
     }
 
     #[test]

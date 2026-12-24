@@ -1,3 +1,4 @@
 <DATE> [notice] <PID>: signal process started
+<DATE> [notice] <PID>: signal process started
 ✗ Failed to create wp-config.php file: Failed to write file: Cannot read wp-config-sample.php: '/var/www/html/golden-wp-steps.e2sp.test/wp-config-sample.php': No such file or directory (os error 2)
 ✗ Site creation failed, reverting changes...

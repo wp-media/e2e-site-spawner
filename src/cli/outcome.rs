@@ -120,6 +120,9 @@ codes! {
         NginxReloadFailed = "nginx_reload_failed",
         /// No certificate was issued or installed.
         SslFailed = "ssl_failed",
+        /// Nginx does not serve the directory in which acme.sh would put the
+        /// challenge files, so no certificate was asked for.
+        ChallengeNotServed = "challenge_not_served",
         /// WordPress was not downloaded or not extracted.
         WordpressDownloadFailed = "wordpress_download_failed",
         /// A step of `--setup` failed.
@@ -216,19 +219,29 @@ codes! {
         /// `update --setup` installs WordPress with an `http` address, as the
         /// site's HTTPS block is not active.
         HttpsBlockInactive = "https_block_inactive",
+        /// acme.sh still writes the challenge files of this registration into the
+        /// site, where local users can redirect them.
+        ChallengeDirExposed = "challenge_dir_exposed",
+        /// Nginx does not serve the directory in which acme.sh puts the challenge
+        /// files of this registration, so its renewals may fail.
+        ChallengeNotServed = "challenge_not_served",
     }
 }
 
 /// What a failed run left behind (`error.state`). Ordered: the greatest of
 /// several states is that of all of them together.
 ///
-/// Four harmless leftovers never count, whatever the command:
+/// Five harmless leftovers never count, whatever the command:
 /// - the shared WP-CLI state directory ([`crate::constants::WP_CLI_STATE_DIR`]),
 ///   which `--setup` creates on first use and nothing removes;
-/// - the public HTTP-01 token in the webroot after an acme.sh that was killed at
-///   its time limit;
-/// - the updated settings (install paths, reload command) of an acme.sh
-///   registration from before the run;
+/// - the directory for HTTP-01 tokens ([`crate::constants::ACME_CHALLENGE_ROOT`]),
+///   which `--ssl` creates on first use and nothing removes; and in it the public
+///   token of an acme.sh that was killed at its time limit;
+/// - an acme.sh registration from before the run: its updated settings (install
+///   paths, reload command), and the locations for challenges that `update --ssl`
+///   has added to an old config, as its renewals may need them;
+/// - the webroot of such a registration, once an `update --ssl` has moved it out of the
+///   site, which is wanted, and another part fails;
 /// - what acme.sh keeps under `/root/.acme.sh` once a failed `--ssl` has
 ///   unregistered the domain: `<site>_ecc/` (key, certificates,
 ///   `<site>.conf.removed`), which a later `--ssl` reuses or replaces, and its

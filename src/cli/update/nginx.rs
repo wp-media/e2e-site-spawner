@@ -41,6 +41,16 @@ impl NginxHost for Host {
     }
 }
 
+/// What the site's config becomes if the result of all steps cannot be used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Fallback {
+    /// The config from before the update, maybe with new challenge locations.
+    pub(super) config: String,
+    /// Whether it has them: an acme.sh registration may need them, so they are not
+    /// undone. Nginx has loaded them already.
+    pub(super) keeps_locations: bool,
+}
+
 /// What [`finish_update`] does with Nginx once every sub-step ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FinalNginxAction {
@@ -81,23 +91,24 @@ impl FinalNginxAction {
     }
 }
 
-/// What the running Nginx may have loaded when an update restores the
-/// pre-update config without a reload of its own.
+/// What the running Nginx may have loaded when an update writes the [`Fallback`]
+/// without a reload of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RunningNginx {
-    /// The site's pre-update config: nothing reloaded Nginx since.
+    /// The site's pre-update config, maybe with new challenge locations: nothing
+    /// else was loaded since.
     PreUpdate,
-    /// Possibly the new PHP version: acme.sh reloads Nginx when it installs
-    /// the certificate, after the PHP step wrote its change.
+    /// Possibly the new PHP version: after the PHP step wrote its change, the
+    /// `--ssl` step reloads Nginx if it adds challenge locations, and acme.sh does
+    /// when it installs the certificate.
     MaybeNewPhp,
 }
 
 impl RunningNginx {
     /// Derives it from the steps (pure).
     ///
-    /// "Maybe", because a failed SSL step does not tell whether acme.sh got
-    /// as far as its reload. An SSL step refused as already present never
-    /// ran acme.sh.
+    /// "Maybe", because a failed SSL step does not tell whether it got as far as
+    /// a reload. One refused as already present did not.
     ///
     /// # Arguments
     ///
@@ -108,41 +119,62 @@ impl RunningNginx {
             records.php(),
             Some(StepOutcome::Changed | StepOutcome::Undone)
         );
-        let acme_may_have_run = match records.ssl() {
+        let ssl_may_have_reloaded = match records.ssl() {
             None | Some(StepOutcome::Unchanged | StepOutcome::Skipped) => false,
             Some(StepOutcome::Failed(error)) => error.failure != StepFailure::AlreadyPresent,
             Some(StepOutcome::Changed | StepOutcome::Undone) => true,
         };
-        if php_written && acme_may_have_run {
+        if php_written && ssl_may_have_reloaded {
             Self::MaybeNewPhp
         } else {
             Self::PreUpdate
         }
     }
 
-    /// What to tell once the pre-update config is back on disk (pure).
-    fn restored_lines(self) -> &'static [&'static str] {
-        match self {
-            Self::PreUpdate => &[
+    /// What to tell once the fallback is on the disk (pure).
+    ///
+    /// # Arguments
+    ///
+    /// * `keeps_locations` - See [`Fallback`].
+    fn restored_lines(self, keeps_locations: bool) -> &'static [&'static str] {
+        match (self, keeps_locations) {
+            (Self::PreUpdate, false) => &[
                 "  Nginx was not reloaded; all Nginx changes of this update were undone.",
                 FILES_KEPT,
             ],
-            Self::MaybeNewPhp => &[
+            (Self::PreUpdate, true) => &[LOCATIONS_KEPT, FILES_KEPT],
+            (Self::MaybeNewPhp, false) => &[
                 "  The config file is back to its pre-update state, but acme.sh may already have reloaded Nginx with the new PHP version.",
-                "  Once the Nginx configuration is valid, run: sudo nginx -t && sudo systemctl reload nginx",
+                RELOAD_LATER,
+                FILES_KEPT,
+            ],
+            (Self::MaybeNewPhp, true) => &[
+                LOCATIONS_KEPT,
+                "  Nginx has already been reloaded with the new PHP version.",
+                RELOAD_LATER,
                 FILES_KEPT,
             ],
         }
     }
 
-    /// What to tell when the pre-update config could not be restored (pure).
-    fn restore_failed_lines(self) -> [&'static str; 2] {
-        let running = match self {
-            Self::PreUpdate => {
+    /// What to tell when the fallback could not be written (pure).
+    ///
+    /// # Arguments
+    ///
+    /// * `keeps_locations` - See [`Fallback`].
+    fn restore_failed_lines(self, keeps_locations: bool) -> [&'static str; 2] {
+        let running = match (self, keeps_locations) {
+            (Self::PreUpdate, false) => {
                 "  Nginx was not reloaded and still runs the pre-update configuration."
             }
-            Self::MaybeNewPhp => {
+            (Self::PreUpdate, true) => {
+                "  Nginx still runs the pre-update configuration, with new lines for ACME challenges."
+            }
+            (Self::MaybeNewPhp, false) => {
                 "  acme.sh may already have reloaded Nginx with the new PHP version; the rest of this update is not live."
+            }
+            (Self::MaybeNewPhp, true) => {
+                "  Nginx has already been reloaded with the new PHP version and new lines for ACME challenges; the rest of this update is not live."
             }
         };
         [
@@ -151,6 +183,13 @@ impl RunningNginx {
         ]
     }
 }
+
+/// What a restore leaves in the config, see [`Fallback`].
+const LOCATIONS_KEPT: &str = "  All Nginx changes of this update were undone, except the lines for ACME challenges: acme.sh may need them to renew a certificate.";
+
+/// How to finish a restore after which Nginx may run something else.
+const RELOAD_LATER: &str =
+    "  Once the Nginx configuration is valid, run: sudo nginx -t && sudo systemctl reload nginx";
 
 /// Whether Nginx may run the new PHP version although the config was restored
 /// (pure).
@@ -165,8 +204,7 @@ pub(super) fn may_run_undone_php(records: &Records) -> bool {
 
 /// Which files outlive a restore of the pre-update config. A failed step
 /// cleans up after itself and reports what it could not remove.
-const FILES_KEPT: &str =
-    "  Files the successful steps created (certificates, WordPress) were kept.";
+const FILES_KEPT: &str = "  Files the successful steps created (certificates) were kept.";
 
 /// The code of the final Nginx result, if that is a failure (pure).
 fn nginx_code(apply: NginxApply) -> Option<ErrorCode> {
@@ -203,8 +241,10 @@ fn nginx_state(apply: NginxApply, running: RunningNginx) -> SiteState {
 ///
 /// * `host` - Runs nginx.
 /// * `nginx_config` - The updated site.
-/// * `pre_update_config` - The site's Nginx config before any step ran.
+/// * `fallback` - What the config becomes if the result cannot be used.
 /// * `reload` - See [`FinalNginxAction::after`].
+/// * `ssl_rerun` - The command that finishes `--ssl` after a failed reload
+///   ([`needs_ssl_again`]); `None` if somebody else prints it.
 /// * `records` - Of the steps; see [`record_result`] for what is added.
 ///
 /// # Returns
@@ -213,8 +253,9 @@ fn nginx_state(apply: NginxApply, running: RunningNginx) -> SiteState {
 pub(super) fn finish_update(
     host: &impl NginxHost,
     nginx_config: &NginxConfig,
-    pre_update_config: &str,
+    fallback: &Fallback,
     reload: Reload,
+    ssl_rerun: Option<&str>,
     records: &mut Records,
 ) -> NginxApply {
     let running = RunningNginx::after_steps(records);
@@ -227,18 +268,33 @@ pub(super) fn finish_update(
         }
         FinalNginxAction::ApplyChanges => {
             if records.config_changed() {
-                apply_nginx_changes(host, nginx_config, pre_update_config, running)
+                apply_nginx_changes(host, nginx_config, fallback, running)
             } else {
                 reload_unchanged(host, &problem)
             }
         }
-        FinalNginxAction::RestorePreUpdate => {
-            retry_pre_update_restore(nginx_config, pre_update_config, running)
-        }
+        FinalNginxAction::RestorePreUpdate => retry_restore(nginx_config, fallback, running),
     };
+    if let Some(command) = ssl_rerun.filter(|_| needs_ssl_again(records, apply)) {
+        error_line(&format!(
+            "  Then finish the renewals of the certificate: {command}"
+        ));
+    }
     record_result(records, apply, running, take_error_lines());
     records.add_undone(take_undone());
     apply
+}
+
+/// Whether `--ssl` must be repeated once Nginx is reloaded (pure): the HTTPS block is
+/// written, but Nginx did not load it, so nobody could check how acme.sh renews the
+/// certificate, or move an earlier registration out of the site.
+///
+/// # Arguments
+///
+/// * `records` - Of the steps.
+/// * `apply` - Where Nginx was left.
+pub(super) fn needs_ssl_again(records: &Records, apply: NginxApply) -> bool {
+    apply == NginxApply::ReloadFailed && records.ssl() == Some(StepOutcome::Changed)
 }
 
 /// What it means if Nginx cannot load a config that no step changed (pure).
@@ -357,37 +413,33 @@ fn record_result(
     }
 }
 
-/// Second chance for a step whose own restore failed: writes
-/// `pre_update_config` back without reloading.
+/// Second chance for a step whose own restore failed: writes the fallback without
+/// reloading.
 ///
-/// This undoes every change of this update to the config file; files the
-/// steps created are kept.
+/// This undoes every change of this update to the config file, maybe but for its
+/// challenge locations; files the steps created are kept.
 ///
 /// # Arguments
 ///
 /// * `nginx_config` - The updated site.
-/// * `pre_update_config` - The site's Nginx config before any step ran.
+/// * `fallback` - See [`finish_update`].
 /// * `running` - What Nginx may run by now, for the messages.
 ///
 /// # Returns
 ///
 /// [`NginxApply::Restored`], or [`NginxApply::RestoreFailed`] when the retry
 /// failed too (reported as CRITICAL, with recovery steps).
-fn retry_pre_update_restore(
+fn retry_restore(
     nginx_config: &NginxConfig,
-    pre_update_config: &str,
+    fallback: &Fallback,
     running: RunningNginx,
 ) -> NginxApply {
     error_line("✗ A failed step left the Nginx config modified; restoring its pre-update state.");
-    NginxApply::after_restore(restore_pre_update_config(
-        nginx_config,
-        pre_update_config,
-        running,
-    ))
+    restore_fallback(nginx_config, fallback, running)
 }
 
-/// Restores the pre-update config without reloading Nginx and tells the
-/// operator where that leaves the server.
+/// Writes the fallback without reloading Nginx and tells the operator where that
+/// leaves the server.
 ///
 /// Shared by every path that must undo an update's combined Nginx changes,
 /// so the recovery guidance stays identical.
@@ -395,41 +447,39 @@ fn retry_pre_update_restore(
 /// # Arguments
 ///
 /// * `nginx_config` - The updated site.
-/// * `pre_update_config` - The site's Nginx config before any step ran.
+/// * `fallback` - See [`finish_update`].
 /// * `running` - What Nginx may run by now; selects the messages.
 ///
 /// # Returns
 ///
-/// * `Ok(())` - The config is back to its pre-update contents
-/// * `Err(())` - The restore failed (reported as CRITICAL, with recovery
-///   steps)
-fn restore_pre_update_config(
+/// See [`retry_restore`].
+fn restore_fallback(
     nginx_config: &NginxConfig,
-    pre_update_config: &str,
+    fallback: &Fallback,
     running: RunningNginx,
-) -> Result<(), ()> {
-    let restored = restore_nginx_config(nginx_config, pre_update_config);
+) -> NginxApply {
+    let restored = restore_nginx_config(nginx_config, &fallback.config);
     let lines = match restored {
-        Ok(()) => running.restored_lines(),
-        Err(()) => &running.restore_failed_lines(),
+        Ok(()) => running.restored_lines(fallback.keeps_locations),
+        Err(()) => &running.restore_failed_lines(fallback.keeps_locations),
     };
     for line in lines {
         error_line(line);
     }
-    restored
+    NginxApply::after_restore(restored)
 }
 
 /// Validates the combined Nginx configuration and reloads Nginx.
 ///
-/// On validation failure the site's config is restored to
-/// `pre_update_config` and Nginx is not reloaded; files the successful steps
-/// created (certificates, WordPress files) are kept.
+/// On validation failure the site's config becomes the fallback and Nginx is not
+/// reloaded; files the successful steps created (certificates) are
+/// kept.
 ///
 /// # Arguments
 ///
 /// * `host` - Runs nginx.
 /// * `nginx_config` - The updated site.
-/// * `pre_update_config` - The site's Nginx config before any step ran.
+/// * `fallback` - See [`finish_update`].
 /// * `running` - What Nginx may run by now, for the messages of a restore.
 ///
 /// # Returns
@@ -440,7 +490,7 @@ fn restore_pre_update_config(
 fn apply_nginx_changes(
     host: &impl NginxHost,
     nginx_config: &NginxConfig,
-    pre_update_config: &str,
+    fallback: &Fallback,
     running: RunningNginx,
 ) -> NginxApply {
     // Each step validates its own edit; this gates the combined result of all steps
@@ -448,11 +498,7 @@ fn apply_nginx_changes(
         error_line("✗ Nginx configuration validation failed after updating; not reloading.");
         error_line(&format!("Nginx error: \n{e}"));
         // Reported (with recovery steps) either way; the update fails regardless
-        return NginxApply::after_restore(restore_pre_update_config(
-            nginx_config,
-            pre_update_config,
-            running,
-        ));
+        return restore_fallback(nginx_config, fallback, running);
     }
     reload_checked(host)
 }
@@ -632,25 +678,41 @@ mod tests {
     fn test_running_nginx_lines_claim_only_what_is_known() {
         let old = RunningNginx::PreUpdate;
         assert_eq!(
-            old.restored_lines(),
+            old.restored_lines(false),
             [
                 "  Nginx was not reloaded; all Nginx changes of this update were undone.",
-                "  Files the successful steps created (certificates, WordPress) were kept.",
+                "  Files the successful steps created (certificates) were kept.",
             ]
         );
-        assert!(old.restore_failed_lines()[0].contains("still runs the pre-update"));
+        assert!(old.restore_failed_lines(false)[0].contains("still runs the pre-update"));
 
         let new_php = RunningNginx::MaybeNewPhp;
-        let restored = new_php.restored_lines();
+        let restored = new_php.restored_lines(false);
         assert!(restored[0].contains("acme.sh may already have reloaded Nginx"));
         assert!(restored[1].ends_with("run: sudo nginx -t && sudo systemctl reload nginx"));
-        assert_eq!(restored[2], old.restored_lines()[1]);
-        let failed = new_php.restore_failed_lines();
+        assert_eq!(restored[2], old.restored_lines(false)[1]);
+        let failed = new_php.restore_failed_lines(false);
         assert!(failed[0].contains("acme.sh may already have reloaded Nginx"));
-        assert_eq!(failed[1], old.restore_failed_lines()[1]);
+        assert_eq!(failed[1], old.restore_failed_lines(false)[1]);
         for line in restored.iter().chain(&failed) {
             assert!(!line.contains("was not reloaded"), "{line}");
             assert!(!line.contains("still runs"), "{line}");
+        }
+    }
+
+    /// Challenge locations that stay are named, and what they made Nginx load.
+    #[test]
+    fn lines_about_kept_locations_do_not_say_that_all_is_undone() {
+        let (old, new_php) = (RunningNginx::PreUpdate, RunningNginx::MaybeNewPhp);
+        assert_eq!(old.restored_lines(true), [LOCATIONS_KEPT, FILES_KEPT]);
+        let restored = new_php.restored_lines(true);
+        assert_eq!(restored[0], LOCATIONS_KEPT);
+        assert!(restored[1].contains("already been reloaded with the new PHP version"));
+        assert_eq!(restored[2..], [RELOAD_LATER, FILES_KEPT]);
+        for running in [old, new_php] {
+            let lines = running.restore_failed_lines(true);
+            assert!(lines[0].contains("new lines for ACME challenges"));
+            assert_eq!(lines[1], running.restore_failed_lines(false)[1]);
         }
     }
 
@@ -770,6 +832,23 @@ mod tests {
         assert_eq!(error.map(|e| e.state), Some(SiteState::Partial));
     }
 
+    /// The config that a step could not restore is tried again, and may work now.
+    #[test]
+    fn a_config_left_modified_is_restored_at_the_end() {
+        let host = FakeNginx {
+            check: Ok(()),
+            reload: Ok(()),
+        };
+        for (writable, apply, content) in [
+            (true, Restored, ORIGINAL_CONFIG),
+            (false, RestoreFailed, "changed"),
+        ] {
+            let (ended, records, on_disk) = finish_after(LEFT_MODIFIED, &host, writable);
+            assert_eq!((ended, &*on_disk), (apply, content));
+            assert_eq!(records.iter().count(), 1);
+        }
+    }
+
     /// nginx, as one test wants it.
     struct FakeNginx {
         /// Answer to [`NginxHost::check`].
@@ -800,9 +879,26 @@ mod tests {
         }
     }
 
+    /// A [`Fallback`] to this config, without new locations.
+    fn fallback(config: &str) -> Fallback {
+        Fallback {
+            config: config.to_string(),
+            keeps_locations: false,
+        }
+    }
+
     /// [`finish_update`] after a `--php` step that changed the config: the
     /// result, the records, and the config on the disk.
     fn finish(host: &FakeNginx, writable: bool) -> (NginxApply, Records, String) {
+        finish_after(Changed, host, writable)
+    }
+
+    /// [`finish`] after a `--php` step with another `outcome`.
+    fn finish_after(
+        outcome: StepOutcome,
+        host: &FakeNginx,
+        writable: bool,
+    ) -> (NginxApply, Records, String) {
         let tmp = nginx_writable_tmp();
         let conf_d = tmp.path().join("conf.d");
         fs::create_dir(&conf_d).unwrap();
@@ -812,13 +908,14 @@ mod tests {
         if !writable {
             config.nginx_config_file_path = format!("{on_disk}/missing");
         }
-        let mut records = Records::of(&[UpdateStep::Php(ver("8.3"))], &[Changed]);
+        let mut records = Records::of(&[UpdateStep::Php(ver("8.3"))], &[outcome]);
         take_undone(); // Of another test, if all run in one thread.
         let apply = finish_update(
             host,
             &config,
-            ORIGINAL_CONFIG,
+            &fallback(ORIGINAL_CONFIG),
             Reload::Quietly,
+            None,
             &mut records,
         );
         assert_eq!(
@@ -836,7 +933,7 @@ mod tests {
         let tmp = nginx_writable_tmp();
         let config = config_in(tmp.path());
         fs::write(&config.nginx_config_file_path, "on disk").unwrap();
-        let apply = finish_update(host, &config, "before", reload, records);
+        let apply = finish_update(host, &config, &fallback("before"), reload, None, records);
         let on_disk = fs::read_to_string(&config.nginx_config_file_path).unwrap();
         assert_eq!(on_disk, "on disk");
         assert_eq!(take_error_lines(), [""; 0]);
@@ -898,6 +995,51 @@ mod tests {
         );
     }
 
+    /// Else nobody would move an earlier registration out of the site.
+    #[test]
+    fn a_failed_reload_after_a_new_https_block_tells_to_repeat_ssl() {
+        let tmp = nginx_writable_tmp();
+        let config = config_in(tmp.path());
+        fs::write(&config.nginx_config_file_path, "changed").unwrap();
+        for (ssl, works, command, expected) in [
+            (
+                Changed,
+                false,
+                Some("sudo e2sp update x --ssl"),
+                (true, true),
+            ),
+            // The setup prints its own.
+            (Changed, false, None, (true, false)),
+            (
+                Changed,
+                true,
+                Some("sudo e2sp update x --ssl"),
+                (false, false),
+            ),
+            (
+                Unchanged,
+                false,
+                Some("sudo e2sp update x --ssl"),
+                (false, false),
+            ),
+        ] {
+            let host = FakeNginx {
+                check: Ok(()),
+                reload: if works { Ok(()) } else { Err(refused()) },
+            };
+            let steps = [UpdateStep::Php(ver("8.3")), UpdateStep::Ssl];
+            let mut records = Records::of(&steps, &[Changed, ssl]);
+            let fallback = fallback("before");
+            let quietly = Reload::Quietly;
+            let apply = finish_update(&host, &config, &fallback, quietly, command, &mut records);
+            let told = records.failures().any(|(record, _)| {
+                let last = record.lines.last().unwrap();
+                last.ends_with("certificate: sudo e2sp update x --ssl")
+            });
+            assert_eq!((needs_ssl_again(&records, apply), told), expected);
+        }
+    }
+
     /// Nothing to change: success only if Nginx runs what is on the disk. The
     /// config is not touched, whatever fails.
     #[test]
@@ -926,7 +1068,14 @@ mod tests {
             let mut records = Records::of(&[UpdateStep::Php(ver("8.3"))], &[Unchanged]);
             let host = FakeNginx { check, reload };
             let quietly = Reload::Quietly;
-            let apply = finish_update(&host, &config, "before", quietly, &mut records);
+            let apply = finish_update(
+                &host,
+                &config,
+                &fallback("before"),
+                quietly,
+                None,
+                &mut records,
+            );
             assert_eq!(apply, expected);
             let on_disk = fs::read_to_string(&config.nginx_config_file_path).unwrap();
             assert_eq!(on_disk, "on disk");

@@ -50,16 +50,17 @@ Every field listed in this contract is always present; "no value" is `null` or `
 | `code` | string | Stable, see [codes](#codes) |
 | `message` | string | One line for people |
 | `details` | string array | More lines for people |
-| `state` | string | `unchanged`: this run changed nothing. `rolled_back`: it changed something, and all of it is undone. `partial`: a change remains (wanted or not), or e2sp cannot prove otherwise. **When in doubt: `partial`**. Four harmless leftovers never count: see below |
+| `state` | string | `unchanged`: this run changed nothing. `rolled_back`: it changed something, and all of it is undone. `partial`: a change remains (wanted or not), or e2sp cannot prove otherwise. **When in doubt: `partial`**. Five harmless leftovers never count: see below |
 | `recovery` | string array | Shell commands, to run as root in order, that finish or undo **only what this run touched** (one exception: the invariant below). `[]`: nothing to run, or a person must look |
 | `rollback` | array or null | `[{step, ok, message}]` in execution order; `null` when no rollback ran |
 
-**Not counted in `state` (decided):** `unchanged` and `rolled_back` ignore exactly these four harmless leftovers:
+**Not counted in `state` (decided):** `unchanged` and `rolled_back` ignore exactly these five harmless leftovers:
 
 1. the shared WP-CLI state directory (`/var/cache/e2sp/wp-cli`), which `--setup` creates on first use and nothing removes;
-2. the HTTP-01 token in `<webroot>/.well-known/acme-challenge/` after an acme.sh that was killed at its time limit: public by design, and only acme.sh knows its name;
-3. the settings of an acme.sh registration from before the run (install paths, reload command), which a failed `--ssl` has updated;
-4. what acme.sh keeps under `/root/.acme.sh` once a failed `--ssl` (`spawn` or `update`) has unregistered the domain: `<site>_ecc/` (key, certificates, `<site>.conf.removed`; no renewals), which a later `--ssl` reuses or replaces, and its account at the CA, made on first use. Same with the real acme.sh 3.1.8.
+2. the root-owned directory for HTTP-01 tokens, `/var/lib/e2sp/acme`, which `--ssl` creates on first use and nothing removes, and the token in its `.well-known/acme-challenge/` after an acme.sh that was killed at its time limit: public by design, and only acme.sh knows its name;
+3. the settings of an acme.sh registration from before the run (install paths, reload command), which a failed `--ssl` has updated. `spawn` puts its webroot back; if that fails, the state is `partial`. `update` keeps it, and with it the challenge locations that it has just added to an old config: its renewals may need them, and without them it would fail silently;
+4. what acme.sh keeps under `/root/.acme.sh` once a failed `--ssl` (`spawn` or `update`) has unregistered the domain: `<site>_ecc/` (key, certificates, `<site>.conf.removed`; no renewals), which a later `--ssl` reuses or replaces, and its account at the CA, made on first use. Same with the real acme.sh 3.1.8;
+5. the webroot of an acme.sh registration from before the run that an `update --ssl` on a site with HTTPS moved from the site directory to `/var/lib/e2sp/acme` (`settle_left_over`), if another part fails then: `update --wp --ssl` on a site that has WordPress is `unchanged`. It is wanted, the config served that directory before, and a repeat has nothing to do; the log says it.
 
 **Invariant: e2sp's rollback and `recovery` never destroy anything this run did not create.** So a failed spawn names its exact leftovers, e.g. `rm -r /var/www/html/<site>`, and never `e2sp delete --force`: that removes everything carrying the name, including an acme.sh registration that existed before. (`delete` itself removes what the user asked for; its recovery may repeat that command.) If others than root can replace the site directory or one above it (open modes of `/var/www/html`), there is no command for it: `rm -r` goes by path, so root would remove whatever they have put there since. A person must look.
 
@@ -341,13 +342,14 @@ The numbers are those of the phases; code and tests refer to them.
 | `database` | ``mysql -e 'DROP DATABASE IF EXISTS `wp_…`'``, then the next row: the grant outlives the database |
 | Grant of a dropped database | `mysql -e '…'`: revokes only if there is a grant. A plain `REVOKE` fails without one, which would stop a script before the reload |
 | Database after an unanswered `CREATE` | none: nothing proves that it is this run's (invariant above); `message` names the way out, after a timeout and a lost connection |
-| `acme_registration` | `<resolved acme.sh path> --remove -d <site>` |
+| `acme_registration` | `<resolved acme.sh path> --remove -d <site>`, with `--ecc` for a certificate with an ECC key (acme.sh's default): without it acme.sh may look in the directory of an RSA one |
+| Webroot of an `acme_registration` from before the run | none: `--remove` would take what is not this run's. The step's `message` has the file and the line to put back |
 | `site_directory`, `ssl_directory`, download directory | `rm -r <path>`; none for a site directory that others can replace (`safe_dir::is_out_of_reach`) |
 | `nginx_config` | `rm /etc/nginx/conf.d/<site>.conf` |
 | `nginx_config` or `nginx_reload` | `nginx -t && nginx -s reload`, always last. Also after a failed config removal: the rollback does not reload then |
 
 - **Lost login (decided):** an error without rollback, `wordpress_setup_failed`, `partial`, no recovery. It exists in human mode only, so code and state never reach a document.
-- **Not counted as left:** acme.sh keeps key and certificate files after `--remove` (reused by the next `spawn --ssl`); an acme.sh registration from before the run (its step is `ok`).
+- **Not counted as left:** acme.sh keeps key and certificate files after `--remove` (reused by the next `spawn --ssl`); an acme.sh registration from before the run (its step is `ok` once it has its webroot back, and comes first, before the config that serves the new webroot goes).
 
 ### J2.2: `spawn --json`
 
@@ -374,13 +376,14 @@ The numbers are those of the phases; code and tests refer to them.
 | Part | Constant | Seconds |
 |---|---|---|
 | Longest single step | `max(ACME_ISSUE_TIMEOUT, WP_CLI_NETWORK_TIMEOUT)` | 900 |
-| Rollback, acme.sh: `--info`, `--remove` | 2 × `ACME_LOCAL_TIMEOUT` | 600 |
+| Rollback, acme.sh: `--remove`, once per kind of key (a run registers one) | 2 × `ACME_LOCAL_TIMEOUT` | 600 |
 | Rollback, database: connect, `DROP`, `REVOKE`, then connect and `KILL` | 5 × `DB_IO_TIMEOUT` (it also limits each connect as a whole) | 600 |
 | Rollback, nginx: `-t`, reload | 2 × `NGINX_TIMEOUT` | 120 |
-| **Sum** | | **2220** |
-| Room for the steps that ran normally | | 180 |
+| Check for challenges, before WordPress | `CHALLENGE_CHECK_TIMEOUT` + 30 | 90 |
+| **Sum** | | **2310** |
+| Room for the steps that ran normally | | 90 |
 
-This is the worst case: a language download that hangs after the database exists. A hung certificate request has no database yet: 900 + 600 + 120 = 1620 s. The non-admin user is one local step (300 s). The rollback also reloads after a *first* reload killed at its limit, but then those 60 s replace the longest step. A run in which every step hits its limit needs about two hours; waiting for that helps nobody. `delete` alone stays below it even if everything hangs: nginx 4 × 60 s, acme.sh 2 × 300 s, MySQL 10 × 120 s (look for leftovers: connect, `SELECT`, connect, `KILL`; drop: the five of the table and a `SELECT`), 2040 s in all.
+This is the worst case: a language download that hangs after the database exists. A hung certificate request has no database yet: 900 + 600 + 120 = 1620 s for `spawn`, 2220 s for `update --ssl` (up to 9 nginx commands and two checks for challenges; also in `constants.rs`). The non-admin user is one local step (300 s). The rollback also reloads after a *first* reload killed at its limit, but then those 60 s replace the longest step. A run in which every step hits its limit needs about two hours; waiting for that helps nobody. `delete` alone stays below it even if everything hangs: nginx 4 × 60 s, acme.sh 3 × 300 s (`--info`, two `--remove`), MySQL 10 × 120 s (look for leftovers: connect, `SELECT`, connect, `KILL`; drop: the five of the table and a `SELECT`), 2340 s in all.
 
 - **Tests of the 60 s nginx limit** overlap on purpose, or their hangs would add up (six runs: 60 s → 6 min). They delete the lock file as soon as a run has it (`let_the_next_run_overlap`), so the next run locks a new file: no switch in e2sp, and it shows why nobody else may delete the file.
 - **Not covered:** see the README. New for callers: two runs of one name no longer collide, but the lock does not reserve a name, so "it was free before my run" proves nothing if another caller may use it too.
@@ -436,7 +439,7 @@ This is the worst case: a language download that hangs after the database exists
 
 ### J5.2: `update --json`
 
-- **One list** (`Records`, `cli::update_steps`), one record per part in execution order. The final nginx action, re-run hints, exit code, error and `steps` come only from it. A retried restore belongs to the step that left the config modified. A replaced `--ssl` step has a record in front of the others: it is decided before them.
+- **One list** (`Records`, `cli::update_steps`), one record per part in execution order: `--php`, `--ssl`, the final nginx action if it failed, `--wp`, the URL switch, `--setup`. Nothing about nginx or acme.sh may come between `--wp` and `--setup`: a WordPress that nobody has installed belongs to whoever opens it first. The final nginx action, re-run hints, exit code, error and `steps` come only from it. A retried restore belongs to the step that left the config modified. A replaced `--ssl` step has a record in front of the others: it is decided before them.
 - **Error text:** `diag::error_line` prints and records. Of a failed setup in human mode only the cause is recorded: the lines after it can hold a password.
 - **What was taken back** is recorded where it happens (`diag::record_undone`: the one function that restores a config, and the removal of the SSL directory, the registration and the database), so the order is that of the run and no caller can forget it. `Records` collects it after each part.
 - **Registration:** if an `ssl` step is undone at the end, the acme.sh registration stays, like the certificates. `recovery` removes both, with the commands of `spawn` (`Left`), but the registration only if there was none before the run (`check_ssl_fits`). An older one now has this run's paths (README).
@@ -454,6 +457,7 @@ This is the worst case: a language download that hangs after the database exists
 | `php` | config cannot be rewritten (`set_php_version`) | `php_undetectable` | unchanged |
 | `php` | `nginx -t` fails after the switch | `nginx_config_failed` | rolled_back; partial if the restore failed |
 | `wordpress` | `wp-config.php` exists | `already_enabled` | unchanged |
+| `wordpress` | `--setup` was given, and a part before it failed: nobody would finish the installation, and anybody could | none: `skipped` | unchanged |
 | `wordpress` | the uploads directory would be created through a symlink | `filesystem_failed` | unchanged |
 | `wordpress` | database exists | `database_exists` | unchanged; partial if it appeared after the check |
 | `wordpress` | database cannot be checked; its name is too long | `database_failed`; `invalid_site_name` | unchanged |
@@ -466,8 +470,11 @@ This is the worst case: a language download that hangs after the database exists
 | `ssl` | SSL directory exists, the config does not refer to it, and no other config uses it, by name or through symlinks (`nginx::dir_use`: `nginx -T`, `conf.d`) | `leftovers_found` | unchanged |
 | `ssl` | the same, but another config uses it, or that cannot be checked: no `rm` is suggested, it would break nginx for the whole host | `files_in_use` | unchanged |
 | `ssl` | registration cannot be checked | `ssl_failed` | unchanged |
+| `ssl` | directory for challenges refused, or config not writable | `filesystem_failed` | unchanged |
+| `ssl` | challenge locations added to an old config, then `nginx -t` or the reload fails | `nginx_config_failed`, `nginx_reload_failed` | rolled_back; partial if they could not be taken back and loaded |
+| `ssl` | nginx does not serve the directory for challenges, or nobody can tell | `challenge_not_served` | as above; unchanged for an edited config, which is never written |
 | `ssl` | SSL directory not created | `filesystem_failed` | unchanged; partial with `Leftover` |
-| `ssl` | certificate not issued or installed | `ssl_failed` | rolled_back; partial if the directory or the new registration stayed |
+| `ssl` | certificate not issued or installed | `ssl_failed` | rolled_back; partial if the directory or the new registration stayed (then the new challenge locations stay, too), or if the locations could not be taken back |
 | `ssl` | config not read or not extended | `filesystem_failed` | as above; partial if the restore failed |
 | `ssl` | `nginx -t` fails with the HTTPS block | `nginx_config_failed` | same |
 
@@ -489,7 +496,7 @@ This is the worst case: a language download that hangs after the database exists
 | `Restored`, `RestoreFailed` after the combined `nginx -t` failed | add `nginx_reload`, `failed`, `nginx_config_failed` |
 | `Restored`, `RestoreFailed` because a step left the config modified | no extra entry: that step is already `failed`. It stays `partial` even if this retry worked, so `partial` can come with `recovery: []` |
 | `Restored`, `RestoreFailed` with `RunningNginx::MaybeNewPhp` (`--php` changed the config, then acme.sh ran) | nginx may run the new PHP version although the file does not say so: see "Combining" |
-| any `Restored` | also turn `changed` of `php` and `ssl` into `undone`; `ssl` files stay on disk |
+| any `Restored` | also turn `changed` of `php` and `ssl` into `undone`; `ssl` files stay on disk, and so do challenge locations added in this run |
 | any `RestoreFailed` | `php` and `ssl` stay `changed`: the modified config is still there |
 
 **URL switch** (item A, `https_urls.rs`), entry `wordpress_urls`:
@@ -514,16 +521,16 @@ In a **resumed** switch and in the no-op the SSL step does not run (`UrlSwitch::
 - `error.code`: the code of the only `failed` entry, or `update_failed` with several. `skipped` and `undone` do not count.
 - `message`: the first line of the first `failed` entry; `details`: the other error lines in order.
 - `state`: `partial` if any entry is `changed`, if a failed one is `partial`, if `ssl` was undone (its files stay), if the restore failed or with `MaybeNewPhp` after a restore; else `rolled_back` if anything was undone or rolled back; else `unchanged`.
-- `recovery`: after `ReloadFailed`, a failed reload before the steps (also if a second failure joined it and has another code), or `Restored` with `MaybeNewPhp`, `nginx -t && nginx -s reload`. After `Restored` with an `ssl` step that is undone, or whose own restore had failed (it keeps the certificates then), before that `acme.sh --remove -d <site>` (only a registration of this run) and `rm -r /etc/nginx/ssl/<site>`, both only if the config no longer refers to the directory (`removable`). A failed step: the same commands, or those for the database, for each failed entry of `rollback`. Else `[]`, and always after a failed last restore: a person must repair the config.
+- `recovery`: after `ReloadFailed`, a failed reload before the steps (also if a second failure joined it and has another code), or `Restored` with `MaybeNewPhp`, `nginx -t && nginx -s reload`. After `ReloadFailed` with a `changed` `ssl` then also `e2sp update <site> --ssl` (`needs_ssl_again`): it moves an earlier registration out of the site, or warns, and switches the WordPress URLs. After `Restored` with an `ssl` step that is undone, or whose own restore had failed (it keeps the certificates then), before that `acme.sh --remove -d <site> [--ecc]` (only a registration of this run) and `rm -r /etc/nginx/ssl/<site>`, both only if the config no longer refers to the directory (`removable`). A failed step: the same commands, or those for the database, for each failed entry of `rollback`. Else `[]`, and always after a failed last restore: a person must repair the config.
 - `error.rollback`: what was taken back, in execution order; `null` if nothing was tried. `rolled_back` never comes with `null`, as in the other commands. The same shape and step codes as for `spawn`:
 
 | What ran | Entries |
 |---|---|
-| A step restored the config itself (`php`, `ssl`) | `nginx_config`, `ok` by the result |
+| A step restored the config itself (`php`, `ssl`; also the challenge locations of `ssl`, after its registration) | `nginx_config`, `ok` by the result |
 | Failed `ssl`: new SSL directory and new registration removed | `ssl_directory`, `acme_registration`, each only if tried; a registration from before the update is not touched and has no entry |
 | Failed `wordpress`: the database of a `wp-config.php` that was not written is dropped | `database`; as for `spawn`, failed also if only the grant stays |
 | `NginxApply::Restored` / `RestoreFailed` | `nginx_config`, `ok: true` / `false` with the cause. A second try after a step's own failed restore is a second entry |
-| Reload after a restore | `nginx_reload`, only if one ran. None runs today: with `MaybeNewPhp` it is in `recovery` instead |
+| Reload after a restore | `nginx_reload`, only if one ran: after the challenge locations were taken back. If it fails, `recovery` has the reload. With `MaybeNewPhp` none runs, and it is in `recovery` |
 
 ### J5.3: `update --setup --json`
 

@@ -32,13 +32,13 @@
 
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
 use crate::constants::{NGINX_HTTP_CONFIG_MARKER, NGINX_HTTPS_CONFIG_MARKER};
 use crate::nginx::command::{ReloadError, run_reload};
 use crate::nginx::temp_files::temp_file_name;
+use crate::utils::fs_atomic::replace_contents;
 use crate::utils::fs_new;
 use crate::utils::sites::FileCreationError;
 use crate::utils::term::out;
@@ -373,9 +373,8 @@ pub fn append_to_nginx_file(path: &str, content: &str) -> Result<(), FileCreatio
 ///   symlink or not a regular file;
 /// * [`FileCreationError::PathTraversal`] - the path contains `../`;
 /// * [`FileCreationError::FileWriteFailed`] - the target does not exist, or
-///   the temp file cannot be created, written, synced or renamed;
-/// * [`FileCreationError::PermissionSetFailed`] - the mode or owner cannot be
-///   copied onto the temp file.
+///   the temp file cannot be created, written, synced or renamed, or not get
+///   the target's mode or owner.
 pub fn overwrite_nginx_file(path: &str, content: &str) -> Result<(), FileCreationError> {
     if content.trim().is_empty() {
         return Err(FileCreationError::InvalidPath(
@@ -385,12 +384,8 @@ pub fn overwrite_nginx_file(path: &str, content: &str) -> Result<(), FileCreatio
     let file_path = get_validated_nginx_path(path)?;
     let meta = existing_regular_file_metadata(&file_path, path)?;
     let tmp_path = temp_sibling_path(&file_path, path)?;
-    let result = write_temp_then_rename(&tmp_path, &file_path, content, &meta, path);
-    if result.is_err() {
-        // Best effort: the temp file may not exist if creation itself failed.
-        let _ = fs::remove_file(&tmp_path);
-    }
-    result
+    replace_contents(&file_path, &tmp_path, content.as_bytes(), &meta)
+        .map_err(|e| FileCreationError::FileWriteFailed(format!("'{path}': {e}")))
 }
 
 /// Checks that `path` is an existing regular file (not a symlink), without
@@ -462,49 +457,6 @@ fn temp_sibling_path(file_path: &Path, display: &str) -> Result<PathBuf, FileCre
     let dir = file_path.parent().ok_or_else(invalid)?;
     let name = file_path.file_name().ok_or_else(invalid)?.to_string_lossy();
     Ok(dir.join(temp_file_name(&name, std::process::id(), rand::random())))
-}
-
-/// Writes `content` to a brand-new `tmp_path`, copies `meta`'s mode and
-/// owner/group onto it, syncs it, and renames it over `target`.
-///
-/// The caller removes `tmp_path` on error.
-///
-/// # Arguments
-///
-/// * `tmp_path` - Temp path; must not exist (`create_new` guarantees we never
-///   clobber another file).
-/// * `target` - File to replace.
-/// * `content` - New contents.
-/// * `meta` - Target metadata whose mode and ownership are preserved.
-/// * `display` - Path as given by the caller, for error messages.
-///
-/// # Errors
-///
-/// `FileWriteFailed` or `PermissionSetFailed`, with the OS error.
-fn write_temp_then_rename(
-    tmp_path: &Path,
-    target: &Path,
-    content: &str,
-    meta: &fs::Metadata,
-    display: &str,
-) -> Result<(), FileCreationError> {
-    use std::os::unix::fs::MetadataExt;
-    let write_err =
-        |e: io::Error| FileCreationError::FileWriteFailed(format!("'{}': {}", display, e));
-    let perm_err =
-        |e: io::Error| FileCreationError::PermissionSetFailed(format!("'{}': {}", display, e));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(tmp_path)
-        .map_err(write_err)?;
-    file.write_all(content.as_bytes()).map_err(write_err)?;
-    // chown first: it may clear setuid/setgid bits, which the mode then restores.
-    std::os::unix::fs::fchown(&file, Some(meta.uid()), Some(meta.gid())).map_err(perm_err)?;
-    file.set_permissions(fs::Permissions::from_mode(meta.mode() & 0o7777))
-        .map_err(perm_err)?;
-    file.sync_all().map_err(write_err)?;
-    fs::rename(tmp_path, target).map_err(write_err)
 }
 
 /// Reloads the Nginx service to apply configuration changes.

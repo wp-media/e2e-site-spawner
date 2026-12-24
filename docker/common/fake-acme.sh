@@ -8,12 +8,15 @@
 #   --version
 #   --info         -d D
 #   --issue        -d D --webroot W --server letsencrypt [--force]
-#   --install-cert -d D --key-file K --fullchain-file F --reloadcmd CMD --server letsencrypt
-#   --remove       -d D
+#   --install-cert -d D [--ecc] --key-file K --fullchain-file F --reloadcmd CMD --server letsencrypt
+#   --remove       -d D [--ecc]
 # Option order is free; each option must appear exactly once.
 #
-# Behaviour mirrors acme.sh 3.x (ECC default): state in $ACME_HOME/<D>_ecc/
-# (<D>.conf, <D>.key, <D>.cer, ca.cer, fullchain.cer). --issue proves HTTP-01
+# Behaviour mirrors acme.sh 3.0.7 to 3.1.8 (ECC default): --issue keeps its state in
+# $ACME_HOME/<D>_ecc/ (<D>.conf, <D>.key, <D>.cer, ca.cer, fullchain.cer), also if
+# $ACME_HOME/<D>/, the directory of an RSA certificate, exists. The other commands
+# use <D>_ecc/ with --ecc or if there is no <D>/, else <D>/, even an empty one
+# (measured, see docs/plans/acme-challenge-dir.md). --issue proves HTTP-01
 # locally: it writes a token under <W>/.well-known/acme-challenge/ and fetches
 # it from nginx on 127.0.0.1, so a site nginx does not serve fails with
 # "Verification error" like the real CA would. The certificate is self-signed.
@@ -22,9 +25,11 @@
 #
 # Like acme.sh 3.x `issue()`, --issue creates <D>_ecc/ and saves <D>.conf
 # (Le_Domain, Le_Webroot, Le_API) BEFORE verifying, and keeps them when
-# verification fails (`_on_issue_err` does not remove them). Then, like its
-# `createDomainKey`, it refuses an existing <D>.key without --force ("Domain
-# key exists"), e.g. after --remove kept the key and cert.
+# verification fails (`_on_issue_err` does not remove them). Then, still before it
+# verifies, it makes a new <D>.key, unless there is one and Le_Keylength in the conf is
+# that of an ECC key (--remove takes the conf away, so not after that). Without --force
+# it refuses to replace one ("Domain key exists"). So a refused --force leaves the
+# older certificate next to a new key, like the real one.
 #
 # Env: E2SP_FAKE_ACME_FAIL  inject a failure: `issue` (verification fails
 #                           after the domain conf is saved, no cert),
@@ -43,7 +48,7 @@
 set -eu
 
 # Options are "set or unset" state: never inherit them from the environment.
-unset opt_d opt_webroot opt_server opt_force opt_key_file opt_fullchain_file opt_reloadcmd
+unset opt_d opt_webroot opt_server opt_force opt_ecc opt_key_file opt_fullchain_file opt_reloadcmd
 
 ACME_HOME=/root/.acme.sh
 MARKER=e2sp-fake-acme
@@ -71,7 +76,7 @@ set_opt() {
 }
 
 # parse_opts ALLOWED ARG... — parse the options after the command; ALLOWED is
-# a space-separated list of option names (d webroot server force key_file
+# a space-separated list of option names (d webroot server force ecc key_file
 # fullchain_file reloadcmd) this command accepts.
 parse_opts() {
     _allowed=" $1 "
@@ -85,11 +90,12 @@ parse_opts() {
             --fullchain-file) _name=fullchain_file ;;
             --reloadcmd) _name=reloadcmd ;;
             --force) _name=force ;;
+            --ecc) _name=ecc ;;
             *) reject_argv "unknown argument '$1'" ;;
         esac
         case "$_allowed" in *" $_name "*) ;; *) reject_argv "'$1' not expected here" ;; esac
-        if [ "$_name" = force ]; then
-            set_opt force 1
+        if [ "$_name" = force ] || [ "$_name" = ecc ]; then
+            set_opt "$_name" 1
             shift
             continue
         fi
@@ -107,7 +113,8 @@ require_opts() {
     done
 }
 
-# check_common — validate the domain and, when given, the CA server.
+# check_common — validate the domain and, when given, the CA server; choose the
+# directory like acme.sh's `_initpath`.
 check_common() {
     case "$opt_d" in
         '' | [.-]* | *[!A-Za-z0-9.-]*) reject_argv "invalid domain '$opt_d'" ;;
@@ -116,6 +123,10 @@ check_common() {
         reject_argv "server must be letsencrypt"
     fi
     DOMAIN_PATH="$ACME_HOME/${opt_d}_ecc"
+    if [ "$command" != --issue ] && [ -z "${opt_ecc+x}" ] \
+        && { [ -d "$ACME_HOME/$opt_d" ] || [ ! -d "$DOMAIN_PATH" ]; }; then
+        DOMAIN_PATH="$ACME_HOME/$opt_d"
+    fi
     DOMAIN_CONF="$DOMAIN_PATH/$opt_d.conf"
 }
 
@@ -179,19 +190,34 @@ save_issue_conf() {
     save_conf Le_API "https://acme-v02.api.letsencrypt.org/directory"
 }
 
-# issue_self_signed — write an ECC P-256 key and a 90-day self-signed cert
-# for the domain in acme.sh's layout.
+# create_domain_key — a new ECC P-256 key, if needed (see the head comment).
+create_domain_key() {
+    if [ -s "$DOMAIN_PATH/$opt_d.key" ]; then
+        grep -q "^Le_Keylength='ec-256'$" "$DOMAIN_CONF" && return 0
+        if [ -z "${opt_force+x}" ]; then
+            err "Domain key exists, do you want to overwrite it?"
+            err "If so, add '--force' and try again."
+            return 1
+        fi
+    fi
+    (umask 077 && openssl ecparam -name prime256v1 -genkey -out "$DOMAIN_PATH/$opt_d.key" 2>/dev/null) \
+        || { err "openssl failed to create the key"; return 1; }
+    save_conf Le_Keylength ec-256
+}
+
+# issue_self_signed — write a 90-day self-signed cert for the domain's key in
+# acme.sh's layout.
 issue_self_signed() {
-    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+    openssl req -x509 -key "$DOMAIN_PATH/$opt_d.key" \
         -days 90 -subj "/CN=$opt_d" -addext "subjectAltName=DNS:$opt_d" \
-        -keyout "$DOMAIN_PATH/$opt_d.key" -out "$DOMAIN_PATH/$opt_d.cer" 2>/dev/null \
+        -out "$DOMAIN_PATH/$opt_d.cer" 2>/dev/null \
         || { err "openssl failed to create the certificate"; return 1; }
     chmod 600 "$DOMAIN_PATH/$opt_d.key"
     cp "$DOMAIN_PATH/$opt_d.cer" "$DOMAIN_PATH/ca.cer"
     cp "$DOMAIN_PATH/$opt_d.cer" "$DOMAIN_PATH/fullchain.cer"
 }
 
-# cmd_issue — save the domain conf, refuse an existing key without --force,
+# cmd_issue — save the domain conf, make a key (or refuse to replace one),
 # HTTP-01 check, then issue; exit 2 if already issued (no --force). A failure
 # leaves the conf behind (like acme.sh).
 cmd_issue() {
@@ -201,11 +227,7 @@ cmd_issue() {
         return 2
     fi
     save_issue_conf
-    if [ -z "${opt_force+x}" ] && [ -s "$DOMAIN_PATH/$opt_d.key" ]; then
-        err "Domain key exists, do you want to overwrite it?"
-        err "If so, add '--force' and try again."
-        return 1
-    fi
+    create_domain_key
     if [ "$FAIL" = issue ]; then
         err "$opt_d: Invalid status. Verification error details: injected by E2SP_FAKE_ACME_FAIL=issue"
         return 1
@@ -278,9 +300,9 @@ case "$command" in
         check_fail_mode; parse_opts "d webroot server force" "$@"; require_opts d webroot server
         check_common; cmd_issue ;;
     --install-cert)
-        check_fail_mode; parse_opts "d key_file fullchain_file reloadcmd server" "$@"
+        check_fail_mode; parse_opts "d ecc key_file fullchain_file reloadcmd server" "$@"
         require_opts d key_file fullchain_file reloadcmd server; check_common; cmd_install_cert ;;
     --remove)
-        check_fail_mode; parse_opts "d" "$@"; require_opts d; check_common; cmd_remove ;;
+        check_fail_mode; parse_opts "d ecc" "$@"; require_opts d; check_common; cmd_remove ;;
     *) reject_argv "unknown command '$command'" ;;
 esac

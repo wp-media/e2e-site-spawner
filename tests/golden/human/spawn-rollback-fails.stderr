@@ -1,5 +1,8 @@
 <DATE> [notice] <PID>: signal process started
-✗ Failed to reload Nginx: Nginx reload failed with status: exit status: 1
+<DATE> [warn] <PID>: the "listen ... http2" directive is deprecated, use the "http2" directive instead in /etc/nginx/conf.d/golden-stuck.e2sp.test.conf:40
+<DATE> [notice] <PID>: signal process started
+✗ WordPress setup step 'install WordPress' failed: install WordPress failed (exit 1): Error: injected
+  Make sure the PHP 8.5 CLI and its MySQL extension are installed: sudo apt install php8.5-cli php8.5-mysql
 ✗ Site creation failed, reverting changes...
 ✗ Failed to delete site directory for site: golden-stuck.e2sp.test: Failed to create directory: Cannot remove directory '/var/www/html/golden-stuck.e2sp.test': Permission denied (os error 13)
 ✗ Failed to drop database: wp_golden_stuck_e2sp_test: Connection failed: DriverError { Could not connect to address `/var/run/mysqld/mysqld.sock': Connection refused (os error 111) }
@@ -8,5 +11,5 @@
 ✗ Failed to remove 'golden-stuck.e2sp.test' from acme.sh: Failed to remove site golden-stuck.e2sp.test from acme:
 Error output:
     | acme.sh: injected
-  Run `acme.sh --remove -d golden-stuck.e2sp.test` to stop its renewals.
+  Run `acme.sh --remove -d golden-stuck.e2sp.test --ecc` to stop its renewals.
 ✗ Nginx may still serve site 'golden-stuck.e2sp.test': '/etc/nginx/conf.d/golden-stuck.e2sp.test.conf' could not be removed. Remove it, then run: sudo nginx -t && sudo systemctl reload nginx

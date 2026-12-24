@@ -54,21 +54,24 @@ pub(super) fn update_error(records: &Records) -> Option<CommandError> {
 /// The certificate of an HTTPS block that was taken back: `update --ssl` refuses
 /// to run while its files exist, and acme.sh would renew it. What a step
 /// tried to remove in vain. The reload, if Nginx did not load the config, or may
-/// run a PHP version that was taken back. Nothing if the config could not be
-/// restored: a person must repair it first.
+/// run a PHP version or challenge locations that were taken back. Nothing if the
+/// config could not be restored: a person must repair it first.
 pub(super) fn left_behind(records: &Records, removable: Vec<Left>) -> BTreeSet<Left> {
     if records.config_is_broken() {
         return BTreeSet::new();
     }
     let certificates_stay = certificates_stay(records);
     let is_there = |left: &Left| match left {
-        Left::AcmeRegistration | Left::SslDirectory if certificates_stay => true,
+        Left::AcmeRegistration(_) | Left::SslDirectory if certificates_stay => true,
         _ => removal_failed(records, left),
     };
     let not_reloaded = records
         .failures()
         .any(|(_, error)| error.code == ErrorCode::NginxReloadFailed);
-    let reload = not_reloaded || early_reload_failed(records) || may_run_undone_php(records);
+    let reload = not_reloaded
+        || early_reload_failed(records)
+        || may_run_undone_php(records)
+        || removal_failed(records, &Left::NginxReload);
     removable
         .into_iter()
         .filter(is_there)
@@ -111,6 +114,7 @@ mod tests {
     use crate::cli::recovery::{RELOAD_NGINX, recovery_commands};
     use crate::cli::update_steps::{FAILED, LEFT_MODIFIED, PRESENT, UpdateStep, ver, wp_step};
     use crate::nginx::config::NginxConfig;
+    use crate::utils::acme_dir::KeyType;
 
     /// `--ssl` that failed, was undone and said why in two lines.
     fn ssl() -> StepRecord {
@@ -223,7 +227,8 @@ mod tests {
     /// Everything a step can have made.
     fn everything() -> Vec<Left> {
         let database = Left::Database("wp_x_com".into());
-        vec![Left::SslDirectory, database, Left::AcmeRegistration]
+        let registration = Left::AcmeRegistration(KeyType::Rsa);
+        vec![Left::SslDirectory, database, registration]
     }
 
     /// acme.sh must forget the certificate before its directory is gone, or it
@@ -261,6 +266,20 @@ mod tests {
             assert!(found.iter().all(|c| c.starts_with(start)), "{found:?}");
             // In use, or older than the run.
             assert_eq!(commands(&records, vec![]), [""; 0]);
+        }
+    }
+
+    /// Nginx goes on running challenge locations that were taken back.
+    #[test]
+    fn recovery_reloads_nginx_if_a_step_could_not() {
+        for (worked, expected) in [(true, vec![]), (false, vec![RELOAD_NGINX])] {
+            let mut records = run([StepOutcome::Unchanged, FAILED], None, &[true]);
+            records.add_undone(vec![if worked {
+                RollbackStep::done(StepCode::NginxReload)
+            } else {
+                RollbackStep::failed(StepCode::NginxReload, "x")
+            }]);
+            assert_eq!(recovery(&records, None), expected);
         }
     }
 

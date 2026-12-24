@@ -3,5 +3,5 @@ Nginx error:
 Nginx configuration validation failed:
     | nginx: injected
   Nginx was not reloaded; all Nginx changes of this update were undone.
-  Files the successful steps created (certificates, WordPress) were kept.
+  Files the successful steps created (certificates) were kept.
 ✗ Update of site 'golden-up-php.e2sp.test' finished with errors.

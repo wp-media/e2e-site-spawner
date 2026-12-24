@@ -687,16 +687,19 @@ fn every_command_works_under_the_lock_as_root() {
 /// What [`fill`] writes. e2sp prints no NUL, whatever a random password holds.
 const FILLING: u8 = b'\0';
 
-/// Fills `pipe` with [`FILLING`], so that the next write to it blocks. Its other
-/// users do not write now.
-fn fill(mut pipe: &std::io::PipeWriter) {
+/// Empties the pipe, then fills it with [`FILLING`] so that `room` more bytes fit and
+/// the write after them blocks. Its other users do not write now.
+fn fill_but(room: usize, reader: &mut std::io::PipeReader, mut writer: &std::io::PipeWriter) {
     use nix::fcntl::{FcntlArg, OFlag, fcntl};
-    fcntl(pipe, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).unwrap();
-    // Single bytes at the end: a larger write needs room for all of it.
-    for chunk in [4096, 1] {
-        while pipe.write(&vec![FILLING; chunk]).is_ok() {}
-    }
-    fcntl(pipe, FcntlArg::F_SETFL(OFlag::empty())).unwrap();
+    /// One page, the smallest pipe: nothing new fits once it is full.
+    const PAGE: usize = 4096;
+    fcntl(&*reader, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).unwrap();
+    let emptied = reader.read_to_end(&mut Vec::new());
+    assert_eq!(emptied.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    fcntl(&*reader, FcntlArg::F_SETFL(OFlag::empty())).unwrap();
+    let size = fcntl(writer, FcntlArg::F_SETPIPE_SZ(PAGE as i32)).unwrap();
+    assert_eq!(size, PAGE as i32);
+    writer.write_all(&vec![FILLING; PAGE - room]).unwrap();
 }
 
 /// A reader that does not read the login summary yet blocks no other run.
@@ -707,23 +710,25 @@ fn the_login_is_printed_without_the_lock_as_root() {
     if !image_or_skip("the_login_is_printed_without_the_lock_as_root") {
         return;
     }
+    // The last command of the setup, and what is still printed with the lock.
+    const LAST: &str = "user create";
+    const LAST_LINE: &str = "✓ create user non-admin\n";
     let site = Site::fresh("lock-login.e2sp.test");
-    // The last reload is the last step; nothing is printed after it.
-    let pause = ": > \"$dir/last\"; while [ ! -e \"$dir/go\" ]; do sleep 0.05; done";
-    let stubs = Stubs::nginx("-s reload", 2, pause);
+    let wp_cli = SimulatedWpCli::install();
+    wp_cli.set("waits", LAST);
     let (mut reader, stdout) = std::io::pipe().unwrap();
     let mut run = Running::start_into(
         &["spawn", site.0, "--setup"],
-        &[("PATH", &stubs.path())],
+        &[],
         stdout.try_clone().unwrap(),
         tempfile::tempdir().unwrap(),
     );
     wait_until("the last step", || {
         assert!(run.runs(), "{}", run.log());
-        stubs.0.path().join("last").exists()
+        SimulatedWpCli::waiting().exists()
     });
-    fill(&stdout);
-    std::fs::write(stubs.0.path().join("go"), "").unwrap();
+    fill_but(LAST_LINE.len(), &mut reader, &stdout);
+    SimulatedWpCli::go_on();
     let next = e2sp(&["deactivate", "lock-none.e2sp.test", "--wait", "30"]);
     let blocked = run.runs();
     drop(stdout);
@@ -733,6 +738,7 @@ fn the_login_is_printed_without_the_lock_as_root() {
     assert!(blocked, "it did not wait for its reader");
     assert!(run.child.wait().unwrap().success(), "{}", run.log());
     let after_filling = printed.rsplit_once(char::from(FILLING)).unwrap().1;
+    assert!(after_filling.starts_with(LAST_LINE), "{after_filling}");
     assert!(after_filling.contains("\n  Password: "), "{after_filling}");
 }
 

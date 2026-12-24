@@ -91,7 +91,7 @@ pub const NGINX_CONF_PREFIX: &str = "/etc/nginx";
 /// ```text
 /// /root/.acme.sh/
 /// ├── account.conf
-/// └── example.com_ecc/        # `_ecc` suffix is used for ECC certs (acme.sh default)
+/// └── example.com_ecc/        # ECC certs (acme.sh default); RSA ones: `example.com/`
 ///     ├── example.com.conf    # Renewal configuration
 ///     ├── example.com.key     # Private key
 ///     └── fullchain.cer       # Certificate + intermediates
@@ -119,8 +119,9 @@ pub const ACME_SH_FALLBACK_PATH: &str = "/root/.acme.sh/acme.sh";
 /// works without this directory.
 ///
 /// Site roots are writable by any local user, who could redirect what acme.sh
-/// writes there as root. e2sp does not use this directory as webroot yet: see
-/// `docs/plans/acme-challenge-dir.md` (P3).
+/// writes there as root. So `spawn --ssl` and `update --ssl` give acme.sh this
+/// directory as webroot. Sites that got HTTPS from an older e2sp are not moved yet:
+/// see `docs/plans/acme-challenge-dir.md` (P5).
 pub const ACME_CHALLENGE_ROOT: &str = "/var/lib/e2sp/acme";
 
 /// Directory for Nginx site configuration files.
@@ -627,6 +628,11 @@ pub const CHALLENGE_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// [`HTTPS_LIVE_TIMEOUT`]).
 pub const CHALLENGE_LIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// No further address of Nginx is asked for a challenge file later than this after
+/// the first ([`crate::utils::challenge_check`]). Normally an address takes a
+/// second, so this is enough for about 50; the last one can take 30 s more.
+pub const CHALLENGE_CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Lock file that keeps e2sp runs apart ([`crate::utils::host_lock`]). `/run`
 /// belongs to root and is emptied at boot; the file itself is never deleted.
 pub const HOST_LOCK_PATH: &str = "/run/e2sp.lock";
@@ -634,7 +640,7 @@ pub const HOST_LOCK_PATH: &str = "/run/e2sp.lock";
 /// How long a run waits for the host lock unless `--wait` says otherwise.
 ///
 /// Covers a run that hangs in its longest step and then hits every limit of
-/// the rollback (2220 s, checked below), plus 180 s for what ran normally. A
+/// the rollback (2310 s, checked below), plus 90 s for what ran normally. A
 /// run in which every step hangs needs about two hours: not worth waiting for.
 pub const HOST_LOCK_WAIT: Duration = Duration::from_secs(2400);
 
@@ -651,15 +657,31 @@ const fn longer_secs(a: Duration, b: Duration) -> u64 {
 }
 
 // A limit that outgrows the wait must not go unnoticed. The rollback runs
-// acme.sh twice (`--info`, `--remove`), waits for MySQL at most five times
-// (connect, `DROP`, `REVOKE`, then connect and `KILL`) and runs nginx twice
-// (`-t`, reload).
+// acme.sh at most twice (`--remove`, once per kind of key), waits for MySQL at most
+// five times (connect, `DROP`, `REVOKE`, then connect and `KILL`) and runs nginx
+// twice (`-t`, reload). The check for challenges can take its whole time without a fault,
+// on a host with many addresses.
 const _: () = assert!(
     HOST_LOCK_WAIT.as_secs()
         >= longer_secs(ACME_ISSUE_TIMEOUT, WP_CLI_NETWORK_TIMEOUT)
             + 2 * ACME_LOCAL_TIMEOUT.as_secs()
             + 5 * DB_IO_TIMEOUT.as_secs()
             + 2 * NGINX_TIMEOUT.as_secs()
+            + CHALLENGE_CHECK_TIMEOUT.as_secs()
+            + 30
+);
+
+// The same for `update --ssl`, whose nginx has more to do. Every command of the
+// checks for challenges is counted at its limit, too: before the certificate a
+// reload and two checks (each `-T`, names looked up once more, all addresses) or
+// `-t`, a reload and one check, then the hanging `--issue`, then the undo: two
+// `--remove`, `-t`, reload, and the last two again at the end of the update.
+const _: () = assert!(
+    HOST_LOCK_WAIT.as_secs()
+        >= ACME_ISSUE_TIMEOUT.as_secs()
+            + 2 * ACME_LOCAL_TIMEOUT.as_secs()
+            + 9 * NGINX_TIMEOUT.as_secs()
+            + 2 * (CHALLENGE_CHECK_TIMEOUT.as_secs() + 30)
 );
 
 // ===== WordPress setup profile defaults (`--setup`, built-in `default` profile) =====

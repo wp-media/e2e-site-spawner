@@ -59,9 +59,13 @@ fn regex(pattern: &str) -> Regex {
     Regex::new(pattern).expect("valid pattern")
 }
 
+/// The name of the file that asks nginx for challenges: 43 letters or digits.
+static CHALLENGE_FILE: LazyLock<Regex> =
+    LazyLock::new(|| regex(r"(/\.well-known/acme-challenge/)[A-Za-z0-9]{43}\b"));
+
 /// Replaces what differs between runs or machines: the path `program`, the
-/// date and process id of nginx's messages, generated passwords and the
-/// versions of WP-CLI and, in a document, e2sp. Everything else stays.
+/// date and process id of nginx's messages, generated passwords, the name of a
+/// challenge file and the versions of WP-CLI and, in a document, e2sp. Everything else stays.
 pub fn mask(text: &str, program: &str) -> String {
     let text = text.replace(program, PROGRAM_MASK);
     let text = NGINX_PREFIX.replace_all(&text, "<DATE> [$1] <PID>: ");
@@ -69,6 +73,7 @@ pub fn mask(text: &str, program: &str) -> String {
     let text = JSON_PASSWORD.replace_all(&text, format!("${{1}}{PASSWORD_MASK}${{2}}"));
     let text = JSON_VERSION.replace_all(&text, "${1}<VERSION>${2}");
     let text = WP_CLI_VERSION.replace_all(&text, "(WP-CLI <VERSION>)");
+    let text = CHALLENGE_FILE.replace_all(&text, "${1}<FILE>");
     text.into_owned()
 }
 
@@ -370,6 +375,16 @@ mod tests {
             mask(r#"{"schema_version":1,"e2sp_version":"0.2.0"}"#, "/p"),
             r#"{"schema_version":1,"e2sp_version":"<VERSION>"}"#
         );
+    }
+
+    #[test]
+    fn mask_replaces_the_name_of_a_challenge_file() {
+        let url = |name: &str| format!("'http://a.test/.well-known/acme-challenge/{name}' x");
+        let name = "Ab3".repeat(14) + "Z";
+        assert_eq!(mask(&url(&name), "/p"), url("<FILE>"));
+        for other in [&name[1..], &(name.clone() + "9"), ""] {
+            assert_eq!(mask(&url(other), "/p"), url(other));
+        }
     }
 
     #[test]

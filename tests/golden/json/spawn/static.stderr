@@ -4,5 +4,5 @@ WordPress will not be installed on this site.
 ✓ Nginx configuration file for HTTP created successfully
 ✓ Site directory created successfully
 <DATE> [notice] <PID>: signal process started
-✓ Site files ownership set to www-data
 <DATE> [notice] <PID>: signal process started
+✓ Site files ownership set to www-data

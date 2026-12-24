@@ -1,0 +1,3 @@
+nginx: injected
+✗ No certificate was requested: Nginx reload failed with status: exit status: 1
+✗ Update of site 'golden-up-old.e2sp.test' finished with errors.

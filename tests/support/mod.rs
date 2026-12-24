@@ -408,6 +408,9 @@ pub fn remove_test_path(path: &str) {
     }
 }
 
+/// e2sp's `ACME_CHALLENGE_ROOT`: the webroot outside the sites.
+pub const CHALLENGE_ROOT: &str = "/var/lib/e2sp/acme";
+
 /// Holds nothing but the directory outside the sites for HTTP-01 tokens.
 pub const CHALLENGE_PARENT: &str = "/var/lib/e2sp";
 

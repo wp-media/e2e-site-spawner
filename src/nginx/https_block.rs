@@ -21,7 +21,7 @@ const FULLCHAIN_FILE: &str = "fullchain.pem";
 
 /// A lexical element of an nginx config.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Token {
+pub(super) enum Token {
     /// A word, quotes removed.
     Word(String),
     /// `;`
@@ -38,7 +38,7 @@ type Directive = Vec<String>;
 /// Splits a config into tokens the way nginx does: `#` starts a comment only
 /// at the start of a word, quotes group, `\` escapes and `${` belongs to a
 /// variable.
-fn tokenize(config: &str) -> Vec<Token> {
+pub(super) fn tokenize(config: &str) -> Vec<Token> {
     let mut tokens = Vec::new();
     let mut chars = config.chars().peekable();
     while let Some(c) = chars.next() {

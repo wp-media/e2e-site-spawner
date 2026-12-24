@@ -5,6 +5,7 @@ WordPress will be installed on this site (downloaded from wordpress.org).
 ✓ Nginx configuration file for HTTP created successfully
 ✓ Site directory created successfully
 <DATE> [notice] <PID>: signal process started
+<DATE> [notice] <PID>: signal process started
 Installing WordPress on the site.
 ✓ WordPress installed successfully in site directory
 Creating database 'wp_json_setup_e2sp_test'...
@@ -19,7 +20,6 @@ Setting up WordPress with WP-CLI (profile 'default')...
 ✓ set permalink structure
 ✓ set option blog_public
 ✓ create user non-admin
-<DATE> [notice] <PID>: signal process started
 
 ✓ WordPress is installed and configured:
   Login: see the JSON result

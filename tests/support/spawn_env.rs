@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use nix::sys::signal::{SigHandler, Signal, kill, signal};
 
-use crate::support::{db_client, wait_for_pending_reloads, write_executable};
+use crate::support::{db_client, reload_completely, wait_for_pending_reloads, write_executable};
 
 /// The e2sp binary under test.
 pub const E2SP: &str = env!("CARGO_BIN_EXE_e2sp");
@@ -526,6 +526,31 @@ impl Drop for MovedAway {
     }
 }
 
+/// The host without the default server of the nginx package; restored on drop, and
+/// loaded or not only by the next reload.
+struct NoDefaultServer;
+
+impl NoDefaultServer {
+    const ENABLED: &str = "/etc/nginx/sites-enabled/default";
+    /// Out of the directory: nginx reads every file in it.
+    const AWAY: &str = "/etc/nginx/default.golden-away";
+
+    /// Moves the link to it away.
+    fn hide() -> Self {
+        std::fs::rename(Self::ENABLED, Self::AWAY).unwrap();
+        Self
+    }
+}
+
+impl Drop for NoDefaultServer {
+    /// Moves it back.
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::rename(Self::AWAY, Self::ENABLED) {
+            eprintln!("cannot restore {}: {e}", Self::ENABLED);
+        }
+    }
+}
+
 /// Another mode for a path; the old one is restored on drop.
 pub struct TestMode(&'static str, std::fs::Permissions);
 
@@ -700,10 +725,46 @@ impl Stubs {
         self.with("curl", script)
     }
 
+    /// [`Self::damaged_wordpress`]; every other use of curl works.
+    pub fn damaged_wordpress_only(self) -> Self {
+        let script = "case \" $* \" in *' --output '*' https://'*) ;; *) exec /usr/bin/curl \"$@\" ;; esac\n\
+                      while [ \"$1\" != --output ]; do shift; done\necho '<html>' >\"$2\"";
+        self.with("curl", script)
+    }
+
     /// The archive does not fit on the disk: the real curl finds it full.
     pub fn full_download_disk(self) -> Self {
         let script = "exec /usr/bin/curl -sS --output /dev/full file:///etc/passwd";
         self.with("curl", script)
+    }
+
+    /// Runs `e2sp <args>`, whose `--setup` is that of [`SimulatedWpCli`], with these
+    /// scripts, and asserts that it works and starts none of the programs that can
+    /// take their time while `site` has WordPress, but nobody has installed it.
+    /// Meanwhile anybody could, and would be the administrator.
+    pub fn e2sp_with_nothing_slow_before_setup(&self, site: &Site, args: &[&str]) {
+        let installed = format!("{}/installed", SimulatedWpCli::STATE);
+        let index = format!("/var/www/html/{}/index.php", site.0);
+        let mut watch = Self::new();
+        for name in ["nginx", "acme.sh", "curl", "openssl"] {
+            let script = format!(
+                "echo \"{name} $1\" >>\"$dir/all\"\n\
+                 [ ! -e {index} ] || [ -e {installed} ] || echo \"{name} $*\" >>\"$dir/open\"\n\
+                 PATH='{}' exec {name} \"$@\"",
+                self.path()
+            );
+            watch = watch.with(name, &script);
+        }
+        let out = watch.e2sp(args);
+        assert!(out.status.success(), "{out:?}");
+        assert!(Path::new(&installed).exists());
+        let calls = |file| std::fs::read_to_string(watch.0.path().join(file));
+        let all = calls("all").unwrap();
+        for call in ["nginx -T", "nginx -s", "acme.sh --issue", "curl "] {
+            assert!(all.contains(call), "the scripts do not see {call}: {all}");
+        }
+        let open = calls("open").unwrap_or_default();
+        assert_eq!(open, "", "ran while anybody could install WordPress");
     }
 
     /// `PATH` that finds the scripts first.
@@ -758,6 +819,34 @@ pub fn respawn_static(site: &Site) {
     spawn_static(site);
 }
 
+/// The config that e2sp 0.1.x wrote for the static `site`, with PHP-FPM `php`.
+pub fn legacy_config_of(site: &Site, php: &str) -> String {
+    include_str!("legacy/http.conf.template")
+        .replace("!{{site_name}}!", site.0)
+        .replace("!{{site_path}}!", &format!("/var/www/html/{}", site.0))
+        .replace(
+            "!{{php_fpm_socket}}!",
+            &format!("/var/run/php/php{php}-fpm.sock"),
+        )
+}
+
+/// [`respawn_static`] with the config of e2sp 0.1.x and PHP 8.5, which nginx has
+/// loaded. Returns the config.
+pub fn respawn_legacy(site: &Site) -> String {
+    respawn_static(site);
+    let config = legacy_config_of(site, "8.5");
+    load_config(site, &config);
+    config
+}
+
+/// Gives `site` this config and waits until nginx runs it.
+pub fn load_config(site: &Site, config: &str) {
+    reload_completely(|| {
+        std::fs::write(config_of(site), config).unwrap();
+        reload_nginx();
+    });
+}
+
 /// [`respawn_static`] with a WordPress, which is not installed yet.
 pub fn respawn_wordpress(site: &Site) {
     drop(Site(site.0));
@@ -787,9 +876,59 @@ pub fn nginx_blocking_restore(run: u32) -> Stubs {
     Stubs::nginx("-t", run, &action)
 }
 
-/// Undoes [`nginx_blocking_restore`].
-pub fn unblock_restore() -> String {
-    format!("chmod 0755 {CONF_D}")
+/// Restores on drop what [`e2sp_whose_rollback_fails`] changes on the host.
+pub struct ParentModes {
+    _socket: DbSocket,
+    _modes: Vec<TestMode>,
+}
+
+impl ParentModes {
+    /// The directories in which a rollback removes something.
+    const ALL: [&str; 3] = ["/var/www/html", "/etc/nginx/ssl", CONF_D];
+
+    /// Notes the modes. Declare it after the [`Site`].
+    pub fn keep() -> Self {
+        let modes = Self::ALL.map(|path| (path, 0o755));
+        let logs = NGINX_LOGS.map(|path| (path, 0o666));
+        let all = modes.into_iter().chain(logs);
+        Self {
+            _socket: DbSocket,
+            _modes: all
+                .chain([("/var/run/mysqld", 0o777)])
+                .map(|(path, mode)| TestMode::set(path, mode))
+                .collect(),
+        }
+    }
+}
+
+/// Runs `e2sp <args>`, a `spawn --ssl --setup`, whose last step, the setup, fails and
+/// then every step of the rollback: acme.sh cannot unregister the domain, and while
+/// the setup waits, MySQL goes away and the [`ParentModes`] become read-only.
+pub fn e2sp_whose_rollback_fails(stubs: Stubs, args: &[&str]) -> Output {
+    // Made by this run or not: root needs its right to ignore file modes to look into
+    // an existing one.
+    let _ = std::fs::remove_dir_all("/var/cache/e2sp/wp-cli");
+    // The default server on `[::]:80`: whose that address is can only be told by a file
+    // in the site directory, which root cannot write there without that right.
+    let _no_default = NoDefaultServer::hide();
+    let wp_cli = SimulatedWpCli::install();
+    wp_cli.set("waits", "core install");
+    wp_cli.set("fails", "core install");
+    let refuse = "[ \"$1\" != --remove ] || { echo 'acme.sh: injected' >&2; exit 1; }\n\
+                  exec /usr/local/bin/acme.sh \"$@\"";
+    let stubs = stubs
+        .with("acme.sh", refuse)
+        .wordpress(&WORDPRESS_FILES, "");
+    let path = stubs.path();
+    std::thread::scope(|scope| {
+        let run = scope.spawn(|| e2sp_limited(&WITHOUT_DAC, args, &[("PATH", &path)]));
+        SimulatedWpCli::wait_until_waiting();
+        let read_only = format!("{BREAK_DB} && chmod 0555 {}", ParentModes::ALL.join(" "));
+        let broken = Command::new("sh").args(["-c", &read_only]).status();
+        SimulatedWpCli::go_on();
+        assert!(broken.unwrap().success());
+        run.join().unwrap()
+    })
 }
 
 /// Runs the real `nginx -s reload`, for a test that leaves nginx with an old

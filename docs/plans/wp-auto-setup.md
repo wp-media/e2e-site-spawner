@@ -302,7 +302,6 @@ Tests the **whole tool** in a throwaway all-in-one container laid out like a QA 
 - Making setup the default (e.g. `setup_by_default = true` + `--no-setup`).
 - CLI overrides of profile fields (`--admin-user`, …): YAGNI. `--admin-password` deliberately excluded (argv leak).
 - Replacing the curl download with `wp core download`.
-- An old leftover RSA acme.sh dir (`<d>/`) next to a healthy `<d>_ecc/` is not handled specially (acme.sh's own dir preference applies).
 - P6.9: `delete`'s in-use check (`nginx::dir_use`, shared with `--ssl`) cannot see a site/SSL dir named through nginx variables (`ssl_certificate $dir/…;`), or in a file that only a deactivated config `include`s (nothing breaks before that is activated). Symlinks are followed (`nginx::path_entry`).
 - docker compose for the e2e stack.
 - Tightening the site root's `0777` mode (`spawn_site`; any local user can plant or swap entries in it), or that of `/var/www` (root `0777`, no sticky bit) and `/var/www/html` (`www-data` `0777`) on the QA server: kept by user decision, so never advise it. Mitigations:
@@ -341,7 +340,7 @@ Tests the **whole tool** in a throwaway all-in-one container laid out like a QA 
 - **JSON output (`--json`) for automations and agents** (was item F): every command; contract, decisions and reasons in [`json-output.md`](json-output.md). User requirement: the WordPress passwords **must** be in the document.
 - **Real acme.sh in the Docker e2e** (item D): image variant `ACME=pebble` (acme.sh 3.1.8 + Pebble 2.10.3, pinned) and CI job `E2E (nginx-pebble)`, 13 tests; design in [docker/README.md](../../docker/README.md#real-acmesh-pebble). Findings:
   - **Fixed:** since acme.sh 3.0.8 a refused validation is reported as `Verification error`, not `Verify error`, so e2sp no longer showed its DNS/port 80 checklist (`ssl::is_validation_failure` knows both; the fake had the old wording and hid it).
-  - A killed `--issue` (time limit or Ctrl-C) leaves its HTTP-01 token in `<webroot>/.well-known/acme-challenge/`: acme.sh removes it only itself, and later issuances remove only their own. `spawn`'s rollback and `delete` remove it with the site; after `update --ssl` it stays. Not a secret (public by design), harmless; `error.state` ignores it ([contract](json-output.md#envelope)).
+  - A killed `--issue` (time limit or Ctrl-C) leaves its HTTP-01 token in `<webroot>/.well-known/acme-challenge/`: only acme.sh itself removes it, and later issuances remove only their own. It stays in `/var/lib/e2sp/acme` for good, after `spawn --ssl` and `update --ssl`. Not a secret (public by design), harmless; `error.state` ignores it ([contract](json-output.md#envelope)).
   - Ctrl-C during `update --ssl` leaves the empty `/etc/nginx/ssl/<site>`: the next `--ssl` is refused, naming the directory to remove (unchanged: no rollback on Ctrl-C).
   - Refused validation, 429 and repeated `badNonce` end with acme.sh's reason quoted, and the new registration is removed; a single `badNonce` is retried by acme.sh.
 - **Non-admin user** (was item E; D16, setup step 6). Verified on WP-CLI 3.0.1 / WordPress 7.2:

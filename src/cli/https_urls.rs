@@ -49,7 +49,9 @@ use crate::cli::update_steps::{
 use crate::constants::{HTTPS_LIVE_TIMEOUT, WP_CLI_PATH};
 use crate::nginx::config::NginxConfig;
 use crate::nginx::https_block::HttpsBlock;
+use crate::utils::acme_dir::{AcmeDir, KeyType};
 use crate::utils::diag::{self, error_line};
+use crate::utils::ssl::registrations;
 use crate::utils::term::out;
 use crate::utils::tls_probe::{HttpsProblem, check_https};
 use crate::utils::wp_cli::{RunStep, WpCli, WpCliError, check_phar, ensure_wp_cli_state_dir};
@@ -277,6 +279,12 @@ impl UrlSwitch {
         )
     }
 
+    /// Whether e2sp's HTTPS block was there before the update, and Nginx was told
+    /// to load it if the final apply succeeds ([`UrlSwitch::Resume`] reloads only then).
+    pub(super) fn had_https(&self) -> bool {
+        self.replaces_ssl_step() && !matches!(self, Self::NotLoaded(..))
+    }
+
     /// Records what became of a replaced `--ssl` step: nothing to do, or
     /// skipped because Nginx did not load the config, which is a record too.
     pub(super) fn record_replaced_step(&self, records: &mut Records) {
@@ -308,7 +316,7 @@ impl UrlSwitch {
         let Self::NotLive(problem, _) = self else {
             return Ok(());
         };
-        error_lines(&refusal_lines(problem, nginx_config));
+        error_lines(&refusal_lines(problem, nginx_config, registrations));
         Err(StepError::https_not_working())
     }
 
@@ -438,6 +446,19 @@ fn check_site_https(
     )
 }
 
+/// [`check_site_https`] with the addresses that the config on the disk has now.
+///
+/// # Errors
+///
+/// Why HTTPS is not live; without e2sp's active block: not served.
+pub(super) fn check_https_now(nginx_config: &NginxConfig) -> Result<(), HttpsProblem> {
+    let config = std::fs::read_to_string(&nginx_config.nginx_config_file_path).unwrap_or_default();
+    match nginx_config.https_block_in(&config) {
+        HttpsBlock::Active(listens) => check_site_https(&listens, nginx_config),
+        _ => Err(HttpsProblem::NotServed),
+    }
+}
+
 /// The site's installed certificate chain.
 fn fullchain_of(nginx_config: &NginxConfig) -> PathBuf {
     Path::new(&nginx_config.ssl_dir()).join("fullchain.pem")
@@ -515,14 +536,14 @@ fn switch_urls(cli: &WpCli, plan: &UrlPlan, nginx_config: &NginxConfig) -> StepO
         }
         return StepOutcome::Unchanged;
     }
-    let config = std::fs::read_to_string(&nginx_config.nginx_config_file_path).unwrap_or_default();
-    let live = match nginx_config.https_block_in(&config) {
-        HttpsBlock::Active(listens) => check_site_https(&listens, nginx_config),
-        _ => Err(HttpsProblem::NotServed),
-    };
-    if let Err(problem) = live {
+    if let Err(problem) = check_https_now(nginx_config) {
         let headline = "✗ WordPress was not switched to https";
-        error_lines(&not_live_lines(headline, &problem, nginx_config));
+        error_lines(&not_live_lines(
+            headline,
+            &problem,
+            nginx_config,
+            registrations,
+        ));
         return StepOutcome::Failed(StepError::unchanged(ErrorCode::HttpsNotWorking));
     }
     out!("Switching WordPress to https with WP-CLI...");
@@ -700,18 +721,27 @@ fn closing_lines(cli: &WpCli, retry: &[UrlChange], site_name: &str) -> Vec<Strin
     lines
 }
 
-/// Lines refusing the `--ssl` step (pure).
+/// The registrations of a domain, or why acme.sh could not be asked: see
+/// [`registrations`].
+type Registrations = Result<Vec<AcmeDir>, String>;
+
+/// Lines refusing the `--ssl` step.
 ///
 /// # Arguments
 ///
 /// * `problem` - Why HTTPS is not live.
 /// * `nginx_config` - The site.
-fn refusal_lines(problem: &HttpsProblem, nginx_config: &NginxConfig) -> Vec<String> {
+/// * `registrations` - See [`not_live_lines`].
+fn refusal_lines(
+    problem: &HttpsProblem,
+    nginx_config: &NginxConfig,
+    registrations: impl FnOnce(&str) -> Registrations,
+) -> Vec<String> {
     let headline = format!(
         "✗ SSL is set up for site '{}', but HTTPS is not live",
         nginx_config.site_name
     );
-    not_live_lines(&headline, problem, nginx_config)
+    not_live_lines(&headline, problem, nginx_config, registrations)
 }
 
 /// [`unknown_lines`] as an error (pure).
@@ -725,17 +755,20 @@ fn unreadable_lines(cause: &str, nginx_config: &NginxConfig) -> Vec<String> {
     lines
 }
 
-/// Lines when HTTPS is not live: the cause and how to finish (pure).
+/// Lines when HTTPS is not live: the cause and how to finish.
 ///
 /// # Arguments
 ///
 /// * `headline` - What did not happen; the cause is appended.
 /// * `problem` - From [`check_site_https`].
 /// * `nginx_config` - The site.
+/// * `registrations` - Looks up those of the site; called only if its certificate
+///   has expired.
 fn not_live_lines(
     headline: &str,
     problem: &HttpsProblem,
     nginx_config: &NginxConfig,
+    registrations: impl FnOnce(&str) -> Registrations,
 ) -> Vec<String> {
     let site_name = &nginx_config.site_name;
     let fullchain = fullchain_of(nginx_config);
@@ -746,14 +779,12 @@ fn not_live_lines(
             format!("the certificate {fullchain} is missing or unreadable."),
             vec![format!("  Restore that file, then run: {rerun}")],
         ),
-        // `--force`: acme.sh may hold a newer certificate it failed to
-        // install, and would then skip the renewal as not due.
         HttpsProblem::CertificateExpired => (
             format!("the certificate {fullchain} has expired."),
-            vec![
-                format!("  Renew it as root: acme.sh --renew -d {site_name} --force"),
-                format!("  Then run: {rerun}"),
-            ],
+            renewal_lines(site_name, &registrations(site_name))
+                .into_iter()
+                .chain([format!("  Then run: {rerun}")])
+                .collect(),
         ),
         HttpsProblem::ExpiryUnknown(error) => (
             format!("openssl could not tell whether the certificate {fullchain} has expired: {error}"),
@@ -776,6 +807,38 @@ fn not_live_lines(
     std::iter::once(format!("{headline}: {cause}"))
         .chain(remedy)
         .collect()
+}
+
+/// How to replace an expired certificate (pure): one command for each registration,
+/// with `--ecc` where acme.sh needs it, or it may look into the wrong directory and
+/// do nothing.
+///
+/// `--force`: acme.sh may hold a newer certificate it failed to install, and would
+/// then skip the renewal as not due.
+///
+/// # Arguments
+///
+/// * `site_name` - The site.
+/// * `registrations` - What acme.sh renews for it.
+fn renewal_lines(site_name: &str, registrations: &Registrations) -> Vec<String> {
+    let command = |key: KeyType| key.renewal_command("acme.sh", site_name);
+    match registrations {
+        Ok(dirs) if dirs.is_empty() => vec![format!(
+            "  acme.sh does not renew a certificate for '{site_name}': replace that file by a valid certificate, and privkey.pem next to it by its key."
+        )],
+        Ok(dirs) => dirs
+            .iter()
+            .map(|dir| format!("  Renew it as root: {}", command(dir.key_type)))
+            .collect(),
+        Err(cause) => vec![
+            format!("  acme.sh could not be asked which kind of key it has: {cause}"),
+            format!(
+                "  Once acme.sh works, renew it as root: {} (ECC key) or {} (RSA key)",
+                command(KeyType::Ecc),
+                command(KeyType::Rsa)
+            ),
+        ],
+    }
 }
 
 /// Reassurance closing every failed switch.
@@ -1091,6 +1154,7 @@ mod tests {
         let unreadable = after_load(Some(unknown.clone()), &|| Ok(()));
         assert_eq!(unreadable, UrlSwitch::UrlsUnknown("x".to_string()));
         assert!(unreadable.replaces_ssl_step(), "HTTPS itself works");
+        assert!(unreadable.had_https() && resume.had_https());
         assert_eq!(unreadable.reload(), Reload::Done);
         assert_eq!(
             after_load(Some(unknown.clone()), &expired),
@@ -1106,7 +1170,7 @@ mod tests {
         ] {
             let no_op = after_load(state.clone(), &|| Ok(()));
             assert_eq!(no_op, UrlSwitch::AlreadyEnabled(state.clone()));
-            assert!(no_op.replaces_ssl_step());
+            assert!(no_op.replaces_ssl_step() && no_op.had_https());
             assert_eq!(no_op.reload(), Reload::Done);
             let refused = after_load(state.clone(), &expired);
             assert_eq!(refused, not_live(state));
@@ -1131,6 +1195,7 @@ mod tests {
         let switch =
             UrlSwitch::for_https_site(state.clone(), || Err(not_loaded()), || panic!("asked"));
         assert_eq!(switch, UrlSwitch::NotLoaded(not_loaded(), state));
+        assert!(!switch.had_https(), "nobody knows what Nginx runs");
         assert!(switch.replaces_ssl_step());
         assert_eq!(switch.reload(), Reload::Done, "tried, and reported");
         assert_eq!(switch.announcement(SITE), None);
@@ -1707,7 +1772,7 @@ mod tests {
 
     #[test]
     fn each_https_problem_names_only_its_own_cause() {
-        let lines = |problem| refusal_lines(&problem, &site());
+        let lines = |problem| refusal_lines(&problem, &site(), registered(&[KeyType::Ecc]));
         let all = [
             (HttpsProblem::CertificateUnreadable, "missing or unreadable"),
             (HttpsProblem::CertificateExpired, "has expired"),
@@ -1731,16 +1796,78 @@ mod tests {
         let expired = lines(HttpsProblem::CertificateExpired);
         assert_eq!(
             expired[1],
-            "  Renew it as root: acme.sh --renew -d example.com --force"
+            "  Renew it as root: acme.sh --renew -d example.com --ecc --force"
         );
         assert!(lines(HttpsProblem::NotServed)[1].contains("proxy_protocol"));
+    }
+
+    /// Looks up registrations with these kinds of key.
+    fn registered(keys: &[KeyType]) -> impl FnOnce(&str) -> Registrations {
+        |site_name| {
+            let dirs = AcmeDir::both(Path::new("/h"), site_name).into_iter();
+            Ok(dirs.filter(|dir| keys.contains(&dir.key_type)).collect())
+        }
+    }
+
+    /// The lines between the cause and the re-run, for an expired certificate.
+    fn expired_remedy(registrations: impl FnOnce(&str) -> Registrations) -> Vec<String> {
+        let mut lines =
+            refusal_lines(&HttpsProblem::CertificateExpired, &site(), registrations).split_off(1);
+        let last = lines.pop();
+        assert_eq!(
+            last.as_deref(),
+            Some("  Then run: sudo e2sp update example.com --ssl")
+        );
+        lines
+    }
+
+    #[test]
+    fn every_registration_gets_its_own_renewal_command() {
+        use KeyType::{Ecc, Rsa};
+        let rsa = "  Renew it as root: acme.sh --renew -d example.com --force";
+        let ecc = "  Renew it as root: acme.sh --renew -d example.com --ecc --force";
+        assert_eq!(expired_remedy(registered(&[Rsa])), [rsa]);
+        assert_eq!(expired_remedy(registered(&[Ecc])), [ecc]);
+        assert_eq!(expired_remedy(registered(&[Rsa, Ecc])), [rsa, ecc]);
+    }
+
+    /// No command that cannot work, and none that may be the wrong one without
+    /// saying so.
+    #[test]
+    fn an_unknown_registration_gets_no_blind_renewal_command() {
+        let none = expired_remedy(registered(&[])).join("\n");
+        assert!(none.contains("does not renew a certificate"), "{none}");
+        assert!(!none.contains("--renew"), "{none}");
+
+        let unknown = expired_remedy(|_| Err("it hung".into())).join("\n");
+        assert!(unknown.contains("could not be asked"), "{unknown}");
+        assert!(unknown.contains("it hung"), "{unknown}");
+        for command in [
+            "acme.sh --renew -d example.com --ecc --force (ECC key)",
+            "acme.sh --renew -d example.com --force (RSA key)",
+        ] {
+            assert!(unknown.contains(command), "{unknown}");
+        }
+    }
+
+    /// acme.sh is not run for a problem it cannot solve.
+    #[test]
+    fn only_an_expired_certificate_asks_acme_sh() {
+        for problem in [
+            HttpsProblem::CertificateUnreadable,
+            HttpsProblem::ExpiryUnknown(String::new()),
+            HttpsProblem::ProbeFailed(String::new()),
+            HttpsProblem::NotServed,
+        ] {
+            refusal_lines(&problem, &site(), |_| panic!("asked for {problem:?}"));
+        }
     }
 
     #[test]
     fn an_unknown_expiry_blames_openssl_not_the_certificate_or_nginx() {
         let cause = "openssl x509 timed out after 60 s and was killed";
         let problem = HttpsProblem::ExpiryUnknown(cause.to_string());
-        let lines = refusal_lines(&problem, &site());
+        let lines = refusal_lines(&problem, &site(), registered(&[]));
         assert!(lines[0].contains("could not tell whether"), "{lines:?}");
         assert!(lines[0].ends_with(cause), "{lines:?}");
         assert_eq!(

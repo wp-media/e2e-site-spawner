@@ -1,0 +1,7 @@
+✗ Nginx configuration validation failed after updating; not reloading.
+Nginx error: 
+Nginx configuration validation failed:
+    | nginx: injected
+  All Nginx changes of this update were undone, except the lines for ACME challenges: acme.sh may need them to renew a certificate.
+  Files the successful steps created (certificates) were kept.
+✗ Update of site 'golden-up-old.e2sp.test' finished with errors.

@@ -42,6 +42,7 @@ use crate::nginx::{
     self, SiteConfigEntry, SiteConfigEntryKind, list_site_config_entries,
     read_regular_file_no_follow,
 };
+use crate::utils::acme_dir::EarlierRegistrations;
 use crate::utils::db;
 use crate::utils::php::{self, PhpVersion};
 use crate::utils::sites::{self, FileCreationError};
@@ -72,7 +73,7 @@ use std::path::{Path, PathBuf};
 /// Steps are reverted in reverse order of completion, and grouped
 /// operations (defined by constants like [`REMOVE_NGINX_CONFIG`])
 /// are treated as atomic units during rollback.
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpawnSteps {
     /// When Nginx configuration file for HTTP was created.
     ///
@@ -104,12 +105,12 @@ pub enum SpawnSteps {
     /// `--issue`/`--install-cert`, which register the domain for renewal even
     /// when they fail).
     ///
-    /// `registered_before` is whether acme.sh already tracked the domain: only
-    /// a registration this spawn created is removed on rollback (see
-    /// [`crate::utils::ssl::rollback_acme_registration`]).
+    /// Only a registration this spawn created is removed on rollback (see
+    /// [`crate::utils::ssl::rollback_acme_registration`]); one from before gets
+    /// its webroot back.
     AcmeRegistration {
-        /// The domain was registered with acme.sh before this spawn.
-        registered_before: bool,
+        /// The registrations from before this spawn, if any, with their webroots.
+        before: EarlierRegistrations,
     },
 
     /// When SSL certificates were generated and installed.

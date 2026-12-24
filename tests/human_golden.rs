@@ -20,7 +20,8 @@ use std::process::{Command, Output};
 use golden::{directory_problems, golden_test};
 use spawn_env::*;
 use support::{
-    e2e_image_or_skip, fake_acme_or_skip, fixture_or_skip, root_test_lock, write_executable,
+    e2e_image_or_skip, fake_acme_or_skip, fixture_or_skip, root_test_lock,
+    wait_for_pending_reloads, write_executable,
 };
 
 /// The golden files. Read at run time: the Docker runs mount the repository at
@@ -559,28 +560,9 @@ fn golden_spawn_rollback_fails_as_root() {
         return;
     }
     let site = Site::fresh("golden-stuck.e2sp.test");
-    let _socket = DbSocket;
-    // Restores the modes the script changes.
-    let parents = ["/var/www/html", "/etc/nginx/ssl", CONF_D];
-    let _modes = parents.map(|path| TestMode::set(path, 0o755));
-    let _logs = NGINX_LOGS.map(|path| TestMode::set(path, 0o666));
-    let _socket_dir = TestMode::set("/var/run/mysqld", 0o777);
-    let read_only = parents.join(" ");
-    // Reloads: first, by acme.sh, final.
-    let stubs = Stubs::nginx(
-        "-s reload",
-        3,
-        &format!("{{ {BREAK_DB} && chmod 0555 {read_only}; false; }}"),
-    )
-    .with(
-        "acme.sh",
-        "[ \"$1\" != --remove ] || { echo 'acme.sh: injected' >&2; exit 1; }\n\
-         exec /usr/local/bin/acme.sh \"$@\"",
-    )
-    .wordpress(&WORDPRESS_FILES, "");
+    let _parents = ParentModes::keep();
     golden_test(&golden_dir(), E2SP, |golden| {
-        let args = ["spawn", site.0, "--ssl"];
-        let out = e2sp_limited(&WITHOUT_DAC, &args, &[("PATH", &stubs.path())]);
+        let out = e2sp_whose_rollback_fails(Stubs::new(), &["spawn", site.0, "--ssl", "--setup"]);
         golden.check("spawn-rollback-fails", 1, &out);
         // It names a deleted certificate, so nginx and `delete` would refuse
         // to work. Its presence proves that the removal really failed.
@@ -1229,29 +1211,59 @@ fn golden_update_ssl_config_fails_as_root() {
     });
 }
 
-/// A failed step whose config is only restored at the end, when that works
-/// again: `--wp` runs in between.
+/// `--ssl` on a site with the config of e2sp 0.1.x, which gets the locations for
+/// challenges first: what is said about them at every end.
 #[test]
 #[ignore]
-fn golden_update_restore_retried_as_root() {
+fn golden_update_ssl_old_site_as_root() {
     let _root = root_test_lock();
-    if !image_or_skip("golden_update_restore_retried_as_root") {
+    let test = "golden_update_ssl_old_site_as_root";
+    if !image_or_skip(test) || !fake_acme_or_skip(test) {
         return;
     }
-    let site = Site::fresh("golden-up-retry.e2sp.test");
-    spawn_static(&site);
-    let before = std::fs::read(config_of(&site)).unwrap();
-    let _wp_cli = SimulatedWpCli::install();
-    // Made by this run or not: root needs its right to ignore file modes to
-    // look into an existing one.
-    let _ = std::fs::remove_dir_all("/var/cache/e2sp/wp-cli");
-    let stubs = nginx_blocking_restore(2).wordpress(&WORDPRESS_FILES, &unblock_restore());
+    let site = Site::fresh("golden-up-old.e2sp.test");
+    let ssl = ["update", site.0, "--ssl"];
+    let both = ["update", site.0, "--php", "8.3", "--ssl"];
+    let root = format!("/var/www/html/{}", site.0);
     golden_test(&golden_dir(), E2SP, |golden| {
-        let args = ["update", site.0, "--php", "8.3", "--wp", "--setup"];
-        let out = e2sp_with_modes(&stubs, &args);
-        golden.check("update-restore-retried", 1, &out);
+        respawn_legacy(&site);
+        let refused = e2sp_with(&ssl, &[ACME_REFUSES]);
+        golden.check("update-ssl-old-refused", 1, &refused);
+        let issue = ["--issue", "-d", site.0, "--webroot", &root];
+        let mut acme = Command::new("acme.sh");
+        let issued = acme
+            .args(issue)
+            .args(["--server", "letsencrypt", "--force"]);
+        assert!(issued.output().unwrap().status.success());
+        let install = e2sp_with(&ssl, &[("E2SP_FAKE_ACME_FAIL", "install")]);
+        golden.check("update-ssl-old-registered-before", 1, &install);
+
+        respawn_legacy(&site);
+        let invalid = Stubs::nginx("-t", 2, NGINX_FAILS).e2sp(&ssl);
+        golden.check("update-ssl-old-config-invalid", 1, &invalid);
+        let reload = Stubs::nginx("-s reload", 1, NGINX_FAILS).e2sp(&ssl);
+        golden.check("update-ssl-old-reload-fails", 1, &reload);
+        // The first reload is lost, as if nginx could not open a port.
+        wait_for_pending_reloads();
+        let lost = Stubs::nginx("-s reload", 1, "exit 0").e2sp(&ssl);
+        golden.check("update-ssl-old-not-served", 1, &lost);
+        let last = Stubs::nginx("-t", 4, NGINX_FAILS).e2sp(&ssl);
+        golden.check("update-ssl-old-final-config-invalid", 1, &last);
+
+        respawn_legacy(&site);
+        let last = Stubs::nginx("-t", 5, NGINX_FAILS).e2sp(&both);
+        golden.check("update-php-ssl-old-final-config-invalid", 1, &last);
+        respawn_legacy(&site);
+        let stuck = e2sp_with_modes(&nginx_blocking_restore(5), &both);
+        golden.check("update-php-ssl-old-final-restore-fails", 1, &stuck);
+
+        let old = respawn_legacy(&site);
+        let edited = old.replace("# Serve ACME challenges", "# Challenges");
+        load_config(&site, &edited);
+        golden.check("update-ssl-edited", 1, &e2sp(&ssl));
+        load_config(&site, &old);
+        golden.check("update-ssl-old", 0, &e2sp(&ssl));
     });
-    assert_eq!(std::fs::read(config_of(&site)).unwrap(), before);
 }
 
 /// Runs a shell command; returns whether it succeeded.

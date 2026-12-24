@@ -16,12 +16,14 @@ use crate::cli::outcome::{
     WordpressReport,
 };
 use crate::cli::recovery::{Aftermath, Left, Rollback};
+use crate::cli::renewal::settle_renewals;
 use crate::cli::setup::{
     PreparedSetup, SetupCommand, login_url, prepare_setup, print_setup_done, print_setup_summary,
     run_spawn_setup, setup_failure_text, spawn_setup_url,
 };
 use crate::constants::{
-    DB_CHARSET, DB_HOST, DB_PASSWORD, DB_USER, HTML_DEFAULT_INDEX_FILE, WEB_SERVER_USER,
+    ACME_CHALLENGE_ROOT, DB_CHARSET, DB_HOST, DB_PASSWORD, DB_USER, HTML_DEFAULT_INDEX_FILE,
+    WEB_SERVER_USER,
 };
 use crate::nginx::config::{
     ConfigCheckError, NginxConfig, NginxProtocol, validate_nginx_configuration,
@@ -29,6 +31,7 @@ use crate::nginx::config::{
 use crate::nginx::managed::{ConfigFileState, SiteConfigs};
 use crate::nginx::{ReloadError, append_to_nginx_file, create_nginx_file, reload_nginx};
 use crate::utils::acme_bin::{AcmeBinary, acme_binary};
+use crate::utils::challenge_dir::ensure_challenge_dir;
 use crate::utils::db::{self, CreateFailure, DbError};
 use crate::utils::diag;
 use crate::utils::download_url::DownloadUrl;
@@ -100,17 +103,22 @@ use crate::utils::wp_setup::SiteUrl;
 ///    - Generates Let's Encrypt certificates
 ///    - Updates Nginx config with HTTPS
 ///
-/// 5. **WordPress Installation** (unless disabled)
+/// 5. **Going live**, before WordPress, which anybody could install meanwhile
+///    - Reloads Nginx service
+///    - With `ssl`: checks that renewals will work without the site directory
+///      ([`crate::cli::renewal`]); never fails the spawn
+///
+/// 6. **WordPress Installation** (unless disabled)
 ///    - Downloads and extracts WordPress
 ///    - Creates MySQL database
 ///    - Generates wp-config.php (debug logging on, `FS_METHOD` direct)
 ///    - Creates the `wp-content/uploads` directory WordPress does not ship
 ///
-/// 6. **Finalization**
+/// 7. **Finalization**
 ///    - Re-applies web server ownership to every file just written
 ///    - With `setup`: runs `wp core install` and the profile's options as
-///      `www-data` (URL `https://` iff `ssl`); a failure reverts the spawn
-///    - Reloads Nginx service
+///      `www-data` (URL `https://` iff `ssl`); a failure reverts the spawn. Last,
+///      so that nothing comes between the generated passwords and their output
 ///
 /// # Rollback Behavior
 ///
@@ -549,6 +557,14 @@ fn provision(plan: &SpawnPlan, steps: &mut Vec<SpawnSteps>) -> Result<(), Provis
     if let Some(ssl_root) = &config.ssl_root {
         enable_https(config, ssl_root, steps)?;
     }
+    reload_nginx().map_err(|e| reload_failed(&e))?;
+    // A later failure puts a reused registration back.
+    if config.ssl_root.is_some() {
+        settle_renewals(config);
+    }
+    // From here to the end of the setup anybody who asks for `install.php` can become
+    // the administrator, as Nginx serves the site already: nothing that takes time
+    // may come in between. Nor after the setup, whose passwords nobody has seen yet.
     match &plan.wordpress {
         Some(url) => install_wordpress(config, url, steps)?,
         None => create_default_page(config),
@@ -557,7 +573,7 @@ fn provision(plan: &SpawnPlan, steps: &mut Vec<SpawnSteps>) -> Result<(), Provis
     if let Some(setup) = &plan.setup {
         set_up_wordpress(setup, config)?;
     }
-    reload_nginx().map_err(|e| reload_failed(&e))
+    Ok(())
 }
 
 /// Creates the config file with the HTTP block.
@@ -728,20 +744,26 @@ fn hand_over_ssl_directory(ssl_root: &str) {
     }
 }
 
-/// Has acme.sh issue and install the certificate. The registration is recorded
-/// first: acme.sh keeps it when issuing fails.
+/// Has acme.sh issue and install the certificate, with its tokens outside the
+/// site: the config of [`create_http_config`], which nginx has loaded by now,
+/// serves them. The registration is recorded first: acme.sh keeps it when issuing
+/// fails.
 ///
 /// # Errors
 ///
-/// `ssl_failed`.
+/// `filesystem_failed` if the directory for the tokens cannot be used (acme.sh did
+/// not run); `ssl_failed`.
 fn issue_certificate(
     config: &NginxConfig,
     steps: &mut Vec<SpawnSteps>,
 ) -> Result<(), ProvisionError> {
-    let registered_before =
-        ssl::is_registered_with_acme(&config.site_name).map_err(|e| ssl_failed(&e))?;
-    steps.push(SpawnSteps::AcmeRegistration { registered_before });
-    ssl::generate_ssl(config).map_err(|e| ssl_failed(&e))?;
+    ensure_challenge_dir().map_err(|e| {
+        let text = format!("✗ The directory for ACME challenges cannot be used: {e}");
+        ProvisionError::report(ErrorCode::FilesystemFailed, text)
+    })?;
+    let before = ssl::registrations_before_run(&config.site_name).map_err(|e| ssl_failed(&e))?;
+    steps.push(SpawnSteps::AcmeRegistration { before });
+    ssl::generate_ssl(config, ACME_CHALLENGE_ROOT).map_err(|e| ssl_failed(&e))?;
     out!("✓ SSL certificates generated and installed successfully");
     steps.push(SpawnSteps::CreateSSL);
     Ok(())

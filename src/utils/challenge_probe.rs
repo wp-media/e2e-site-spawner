@@ -204,8 +204,9 @@ impl ProbeFailure {
         }
     }
 
-    /// Whether asking again is pointless, as Nginx is not the problem.
-    fn is_final(&self) -> bool {
+    /// Whether asking again is pointless, as Nginx is not the problem: nothing is
+    /// known about it.
+    pub fn is_final(&self) -> bool {
         matches!(self.cause, ProbeCause::NoFile(_) | ProbeCause::NoCurl(_))
     }
 }
@@ -238,6 +239,24 @@ pub fn check_challenge_served(
 ) -> Result<(), ProbeFailure> {
     let clock = SystemClock(Instant::now());
     wait_until_stable(patience, &clock, || ask_once(dir, target, &STANDARD))
+}
+
+/// Asks once, without waiting: for a directory of which it only matters whether
+/// Nginx serves it at all.
+///
+/// # Arguments
+///
+/// * `dir`, `target` - See [`check_challenge_served`].
+///
+/// # Returns
+///
+/// The URL that was served, after all redirects. Untrusted.
+///
+/// # Errors
+///
+/// The [`ProbeFailure`].
+pub fn ask_for_challenge(dir: &SafeDir, target: &Target) -> Result<String, ProbeFailure> {
+    ask(dir, target, &STANDARD)
 }
 
 /// The time of one check; tests have their own.
@@ -322,7 +341,13 @@ const STANDARD: Route = Route {
     timeout: CHALLENGE_REQUEST_TIMEOUT,
 };
 
-/// Puts a new file into `dir`, asks for it once and removes it.
+/// [`ask`] without the URL.
+fn ask_once(dir: &SafeDir, target: &Target, route: &Route) -> Result<(), ProbeFailure> {
+    ask(dir, target, route).map(drop)
+}
+
+/// Puts a new file into `dir`, asks for it once and removes it. Returns the URL that
+/// was served in the end.
 ///
 /// # Arguments
 ///
@@ -332,14 +357,18 @@ const STANDARD: Route = Route {
 /// # Errors
 ///
 /// The [`ProbeFailure`].
-fn ask_once(dir: &SafeDir, target: &Target, route: &Route) -> Result<(), ProbeFailure> {
+fn ask(dir: &SafeDir, target: &Target, route: &Route) -> Result<String, ProbeFailure> {
     let file = ProbeFile::create(dir)
         .map_err(|e| ProbeFailure::without_url(ProbeCause::NoFile(e.to_string())))?;
     let url = challenge_url(target, &file.name);
     let limit = route.timeout + BACKSTOP;
     let curl = curl_command(&url, target.address, route);
     match bounded_process::run("curl", curl, Input::Null, limit) {
-        Ok(output) => judge(&output, &file.content, route.timeout),
+        Ok(output) => {
+            judge(&output, &file.content, route.timeout)?;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            Ok(read_report(&stderr).2.to_string())
+        }
         Err(ProcError::TimedOut { after, .. }) => Err(ProbeFailure {
             cause: ProbeCause::TimedOut(after),
             url,
@@ -484,6 +513,14 @@ fn curl_args(url: &str, address: IpAddr, route: &Route) -> Vec<String> {
     arguments.map(str::to_string).to_vec()
 }
 
+/// What `curl` wrote to stderr: its error, then the last status and URL
+/// ([`WRITE_OUT`]).
+fn read_report(stderr: &str) -> (&str, &str, &str) {
+    let (message, report) = stderr.rsplit_once('\n').unwrap_or((stderr, ""));
+    let (status, url) = report.split_once(' ').unwrap_or_default();
+    (message, status, url)
+}
+
 /// What an ended `curl` run says about the file (pure).
 ///
 /// # Arguments
@@ -497,8 +534,7 @@ fn curl_args(url: &str, address: IpAddr, route: &Route) -> Vec<String> {
 /// The [`ProbeFailure`]; `Ok` only for status 200 with exactly `content`.
 fn judge(output: &Output, content: &str, timeout: Duration) -> Result<(), ProbeFailure> {
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let (message, report) = stderr.rsplit_once('\n').unwrap_or((&stderr, ""));
-    let (status, url) = report.split_once(' ').unwrap_or_default();
+    let (message, status, url) = read_report(&stderr);
     let message = || message.trim().to_string();
     // curl(1), "Exit codes".
     let cause = match output.status.code() {

@@ -32,11 +32,12 @@ use crate::nginx::dir_use::dir_users;
 use crate::nginx::managed::{ConfigRole, DeleteDecision, SiteConfigs, delete_decision};
 use crate::nginx::temp_files::temp_files_of;
 use crate::nginx::{ReloadError, reload_nginx, reload_nginx_quietly};
+use crate::utils::acme_dir::AcmeDir;
 use crate::utils::db::DroppedDatabase;
 use crate::utils::leftovers::{
     Leftover, NoConfigDelete, find_leftovers, no_config_delete_decision,
 };
-use crate::utils::ssl::{self, remove_site_from_acme};
+use crate::utils::ssl::{self, remove_registration};
 use crate::utils::term::{err, out, out_part};
 use crate::utils::trust::ROOT_UID;
 use crate::utils::{db, sites};
@@ -164,8 +165,8 @@ enum Checked {
 struct Approved {
     /// The managed configs to remove; none for leftovers.
     configs: Vec<ConfigRole>,
-    /// Whether acme.sh registers the domain.
-    acme_registered: bool,
+    /// The domain's acme.sh registrations: up to one per type of key.
+    registrations: Vec<AcmeDir>,
 }
 
 /// Refuses unless `nginx -t` passes: nginx must be reloaded afterwards.
@@ -212,11 +213,11 @@ fn check_delete(site: &Site, force: bool) -> Result<Checked, CommandError> {
     match delete_decision(&site.configs) {
         DeleteDecision::Proceed(configs) => {
             check_dirs_unused_elsewhere(site.name(), &site.nginx)?;
-            let registration = ssl::is_registered_with_acme_if_installed(site.name());
-            let acme_registered = check_acme_registration(site.name(), registration)?;
+            let registrations = ssl::registrations_if_installed(site.name());
+            let registrations = check_acme_registration(site.name(), registrations)?;
             Ok(Checked::Remove(Approved {
                 configs,
-                acme_registered,
+                registrations,
             }))
         }
         DeleteDecision::RefuseUnmanaged(role) => {
@@ -250,7 +251,7 @@ fn remove_everything(site: &Site, approved: &Approved) -> Vec<StepReport> {
     steps.push(report_delete_step(
         Removal::AcmeRegistration,
         "Attempting to remove site from acme (Deactivate SSL renewal)",
-        unregister_acme_step(site.name(), approved.acme_registered),
+        unregister_acme_step(&approved.registrations),
     ));
     steps.push(report_delete_step(
         Removal::SslDirectory,
@@ -526,8 +527,9 @@ fn rerun_command(e2sp: &str, site_name: &str) -> String {
     format!("{e2sp} delete {site_name} --force")
 }
 
-/// The word that starts this very program in a shell of the same user.
-fn own_command() -> String {
+/// The word that starts this very program in a shell of the same user. For
+/// `recovery`.
+pub(super) fn own_command() -> String {
     let path = std::env::var_os("PATH").unwrap_or_default();
     command_word(std::env::current_exe().ok(), &path)
 }
@@ -557,7 +559,7 @@ fn command_word(program: Option<PathBuf>, search_path: &OsStr) -> String {
 
 /// Stops acme.sh renewals for a site being deleted.
 ///
-/// Whether the domain is registered was decided before anything was removed
+/// How the domain is registered was found out before anything was removed
 /// ([`acme_delete_decision`]), so a host without a usable acme.sh never gets
 /// here with a registration. acme.sh's own "not issued" / "already removed"
 /// answers are tolerated (acme.sh releases without `--info` fall back to a
@@ -565,30 +567,39 @@ fn command_word(program: Option<PathBuf>, search_path: &OsStr) -> String {
 ///
 /// # Arguments
 ///
-/// * `site_name` - The site being deleted.
-/// * `registered` - The up-front verdict: the domain is registered.
+/// * `registrations` - The domain's registrations, all of which are removed.
 ///
 /// # Returns
 ///
 /// * `Ok(true)` - The domain was unregistered
 /// * `Ok(false)` - The domain was not registered
-/// * `Err(String)` - `acme.sh --remove` could not be run or failed
-fn unregister_deleted_site_from_acme(site_name: &str, registered: bool) -> Result<bool, String> {
-    if !registered {
-        return Ok(false);
+///
+/// # Errors
+///
+/// `acme.sh --remove` could not be run or failed; the others were still removed.
+fn unregister_deleted_site_from_acme(registrations: &[AcmeDir]) -> Result<bool, String> {
+    let mut removed = false;
+    let mut errors = Vec::new();
+    for registration in registrations {
+        match remove_registration(registration) {
+            Ok(()) => removed = true,
+            // Gone meanwhile, or acme.sh says so (in words that depend on its release).
+            Err(e) if !registration.is_registered() || is_acme_not_registered_error(&e) => {}
+            Err(e) => errors.push(e),
+        }
     }
-    match remove_site_from_acme(site_name) {
-        Ok(()) => Ok(true),
-        Err(e) if is_acme_not_registered_error(&e) => Ok(false),
-        Err(e) => Err(e),
+    if errors.is_empty() {
+        Ok(removed)
+    } else {
+        Err(errors.join("\n"))
     }
 }
 
 /// Decides, before `delete` removes anything, whether the domain's acme.sh
-/// registration can be handled (pure).
+/// registrations can be handled (pure).
 ///
-/// `registration` comes from
-/// [`crate::utils::ssl::is_registered_with_acme_if_installed`], which fails
+/// `registrations` comes from
+/// [`crate::utils::ssl::registrations_if_installed`], which fails
 /// when a registration exists on disk but acme.sh is missing or untrusted
 /// (or acme.sh could not be run). Refusing then, instead of failing the
 /// acme step after the site was removed, keeps a re-run possible: a partial
@@ -598,18 +609,18 @@ fn unregister_deleted_site_from_acme(site_name: &str, registered: bool) -> Resul
 /// # Arguments
 ///
 /// * `site_name` - The site being deleted.
-/// * `registration` - Whether the domain is registered, or why that is
-///   unknown or unhandleable.
+/// * `registrations` - Those of the domain, or why they are unknown or
+///   unhandleable.
 ///
 /// # Returns
 ///
-/// * `Ok(bool)` - Proceed; whether the domain is registered
+/// * `Ok(Vec)` - Proceed; the registrations
 /// * `Err(lines)` - The refusal (nothing was changed)
 fn acme_delete_decision(
     site_name: &str,
-    registration: Result<bool, String>,
-) -> Result<bool, Vec<String>> {
-    registration.map_err(|e| {
+    registrations: Result<Vec<AcmeDir>, String>,
+) -> Result<Vec<AcmeDir>, Vec<String>> {
+    registrations.map_err(|e| {
         vec![
             format!("✗ Cannot delete site '{site_name}': {e}"),
             format!(
@@ -624,7 +635,7 @@ fn acme_delete_decision(
 ///
 /// # Arguments
 ///
-/// * `error` - The error from [`remove_site_from_acme`].
+/// * `error` - The error from [`remove_registration`].
 ///
 /// # Returns
 ///
@@ -648,7 +659,7 @@ fn is_acme_not_registered_error(error: &str) -> bool {
 ///
 /// # Returns
 ///
-/// What to do. Whether acme.sh registers the domain is asked once, after the
+/// What to do. acme.sh is asked for the registrations once, after the
 /// letter-case refusal, and shared with the leftovers list.
 ///
 /// # Errors
@@ -666,14 +677,17 @@ fn check_leftovers_forced(
     force: bool,
 ) -> Result<Checked, CommandError> {
     check_case_variant(site_name, configured)?;
-    let acme_registration = ssl::is_registered_with_acme_if_installed(site_name);
+    let registrations = ssl::registrations_if_installed(site_name);
     let leftovers = find_leftovers(
         site_name,
         &nginx_config.root,
         nginx_config.ssl_root.as_deref(),
         &db::create_db_name(site_name),
         configured,
-        acme_registration.clone(),
+        registrations
+            .as_ref()
+            .map(|found| !found.is_empty())
+            .map_err(String::clone),
     );
     match no_config_delete_decision(&leftovers, force) {
         NoConfigDelete::NothingToDelete => Ok(Checked::Nothing(leftovers)),
@@ -683,13 +697,13 @@ fn check_leftovers_forced(
         )),
         NoConfigDelete::CleanLeftovers => {
             check_dirs_unused_elsewhere(site_name, nginx_config)?;
-            let acme_registered = check_acme_registration(site_name, acme_registration)?;
+            let registrations = check_acme_registration(site_name, registrations)?;
             out!(
                 "⚠ Site '{site_name}' has no e2sp Nginx config; removing its leftovers (--force)."
             );
             Ok(Checked::Remove(Approved {
                 configs: Vec::new(),
-                acme_registered,
+                registrations,
             }))
         }
     }
@@ -700,21 +714,20 @@ fn check_leftovers_forced(
 /// # Arguments
 ///
 /// * `site_name` - The site being deleted.
-/// * `registration` - From
-///   [`crate::utils::ssl::is_registered_with_acme_if_installed`].
+/// * `registrations` - From [`crate::utils::ssl::registrations_if_installed`].
 ///
 /// # Returns
 ///
-/// Whether the domain is registered.
+/// The registrations.
 ///
 /// # Errors
 ///
 /// `acme_unavailable`, printed.
 fn check_acme_registration(
     site_name: &str,
-    registration: Result<bool, String>,
-) -> Result<bool, CommandError> {
-    acme_delete_decision(site_name, registration)
+    registrations: Result<Vec<AcmeDir>, String>,
+) -> Result<Vec<AcmeDir>, CommandError> {
+    acme_delete_decision(site_name, registrations)
         .map_err(|lines| CommandError::refusal(ErrorCode::AcmeUnavailable, &lines))
 }
 
@@ -923,10 +936,9 @@ fn remove_temp_configs(files: &[PathBuf]) -> Vec<StepReport> {
 ///
 /// # Arguments
 ///
-/// * `site_name` - The site.
-/// * `registered` - From [`acme_delete_decision`].
-fn unregister_acme_step(site_name: &str, registered: bool) -> Result<StepDone, String> {
-    match unregister_deleted_site_from_acme(site_name, registered) {
+/// * `registrations` - From [`acme_delete_decision`].
+fn unregister_acme_step(registrations: &[AcmeDir]) -> Result<StepDone, String> {
+    match unregister_deleted_site_from_acme(registrations) {
         Ok(true) => Ok(StepDone::Removed),
         Ok(false) => Ok(StepDone::absent(
             "Site is not registered with acme, skipping removal.",
@@ -1214,14 +1226,15 @@ mod tests {
     #[test]
     fn check_acme_registration_passes_the_answer_on() {
         let check = |answer| check_acme_registration("a.test", answer).map_err(|e| e.code());
-        assert_eq!(check(Ok(true)), Ok(true));
-        assert_eq!(check(Ok(false)), Ok(false));
+        let both = || AcmeDir::both(Path::new("/h"), "a.test").to_vec();
+        assert_eq!(check(Ok(both())), Ok(both()));
+        assert_eq!(check(Ok(vec![])), Ok(vec![]));
         assert_eq!(check(Err("broken".into())), Err(ErrorCode::AcmeUnavailable));
     }
 
     #[test]
     fn test_is_acme_not_registered_error_matches_acme_sh_messages() {
-        // acme.sh 3.x `remove()` wording, as returned by remove_site_from_acme.
+        // acme.sh 3.x `remove()` wording, as returned by remove_registration.
         assert!(is_acme_not_registered_error(
             "Failed to remove site a.test from acme:\nError output:\na.test is not an issued domain, skipping."
         ));
@@ -1236,8 +1249,9 @@ mod tests {
 
     #[test]
     fn test_acme_delete_decision_proceeds_with_the_known_registration() {
-        assert_eq!(acme_delete_decision("a.test", Ok(true)), Ok(true));
-        assert_eq!(acme_delete_decision("a.test", Ok(false)), Ok(false));
+        let both = || AcmeDir::both(Path::new("/h"), "a.test").to_vec();
+        assert_eq!(acme_delete_decision("a.test", Ok(both())), Ok(both()));
+        assert_eq!(acme_delete_decision("a.test", Ok(vec![])), Ok(vec![]));
     }
 
     #[test]
@@ -1258,12 +1272,12 @@ mod tests {
     #[test]
     fn test_unregister_acme_step_never_runs_acme_sh_for_an_unregistered_domain() {
         // acme.sh is not installed on dev hosts: any run would be an Err.
+        assert_eq!(unregister_deleted_site_from_acme(&[]), Ok(false));
+        // One that vanished meanwhile, whatever acme.sh says or if there is none.
+        let gone = AcmeDir::both(Path::new("/nonexistent"), "gone.e2sp.test");
+        assert_eq!(unregister_deleted_site_from_acme(&gone), Ok(false));
         assert_eq!(
-            unregister_deleted_site_from_acme("a.test", false),
-            Ok(false)
-        );
-        assert_eq!(
-            unregister_acme_step("a.test", false),
+            unregister_acme_step(&[]),
             Ok(StepDone::absent(
                 "Site is not registered with acme, skipping removal."
             ))

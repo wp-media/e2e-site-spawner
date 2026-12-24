@@ -664,17 +664,20 @@ fn done_flags_as_root() {
     };
     let failed = |code: &str| Some((code.to_string(), "partial".to_string()));
 
-    // The certificate is refused, so the setup does not run.
+    // The certificate is refused, so neither `--wp` nor the setup runs.
     let all = ["--php", "8.3", "--wp", "--ssl", "--setup"];
     let first = update(&all, &[ACME_REFUSES]);
-    assert_eq!(first, (failed("ssl_failed"), "--wp\n".to_string()));
+    assert_eq!(first, (failed("ssl_failed"), String::new()));
 
     // As the rule says; now a step after the installation fails.
-    let rest = ["--php", "8.3", "--ssl", "--setup"];
     wp_cli.set("fails", "rewrite structure");
-    let second = update(&rest, &[]);
-    let expected = (failed("wordpress_setup_failed"), "--setup\n".to_string());
+    let second = update(&all, &[]);
+    let expected = (
+        failed("wordpress_setup_failed"),
+        "--wp\n--setup\n".to_string(),
+    );
     assert_eq!(second, expected);
+    let rest = ["--php", "8.3", "--ssl", "--setup"];
 
     // `--setup` again would be refused before anything runs.
     wp_cli.set("fails", "");

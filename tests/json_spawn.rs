@@ -32,6 +32,7 @@ use nix::sys::signal::Signal;
 use golden::{directory_problems, golden_test};
 use json::{Document, PasswordSource, SpawnResult, User, Wordpress};
 use spawn_env::*;
+use support::{CHALLENGE_PARENT, CHALLENGE_ROOT, WithoutChallengeDir};
 use support::{e2e_image_or_skip, fake_acme_or_skip, root_test_lock, write_executable};
 
 /// The golden files (see `golden_dir` in `human_golden.rs`).
@@ -535,13 +536,40 @@ fn spawn_setup_returns_working_logins_as_root() {
     }
     let http = Site::fresh("json-setup.e2sp.test");
     let https = Site::fresh("json-setup-ssl.e2sp.test");
+    // So the log shows that the renewals are settled before there is a password: a
+    // run that is killed meanwhile loses none.
+    assert!(
+        e2sp(&["spawn", https.0, "--no-wp", "--ssl"])
+            .status
+            .success()
+    );
+    leave_certificate(&https, &format!("/var/www/html/{}", https.0));
     golden_test(&golden_dir(), E2SP, |golden| {
         golden.check("setup", 0, &spawn_with_logins(&http, &[]));
         let with_ssl = spawn_with_logins(&https, &["--ssl"]);
         golden.check("setup-ssl", 0, &with_ssl);
+        let log = log(&with_ssl);
+        let at = |text| log.find(text).expect(text);
+        assert!(at("acme.sh renews the certificate through") < at("Setting up WordPress"));
         let result = created(document(&with_ssl));
         assert_eq!(result.url, "https://json-setup-ssl.e2sp.test");
     });
+}
+
+/// Nginx serves the site while it is made, and whoever finds a WordPress that nobody
+/// has installed can take it over.
+#[test]
+#[ignore]
+fn spawn_runs_nothing_slow_before_setup_as_root() {
+    let _root = root_test_lock();
+    if !image_with_acme_or_skip("spawn_runs_nothing_slow_before_setup_as_root") {
+        return;
+    }
+    let _wp_cli = SimulatedWpCli::install();
+    let site = Site::fresh("json-open.e2sp.test");
+    Stubs::new()
+        .wordpress(&WORDPRESS_FILES, "")
+        .e2sp_with_nothing_slow_before_setup(&site, &["spawn", site.0, "--ssl", "--setup"]);
 }
 
 /// Passwords of a profile come back unchanged, whatever is in them, and work.
@@ -893,6 +921,259 @@ fn spawn_ssl_steps_fail_as_root() {
     }
 }
 
+/// acme.sh's record of `site`.
+fn domain_conf(site: &Site) -> String {
+    format!("{}/{}.conf", Site::acme_dir(site.0), site.0)
+}
+
+/// The lines that set the webroot in the file `conf`.
+fn webroot_lines(conf: &str) -> Vec<String> {
+    let text = std::fs::read_to_string(conf).unwrap();
+    let lines = text.lines().filter(|line| line.contains("Le_Webroot"));
+    lines.map(String::from).collect()
+}
+
+/// acme.sh's line for `webroot`.
+fn webroot_line(webroot: &str) -> String {
+    format!("Le_Webroot='{webroot}'")
+}
+
+/// Registers `site` with `webroot` before e2sp does, by an issuance that fails.
+fn register_earlier(site: &Site, webroot: &str) {
+    let issue = ["--issue", "-d", site.0, "--webroot", webroot];
+    let out = Command::new("acme.sh")
+        .args(issue)
+        .args(["--server", "letsencrypt"])
+        .env(ACME_REFUSES.0, ACME_REFUSES.1)
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert_eq!(webroot_lines(&domain_conf(site)), [webroot_line(webroot)]);
+}
+
+/// Deletes `site` with e2sp, which leaves its certificate and a removed
+/// registration; that has `webroot` then.
+fn leave_certificate(site: &Site, webroot: &str) {
+    assert!(e2sp(&["delete", site.0]).status.success());
+    let removed = format!("{}.removed", domain_conf(site));
+    let text = std::fs::read_to_string(&removed).unwrap();
+    let old = webroot_lines(&removed).pop().unwrap();
+    std::fs::write(&removed, text.replace(&old, &webroot_line(webroot))).unwrap();
+}
+
+/// The fake acme.sh that, after a run with `command`, moves the domain conf of
+/// `site` away and leaves a symlink to it: e2sp never writes through one.
+fn acme_linking_conf_after(command: &str, site: &Site) -> Stubs {
+    let conf = domain_conf(site);
+    let script = format!(
+        "/usr/local/bin/acme.sh \"$@\"; code=$?\n\
+         [ \"$1\" != {command} ] || {{ mv '{conf}' '{conf}.moved'; ln -s '{conf}.moved' '{conf}'; }}\n\
+         exit $code"
+    );
+    Stubs::new().with("acme.sh", &script)
+}
+
+/// A registration from before the spawn has its own webroot again after every
+/// failure, before the config goes; it is never removed. If that is impossible,
+/// the document has the line, and no command that would remove the registration.
+#[test]
+#[ignore]
+fn spawn_failure_keeps_an_earlier_webroot_as_root() {
+    let _root = root_test_lock();
+    if !image_with_acme_or_skip("spawn_failure_keeps_an_earlier_webroot_as_root") {
+        return;
+    }
+    let earlier = tempfile::tempdir().unwrap();
+    let earlier = earlier.path().to_str().unwrap();
+    let args = |site: &Site| ["spawn", site.0, "--no-wp", "--ssl", "--json"];
+
+    let refused = Site::fresh("json-acme-refused.e2sp.test");
+    register_earlier(&refused, earlier);
+    let out = e2sp_with(&args(&refused), &[ACME_REFUSES]);
+    let undone = [
+        "acme_registration",
+        "ssl_directory",
+        "site_directory",
+        "nginx_config",
+        "nginx_reload",
+    ];
+    assert_rolled_back(&out, "ssl_failed", &undone);
+    let conf = domain_conf(&refused);
+    assert_eq!(webroot_lines(&conf), [webroot_line(earlier)]);
+
+    // The certificate was issued, and the HTTPS block fails.
+    let late = Site::fresh("json-acme-late.e2sp.test");
+    register_earlier(&late, earlier);
+    let out = Stubs::nginx("-t", 3, NGINX_FAILS).e2sp(&args(&late));
+    let undone = [
+        "acme_registration",
+        "nginx_config",
+        "ssl_directory",
+        "site_directory",
+        "nginx_reload",
+    ];
+    assert_rolled_back(&out, "nginx_config_failed", &undone);
+    assert_eq!(webroot_lines(&domain_conf(&late)), [webroot_line(earlier)]);
+
+    // The registration has been moved already.
+    let moved = Site::fresh("json-acme-moved.e2sp.test");
+    assert!(
+        e2sp(&["spawn", moved.0, "--no-wp", "--ssl"])
+            .status
+            .success()
+    );
+    let docroot = format!("/var/www/html/{}", moved.0);
+    leave_certificate(&moved, &docroot);
+    let conf = domain_conf(&moved);
+    std::fs::rename(format!("{conf}.removed"), &conf).unwrap();
+    let download = Stubs::new().damaged_wordpress_only();
+    let out = download.e2sp(&["spawn", moved.0, "--ssl", "--json"]);
+    assert_rolled_back(&out, "wordpress_download_failed", &undone);
+    assert!(log(&out).contains("acme.sh renews the certificate through"));
+    assert_eq!(webroot_lines(&conf), [webroot_line(&docroot)]);
+
+    let stuck = Site::fresh("json-acme-stuck.e2sp.test");
+    register_earlier(&stuck, earlier);
+    let stubs = acme_linking_conf_after("--issue", &stuck);
+    let env = [ACME_REFUSES, ("PATH", &stubs.path())];
+    let out = e2sp_with(&args(&stuck), &env);
+    let error = document(&out).error.expect("error");
+    assert_eq!((&*error.code, &*error.state), ("ssl_failed", "partial"));
+    assert_eq!(error.recovery, [""; 0]);
+    let steps = error.rollback.expect("rollback");
+    assert_eq!((&*steps[0].step, steps[0].ok), ("acme_registration", false));
+    let message = steps[0].message.as_ref().expect("message");
+    assert!(message.contains(&domain_conf(&stuck)), "{message}");
+    assert!(message.contains(&webroot_line(earlier)), "{message}");
+    assert!(steps[1..].iter().all(|step| step.ok), "{steps:?}");
+}
+
+/// Every site is created and works, but its renewals are not as they should be:
+/// nginx does not serve the directory outside the sites, or acme.sh's record
+/// cannot be changed. A registration with the site directory then keeps it, as
+/// the config serves that, too.
+#[test]
+#[ignore]
+fn spawn_warns_about_renewals_as_root() {
+    let _root = root_test_lock();
+    if !image_with_acme_or_skip("spawn_warns_about_renewals_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-renewal.e2sp.test");
+    let args = ["spawn", site.0, "--no-wp", "--ssl", "--json"];
+    let conf = domain_conf(&site);
+    let docroot = format!("/var/www/html/{}", site.0);
+    let leave_certificate = |webroot: &str| leave_certificate(&site, webroot);
+    let warned = |out: &Output, code: &str, cause: &str| {
+        let document = document(out);
+        assert_eq!(warning_codes(&document), [code]);
+        let warning = &document.warnings[0];
+        assert_eq!(warning.path.as_deref(), Some(&*conf));
+        assert!(warning.message.contains(cause), "{}", warning.message);
+        assert!(log(out).contains(&warning.message));
+        assert!(created(document).ssl);
+    };
+    let out = e2sp(&args);
+    assert_eq!(document(&out).warnings, []);
+
+    // Something else on an address of its own does not matter.
+    leave_certificate(&docroot);
+    let blocker = |site: &str| {
+        let text = format!("server {{ listen 127.0.0.1:80; {site} }}\n");
+        TestFile::create(format!("{CONF_D}/e2sp-test-blocker.conf"), &text)
+    };
+    let other = blocker("return 410;");
+    assert_eq!(document(&e2sp(&args)).warnings, []);
+    assert_eq!(webroot_lines(&conf), [webroot_line(CHALLENGE_ROOT)]);
+    drop(other);
+
+    // It matters if it answers for the site: the CA may be sent there.
+    leave_certificate(&docroot);
+    let named = blocker(&format!("server_name {}; return 410;", site.0));
+    warned(&e2sp(&args), "challenge_not_served", "HTTP status 410");
+    drop(named);
+
+    // Nothing says that renewals work if no address serves the site.
+    leave_certificate(&docroot);
+    let everywhere = "listen 80; listen [::]:80";
+    let text = format!(
+        "server {{ {everywhere}; server_name {}; return 410; }}\n",
+        site.0
+    );
+    let first = TestFile::create(format!("{CONF_D}/0-e2sp-test-blocker.conf"), &text);
+    warned(&e2sp(&args), "challenge_not_served", "HTTP status 410");
+    assert_eq!(webroot_lines(&conf), [webroot_line(&docroot)]);
+    drop(first);
+
+    // There the site is served as before the move, without the directory outside.
+    leave_certificate(&docroot);
+    // `delete` does not see that this uses the site directory.
+    let blocker = blocker(&format!(
+        "server_name {}; root /var/www/html/$server_name;",
+        site.0
+    ));
+    let out = e2sp(&args);
+    warned(
+        &out,
+        "challenge_dir_exposed",
+        "on 127.0.0.1, where files in the site",
+    );
+    assert_eq!(webroot_lines(&conf), [webroot_line(&docroot)]);
+
+    leave_certificate(CHALLENGE_ROOT);
+    let out = e2sp(&args);
+    warned(&out, "challenge_not_served", "HTTP status 404");
+    assert_eq!(webroot_lines(&conf), [webroot_line(CHALLENGE_ROOT)]);
+    drop(blocker);
+
+    // Somebody else's registration is reused as it is.
+    leave_certificate("/srv/elsewhere");
+    std::fs::rename(format!("{conf}.removed"), &conf).unwrap();
+    warned(&e2sp(&args), "challenge_not_served", "'/srv/elsewhere'");
+    assert_eq!(webroot_lines(&conf), [webroot_line("/srv/elsewhere")]);
+
+    // Nor does acme.sh say that it cannot renew this one.
+    leave_certificate("");
+    std::fs::rename(format!("{conf}.removed"), &conf).unwrap();
+    warned(&e2sp(&args), "challenge_not_served", "'Le_Webroot'");
+    assert_eq!(webroot_lines(&conf), [webroot_line("")]);
+
+    leave_certificate(&docroot);
+    let out = acme_linking_conf_after("--install-cert", &site).e2sp(&args);
+    warned(&out, "challenge_dir_exposed", "symlink");
+    assert_eq!(webroot_lines(&conf), [webroot_line(&docroot)]);
+}
+
+/// A directory for challenges that others could change is refused before acme.sh
+/// is asked for anything.
+#[test]
+#[ignore]
+fn spawn_refuses_an_unsafe_challenge_directory_as_root() {
+    let _root = root_test_lock();
+    if !image_with_acme_or_skip("spawn_refuses_an_unsafe_challenge_directory_as_root") {
+        return;
+    }
+    let _dir = WithoutChallengeDir::new();
+    std::fs::create_dir(CHALLENGE_PARENT).unwrap();
+    std::fs::set_permissions(CHALLENGE_PARENT, PermissionsExt::from_mode(0o777)).unwrap();
+    let site = Site::fresh("json-challenge-dir.e2sp.test");
+    let calls = tempfile::NamedTempFile::new().unwrap();
+    let env = [("E2SP_FAKE_ACME_LOG", calls.path().to_str().unwrap())];
+    let out = e2sp_with(&["spawn", site.0, "--no-wp", "--ssl", "--json"], &env);
+    let undone = [
+        "ssl_directory",
+        "site_directory",
+        "nginx_config",
+        "nginx_reload",
+    ];
+    let error = assert_rolled_back(&out, "filesystem_failed", &undone).error;
+    let message = error.expect("error").message;
+    assert!(message.contains(CHALLENGE_PARENT), "{message}");
+    let calls = std::fs::read_to_string(calls.path()).unwrap();
+    assert_eq!(calls, "'--version' \n");
+    Site::assert_absent(site.0);
+}
+
 /// Each step of the WordPress install.
 #[test]
 #[ignore]
@@ -1011,23 +1292,10 @@ fn spawn_rollback_fails_as_root() {
         return;
     }
     let site = Site::fresh("json-stuck.e2sp.test");
-    let args = ["spawn", site.0, "--ssl", "--json"];
     let out = {
-        let _socket = DbSocket;
-        // Restores the modes the script changes.
-        let parents = ["/var/www/html", "/etc/nginx/ssl", CONF_D];
-        let _modes = parents.map(|path| TestMode::set(path, 0o755));
-        let _logs = NGINX_LOGS.map(|path| TestMode::set(path, 0o666));
-        let _socket_dir = TestMode::set("/var/run/mysqld", 0o777);
-        let read_only = parents.join(" ");
-        // Reloads: first, by acme.sh, final.
-        let fail = format!("{{ {BREAK_DB} && chmod 0555 {read_only}; false; }}");
-        let stubs = Stubs::at_fixed_path().with_nginx("-s reload", 3, &fail);
-        let stubs = stubs.wordpress(&WORDPRESS_FILES, "");
-        let refuse = "[ \"$1\" != --remove ] || { echo 'acme.sh: injected' >&2; exit 1; }\n\
-                      exec /usr/local/bin/acme.sh \"$@\"";
-        let stubs = stubs.with("acme.sh", refuse);
-        e2sp_limited(&WITHOUT_DAC, &args, &[("PATH", &stubs.path())])
+        let _parents = ParentModes::keep();
+        let args = ["spawn", site.0, "--ssl", "--setup", "--json"];
+        e2sp_whose_rollback_fails(Stubs::at_fixed_path(), &args)
     };
     golden_test(&golden_dir(), E2SP, |golden| {
         golden.check("rollback-fails", 1, &out);
@@ -1035,7 +1303,7 @@ fn spawn_rollback_fails_as_root() {
     let error = document(&out).error.expect("error");
     assert_eq!(
         (&*error.code, &*error.state),
-        ("nginx_reload_failed", "partial")
+        ("wordpress_setup_failed", "partial")
     );
     let steps = error.rollback.expect("rollback");
     let names: Vec<&str> = steps.iter().map(|s| s.step.as_str()).collect();
@@ -1059,6 +1327,55 @@ fn spawn_rollback_fails_as_root() {
     }
     assert_unregistered(&site);
     assert_nothing_left(&site);
+}
+
+/// acme.sh's directory for a certificate with an RSA key, empty; removed on drop.
+struct RsaDirectory(String);
+
+impl RsaDirectory {
+    /// Creates it for `site`. Panics if it exists.
+    fn create(site: &Site) -> Self {
+        let path = format!("/root/.acme.sh/{}", site.0);
+        assert!(!Path::new(&path).exists(), "{path} already exists");
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for RsaDirectory {
+    /// Removes it, if it is still empty.
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_dir(&self.0) {
+            eprintln!("cleanup failed: remove {}: {e}", self.0);
+        }
+    }
+}
+
+/// A new certificate next to acme.sh's directory for one with an RSA key: only with
+/// `--ecc` does the command of `recovery` find its registration.
+#[test]
+#[ignore]
+fn spawn_recovery_unregisters_beside_an_rsa_directory_as_root() {
+    let _root = root_test_lock();
+    if !image_with_acme_or_skip("spawn_recovery_unregisters_beside_an_rsa_directory_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-two-keys.e2sp.test");
+    let _rsa = RsaDirectory::create(&site);
+    let refuse = "case \"$1\" in --install-cert | --remove) echo injected >&2; exit 1 ;; esac\n\
+                  exec /usr/local/bin/acme.sh \"$@\"";
+    let stubs = Stubs::new().with("acme.sh", refuse);
+    let out = stubs.e2sp(&["spawn", site.0, "--no-wp", "--ssl", "--json"]);
+
+    let error = document(&out).error.expect("error");
+    assert_eq!((&*error.code, &*error.state), ("ssl_failed", "partial"));
+    let stub = stubs.0.path().join("acme.sh").display().to_string();
+    let unregister = format!("{stub} --remove -d {} --ecc", site.0);
+    assert_eq!(error.recovery, [&*unregister]);
+    let command = unregister.replace(&stub, "/usr/local/bin/acme.sh");
+    let run = Command::new("sh").args(["-c", &command]).output().unwrap();
+    assert!(run.status.success(), "{run:?}");
+    assert_unregistered(&site);
 }
 
 /// nginx breaks for good at the last step, so the rollback cannot reload it.

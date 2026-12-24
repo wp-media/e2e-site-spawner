@@ -1,3 +1,4 @@
 <DATE> [notice] <PID>: signal process started
+<DATE> [notice] <PID>: signal process started
 ✗ WordPress setup step 'create user non-admin' failed: create user non-admin failed (exit 1): Error: injected
 ✗ Site creation failed, reverting changes...
