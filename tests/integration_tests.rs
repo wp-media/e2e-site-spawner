@@ -4760,7 +4760,7 @@ x67_license = "X67-LICENSE-VALUE-123"
         let mut cleanup = urls_installed_http_site("urls-expired.e2sp.test");
         let domain = cleanup.site.0;
         let (http, https) = (format!("http://{domain}"), format!("https://{domain}"));
-        let renew = format!("acme.sh --renew -d {domain} --force");
+        let renew = format!("acme.sh --renew -d {domain} --ecc --force");
         let assert_refused = |stderr: &str| {
             assert!(stderr.contains("has expired"), "{stderr}");
             assert!(stderr.contains(&renew), "{stderr}");
@@ -7386,6 +7386,55 @@ admin_user = "Non-Admin"
                 assert_eq!(registered(&site), [false, false], "{with_config} {both}");
             }
         }
+    }
+
+    /// An empty RSA directory next to the registered certificate, which has expired:
+    /// the renewal command that e2sp prints names the right one. The real acme.sh
+    /// renews with it, run as printed, and the printed re-run then finds HTTPS live.
+    #[test]
+    #[ignore]
+    fn test_two_keys_printed_renewal_command_works_as_root() {
+        let _root = root_test_lock();
+        let test = "test_two_keys_printed_renewal_command_works_as_root";
+        if !fake_or_pebble_acme_or_skip(test) {
+            return;
+        }
+        let (mut cleanup, _rsa) = two_keys_guard("two-keys-expired.e2sp.test");
+        let site = SslTestSite(cleanup.site.0);
+        std::fs::create_dir(rsa_dir(&site)).unwrap();
+        pebble_ok(&mut cleanup, &["spawn", site.0, "--ssl", "--no-wp"]);
+        let long_ago = ["20200101000000Z", "20210101000000Z"];
+        let validity = ["-not_before", long_ago[0], "-not_after", long_ago[1]];
+        install_certificate(&site, &validity);
+        let expired = installed_serial(&site);
+
+        let (code, out) = pebble_e2sp(&mut cleanup, &["update", site.0, "--ssl"], &[]);
+
+        assert_eq!(code, Some(1), "{out}");
+        let printed = |label| out.lines().filter_map(move |line| line.split_once(label));
+        let renew: Vec<_> = printed("Renew it as root: ").map(|(_, cmd)| cmd).collect();
+        // The fake does not know `--renew`.
+        if in_pebble_image() {
+            // As the alias of root's shell that acme.sh installs.
+            let home = std::path::Path::new(INSTALLED_ACME).parent().unwrap();
+            let path = format!("{}:{}", home.display(), std::env::var("PATH").unwrap());
+            for command in &renew {
+                let ran = std::process::Command::new("sh")
+                    .args(["-c", command])
+                    .env("PATH", &path)
+                    .output()
+                    .unwrap();
+                assert!(ran.status.success(), "{command}: {ran:?}");
+            }
+            let renewed = installed_serial(&site);
+            assert_ne!(renewed, expired);
+            assert_serves_serial(&site, &renewed);
+            assert_ssl_no_op(&site);
+        }
+        assert_eq!(
+            renew,
+            [format!("acme.sh --renew -d {} --ecc --force", site.0)]
+        );
     }
 
     /// The real acme.sh with a real certificate of each kind: after a `spawn` it
