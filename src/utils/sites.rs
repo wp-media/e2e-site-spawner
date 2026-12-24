@@ -34,6 +34,7 @@ use crate::constants::{
 use crate::nginx;
 use crate::nginx::ReloadError;
 use crate::nginx::config::ConfigCheckError;
+use crate::utils::acme_conf::SavedWebroot;
 use crate::utils::bounded_process::{self, Input, ProcError, timed_out_message};
 use crate::utils::db::{self, DropOutcome};
 use crate::utils::diag;
@@ -202,7 +203,8 @@ fn is_step_group_reverted(step: &SpawnSteps, reverted_steps: &[SpawnSteps]) -> b
 ///
 /// # Behavior
 ///
-/// 1. Processes steps in reverse order (LIFO)
+/// 1. Processes steps in reverse order (LIFO), except that an earlier acme.sh
+///    registration gets its webroot back first (`rollback_order`)
 /// 2. Skips steps if another step from the same group was already reverted
 /// 3. Continues reverting even if individual rollback operations fail
 /// 4. Once everything is removed, makes Nginx stop serving the site if it
@@ -225,7 +227,7 @@ pub fn revert_site_spawn(
     err!("✗ Site creation failed, reverting changes...");
     let mut rollback = Rollback::default();
     let mut reverted_steps_completed: Vec<SpawnSteps> = Vec::new();
-    for step in steps.iter().rev() {
+    for step in rollback_order(steps) {
         // Skip if a step from the same group has already been reverted
         if is_step_group_reverted(step, &reverted_steps_completed) {
             continue;
@@ -256,12 +258,10 @@ pub fn revert_site_spawn(
                     Err(e) => rollback.failed(StepCode::SslDirectory, Left::SslDirectory, &e),
                 }
             }
-            SpawnSteps::AcmeRegistration { registered_before } => {
-                match revert_acme_registration(site_name, *registered_before) {
+            SpawnSteps::AcmeRegistration { before } => {
+                match revert_acme_registration(site_name, before.as_ref()) {
                     Ok(()) => rollback.done(StepCode::AcmeRegistration),
-                    Err(e) => {
-                        rollback.failed(StepCode::AcmeRegistration, Left::AcmeRegistration, &e);
-                    }
+                    Err((left, e)) => rollback.failed(StepCode::AcmeRegistration, left, &e),
                 }
             }
             SpawnSteps::CreateDatabase(db_name) => {
@@ -297,6 +297,22 @@ pub fn revert_site_spawn(
     }
     out!("Site creation process reverted for site: {}", site_name);
     rollback
+}
+
+/// The order in which a spawn's steps are reverted (pure): the last one first.
+/// Only an acme.sh registration from before the spawn comes before all others:
+/// acme.sh may have given it the directory outside the sites, which needs the
+/// config that this spawn wrote. So the registration must have its own webroot
+/// again when that config goes.
+///
+/// # Arguments
+///
+/// * `steps` - The spawn's completed steps.
+fn rollback_order(steps: &[SpawnSteps]) -> Vec<&SpawnSteps> {
+    let mut order: Vec<&SpawnSteps> = steps.iter().rev().collect();
+    // Stable, and `false` sorts first.
+    order.sort_by_key(|step| !matches!(step, SpawnSteps::AcmeRegistration { before: Some(_) }));
+    order
 }
 
 /// Why the rollback step of a database failed although the database is gone.
@@ -446,22 +462,49 @@ fn revert_directory(
 }
 
 /// Reverts [`SpawnSteps::AcmeRegistration`]: unregisters the domain from
-/// acme.sh if this spawn registered it, best effort (a failure is reported and
-/// the rollback goes on).
+/// acme.sh if this spawn registered it, else gives the earlier registration its
+/// webroot back. Best effort (a failure is reported and the rollback goes on).
 ///
 /// # Arguments
 ///
 /// * `site_name` - Name of the site being reverted
-/// * `registered_before` - acme.sh already tracked the domain before the spawn
+/// * `before` - The webroot from before the spawn, if acme.sh tracked the domain
 ///
 /// # Errors
 ///
-/// Why the domain may still be registered, already printed.
-fn revert_acme_registration(site_name: &str, registered_before: bool) -> Result<(), String> {
+/// What stays and why, already printed.
+fn revert_acme_registration(
+    site_name: &str,
+    before: Option<&SavedWebroot>,
+) -> Result<(), (Left, String)> {
     out!("Reverting: acme.sh registration for site: {}", site_name);
-    let action = ssl::rollback_acme_registration_best_effort(site_name, registered_before)?;
-    if action == ssl::AcmeRollbackAction::KeepPreExisting {
+    ssl::rollback_acme_registration_best_effort(site_name, before.is_some())
+        .map_err(|e| (Left::AcmeRegistration, e))?;
+    if let Some(webroot) = before {
+        put_webroot_back(site_name, webroot).map_err(|e| (Left::ChangedAcmeWebroot, e))?;
         ssl::print_acme_tracking_note(site_name, "spawn");
+    }
+    Ok(())
+}
+
+/// Gives an earlier acme.sh registration its webroot back.
+///
+/// # Errors
+///
+/// Why it still has that of the spawn, already printed.
+fn put_webroot_back(site_name: &str, webroot: &SavedWebroot) -> Result<(), String> {
+    match webroot.put_back() {
+        Ok(true) => {
+            out!("✓ The earlier acme.sh registration of '{site_name}' has its webroot back")
+        }
+        Ok(false) => {}
+        Err(e) => {
+            let text = format!(
+                "The acme.sh registration of '{site_name}' is older than this spawn, but its webroot could not be put back: {e}"
+            );
+            err!("✗ {text}");
+            return Err(text);
+        }
     }
     Ok(())
 }
@@ -2814,15 +2857,56 @@ define('NONCE_SALT',       'put your unique phrase here');
     fn test_acme_registration_step_is_never_skipped_as_grouped() {
         // Its own rollback (acme.sh --remove) is not covered by removing the
         // SSL directory, so reverting SSL steps must not skip it.
-        let step = SpawnSteps::AcmeRegistration {
-            registered_before: false,
-        };
+        let step = SpawnSteps::AcmeRegistration { before: None };
         let reverted = vec![
             SpawnSteps::CreateSSL,
             SpawnSteps::CreateSSLDirectory,
             SpawnSteps::CreateNginxConfigWithSSL,
         ];
         assert!(!is_step_group_reverted(&step, &reverted));
+    }
+
+    /// Else a renewal in between would look for its token where nobody serves it.
+    #[test]
+    fn test_earlier_registration_is_reverted_before_the_config() {
+        let dir = TempDir::new().unwrap();
+        let conf = dir.path().join("a.conf");
+        fs::write(&conf, "Le_Webroot='/srv/x'\n").unwrap();
+        let earlier = SavedWebroot::read(conf).unwrap();
+        let steps = |before| {
+            [
+                SpawnSteps::CreateNginxConfig,
+                SpawnSteps::CreateSSLDirectory,
+                SpawnSteps::AcmeRegistration { before },
+                SpawnSteps::CreateSSL,
+                SpawnSteps::CreateNginxConfigWithSSL,
+            ]
+        };
+        let new = steps(None);
+        let reversed: Vec<&SpawnSteps> = new.iter().rev().collect();
+        assert_eq!(rollback_order(&new), reversed);
+        let kept = steps(Some(earlier));
+        let [config, directory, acme, ssl, https] = &kept;
+        assert_eq!(rollback_order(&kept), [acme, https, ssl, directory, config]);
+    }
+
+    #[test]
+    fn test_put_webroot_back_names_what_stays() {
+        let dir = TempDir::new().unwrap();
+        let conf = dir.path().join("a.conf");
+        fs::write(&conf, "Le_Webroot='/srv/x'\n").unwrap();
+        let webroot = SavedWebroot::read(conf.clone()).unwrap();
+        assert_eq!(put_webroot_back("a.test", &webroot), Ok(()));
+        fs::write(&conf, "Le_Webroot='/new'\n").unwrap();
+        assert_eq!(put_webroot_back("a.test", &webroot), Ok(()));
+        assert_eq!(fs::read(&conf).unwrap(), b"Le_Webroot='/srv/x'\n");
+        fs::remove_file(&conf).unwrap();
+        let error = put_webroot_back("a.test", &webroot).unwrap_err();
+        assert!(
+            error.contains("'a.test' is older than this spawn"),
+            "{error}"
+        );
+        assert!(error.contains("Le_Webroot='/srv/x'"), "{error}");
     }
 
     #[test]

@@ -22,6 +22,10 @@ pub enum Left {
     UnknownDatabase,
     /// The acme.sh registration.
     AcmeRegistration,
+    /// The webroot of an acme.sh registration that is older than this run: no
+    /// command, as removing the registration would take what is not this run's.
+    /// The step's message has the line to put back.
+    ChangedAcmeWebroot,
     /// The site directory.
     SiteDirectory,
     /// The site directory, where others than root can replace it or a directory
@@ -106,7 +110,7 @@ impl Left {
     pub fn removed_by(&self) -> Option<StepCode> {
         match self {
             Self::Database(_) | Self::Grant(_) => Some(StepCode::Database),
-            Self::AcmeRegistration => Some(StepCode::AcmeRegistration),
+            Self::AcmeRegistration | Self::ChangedAcmeWebroot => Some(StepCode::AcmeRegistration),
             Self::SiteDirectory | Self::ExposedSiteDirectory => Some(StepCode::SiteDirectory),
             Self::SslDirectory => Some(StepCode::SslDirectory),
             Self::NginxConfig => Some(StepCode::NginxConfig),
@@ -143,7 +147,10 @@ impl Left {
                     shell_quote(&config.nginx_config_file_path)
                 )]
             }
-            Self::UnknownDatabase | Self::ExposedSiteDirectory | Self::NginxReload => Vec::new(),
+            Self::UnknownDatabase
+            | Self::ChangedAcmeWebroot
+            | Self::ExposedSiteDirectory
+            | Self::NginxReload => Vec::new(),
         }
     }
 }
@@ -379,6 +386,8 @@ mod tests {
                 Left::AcmeRegistration,
                 vec![format!("{ACME} --remove -d {SITE}")],
             ),
+            // Not this run's to remove.
+            (StepCode::AcmeRegistration, Left::ChangedAcmeWebroot, vec![]),
             (
                 StepCode::SiteDirectory,
                 Left::SiteDirectory,
@@ -645,9 +654,7 @@ mod tests {
             SpawnSteps::CreateSiteDirectory,
             SpawnSteps::NginxReloaded,
             SpawnSteps::CreateSSLDirectory,
-            SpawnSteps::AcmeRegistration {
-                registered_before: false,
-            },
+            SpawnSteps::AcmeRegistration { before: None },
             SpawnSteps::CreateDatabase(ROOT_DB.into()),
         ];
         let rollback = revert_site_spawn(ROOT_SITE, &steps, &made.0);

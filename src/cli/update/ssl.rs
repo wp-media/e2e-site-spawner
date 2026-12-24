@@ -50,7 +50,8 @@ impl SslHost for Host {
     }
 
     fn issue(&self, nginx_config: &nginx::config::NginxConfig) -> Result<(), String> {
-        ssl::generate_ssl(nginx_config)
+        // The config may not serve `ACME_CHALLENGE_ROOT` (written by an older e2sp).
+        ssl::generate_ssl(nginx_config, &nginx_config.root)
     }
 
     fn check_nginx(&self) -> Result<(), ConfigCheckError> {

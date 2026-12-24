@@ -57,8 +57,8 @@ Every field listed in this contract is always present; "no value" is `null` or `
 **Not counted in `state` (decided):** `unchanged` and `rolled_back` ignore exactly these four harmless leftovers:
 
 1. the shared WP-CLI state directory (`/var/cache/e2sp/wp-cli`), which `--setup` creates on first use and nothing removes;
-2. the HTTP-01 token in `<webroot>/.well-known/acme-challenge/` after an acme.sh that was killed at its time limit: public by design, and only acme.sh knows its name;
-3. the settings of an acme.sh registration from before the run (install paths, reload command), which a failed `--ssl` has updated;
+2. the root-owned directory for HTTP-01 tokens, `/var/lib/e2sp/acme`, which `spawn --ssl` creates on first use and nothing removes, and the token in its `.well-known/acme-challenge/` (for `update --ssl`: in that of the site) after an acme.sh that was killed at its time limit: public by design, and only acme.sh knows its name;
+3. the settings of an acme.sh registration from before the run (install paths, reload command), which a failed `--ssl` has updated. `spawn` puts its webroot back; if that fails, the state is `partial`;
 4. what acme.sh keeps under `/root/.acme.sh` once a failed `--ssl` (`spawn` or `update`) has unregistered the domain: `<site>_ecc/` (key, certificates, `<site>.conf.removed`; no renewals), which a later `--ssl` reuses or replaces, and its account at the CA, made on first use. Same with the real acme.sh 3.1.8.
 
 **Invariant: e2sp's rollback and `recovery` never destroy anything this run did not create.** So a failed spawn names its exact leftovers, e.g. `rm -r /var/www/html/<site>`, and never `e2sp delete --force`: that removes everything carrying the name, including an acme.sh registration that existed before. (`delete` itself removes what the user asked for; its recovery may repeat that command.) If others than root can replace the site directory or one above it (open modes of `/var/www/html`), there is no command for it: `rm -r` goes by path, so root would remove whatever they have put there since. A person must look.
@@ -342,12 +342,13 @@ The numbers are those of the phases; code and tests refer to them.
 | Grant of a dropped database | `mysql -e '…'`: revokes only if there is a grant. A plain `REVOKE` fails without one, which would stop a script before the reload |
 | Database after an unanswered `CREATE` | none: nothing proves that it is this run's (invariant above); `message` names the way out, after a timeout and a lost connection |
 | `acme_registration` | `<resolved acme.sh path> --remove -d <site>` |
+| Webroot of an `acme_registration` from before the run | none: `--remove` would take what is not this run's. The step's `message` has the file and the line to put back |
 | `site_directory`, `ssl_directory`, download directory | `rm -r <path>`; none for a site directory that others can replace (`safe_dir::is_out_of_reach`) |
 | `nginx_config` | `rm /etc/nginx/conf.d/<site>.conf` |
 | `nginx_config` or `nginx_reload` | `nginx -t && nginx -s reload`, always last. Also after a failed config removal: the rollback does not reload then |
 
 - **Lost login (decided):** an error without rollback, `wordpress_setup_failed`, `partial`, no recovery. It exists in human mode only, so code and state never reach a document.
-- **Not counted as left:** acme.sh keeps key and certificate files after `--remove` (reused by the next `spawn --ssl`); an acme.sh registration from before the run (its step is `ok`).
+- **Not counted as left:** acme.sh keeps key and certificate files after `--remove` (reused by the next `spawn --ssl`); an acme.sh registration from before the run (its step is `ok` once it has its webroot back, and comes first, before the config that serves the new webroot goes).
 
 ### J2.2: `spawn --json`
 

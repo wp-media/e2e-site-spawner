@@ -216,6 +216,12 @@ codes! {
         /// `update --setup` installs WordPress with an `http` address, as the
         /// site's HTTPS block is not active.
         HttpsBlockInactive = "https_block_inactive",
+        /// acme.sh still writes the challenge files of this registration into the
+        /// site, where local users can redirect them.
+        ChallengeDirExposed = "challenge_dir_exposed",
+        /// Nginx does not serve the directory in which acme.sh puts the challenge
+        /// files of this registration, so its renewals may fail.
+        ChallengeNotServed = "challenge_not_served",
     }
 }
 
@@ -225,7 +231,9 @@ codes! {
 /// Four harmless leftovers never count, whatever the command:
 /// - the shared WP-CLI state directory ([`crate::constants::WP_CLI_STATE_DIR`]),
 ///   which `--setup` creates on first use and nothing removes;
-/// - the public HTTP-01 token in the webroot after an acme.sh that was killed at
+/// - the directory for HTTP-01 tokens ([`crate::constants::ACME_CHALLENGE_ROOT`]),
+///   which `spawn --ssl` creates on first use and nothing removes; and in it (for
+///   `update --ssl`: in the site) the public token of an acme.sh that was killed at
 ///   its time limit;
 /// - the updated settings (install paths, reload command) of an acme.sh
 ///   registration from before the run;

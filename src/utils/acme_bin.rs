@@ -61,7 +61,8 @@ pub enum AcmeBinary {
 }
 
 impl AcmeBinary {
-    /// Builds a [`Command`] for this acme.sh.
+    /// Builds a [`Command`] for this acme.sh. It starts in `/`: acme.sh looks at
+    /// its working directory, and that of e2sp may be inside a site.
     ///
     /// # Errors
     ///
@@ -72,7 +73,11 @@ impl AcmeBinary {
     ///   naming the path and the broken rule (callers fail closed).
     pub fn command(&self) -> io::Result<Command> {
         match self {
-            Self::Found(path) => Ok(Command::new(path)),
+            Self::Found(path) => {
+                let mut acme = Command::new(path);
+                acme.current_dir("/");
+                Ok(acme)
+            }
             Self::Missing => Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("{ACME_SH_NAME} is neither on PATH nor at {ACME_SH_FALLBACK_PATH}"),
@@ -511,6 +516,7 @@ mod tests {
         let path = PathBuf::from("/opt/acme/acme.sh");
         let cmd = AcmeBinary::Found(path.clone()).command().expect("command");
         assert_eq!(cmd.get_program(), path.as_os_str());
+        assert_eq!(cmd.get_current_dir(), Some(Path::new("/")));
     }
 
     #[test]

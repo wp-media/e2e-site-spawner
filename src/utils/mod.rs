@@ -8,6 +8,9 @@
 /// Locates the `acme.sh` executable (`PATH`, then a trusted root install).
 pub mod acme_bin;
 
+/// Reads acme.sh's record of a domain, and changes the webroot in it.
+pub mod acme_conf;
+
 /// Runs a command under a wall-clock limit, killing its whole process group
 /// on expiry (WP-CLI, acme.sh, WordPress download/extraction).
 pub mod bounded_process;

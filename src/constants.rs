@@ -119,8 +119,8 @@ pub const ACME_SH_FALLBACK_PATH: &str = "/root/.acme.sh/acme.sh";
 /// works without this directory.
 ///
 /// Site roots are writable by any local user, who could redirect what acme.sh
-/// writes there as root. e2sp does not use this directory as webroot yet: see
-/// `docs/plans/acme-challenge-dir.md` (P3).
+/// writes there as root. So `spawn --ssl` gives acme.sh this directory as webroot;
+/// `update --ssl` does not yet: see `docs/plans/acme-challenge-dir.md` (P4).
 pub const ACME_CHALLENGE_ROOT: &str = "/var/lib/e2sp/acme";
 
 /// Directory for Nginx site configuration files.

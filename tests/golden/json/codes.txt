@@ -66,3 +66,5 @@ warning https_block_inactive
 error https_not_working
 error wordpress_incomplete
 warning files_not_handed_over
+warning challenge_dir_exposed
+warning challenge_not_served

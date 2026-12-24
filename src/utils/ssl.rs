@@ -27,10 +27,12 @@
 
 use crate::cli::outcome::WarningCode;
 use crate::constants::{
-    ACME_CONFIG_HOME, ACME_ISSUE_TIMEOUT, ACME_LOCAL_TIMEOUT, ACME_SH_FALLBACK_PATH, NGINX_TIMEOUT,
+    ACME_CHALLENGE_ROOT, ACME_CONFIG_HOME, ACME_ISSUE_TIMEOUT, ACME_LOCAL_TIMEOUT,
+    ACME_SH_FALLBACK_PATH, NGINX_TIMEOUT,
 };
 use crate::nginx;
 use crate::utils::acme_bin::{AcmeBinary, acme_binary, acme_command};
+use crate::utils::acme_conf::{self, SavedWebroot};
 use crate::utils::bounded_process::{self, Input};
 use crate::utils::diag::{self, error_line};
 use crate::utils::fs_atomic::rename_noreplace;
@@ -94,7 +96,8 @@ enum AcmeCertificateState {
     Incomplete,
     /// A usable certificate and key whose registration was removed
     /// (`acme.sh --remove`: `<domain>.conf` renamed to `<domain>.conf.removed`,
-    /// by `delete` or an e2sp rollback), for this domain and webroot.
+    /// by `delete` or an e2sp rollback), for this domain and a webroot of e2sp's
+    /// ([`removed_registration_matches`]).
     ///
     /// Renaming the conf back restores a renewable registration without a new
     /// issuance: QA hosts re-spawn the same names, and Let's Encrypt allows
@@ -141,6 +144,12 @@ impl AcmeCertificateState {
 /// # Arguments
 ///
 /// * `nginx_config` - The nginx configuration containing site details and paths
+/// * `webroot` - Where acme.sh puts the HTTP-01 token of a new certificate, and
+///   of its renewals: [`ACME_CHALLENGE_ROOT`] only if the site's config serves
+///   it, now and later, and the directory exists
+///   ([`crate::utils::challenge_dir::ensure_challenge_dir`]); else the site
+///   directory. A reused registration keeps its own, except that it never keeps
+///   [`ACME_CHALLENGE_ROOT`] if the site directory is wanted.
 ///
 /// # Returns
 ///
@@ -196,7 +205,7 @@ impl AcmeCertificateState {
 ///     true  // SSL enabled
 /// );
 ///
-/// match generate_ssl(&config) {
+/// match generate_ssl(&config, ACME_CHALLENGE_ROOT) {
 ///     Ok(()) => println!("SSL certificates installed successfully"),
 ///     Err(e) => eprintln!("SSL generation failed: {}", e),
 /// }
@@ -214,7 +223,10 @@ impl AcmeCertificateState {
 /// - Private keys are stored with restricted permissions
 /// - Uses ACME protocol for secure certificate issuance
 /// - Supports both RSA and ECDSA key types (configured in acme.sh)
-pub fn generate_ssl(nginx_config: &nginx::config::NginxConfig) -> Result<(), String> {
+pub fn generate_ssl(
+    nginx_config: &nginx::config::NginxConfig,
+    webroot: &str,
+) -> Result<(), String> {
     // Validate SSL root is configured
     let ssl_root = nginx_config.ssl_root.as_ref().ok_or_else(|| {
         "SSL root path is not configured. Cannot generate SSL certificates.".to_string()
@@ -229,7 +241,7 @@ pub fn generate_ssl(nginx_config: &nginx::config::NginxConfig) -> Result<(), Str
     );
     out!("{}", "─".repeat(60).bright_black());
 
-    ensure_certificate_issued(site_name, &nginx_config.root)?;
+    ensure_certificate_issued(site_name, &nginx_config.root, webroot)?;
     install_certificate(site_name, ssl_root)?;
     print_generation_summary(site_name, ssl_root);
 
@@ -253,21 +265,27 @@ pub fn generate_ssl(nginx_config: &nginx::config::NginxConfig) -> Result<(), Str
 /// # Arguments
 ///
 /// * `site_name` - Domain the certificate is issued for
-/// * `webroot` - Document root used for the HTTP-01 challenge
+/// * `site_root` - The site directory
+/// * `webroot` - See [`generate_ssl`]
 ///
 /// # Returns
 ///
 /// * `Ok(())` - acme.sh now holds a usable certificate for the domain
 /// * `Err(String)` - acme.sh could not be executed, or finished without
 ///   producing a certificate (typically a failed domain validation)
-fn ensure_certificate_issued(site_name: &str, webroot: &str) -> Result<(), String> {
+fn ensure_certificate_issued(
+    site_name: &str,
+    site_root: &str,
+    webroot: &str,
+) -> Result<(), String> {
     out!(
         "  {} Requesting certificate from Let's Encrypt...",
         "1.".bright_cyan()
     );
 
-    let (state, cert_dir) = classify_acme_certificate(site_name, webroot)?;
-    if state == AcmeCertificateState::Ready {
+    let (state, cert_dir) = classify_acme_certificate(site_name, site_root)?;
+    if let (AcmeCertificateState::Ready, Some(dir)) = (state, &cert_dir) {
+        keep_out_of_unserved_directory(&dir.join(format!("{site_name}.conf")), webroot)?;
         out!(
             "  {} Valid certificate already issued by acme.sh, skipping issuance",
             "ℹ️".bright_yellow()
@@ -275,6 +293,9 @@ fn ensure_certificate_issued(site_name: &str, webroot: &str) -> Result<(), Strin
         return Ok(());
     }
     if let (AcmeCertificateState::Restorable, Some(dir)) = (state, cert_dir) {
+        // Before it counts again: a run killed in between leaves nothing wrong.
+        let removed = dir.join(format!("{site_name}.conf.removed"));
+        keep_out_of_unserved_directory(&removed, webroot)?;
         restore_acme_registration(&dir, site_name)?;
         out!(
             "  {} Valid certificate found, restored its acme.sh registration, skipping issuance",
@@ -292,12 +313,42 @@ fn ensure_certificate_issued(site_name: &str, webroot: &str) -> Result<(), Strin
 
     // acme.sh exits non-zero for benign reasons too, so its status alone cannot
     // tell issuance apart from a no-op. Only the certificate it wrote can.
-    if classify_acme_certificate(site_name, webroot)?.0 != AcmeCertificateState::Ready {
+    if classify_acme_certificate(site_name, site_root)?.0 != AcmeCertificateState::Ready {
         return Err(describe_issuance_failure(site_name, webroot, &acme_output));
     }
 
     out!("  {} Certificate issued successfully", "✓".bright_green());
     Ok(())
+}
+
+/// Gives a registration that is about to be reused the site directory again, if
+/// that is wanted but the registration has [`ACME_CHALLENGE_ROOT`]: the site's
+/// config may not look there, and its renewals would fail weeks later. Any other
+/// webroot stays.
+///
+/// # Arguments
+///
+/// * `conf` - The domain conf.
+/// * `webroot` - The one that is wanted, see [`generate_ssl`].
+///
+/// # Errors
+///
+/// The conf cannot be read or changed.
+fn keep_out_of_unserved_directory(conf: &Path, webroot: &str) -> Result<(), String> {
+    if webroot == ACME_CHALLENGE_ROOT {
+        return Ok(());
+    }
+    let failed = |e: io::Error| {
+        format!(
+            "The webroot in acme.sh's '{}' cannot be changed to '{webroot}': {e}",
+            conf.display()
+        )
+    };
+    let text = fs::read(conf).map_err(failed)?;
+    if acme_conf::webroot(&String::from_utf8_lossy(&text)) != Some(ACME_CHALLENGE_ROOT) {
+        return Ok(());
+    }
+    acme_conf::change_webroot(conf, ACME_CHALLENGE_ROOT, webroot).map_err(failed)
 }
 
 /// Installs the issued certificate into the site's nginx SSL directory.
@@ -418,7 +469,7 @@ fn nginx_certificate_paths(ssl_root: &str) -> (String, String) {
 /// # Arguments
 ///
 /// * `site_name` - Domain to issue the certificate for
-/// * `webroot` - Document root served over HTTP, used for the HTTP-01 challenge
+/// * `webroot` - See [`generate_ssl`]
 /// * `force` - Adds `--force`, required to overwrite the domain key and renewal
 ///   state left behind by an earlier attempt
 ///
@@ -571,7 +622,7 @@ fn is_validation_failure(acme_output: &str) -> bool {
 /// # Arguments
 ///
 /// * `site_name` - Domain that failed to be issued
-/// * `webroot` - Document root used for the HTTP-01 challenge
+/// * `webroot` - Where acme.sh put the token
 /// * `acme_output` - Combined output of the `acme.sh --issue` run
 ///
 /// # Returns
@@ -607,8 +658,7 @@ fn describe_issuance_failure(site_name: &str, webroot: &str, acme_output: &str) 
 /// # Arguments
 ///
 /// * `site_name` - Domain (certificate name) to inspect
-/// * `webroot` - The site's webroot, which a removed registration must name
-///   to be restorable
+/// * `site_root` - The site directory (see [`removed_registration_matches`])
 ///
 /// # Returns
 ///
@@ -617,11 +667,11 @@ fn describe_issuance_failure(site_name: &str, webroot: &str, acme_output: &str) 
 /// * `Err(String)` - acme.sh could not be executed at all
 fn classify_acme_certificate(
     site_name: &str,
-    webroot: &str,
+    site_root: &str,
 ) -> Result<(AcmeCertificateState, Option<PathBuf>), String> {
     match resolve_acme_cert_dir(site_name)? {
         Some(cert_dir) => Ok((
-            classify_acme_cert_dir(&cert_dir, site_name, webroot),
+            classify_acme_cert_dir(&cert_dir, site_name, site_root),
             Some(cert_dir),
         )),
         None => Ok((AcmeCertificateState::Absent, None)),
@@ -649,13 +699,17 @@ struct AcmeCertDirFacts {
 ///
 /// * `cert_dir` - An existing acme.sh certificate directory
 /// * `site_name` - Domain the directory belongs to, used to build file names
-/// * `webroot` - The site's webroot (see [`AcmeCertificateState::Restorable`])
+/// * `site_root` - The site directory (see [`AcmeCertificateState::Restorable`])
 ///
 /// # Returns
 ///
 /// Any state except [`AcmeCertificateState::Absent`], which is decided by
 /// the caller.
-fn classify_acme_cert_dir(cert_dir: &Path, site_name: &str, webroot: &str) -> AcmeCertificateState {
+fn classify_acme_cert_dir(
+    cert_dir: &Path,
+    site_name: &str,
+    site_root: &str,
+) -> AcmeCertificateState {
     let fullchain = cert_dir.join(ACME_FULLCHAIN_FILE);
     let has_cert_and_key =
         fullchain.is_file() && cert_dir.join(format!("{}.key", site_name)).is_file();
@@ -667,7 +721,7 @@ fn classify_acme_cert_dir(cert_dir: &Path, site_name: &str, webroot: &str) -> Ac
         registered: cert_dir.join(format!("{}.conf", site_name)).is_file(),
         removed_conf: fs::read_to_string(cert_dir.join(format!("{}.conf.removed", site_name))).ok(),
     };
-    decide_cert_dir_state(&facts, site_name, webroot)
+    decide_cert_dir_state(&facts, site_name, site_root)
 }
 
 /// Decides the [`AcmeCertificateState`] of a certificate directory.
@@ -681,7 +735,7 @@ fn classify_acme_cert_dir(cert_dir: &Path, site_name: &str, webroot: &str) -> Ac
 ///
 /// * `facts` - What the directory holds
 /// * `site_name` - Domain being set up
-/// * `webroot` - The site's webroot
+/// * `site_root` - The site directory
 ///
 /// # Returns
 ///
@@ -691,7 +745,7 @@ fn classify_acme_cert_dir(cert_dir: &Path, site_name: &str, webroot: &str) -> Ac
 fn decide_cert_dir_state(
     facts: &AcmeCertDirFacts,
     site_name: &str,
-    webroot: &str,
+    site_root: &str,
 ) -> AcmeCertificateState {
     if !facts.has_cert_and_key {
         return AcmeCertificateState::Incomplete;
@@ -703,7 +757,7 @@ fn decide_cert_dir_state(
         return AcmeCertificateState::Ready;
     }
     match &facts.removed_conf {
-        Some(conf) if removed_registration_matches(conf, site_name, webroot) => {
+        Some(conf) if removed_registration_matches(conf, site_name, site_root) => {
             AcmeCertificateState::Restorable
         }
         _ => AcmeCertificateState::Incomplete,
@@ -711,49 +765,23 @@ fn decide_cert_dir_state(
 }
 
 /// Whether a removed acme.sh domain conf can be restored for this site: it
-/// must name exactly this domain (`Le_Domain`) and webroot (`Le_Webroot`),
-/// so renewals keep validating through the site e2sp manages.
+/// must name exactly this domain (`Le_Domain`) and, as `Le_Webroot`, one of the
+/// two directories in which a config of e2sp's looks for tokens: the site's own or
+/// [`ACME_CHALLENGE_ROOT`]. Any other belongs to somebody else's setup.
 ///
 /// # Arguments
 ///
 /// * `conf` - Contents of `<domain>.conf.removed`
 /// * `site_name` - Domain being set up
-/// * `webroot` - The site's webroot
+/// * `site_root` - The site directory
 ///
 /// # Returns
 ///
-/// `true` only if both values parse ([`acme_conf_value`]) and match.
-fn removed_registration_matches(conf: &str, site_name: &str, webroot: &str) -> bool {
-    acme_conf_value(conf, "Le_Domain") == Some(site_name)
-        && acme_conf_value(conf, "Le_Webroot") == Some(webroot)
-}
-
-/// Reads `key` from an acme.sh domain conf without sourcing or evaluating it.
-///
-/// acme.sh writes one `KEY='value'` line per key (`_save_conf`), escaping a
-/// single quote as `'\''`. Anything else — a missing, repeated or unquoted
-/// key, or an escaped quote — is treated as unknown, which callers must read
-/// as "do not trust".
-///
-/// # Arguments
-///
-/// * `conf` - The conf file contents
-/// * `key` - The key, e.g. `Le_Webroot`
-///
-/// # Returns
-///
-/// * `Some(&str)` - The value of the single `key='value'` line
-/// * `None` - The key is absent, repeated or not in the plain quoted form
-fn acme_conf_value<'a>(conf: &'a str, key: &str) -> Option<&'a str> {
-    let mut values = conf
-        .lines()
-        .filter_map(|line| line.strip_prefix(key)?.strip_prefix('='));
-    let raw = values.next()?;
-    if values.next().is_some() {
-        return None;
-    }
-    let value = raw.strip_prefix('\'')?.strip_suffix('\'')?;
-    (!value.contains('\'')).then_some(value)
+/// `true` only if both values parse ([`acme_conf::value`]) and match.
+fn removed_registration_matches(conf: &str, site_name: &str, site_root: &str) -> bool {
+    let is_known = |webroot| webroot == site_root || webroot == ACME_CHALLENGE_ROOT;
+    acme_conf::value(conf, "Le_Domain") == Some(site_name)
+        && acme_conf::webroot(conf).is_some_and(is_known)
 }
 
 /// Restores a removed acme.sh registration: `<domain>.conf.removed` becomes
@@ -1097,21 +1125,63 @@ pub fn acme_rollback_action(registered_before: bool, registered_now: bool) -> Ac
     }
 }
 
-/// Reports whether acme.sh tracks the domain for renewal, i.e. whether its
-/// domain conf (`<domain>.conf`) exists. `acme.sh --remove` renames it to
-/// `<domain>.conf.removed`, so a removed domain counts as not registered.
+/// Reports whether acme.sh tracks the domain for renewal
+/// ([`registered_domain_conf`]).
 ///
 /// # Arguments
 ///
 /// * `site_name` - Domain (certificate name) to check
 ///
+/// # Errors
+///
+/// acme.sh could not be executed at all.
+pub fn is_registered_with_acme(site_name: &str) -> Result<bool, String> {
+    Ok(registered_domain_conf(site_name)?.is_some())
+}
+
+/// The domain conf (`<domain>.conf`) with which acme.sh tracks the domain for
+/// renewal. `acme.sh --remove` renames it to `<domain>.conf.removed`, so a
+/// removed domain counts as not registered.
+///
+/// # Arguments
+///
+/// * `site_name` - Domain (certificate name) to look up
+///
 /// # Returns
 ///
-/// * `Ok(bool)` - Whether the domain conf exists
-/// * `Err(String)` - acme.sh could not be executed at all
-pub fn is_registered_with_acme(site_name: &str) -> Result<bool, String> {
-    let info_output = acme_info(site_name)?;
-    Ok(domain_conf_exists(&info_output, site_name))
+/// `None` if the domain is not registered.
+///
+/// # Errors
+///
+/// acme.sh could not be executed at all.
+pub fn registered_domain_conf(site_name: &str) -> Result<Option<PathBuf>, String> {
+    let conf = locate_domain_conf(
+        &acme_info(site_name)?,
+        Path::new(ACME_CONFIG_HOME),
+        site_name,
+    );
+    Ok(conf.filter(|conf| conf.is_file()))
+}
+
+/// What a `spawn --ssl` must remember of a registration before acme.sh runs.
+///
+/// # Arguments
+///
+/// * `site_name` - Domain (certificate name) to look up
+///
+/// # Returns
+///
+/// `None` if the domain is not registered.
+///
+/// # Errors
+///
+/// acme.sh could not be executed at all, or its record cannot be read.
+pub fn registration_before_run(site_name: &str) -> Result<Option<SavedWebroot>, String> {
+    let saved = registered_domain_conf(site_name)?.map(|conf| {
+        let unreadable = format!("Cannot read acme.sh's '{}'", conf.display());
+        SavedWebroot::read(conf).map_err(|e| format!("{unreadable}: {e}"))
+    });
+    saved.transpose()
 }
 
 /// [`is_registered_with_acme`] for `delete`, which must work on hosts
@@ -2175,6 +2245,53 @@ mod tests {
         );
     }
 
+    /// Else every re-spawn of a site from before the move would ask Let's Encrypt,
+    /// which allows five identical certificates a week.
+    #[test]
+    fn test_decide_cert_dir_state_restores_registration_outside_the_site() {
+        let conf = REMOVED_CONF.replace(TEST_WEBROOT, ACME_CHALLENGE_ROOT);
+        let facts = unregistered_facts(Some(&conf));
+        assert_eq!(
+            decide_cert_dir_state(&facts, "example.com", TEST_WEBROOT),
+            AcmeCertificateState::Restorable
+        );
+    }
+
+    /// Only the directory outside the sites is replaced, and only if the site
+    /// directory is wanted.
+    #[test]
+    fn test_reused_registration_never_keeps_an_unserved_directory() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("example.com.conf");
+        let conf = |webroot| REMOVED_CONF.replace(TEST_WEBROOT, webroot);
+        for (stored, wanted, expected) in [
+            (ACME_CHALLENGE_ROOT, TEST_WEBROOT, TEST_WEBROOT),
+            (
+                ACME_CHALLENGE_ROOT,
+                ACME_CHALLENGE_ROOT,
+                ACME_CHALLENGE_ROOT,
+            ),
+            (TEST_WEBROOT, ACME_CHALLENGE_ROOT, TEST_WEBROOT),
+            (TEST_WEBROOT, TEST_WEBROOT, TEST_WEBROOT),
+            ("/srv/x", TEST_WEBROOT, "/srv/x"),
+            ("dns_cf", TEST_WEBROOT, "dns_cf"),
+        ] {
+            fs::write(&path, conf(stored)).unwrap();
+            assert_eq!(keep_out_of_unserved_directory(&path, wanted), Ok(()));
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                conf(expected),
+                "{stored}"
+            );
+        }
+        // Not changed safely: refused, as it would be a silent failure later.
+        fs::write(&path, conf(ACME_CHALLENGE_ROOT) + "  Le_Webroot='/x'\n").unwrap();
+        let error = keep_out_of_unserved_directory(&path, TEST_WEBROOT).unwrap_err();
+        assert!(error.contains("example.com.conf"), "{error}");
+        fs::remove_file(&path).unwrap();
+        assert!(keep_out_of_unserved_directory(&path, TEST_WEBROOT).is_err());
+    }
+
     #[test]
     fn test_decide_cert_dir_state_reissues_on_webroot_mismatch() {
         assert_eq!(
@@ -2260,39 +2377,6 @@ mod tests {
             decide_cert_dir_state(&facts, "example.com", TEST_WEBROOT),
             AcmeCertificateState::Ready
         );
-    }
-
-    #[test]
-    fn test_acme_conf_value_reads_single_quoted_value() {
-        assert_eq!(
-            acme_conf_value(REMOVED_CONF, "Le_Webroot"),
-            Some(TEST_WEBROOT)
-        );
-        assert_eq!(acme_conf_value("Le_Alt=''", "Le_Alt"), Some(""));
-    }
-
-    #[test]
-    fn test_acme_conf_value_ignores_keys_sharing_a_prefix() {
-        let conf = "Le_DomainX='evil.com'\nLe_Domain='example.com'\n";
-        assert_eq!(acme_conf_value(conf, "Le_Domain"), Some("example.com"));
-    }
-
-    #[test]
-    fn test_acme_conf_value_rejects_untrusted_forms() {
-        // Missing, unquoted, unterminated, escaped quote (shell code), repeated,
-        // and a commented-out key.
-        assert_eq!(acme_conf_value("", "Le_Webroot"), None);
-        assert_eq!(acme_conf_value("Le_Webroot=/x", "Le_Webroot"), None);
-        assert_eq!(acme_conf_value("Le_Webroot='/x", "Le_Webroot"), None);
-        assert_eq!(
-            acme_conf_value("Le_Webroot='/x'\\''$(id)'", "Le_Webroot"),
-            None
-        );
-        assert_eq!(
-            acme_conf_value("Le_Webroot='/x'\nLe_Webroot='/y'", "Le_Webroot"),
-            None
-        );
-        assert_eq!(acme_conf_value("#Le_Webroot='/x'", "Le_Webroot"), None);
     }
 
     #[test]
@@ -2692,7 +2776,7 @@ mod tests {
             false, // SSL disabled, so ssl_root will be None
         );
 
-        let result = generate_ssl(&config);
+        let result = generate_ssl(&config, &config.root);
         assert!(result.is_err());
         assert!(
             result
@@ -2727,13 +2811,13 @@ mod tests {
 
         if acme_check.is_err() || !acme_check.unwrap().status.success() {
             // acme.sh not installed, test would fail expectedly
-            let result = generate_ssl(&config);
+            let result = generate_ssl(&config, &config.root);
             assert!(result.is_err());
             assert!(result.unwrap_err().contains("acme.sh"));
         } else {
             // This would actually try to get a certificate
             // which would fail for test.example.com
-            let result = generate_ssl(&config);
+            let result = generate_ssl(&config, &config.root);
             assert!(result.is_err());
             // Should fail with domain verification error
         }
@@ -2751,7 +2835,7 @@ mod tests {
 
         // Test missing SSL root
         config.ssl_root = None;
-        let result = generate_ssl(&config);
+        let result = generate_ssl(&config, &config.root);
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert!(err.contains("SSL root"));
@@ -2762,7 +2846,7 @@ mod tests {
 
         // Mock acme.sh not found
         if Command::new("acme.sh").output().is_err() {
-            let result = generate_ssl(&config);
+            let result = generate_ssl(&config, &config.root);
             assert!(result.is_err());
             let err = result.unwrap_err();
             assert!(err.contains("acme.sh"));
@@ -2900,7 +2984,7 @@ mod tests {
         );
 
         // If acme.sh doesn't exist, generate_ssl should handle it gracefully
-        let result = generate_ssl(&config);
+        let result = generate_ssl(&config, &config.root);
         if let Err(err) = result {
             // Should provide helpful error message
             assert!(!err.is_empty());
@@ -2939,7 +3023,7 @@ mod tests {
             );
 
             // Function should handle any domain format without panicking
-            let _ = generate_ssl(&config);
+            let _ = generate_ssl(&config, &config.root);
         }
     }
 
@@ -3094,11 +3178,11 @@ mod tests {
         config.ssl_root = Some(ssl_dir.to_str().unwrap().to_string());
 
         // First attempt fails
-        let result1 = generate_ssl(&config);
+        let result1 = generate_ssl(&config, &config.root);
         assert!(result1.is_err());
 
         // Second attempt should also handle the state gracefully
-        let result2 = generate_ssl(&config);
+        let result2 = generate_ssl(&config, &config.root);
         assert!(result2.is_err());
 
         // No panic or state corruption
