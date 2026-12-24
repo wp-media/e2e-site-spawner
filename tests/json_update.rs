@@ -1399,6 +1399,39 @@ fn update_setup_after_a_failed_reload_settles_the_renewals_as_root() {
     assert_eq!(webroot_of(&site).as_deref(), Some(CHALLENGE_ROOT));
 }
 
+/// The wizard stores the address it is opened with: `https` once that works, whether
+/// this update enabled it or an earlier one, and not before.
+#[test]
+#[ignore]
+fn the_printed_address_of_the_wizard_works_as_root() {
+    let _root = root_test_lock();
+    if !may_run("the_printed_address_of_the_wizard_works_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-wizard.e2sp.test");
+    let both = &["--wp", "--ssl"][..];
+    for (is_https, flags, failing_reload, scheme) in [
+        (false, both, None, "https"),
+        (true, &["--wp"], None, "https"),
+        (false, both, Some(2), "http"),
+    ] {
+        respawn_static(&site);
+        if is_https {
+            updated(&update(&site, &["--ssl"]));
+        }
+        let mut stubs = Stubs::new().wordpress(&WORDPRESS_FILES, "");
+        if let Some(run) = failing_reload {
+            stubs = stubs.with_nginx("-s reload", run, NGINX_FAILS);
+        }
+        let out = stubs.e2sp(&update_args(&site, flags));
+        let code = document(&out).error.map(|error| error.code);
+        let expected = failing_reload.map(|_| "nginx_reload_failed".to_string());
+        assert_eq!(code, expected, "{out:?}");
+        let expected = format!("Navigate to {scheme}://{} to", site.0);
+        assert!(log(&out).contains(&expected), "{flags:?}: {out:?}");
+    }
+}
+
 /// An edited config is never changed: refused with the lines to add, and once a
 /// person has added them it works.
 #[test]

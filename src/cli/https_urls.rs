@@ -446,6 +446,19 @@ fn check_site_https(
     )
 }
 
+/// [`check_site_https`] with the addresses that the config on the disk has now.
+///
+/// # Errors
+///
+/// Why HTTPS is not live; without e2sp's active block: not served.
+pub(super) fn check_https_now(nginx_config: &NginxConfig) -> Result<(), HttpsProblem> {
+    let config = std::fs::read_to_string(&nginx_config.nginx_config_file_path).unwrap_or_default();
+    match nginx_config.https_block_in(&config) {
+        HttpsBlock::Active(listens) => check_site_https(&listens, nginx_config),
+        _ => Err(HttpsProblem::NotServed),
+    }
+}
+
 /// The site's installed certificate chain.
 fn fullchain_of(nginx_config: &NginxConfig) -> PathBuf {
     Path::new(&nginx_config.ssl_dir()).join("fullchain.pem")
@@ -523,12 +536,7 @@ fn switch_urls(cli: &WpCli, plan: &UrlPlan, nginx_config: &NginxConfig) -> StepO
         }
         return StepOutcome::Unchanged;
     }
-    let config = std::fs::read_to_string(&nginx_config.nginx_config_file_path).unwrap_or_default();
-    let live = match nginx_config.https_block_in(&config) {
-        HttpsBlock::Active(listens) => check_site_https(&listens, nginx_config),
-        _ => Err(HttpsProblem::NotServed),
-    };
-    if let Err(problem) = live {
+    if let Err(problem) = check_https_now(nginx_config) {
         let headline = "✗ WordPress was not switched to https";
         error_lines(&not_live_lines(
             headline,

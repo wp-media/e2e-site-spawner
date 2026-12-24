@@ -24,7 +24,7 @@ use crate::cli::commands::{
     NewSiteAction, build_spawn_config, check_case_variant, check_name_and_paths,
     check_name_conflict, check_nginx_configuration, check_site_name, check_way_to_site,
 };
-use crate::cli::https_urls::{UpdateRun, UrlSwitch};
+use crate::cli::https_urls::{UpdateRun, UrlSwitch, check_https_now};
 use crate::cli::outcome::{CommandError, CommandOutput, ErrorCode, Outcome, SiteState};
 use crate::cli::recovery::{Left, recovery_commands};
 use crate::cli::renewal::{settle_left_over, settle_renewals};
@@ -458,7 +458,10 @@ impl UpdateParts for SiteUpdate<'_> {
                     error_line(NOBODY_WOULD_FINISH);
                     return StepOutcome::Skipped;
                 }
-                update_with_wordpress(&Host, self.config, self.next, url).map(|()| true)
+                // Before the files are there: it can take a while if HTTPS does not work.
+                let serves_https = || check_https_now(self.config).is_ok();
+                let next = self.next.with_https_if(serves_https);
+                update_with_wordpress(&Host, self.config, next, url).map(|()| true)
             }
             UpdateStep::Ssl => self.add_ssl().map(|()| true),
         };
