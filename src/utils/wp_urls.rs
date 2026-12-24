@@ -1,10 +1,10 @@
 //! Switches an installed WordPress from `http://` to `https://` URLs
 //! (`siteurl` and `home`) once Nginx serves HTTPS: reads both values
-//! ([`read_site_urls`](crate::utils::wp_urls::read_site_urls)), decides per
-//! value ([`plan_urls`](crate::utils::wp_urls::plan_urls), pure), builds the
-//! WP-CLI writes ([`switch_steps`](crate::utils::wp_urls::switch_steps),
+//! ([`crate::utils::wp_urls::read_site_urls`]), decides per
+//! value ([`crate::utils::wp_urls::plan_urls`], pure), builds the
+//! WP-CLI writes ([`crate::utils::wp_urls::switch_steps`],
 //! pure) and compares what WordPress reports afterwards
-//! ([`verdict`](crate::utils::wp_urls::verdict), pure).
+//! ([`crate::utils::wp_urls::verdict`], pure).
 //!
 //! The values read are the *effective* ones (`get_option`, i.e. after the
 //! `WP_HOME`/`WP_SITEURL` constants and plugin filters), because WP-CLI's exit
@@ -14,7 +14,7 @@
 //! Values come from the site's database, so they are untrusted: they travel
 //! hex-encoded, a new value is built only from a strictly parsed URL on the
 //! site's own host, it is written through stdin (never argv), and
-//! [`display_url`](crate::utils::wp_urls::display_url) escapes them for
+//! [`crate::utils::wp_urls::display_url`] escapes them for
 //! messages.
 
 use std::fmt;

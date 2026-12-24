@@ -1,20 +1,20 @@
 //! CLI glue for `--setup`: resolves the profile and runs the WP-CLI preflight
 //! before anything is mutated
-//! ([`prepare_setup`](crate::cli::setup::prepare_setup)), runs the planned
-//! setup steps ([`run_spawn_setup`](crate::cli::setup::run_spawn_setup)),
+//! ([`crate::cli::setup::prepare_setup`]), runs the planned
+//! setup steps ([`crate::cli::setup::run_spawn_setup`]),
 //! reports a failed step
-//! ([`setup_failure_text`](crate::cli::setup::setup_failure_text)) and
+//! ([`crate::cli::setup::setup_failure_text`]) and
 //! prints the login summary
-//! ([`print_setup_summary`](crate::cli::setup::print_setup_summary)).
+//! ([`crate::cli::setup::print_setup_summary`]).
 //!
 //! This is the CLI error boundary: preflight failures are printed and returned
-//! as a [`CommandError`](crate::cli::outcome::CommandError), before anything is changed. Step failures are returned
+//! as a [`crate::cli::outcome::CommandError`], before anything is changed. Step failures are returned
 //! so the caller can roll back.
-//! Checks run through small traits ([`RunStep`](crate::utils::wp_cli::RunStep), `PreflightChecks`) and
+//! Checks run through small traits ([`crate::utils::wp_cli::RunStep`], `PreflightChecks`) and
 //! messages are built by pure functions, so everything is unit-testable.
 //!
-//! [`update`](crate::cli::setup::update) holds the `update --setup` flow,
-//! [`end`](crate::cli::setup::end) how it ended.
+//! [`crate::cli::setup::update`] holds the `update --setup` flow,
+//! [`crate::cli::setup::end`] how it ended.
 
 pub mod end;
 mod incomplete;

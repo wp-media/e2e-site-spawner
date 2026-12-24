@@ -1,9 +1,9 @@
-//! WordPress setup: turns a [`ResolvedSetup`] into an ordered list of WP-CLI
-//! steps ([`plan_setup`](crate::utils::wp_setup::plan_setup), pure) and runs
-//! them fail-fast ([`run_setup`](crate::utils::wp_setup::run_setup)).
+//! WordPress setup: turns a [`crate::utils::setup_profile::ResolvedSetup`] into an ordered list of WP-CLI
+//! steps ([`crate::utils::wp_setup::plan_setup`], pure) and runs
+//! them fail-fast ([`crate::utils::wp_setup::run_setup`]).
 //!
-//! Each [`SetupStep`](crate::utils::wp_setup::SetupStep) pairs a [`WpCliStep`]
-//! with an [`Expectation`](crate::utils::wp_setup::Expectation) about its
+//! Each [`crate::utils::wp_setup::SetupStep`] pairs a [`crate::utils::wp_cli::WpCliStep`]
+//! with an [`crate::utils::wp_setup::Expectation`] about its
 //! stdout, so checks that WP-CLI does not enforce through its exit code are
 //! explicit data, not string matching on labels:
 //!
@@ -17,9 +17,6 @@
 //!
 //! Secrets (user passwords, option values) travel on stdin only; nothing in
 //! this module prints or formats stdin.
-//!
-//! [`ResolvedSetup`]: crate::utils::setup_profile::ResolvedSetup
-//! [`WpCliStep`]: crate::utils::wp_cli::WpCliStep
 
 use std::cmp::Ordering;
 use std::fmt;

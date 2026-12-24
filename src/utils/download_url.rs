@@ -4,7 +4,7 @@
 //! Root hands the URL to `curl` on the command line, so it is validated
 //! strictly and without dependencies ([`DownloadUrl::parse`](crate::utils::download_url::DownloadUrl::parse), pure):
 //! `https://` only, a plain host (optional port), a path, printable ASCII,
-//! at most [`DOWNLOAD_URL_MAX_LEN`](crate::utils::download_url::DOWNLOAD_URL_MAX_LEN) bytes. Refused outright:
+//! at most [`crate::utils::download_url::DOWNLOAD_URL_MAX_LEN`] bytes. Refused outright:
 //! - credentials (`user:pass@`) and query strings / fragments: argv is
 //!   visible to every local user (`ps`, `/proc/<pid>/cmdline`) during the
 //!   download, so a token or credential must never appear anywhere in the
