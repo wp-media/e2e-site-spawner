@@ -566,6 +566,7 @@ fn warn_about_unknown_tls(site: &NginxConfig) {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::cli::outcome::Warning;
     use crate::nginx::config::{ConfigCheckError, NginxProtocol};
     use crate::utils::diag::{take, take_error_lines};
     use ErrorCode::*;
@@ -1241,6 +1242,11 @@ pub(super) mod tests {
         let mut host = FakeHost::new(&old_config(), IN_SITE);
         host.served.unless = Some("on 10.0.0.1, 410".into());
         assert_eq!(host.run().0, changed());
-        assert_eq!(take().len(), 1);
+        let expected = Warning::new(
+            WarningCode::ChallengeNotServed,
+            Some(Path::new(&host.site.nginx_config_file_path)),
+            "Renewals of the certificate of 'a.test' may fail if the DNS sends the CA there: 'a.test': on 10.0.0.1, 410",
+        );
+        assert_eq!(take(), [expected]);
     }
 }

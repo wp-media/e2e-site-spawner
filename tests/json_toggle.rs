@@ -687,7 +687,9 @@ fn activate_names_the_migration_that_a_site_needs_as_root() {
     let activate = |expected: Option<&str>| {
         let stubs = watched();
         let registration = registration_of(&guard);
-        assert!(e2sp(&["deactivate", site]).status.success());
+        // Without a word: nobody can migrate it while it is deactivated.
+        let out = toggle("deactivate", site);
+        assert_done("deactivate", &out, result(site, Some(false), true));
         let out = stubs.e2sp(&["activate", site, "--json"]);
         assert!(!stubs.0.path().join("acme").exists(), "asked acme.sh");
         assert_eq!(registration_of(&guard), registration);
