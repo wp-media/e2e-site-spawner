@@ -604,7 +604,7 @@ pub(crate) const WORDPRESS_DOWNLOAD_LIMITS: DownloadLimits = DownloadLimits {
 
 /// Largest `wp-config-sample.php` read into memory (WordPress ships about
 /// 3 KiB); the site root is world-writable, so its size is not trusted.
-const MAX_WP_CONFIG_SAMPLE_BYTES: u64 = 1024 * 1024;
+pub(crate) const MAX_WP_CONFIG_SAMPLE_BYTES: u64 = 1024 * 1024;
 
 /// File name of the archive inside the private download directory.
 const WORDPRESS_ARCHIVE_NAME: &str = "wordpress.tar.gz";

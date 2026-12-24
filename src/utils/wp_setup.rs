@@ -798,8 +798,9 @@ pub fn run_setup(runner: &impl RunStep, plan: &[SetupStep]) -> Result<(), WpSetu
 }
 
 /// Runs `plan` in order, printing `✓ <label>` after each step; stops at the
-/// first failure (later steps are not run) and reports where that was. Opens the site
-/// ([`RunStep::open_site`]) after the first step; if that fails, that step failed.
+/// first failure (later steps are not run) and reports where that was. A site that is
+/// closed when it begins is opened ([`RunStep::open_site`]) after the first step; if
+/// that fails, that step failed.
 ///
 /// # Arguments
 ///
@@ -816,24 +817,27 @@ pub fn run_plan_tracking(
     plan: &[SetupStep],
 ) -> Result<(), (usize, WpSetupError)> {
     let secrets = secrets_of(plan);
+    // Before anything has changed: a site that was open needs no `wp-config.php` that
+    // e2sp can write.
+    let mut is_closed = runner.is_closed();
     for (index, step) in plan.iter().enumerate() {
         run_step(runner, step, &secrets)
-            .and_then(|()| open_after(runner, index, step))
+            .and_then(|()| match std::mem::take(&mut is_closed) {
+                true => open_after(runner, step),
+                false => Ok(()),
+            })
             .map_err(|error| (index, error))?;
         out!("{} {}", "✓".green(), step.cli.label);
     }
     Ok(())
 }
 
-/// Opens the site if `step`, the one at `index`, has installed WordPress.
+/// Opens the site after `step`, which has installed WordPress.
 ///
 /// # Errors
 ///
 /// [`SetupFailure::NotOpened`].
-fn open_after(runner: &impl RunStep, index: usize, step: &SetupStep) -> Result<(), WpSetupError> {
-    if index > 0 {
-        return Ok(());
-    }
+fn open_after(runner: &impl RunStep, step: &SetupStep) -> Result<(), WpSetupError> {
     runner.open_site().map_err(|why| WpSetupError {
         step: step.cli.label.clone(),
         source: SetupFailure::NotOpened(why),
@@ -1970,6 +1974,8 @@ mod tests {
         answer: Result<(), String>,
         /// Whether the first step fails.
         fails: bool,
+        /// Whether the site is closed.
+        closed: bool,
     }
 
     impl RunStep for Opening {
@@ -1986,6 +1992,10 @@ mod tests {
             self.opened_after.borrow_mut().push(count);
             self.answer.clone()
         }
+
+        fn is_closed(&self) -> bool {
+            self.closed
+        }
     }
 
     /// Never before the first step has succeeded, and nothing goes on if it cannot be
@@ -1993,8 +2003,9 @@ mod tests {
     #[test]
     fn the_site_is_opened_once_right_after_the_first_step() {
         let steps = plan(&profile());
-        let run = |fails, answer| {
+        let run_on = |closed, fails, answer| {
             let runner = Opening {
+                closed,
                 ran: RefCell::default(),
                 opened_after: RefCell::default(),
                 answer,
@@ -2004,7 +2015,11 @@ mod tests {
             let ran = runner.ran.borrow().len();
             (result, ran, runner.opened_after.into_inner())
         };
+        let run = |fails, answer| run_on(true, fails, answer);
         assert_eq!(run(false, Ok(())), (Ok(()), steps.len(), vec![1]));
+        // Nor is a site touched that was open: its config may be one e2sp cannot write.
+        let refused = Err("a symlink".to_string());
+        assert_eq!(run_on(false, false, refused), (Ok(()), steps.len(), vec![]));
         let (result, ran, opened) = run(true, Ok(()));
         assert_eq!((result.unwrap_err().0, ran), (0, 1));
         assert_eq!(opened, [0; 0]);

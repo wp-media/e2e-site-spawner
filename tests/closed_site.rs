@@ -481,3 +481,67 @@ fn site_that_cannot_be_opened_is_a_failure_as_root() {
     password_of(&e2sp(&["update", site.0, "--setup"]), "test");
     assert_open_and_ours(&site);
 }
+
+/// The logins of `site`, one per line.
+fn logins(site: &Site) -> String {
+    wp_text(site, &["user", "list", "--field=user_login"])
+}
+
+/// Runs the shell `command`, which must work.
+fn sh(command: &str) {
+    let out = Command::new("sh").args(["-c", command]).output().unwrap();
+    assert!(out.status.success(), "{command}: {out:?}");
+}
+
+/// `update --setup` of a site whose WordPress was added without `--setup`: whatever its
+/// `wp-config.php` is, e2sp neither needs to write it nor touches it.
+#[test]
+#[ignore]
+fn site_that_was_never_closed_needs_no_writable_config_as_root() {
+    let _root = root_test_lock();
+    if !e2e_image_or_skip(
+        "site_that_was_never_closed_needs_no_writable_config_as_root",
+        WHY,
+    ) {
+        return;
+    }
+    let site = Site::fresh("closed-never.e2sp.test");
+    let elsewhere = "/tmp/closed-never-config.php";
+    // The symlink last: OPcache would go on following it on the next site of this name.
+    for kind in ["not UTF-8", "large", "symlink"] {
+        respawn_static(&site);
+        assert!(e2sp(&["update", site.0, "--wp"]).status.success());
+        let path = wp_config(&site);
+        let mut config = std::fs::read(&path).unwrap();
+        let end = config.iter().position(|&byte| byte == b'\n').unwrap() + 1;
+        let _link = (kind == "symlink").then(|| {
+            // Its own directory is where WordPress is.
+            let text = String::from_utf8(config.clone()).unwrap();
+            let root = format!("'/var/www/html/{}/'", site.0);
+            std::fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(elsewhere, &path).unwrap();
+            let file = TestFile::create(elsewhere, &text.replace("__DIR__ . '/'", &root));
+            sh(&format!("chmod 644 {elsewhere}"));
+            file
+        });
+        match kind {
+            "symlink" => {}
+            "large" => {
+                config.splice(end..end, b"# long line\n".repeat(200_000));
+                std::fs::write(&path, &config).unwrap();
+            }
+            _ => {
+                config.splice(end..end, *b"// cl\xe9\n");
+                std::fs::write(&path, &config).unwrap();
+            }
+        }
+        let before = std::fs::read(&path).unwrap();
+        let password = password_of(&e2sp(&["update", site.0, "--setup"]), "test");
+        let url = format!("http://{}", site.0);
+        assert!(can_log_in(&site, &url, "test", &password), "{kind}");
+        assert_eq!(logins(&site), "non-admin\ntest", "{kind}");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "{kind}");
+        let is_link = std::fs::symlink_metadata(&path).unwrap().is_symlink();
+        assert_eq!(is_link, kind == "symlink");
+    }
+}

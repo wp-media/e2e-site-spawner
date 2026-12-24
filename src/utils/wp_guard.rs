@@ -21,14 +21,15 @@ use std::io;
 use std::path::Path;
 
 use crate::utils::safe_dir::SafeDir;
-use crate::utils::sites::{self, FileCreationError};
+use crate::utils::sites::{self, FileCreationError, MAX_WP_CONFIG_SAMPLE_BYTES};
 
 /// The file every page of WordPress loads first.
 pub(crate) const WP_CONFIG_FILE: &str = "wp-config.php";
 
 /// Largest `wp-config.php` read (site trees are writable for others, so the size is
-/// not trusted).
-const MAX_WP_CONFIG_BYTES: u64 = 1024 * 1024;
+/// not trusted). Twice the largest sample, to which e2sp adds its lines: a file that
+/// e2sp has closed must be one that it can open.
+const MAX_WP_CONFIG_BYTES: u64 = 2 * MAX_WP_CONFIG_SAMPLE_BYTES;
 
 /// First line of the guard. Also recognised by later versions: never change it.
 const GUARD_BEGIN: &str = "/* e2sp: closed until WordPress is installed (begin) */";
@@ -92,7 +93,8 @@ fn with_guard(config: &str) -> String {
     }
 }
 
-/// `config` without the guard (pure).
+/// `config` without the guard (pure). Works on bytes: people write comments in any
+/// encoding.
 ///
 /// # Returns
 ///
@@ -101,9 +103,12 @@ fn with_guard(config: &str) -> String {
 /// # Errors
 ///
 /// It has only one of the two marker lines, in this order: somebody has edited it.
-fn without_guard(config: &str) -> io::Result<Option<String>> {
-    let lines: Vec<&str> = config.split_inclusive('\n').collect();
-    let find = |marker: &str| lines.iter().position(|line| line.trim() == marker);
+fn without_guard(config: &[u8]) -> io::Result<Option<Vec<u8>>> {
+    let lines: Vec<&[u8]> = config.split_inclusive(|byte| *byte == b'\n').collect();
+    let find = |marker: &str| {
+        let mut lines = lines.iter();
+        lines.position(|line| line.trim_ascii() == marker.as_bytes())
+    };
     match (find(GUARD_BEGIN), find(GUARD_END)) {
         (None, None) => Ok(None),
         (Some(begin), Some(end)) if begin < end => {
@@ -116,12 +121,12 @@ fn without_guard(config: &str) -> io::Result<Option<String>> {
 }
 
 /// Whether `config` is only a [`placeholder`], also one of another e2sp version (pure).
-fn is_placeholder(config: &str) -> bool {
-    matches!(without_guard(config), Ok(Some(rest)) if rest.trim() == PHP_OPEN_TAG)
+fn is_placeholder(config: &[u8]) -> bool {
+    matches!(without_guard(config), Ok(Some(rest)) if rest.trim_ascii() == PHP_OPEN_TAG.as_bytes())
 }
 
 /// Whether `config` has the guard, or a part of it (pure).
-fn has_guard(config: &str) -> bool {
+fn has_guard(config: &[u8]) -> bool {
     !matches!(without_guard(config), Ok(None))
 }
 
@@ -129,9 +134,9 @@ fn has_guard(config: &str) -> bool {
 ///
 /// # Errors
 ///
-/// See [`SafeDir::open`] and [`SafeDir::read_text_file`].
-fn read_config(site_root: &Path) -> io::Result<String> {
-    SafeDir::open(site_root)?.read_text_file(WP_CONFIG_FILE, MAX_WP_CONFIG_BYTES)
+/// See [`SafeDir::open`] and [`SafeDir::read_file`].
+fn read_config(site_root: &Path) -> io::Result<Vec<u8>> {
+    SafeDir::open(site_root)?.read_file(WP_CONFIG_FILE, MAX_WP_CONFIG_BYTES)
 }
 
 /// Whether there is a WordPress configuration in `site_root`: a `wp-config.php`
@@ -151,7 +156,8 @@ fn has_placeholder(site_root: &Path) -> bool {
 }
 
 /// Whether the site answers every visitor of WordPress with a 503 because no setup
-/// has finished. `false` if its `wp-config.php` cannot be read.
+/// has finished. `false` if its `wp-config.php` is none that e2sp could have written
+/// (a symlink, a huge file, ...).
 ///
 /// # Arguments
 ///
@@ -204,7 +210,7 @@ pub(crate) fn write_config(
     }
     edit_config(site_root, |current| {
         if is_placeholder(current) {
-            return Ok(Some(config));
+            return Ok(Some(config.into_bytes()));
         }
         Err(io::Error::other("somebody has just changed it"))
     })
@@ -215,7 +221,8 @@ pub(crate) fn write_config(
 }
 
 /// Lets visitors in: takes the guard out of `wp-config.php`. Call it only once
-/// WordPress is installed. Nothing to do without a guard.
+/// WordPress is installed, and only for a site that was closed ([`is_closed`]).
+/// Nothing to do without a guard.
 ///
 /// # Arguments
 ///
@@ -229,15 +236,15 @@ pub(crate) fn open_site(site_root: &Path) -> io::Result<()> {
 }
 
 /// Changes the `wp-config.php` in `site_root` atomically
-/// ([`SafeDir::edit_text_file`]).
+/// ([`SafeDir::edit_file`]).
 fn edit_config(
     site_root: &Path,
-    edit: impl FnOnce(&str) -> io::Result<Option<String>>,
+    edit: impl FnOnce(&[u8]) -> io::Result<Option<Vec<u8>>>,
 ) -> io::Result<()> {
     // It may hold the password of the database: nginx never sends a `.php` file.
     let random: u64 = rand::random();
     let temp = format!(".e2sp-wp-config-{}-{random:016x}.php", std::process::id());
-    SafeDir::open(site_root)?.edit_text_file(WP_CONFIG_FILE, &temp, MAX_WP_CONFIG_BYTES, edit)
+    SafeDir::open(site_root)?.edit_file(WP_CONFIG_FILE, &temp, MAX_WP_CONFIG_BYTES, edit)
 }
 
 /// Path of the `wp-config.php` in `site_root`.
@@ -300,8 +307,9 @@ mod tests {
             "<?php\n",
             "<?php\nno line end",
         ] {
-            assert_eq!(without_guard(&with_guard(config)).unwrap().unwrap(), config);
-            assert_eq!(without_guard(config).unwrap(), None);
+            let open = without_guard(with_guard(config).as_bytes());
+            assert_eq!(open.unwrap().unwrap(), config.as_bytes());
+            assert_eq!(without_guard(config.as_bytes()).unwrap(), None);
         }
     }
 
@@ -313,8 +321,8 @@ mod tests {
             let closed = with_guard(config);
             assert!(closed.starts_with(&format!("<?php\n{GUARD_BEGIN}\n")));
             assert!(closed.ends_with(&format!("{GUARD_END}\n?>\n{config}")));
-            let open = without_guard(&closed).unwrap().unwrap();
-            assert_eq!(open, format!("<?php\n?>\n{config}"));
+            let open = without_guard(closed.as_bytes()).unwrap().unwrap();
+            assert_eq!(open, format!("<?php\n?>\n{config}").as_bytes());
         }
     }
 
@@ -322,10 +330,11 @@ mod tests {
     #[test]
     fn only_the_two_marker_lines_count() {
         let other = format!("<?php\n {GUARD_BEGIN} \nexit;\n{GUARD_END}\n");
-        assert!(has_guard(&other) && is_placeholder(&other));
+        assert!(has_guard(other.as_bytes()) && is_placeholder(other.as_bytes()));
         let config = format!("{other}$a = 1;\n");
-        assert!(has_guard(&config) && !is_placeholder(&config));
-        assert_eq!(without_guard(&config).unwrap().unwrap(), "<?php\n$a = 1;\n");
+        let config = config.as_bytes();
+        assert!(has_guard(config) && !is_placeholder(config));
+        assert_eq!(without_guard(config).unwrap().unwrap(), b"<?php\n$a = 1;\n");
     }
 
     /// Half a guard counts as closed, and only a person can take it out.
@@ -338,7 +347,7 @@ mod tests {
             whole.replace(GUARD_END, ""),
             swapped,
         ] {
-            assert!(has_guard(&config) && !is_placeholder(&config));
+            assert!(has_guard(config.as_bytes()) && !is_placeholder(config.as_bytes()));
             let (_tmp, root) = site(Some(&config));
             assert!(is_closed(&root) && has_wp_config(&root));
             let error = open_site(&root).unwrap_err().to_string();
@@ -418,5 +427,23 @@ mod tests {
             open_site(&root).unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
+    }
+    /// Whatever a person has put into a config, e2sp can open it if it was closed, and
+    /// does not take it for closed if it was not.
+    #[test]
+    fn a_config_of_any_encoding_and_size_is_opened() {
+        let long = "# long\n".repeat(MAX_WP_CONFIG_SAMPLE_BYTES as usize / 7);
+        for extra in [&b"// d\xe9j\xe0 vu\n"[..], b"\0\xff\n", long.as_bytes()] {
+            let open = [CONFIG.as_bytes(), extra].concat();
+            let closed = [with_guard(CONFIG).as_bytes(), extra].concat();
+            let (_tmp, root) = site(None);
+            let path = root.join(WP_CONFIG_FILE);
+            fs::write(&path, &open).unwrap();
+            assert!(!is_closed(&root));
+            fs::write(&path, &closed).unwrap();
+            assert!(is_closed(&root));
+            open_site(&root).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), open);
+        }
     }
 }
