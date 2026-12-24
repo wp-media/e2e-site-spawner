@@ -9,8 +9,11 @@
 //! WordPress.
 //!
 //! **Every running PHP-FPM is asked**, whichever version the site uses: each has an
-//! OPcache of its own, a request that Nginx got before `update --php` may still reach
-//! the old version, and a later `--php` leads to another one.
+//! OPcache of its own. A request that Nginx got for the deleted site, e.g. an upload that
+//! goes on for minutes, still ends at the version *that* one had, and nobody can tell
+//! which that was; taken over when only the new site's version was asked. A later `--php`
+//! leads to another one, too. All of them share one time limit, and right answers take
+//! a millisecond each.
 //!
 //! **Asked several times in a row** (`ANSWERS`). OPcache is shared by all processes of
 //! a PHP-FPM, but each remembers for itself where a symlink led to
@@ -45,8 +48,27 @@ const OPEN_TRIES: usize = 3;
 pub(crate) enum NotClosed {
     /// No PHP-FPM was found, so nobody could be asked.
     NoPhp,
-    /// This one runs something else, or cannot be asked: what it did.
-    Php(PhpVersion, String),
+    /// This one runs something else, or cannot be asked.
+    Php(PhpVersion, Wrong),
+}
+
+/// Any answer but that of the guard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Wrong {
+    /// What PHP did instead, to follow "it".
+    did: String,
+    /// PHP-FPM itself says that it cannot open the file, see [`cannot_open`].
+    cannot_open: bool,
+}
+
+impl Wrong {
+    /// Anything that has nothing to do with opening the file.
+    fn other(did: impl ToString) -> Self {
+        Self {
+            did: did.to_string(),
+            cannot_open: false,
+        }
+    }
 }
 
 impl fmt::Display for NotClosed {
@@ -54,7 +76,18 @@ impl fmt::Display for NotClosed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoPhp => write!(f, "no PHP-FPM socket was found in '{PHP_FPM_SOCKET_DIR}'"),
-            Self::Php(version, did) => write!(
+            Self::Php(
+                version,
+                Wrong {
+                    did,
+                    cannot_open: true,
+                },
+            ) => write!(
+                f,
+                "PHP-FPM {version} does not run the {WP_CONFIG_FILE} that keeps the site closed (it {did}): it cannot open the file, e.g. because of 'chroot' or 'open_basedir' in its pool, which a restart does not change. e2sp asks every PHP-FPM that runs, as a request to an earlier site with this name can still end there.\n  \
+                 Let it read the site's directory, or, if no site uses it, stop it (sudo systemctl stop php{version}-fpm), then run the same e2sp command again."
+            ),
+            Self::Php(version, Wrong { did, .. }) => write!(
                 f,
                 "PHP-FPM {version} does not run the {WP_CONFIG_FILE} that keeps the site closed (it {did}). It probably still has the one of an earlier site with this name in OPcache, and then any visitor could install WordPress.\n  \
                  Restart it (sudo systemctl restart php{version}-fpm), then run the same e2sp command again. If that does not help and no site uses this version, stop it."
@@ -160,12 +193,12 @@ fn wait_for_all(
     let is_told = Cell::new(false);
     for &version in versions {
         let ask_in_time = |_| match (clock.elapsed)() {
-            elapsed if elapsed > patience => Err("answers too slowly".to_string()),
+            elapsed if elapsed > patience => Err(Wrong::other("answers too slowly")),
             _ => check(ask(version)),
         };
-        while let Err(did) = (0..ANSWERS).try_for_each(ask_in_time) {
+        while let Err(wrong) = (0..ANSWERS).try_for_each(ask_in_time) {
             if (clock.elapsed)() + RETRY_PAUSE > patience {
-                return Err(NotClosed::Php(version, did));
+                return Err(NotClosed::Php(version, wrong));
             }
             if !is_told.replace(true) {
                 let limit = patience.as_secs();
@@ -184,14 +217,30 @@ fn wait_for_all(
 ///
 /// # Errors
 ///
-/// What it did instead, to follow "it".
-fn check(answer: Result<Answer, FpmError>) -> Result<(), String> {
+/// What it did instead.
+fn check(answer: Result<Answer, FpmError>) -> Result<(), Wrong> {
     match answer {
         Ok(answer) if is_guard_answer(answer.status, &answer.body) => Ok(()),
         Err(FpmError::NotRunning) => Ok(()),
-        Ok(answer) => Err(format!("answered with HTTP status {}", answer.status)),
-        Err(error) => Err(error.to_string()),
+        Ok(answer) => Err(Wrong {
+            did: format!("answered with HTTP status {}", answer.status),
+            cannot_open: cannot_open(&answer),
+        }),
+        Err(error) => Err(Wrong::other(error)),
     }
+}
+
+/// Whether PHP-FPM itself, not a script, says that there is no such file, or that it may
+/// not run it (pure).
+///
+/// Still a refusal: that can have a cause that goes away by itself, e.g. a `.user.ini` of
+/// the deleted site, which PHP remembers for `user_ini.cache_ttl` (300 s). Then PHP may go
+/// on with the old `wp-config.php` in OPcache.
+fn cannot_open(answer: &Answer) -> bool {
+    matches!(
+        (answer.status, &answer.body[..]),
+        (404, b"File not found.\n" | b"No input file specified.\n") | (403, b"Access denied.\n")
+    )
 }
 
 #[cfg(test)]
@@ -241,7 +290,7 @@ mod tests {
     /// [`NotClosed::Php`].
     fn stale(version: &str, did: &str) -> Result<(), NotClosed> {
         let version = PhpVersion::parse(version).unwrap();
-        Err(NotClosed::Php(version, did.to_string()))
+        Err(NotClosed::Php(version, Wrong::other(did)))
     }
 
     #[test]
@@ -266,7 +315,7 @@ mod tests {
     /// Also if it is not the version of the site, and whatever it answers.
     #[test]
     fn an_old_file_is_waited_for_and_then_refused() {
-        for (status, body) in [(200, ""), (500, "x"), (404, "File not found.\n"), (503, "")] {
+        for (status, body) in [(200, ""), (500, "x"), (404, "<p>None</p>"), (503, "")] {
             let (result, asked, waited) = run(|version, _| match version {
                 "8.1" => page(status, body),
                 _ => guard(),
@@ -334,6 +383,26 @@ mod tests {
                 && text.contains("(it answered with HTTP status 500)")
         );
         assert!(text.contains("sudo systemctl restart php8.1-fpm"), "{text}");
+    }
+
+    /// A restart would change nothing, so the text says what does.
+    #[test]
+    fn a_php_that_cannot_open_the_file_is_refused_with_that_cause() {
+        for (status, body) in [
+            (404, "File not found.\n"),
+            (404, "No input file specified.\n"),
+            (403, "Access denied.\n"),
+        ] {
+            let (result, ..) = run(|version, _| match version {
+                "8.1" => page(status, body),
+                _ => guard(),
+            });
+            let text = result.unwrap_err().to_string();
+            assert!(text.contains(&format!("HTTP status {status}")), "{text}");
+            assert!(text.contains("'open_basedir'"), "{text}");
+            assert!(text.contains("systemctl stop php8.1-fpm"), "{text}");
+            assert!(!text.contains("systemctl restart"), "{text}");
+        }
     }
 
     /// Only if it is the guard every time: any other answer means that the site is open.
