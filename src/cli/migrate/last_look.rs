@@ -9,12 +9,12 @@
 //!   e.g. of a hand-written config, can write into the same open directories. e2sp does
 //!   not know what serves it, so it only tells.
 
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::registered::{Registered, open_dir, writes_into_open_dir};
+use super::registered::Registered;
 use crate::cli::outcome::{ErrorCode, MigrationReport, SiteState, StepStatus, WarningCode};
+use crate::utils::acme_conf::{self, open_dir, writes_into_open_dir};
 use crate::utils::acme_dir::{AcmeDir, registered_domains};
 use crate::utils::diag::{self, error_line, take_error_lines};
 
@@ -154,9 +154,9 @@ fn foreign_confs(cert_home: &Path, sites: &[&str]) -> Found {
     let is_foreign = |dir: &AcmeDir| !sites.contains(&dir.site_name.as_str());
     for dir in dirs.into_iter().filter(is_foreign) {
         let conf = dir.conf();
-        match fs::read(&conf) {
+        match acme_conf::read(&conf) {
             Err(e) => found.unreadable.push((conf, e)),
-            Ok(text) if writes_into_open_dir(&String::from_utf8_lossy(&text)) => {
+            Ok(text) if writes_into_open_dir(&text) => {
                 let domain = dir.site_name;
                 found.foreign.push(Foreign { domain, conf });
             }
@@ -170,8 +170,8 @@ fn foreign_confs(cert_home: &Path, sites: &[&str]) -> Found {
 mod tests {
     use super::*;
     use crate::constants::{ACME_CHALLENGE_ROOT, SITES_PATH};
-    use crate::utils::acme_conf;
     use crate::utils::diag::take;
+    use std::fs;
     use tempfile::TempDir;
 
     /// A certificate home with these domain confs: directory, domain, webroot line.
@@ -398,6 +398,11 @@ mod tests {
             fs::remove_file(&conf).unwrap();
             std::os::unix::fs::symlink("/proc/self/mem", conf).unwrap();
         }
+        // Nor is one read that acme.sh cannot have written.
+        let big = home.path().join("e.test");
+        fs::create_dir(&big).unwrap();
+        let big = fs::File::create(big.join("e.test.conf")).unwrap();
+        big.set_len(2 * 1024 * 1024).unwrap();
         take();
         warn_about_foreign(home.path(), &[]);
         let told: Vec<_> = take()
@@ -409,9 +414,19 @@ mod tests {
             "'c.test' is no site",
             "b.test.conf' cannot be read",
             "d.test.conf' cannot be read",
+            "e.test.conf' cannot be read: it is larger",
         ]) {
             assert!(text.contains(expected), "{text}");
         }
-        assert_eq!(told.len(), 4);
+        assert_eq!(told.len(), 5);
+        // Each has the path of its own record.
+        for (text, domain) in told
+            .iter()
+            .zip(["a.test", "c.test", "b.test", "d.test", "e.test"])
+        {
+            let conf = home.path().join(domain).join(format!("{domain}.conf"));
+            let path = format!("path: Some({:?})", conf.display().to_string());
+            assert!(text.contains(&path), "{text}");
+        }
     }
 }

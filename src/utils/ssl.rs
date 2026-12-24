@@ -668,7 +668,7 @@ fn renews_for_site(state: AcmeCertificateState, dir: &AcmeDir, site_root: &str) 
         // Else it would not be restorable.
         AcmeCertificateState::Restorable => true,
         AcmeCertificateState::Ready => {
-            fs::read_to_string(dir.conf()).is_ok_and(|conf| is_webroot_of_site(&conf, site_root))
+            acme_conf::read(&dir.conf()).is_ok_and(|conf| is_webroot_of_site(&conf, site_root))
         }
         _ => false,
     }
@@ -720,7 +720,7 @@ fn classify_acme_cert_dir(
         expiring,
         matches_key: has_cert_and_key && !expiring && certificate_matches_key(&fullchain, &key),
         registered: cert_dir.join(format!("{}.conf", site_name)).is_file(),
-        removed_conf: fs::read_to_string(cert_dir.join(format!("{}.conf.removed", site_name))).ok(),
+        removed_conf: acme_conf::read(&cert_dir.join(format!("{}.conf.removed", site_name))).ok(),
     };
     decide_cert_dir_state(&facts, site_name, site_root)
 }
@@ -2307,6 +2307,32 @@ mod tests {
             classify_acme_cert_dir(&cert_dir, "example.com", TEST_WEBROOT),
             AcmeCertificateState::Incomplete
         );
+    }
+
+    /// Neither one in use nor a removed one, and a FIFO holds up nobody.
+    #[test]
+    fn test_a_record_that_acme_sh_cannot_have_written_is_not_read() {
+        let temp_dir = TempDir::new().unwrap();
+        let dir = AcmeDir::both(temp_dir.path(), "example.com")[1].clone();
+        fs::create_dir(&dir.path).unwrap();
+        let renews = |dir| renews_for_site(AcmeCertificateState::Ready, dir, TEST_WEBROOT);
+        let conf = format!("Le_Webroot='{TEST_WEBROOT}'\n");
+        fs::write(dir.conf(), &conf).unwrap();
+        assert!(renews(&dir));
+        fs::write(dir.conf(), conf + &"#".repeat(2 * 1024 * 1024)).unwrap();
+        assert!(!renews(&dir));
+
+        nix::unistd::mkfifo(&dir.removed_conf(), nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let (done, state) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            done.send(classify_acme_cert_dir(
+                &dir.path,
+                "example.com",
+                TEST_WEBROOT,
+            ))
+        });
+        let state = state.recv_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(state, Ok(AcmeCertificateState::Incomplete));
     }
 
     // ===== Removed-registration restore Tests =====

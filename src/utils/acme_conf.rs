@@ -15,6 +15,7 @@ use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+use crate::constants::SITES_PATH;
 use crate::nginx::conf_scan::normalize_config_path;
 use crate::nginx::temp_files::temp_file_name;
 use crate::utils::fs_atomic::replace_contents;
@@ -26,6 +27,16 @@ const WEBROOT: &str = "Le_Webroot";
 /// The largest file of acme.sh that is read. Real ones have a few KB.
 const MAX_CONF_BYTES: u64 = 1024 * 1024;
 
+/// Reads a settings file of acme.sh as text; bytes that are not UTF-8 are replaced. See
+/// [`read_bytes`].
+///
+/// # Errors
+///
+/// See [`read_bytes`].
+pub fn read(path: &Path) -> io::Result<String> {
+    read_bytes(path).map(|content| String::from_utf8_lossy(&content).into_owned())
+}
+
 /// Reads a settings file of acme.sh, never waiting for anything. Follows symlinks, as
 /// acme.sh does.
 ///
@@ -36,14 +47,10 @@ const MAX_CONF_BYTES: u64 = 1024 * 1024;
 ///
 /// * `path` - A domain conf, or `account.conf`.
 ///
-/// # Returns
-///
-/// The text; bytes that are not UTF-8 are replaced.
-///
 /// # Errors
 ///
 /// It cannot be read, is no regular file, or is larger than [`MAX_CONF_BYTES`].
-pub fn read(path: &Path) -> io::Result<String> {
+fn read_bytes(path: &Path) -> io::Result<Vec<u8>> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
@@ -58,7 +65,7 @@ pub fn read(path: &Path) -> io::Result<String> {
         let why = format!("it is larger than {MAX_CONF_BYTES} bytes");
         return Err(io::Error::other(why));
     }
-    Ok(String::from_utf8_lossy(&content).into_owned())
+    Ok(content)
 }
 
 /// Reads `key` from an acme.sh domain conf without sourcing or evaluating it.
@@ -120,6 +127,17 @@ pub fn webroot_dirs(conf: &str) -> impl Iterator<Item = String> {
     webroot_dirs_as_written(conf).filter_map(|dir| normalize_config_path(dir, "/"))
 }
 
+/// `/var/www`: it and what is below it may be open to every local user.
+pub fn open_dir() -> &'static Path {
+    let sites = Path::new(SITES_PATH);
+    sites.parent().unwrap_or(sites)
+}
+
+/// Whether a domain conf names a webroot in [`open_dir`], in whatever form (pure).
+pub fn writes_into_open_dir(conf: &str) -> bool {
+    webroot_dirs(conf).any(|dir| Path::new(&dir).starts_with(open_dir()))
+}
+
 /// Whether `path` is `dir` (absolute, in its shortest spelling), maybe with `//`, `/./`
 /// or a `/` at the end (pure). Not with `..`, which a symlink can lead elsewhere.
 pub fn is_spelling_of(path: &str, dir: &str) -> bool {
@@ -177,7 +195,7 @@ pub fn names(conf: &str) -> Option<Vec<&str>> {
 /// The file is a symlink, cannot be read or replaced, or has no line that e2sp
 /// may change ([`with_webroot`]). Then it is unchanged.
 pub fn change_webroot(conf: &Path, from: &str, to: &str) -> io::Result<()> {
-    let changed = with_webroot(&fs::read(conf)?, from, to)
+    let changed = with_webroot(&read_bytes(conf)?, from, to)
         .ok_or_else(|| io::Error::other(format!("it has no plain line {}", webroot_line(from))))?;
     replace(conf, &changed)
 }
@@ -278,7 +296,7 @@ impl SavedWebroot {
     ///
     /// It cannot be read.
     pub fn read(conf: PathBuf) -> io::Result<Self> {
-        let lines = webroot_lines(&fs::read(&conf)?);
+        let lines = webroot_lines(&read_bytes(&conf)?);
         Ok(Self { conf, lines })
     }
 
@@ -305,7 +323,7 @@ impl SavedWebroot {
 
     /// [`Self::put_back`] with the bare error.
     fn try_put_back(&self) -> io::Result<bool> {
-        let now = fs::read(&self.conf)?;
+        let now = read_bytes(&self.conf)?;
         if webroot_lines(&now) == self.lines {
             return Ok(false);
         }
@@ -354,6 +372,10 @@ mod tests {
         set_size(MAX_CONF_BYTES + 1);
         let refused = |path: &Path| read(path).unwrap_err().to_string();
         assert!(refused(&path).contains("larger than"));
+
+        // Whatever is done with the file.
+        assert!(change_webroot(&path, "/x", SITE).is_err());
+        assert!(SavedWebroot::read(path.clone()).is_err());
 
         // Both would never end.
         let fifo = dir.path().join("fifo");

@@ -23,7 +23,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::cli::migrate::hint::{misplaced, warn_if_left_to_migration};
-use crate::cli::migrate::registered::writes_into_open_dir;
 use crate::cli::outcome::WarningCode;
 use crate::constants::{ACME_CHALLENGE_ROOT, CHALLENGE_LIVE_TIMEOUT};
 use crate::nginx::challenge::{ChallengeLocations, lines_to_add};
@@ -285,9 +284,12 @@ pub(super) enum Webroot<'a> {
     InSite(&'a str),
     /// The site directory in any other form: in a list, with other quotes, twice.
     InSiteOtherwise,
+    /// Another directory that is open to local users, also as one of several
+    /// ([`acme_conf::writes_into_open_dir`]).
+    OpenDirectory,
     /// Nowhere: every renewal fails ([`acme_conf::lacks_validation`]).
     Missing,
-    /// Another directory, of somebody else's setup.
+    /// Any other directory, of somebody else's setup.
     Foreign(&'a str),
     /// No directory, e.g. a DNS API.
     NoDirectory,
@@ -307,6 +309,7 @@ impl<'a> Webroot<'a> {
             }
             Some(webroot) if acme_conf::is_spelling_of(webroot, site_root) => Self::InSite(webroot),
             _ if names_site_directory(conf, site_root) => Self::InSiteOtherwise,
+            _ if acme_conf::writes_into_open_dir(conf) => Self::OpenDirectory,
             _ if acme_conf::lacks_validation(conf) => Self::Missing,
             Some(webroot) if webroot.starts_with('/') => Self::Foreign(webroot),
             _ => Self::NoDirectory,
@@ -332,9 +335,8 @@ fn settle(
     extent: Extent,
     probe: impl FnOnce(Proof) -> Result<Served, NotServed>,
 ) -> Result<Settled, Concern> {
-    let text = fs::read(conf)
+    let text = acme_conf::read(conf)
         .map_err(|e| Concern::Unknown(format!("'{}' cannot be read: {e}", conf.display())))?;
-    let text = String::from_utf8_lossy(&text);
     match Webroot::of(&text, site_root) {
         Webroot::Outside if extent == Extent::LeftOver => Ok(Settled::default()),
         Webroot::Outside => probe(Proof::Answer)
@@ -347,9 +349,7 @@ fn settle(
             Ok(Settled::of(served, true))
         }
         Webroot::InSiteOtherwise => Err(Concern::Exposed(OTHER_FORM.to_string())),
-        Webroot::Foreign(_) | Webroot::NoDirectory if writes_into_open_dir(&text) => {
-            Err(Concern::Misplaced)
-        }
+        Webroot::OpenDirectory => Err(Concern::Misplaced),
         Webroot::Missing => Ok(Settled::left_alone(Concern::NoValidation)),
         Webroot::Foreign(webroot) => Ok(Settled::left_alone(Concern::Foreign(webroot.into()))),
         Webroot::NoDirectory => Ok(Settled::default()),
@@ -542,11 +542,9 @@ mod tests {
                 Webroot::InSite("/var/www//html/./a.test"),
             ),
             (&*format!("/srv/x,{SITE}"), Webroot::InSiteOtherwise),
-            (
-                "/var/www/html/x/../a.test",
-                Webroot::Foreign("/var/www/html/x/../a.test"),
-            ),
-            ("/var/www/html", Webroot::Foreign("/var/www/html")),
+            ("/var/www/html/x/../a.test", Webroot::OpenDirectory),
+            ("/var/www/html", Webroot::OpenDirectory),
+            ("/srv/x,/var/www", Webroot::OpenDirectory),
             ("", Webroot::Missing),
             ("/srv/x", Webroot::Foreign("/srv/x")),
             ("dns_cf", Webroot::NoDirectory),
@@ -579,6 +577,12 @@ mod tests {
         };
         assert!(why.contains("cannot be changed"), "{why}");
         assert_eq!(fs::read_to_string(&moved).unwrap(), before);
+
+        // Nor is a record read that acme.sh cannot have written.
+        let padding = "#".repeat(2 * 1024 * 1024);
+        fs::write(&moved, before + &padding).unwrap();
+        let unreadable = settle(&path, SITE, no_probe);
+        assert!(matches!(unreadable, Err(Concern::Unknown(_))));
 
         fs::remove_file(&path).unwrap();
         let unreadable = settle(&path, SITE, no_probe);

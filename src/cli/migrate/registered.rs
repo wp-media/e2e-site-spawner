@@ -1,10 +1,9 @@
 //! What the registrations of a site in acme.sh ask of `migrate-acme`.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::cli::renewal::{OTHER_FORM, Webroot};
-use crate::constants::SITES_PATH;
 use crate::utils::acme_conf;
 use crate::utils::untrusted::inline;
 use crate::utils::validators::validate_site_name;
@@ -22,7 +21,7 @@ pub(super) struct Registered {
     pub(super) stuck: Vec<String>,
     /// One of [`Self::stuck`] has the directory outside the sites, so it exposes nothing.
     pub(super) stuck_outside: bool,
-    /// Those that write into another directory below [`open_dir`]: lines for people.
+    /// Those that write into another directory below [`acme_conf::open_dir`]: lines for people.
     pub(super) misplaced: Vec<String>,
     /// What was left alone, as it is somebody else's choice: lines for people.
     pub(super) left_alone: Vec<String>,
@@ -69,7 +68,7 @@ impl Registered {
                 self.stuck.push(format!("'{file}': {OTHER_FORM}"));
                 return;
             }
-            Webroot::Foreign(_) | Webroot::NoDirectory if writes_into_open_dir(text) => {
+            Webroot::OpenDirectory => {
                 self.misplaced
                     .push(misplaced(&file.to_string(), text, site_root));
                 return;
@@ -103,18 +102,7 @@ impl Registered {
     }
 }
 
-/// `/var/www`: it and what is below it may be open to every local user.
-pub(super) fn open_dir() -> &'static Path {
-    let sites = Path::new(SITES_PATH);
-    sites.parent().unwrap_or(sites)
-}
-
-/// Whether a domain conf names a webroot in [`open_dir`], in whatever form (pure).
-pub(in crate::cli) fn writes_into_open_dir(conf: &str) -> bool {
-    acme_conf::webroot_dirs(conf).any(|dir| Path::new(&dir).starts_with(open_dir()))
-}
-
-/// What to say about a registration of a site that writes into [`open_dir`], but not
+/// What to say about a registration of a site that writes into [`acme_conf::open_dir`], but not
 /// into the site directory (pure). e2sp's config of the site serves only the latter, so
 /// that is the way back. The directory is told as it is written: `x/../a.test` may be
 /// another one than `a.test`.
