@@ -279,8 +279,8 @@ impl UrlSwitch {
         )
     }
 
-    /// Whether e2sp's HTTPS block was there before the update, and Nginx has loaded it
-    /// if the final apply succeeds. ([`UrlSwitch::Resume`] reloads only then.)
+    /// Whether e2sp's HTTPS block was there before the update, and Nginx was told
+    /// to load it if the final apply succeeds ([`UrlSwitch::Resume`] reloads only then).
     pub(super) fn had_https(&self) -> bool {
         self.replaces_ssl_step() && !matches!(self, Self::NotLoaded(..))
     }

@@ -173,9 +173,13 @@ pub(super) fn settle_renewals(config: &NginxConfig) {
 /// config can give it, by a symlink, and take it back later. Such a site is left as
 /// it is.
 ///
+/// Known gap: that Nginx has *loaded* that text is not proven. A reload can exit 0 and
+/// keep an older config (a port in use), and then such a symlink moves the registration
+/// all the same (`docs/plans/acme-challenge-dir.md`, P4; P5 closes it).
+///
 /// # Arguments
 ///
-/// * `config` - The site. Nginx must have loaded its config.
+/// * `config` - The site. Nginx must have been told to load its config.
 pub(super) fn settle_left_over(config: &NginxConfig) {
     let is_current = fs::read_to_string(&config.nginx_config_file_path)
         .is_ok_and(|text| ChallengeLocations::of(&text, &config.root).are_current());

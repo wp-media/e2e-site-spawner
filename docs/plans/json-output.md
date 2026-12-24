@@ -50,16 +50,17 @@ Every field listed in this contract is always present; "no value" is `null` or `
 | `code` | string | Stable, see [codes](#codes) |
 | `message` | string | One line for people |
 | `details` | string array | More lines for people |
-| `state` | string | `unchanged`: this run changed nothing. `rolled_back`: it changed something, and all of it is undone. `partial`: a change remains (wanted or not), or e2sp cannot prove otherwise. **When in doubt: `partial`**. Four harmless leftovers never count: see below |
+| `state` | string | `unchanged`: this run changed nothing. `rolled_back`: it changed something, and all of it is undone. `partial`: a change remains (wanted or not), or e2sp cannot prove otherwise. **When in doubt: `partial`**. Five harmless leftovers never count: see below |
 | `recovery` | string array | Shell commands, to run as root in order, that finish or undo **only what this run touched** (one exception: the invariant below). `[]`: nothing to run, or a person must look |
 | `rollback` | array or null | `[{step, ok, message}]` in execution order; `null` when no rollback ran |
 
-**Not counted in `state` (decided):** `unchanged` and `rolled_back` ignore exactly these four harmless leftovers:
+**Not counted in `state` (decided):** `unchanged` and `rolled_back` ignore exactly these five harmless leftovers:
 
 1. the shared WP-CLI state directory (`/var/cache/e2sp/wp-cli`), which `--setup` creates on first use and nothing removes;
 2. the root-owned directory for HTTP-01 tokens, `/var/lib/e2sp/acme`, which `--ssl` creates on first use and nothing removes, and the token in its `.well-known/acme-challenge/` after an acme.sh that was killed at its time limit: public by design, and only acme.sh knows its name;
 3. the settings of an acme.sh registration from before the run (install paths, reload command), which a failed `--ssl` has updated. `spawn` puts its webroot back; if that fails, the state is `partial`. `update` keeps it, and with it the challenge locations that it has just added to an old config: its renewals may need them, and without them it would fail silently;
-4. what acme.sh keeps under `/root/.acme.sh` once a failed `--ssl` (`spawn` or `update`) has unregistered the domain: `<site>_ecc/` (key, certificates, `<site>.conf.removed`; no renewals), which a later `--ssl` reuses or replaces, and its account at the CA, made on first use. Same with the real acme.sh 3.1.8.
+4. what acme.sh keeps under `/root/.acme.sh` once a failed `--ssl` (`spawn` or `update`) has unregistered the domain: `<site>_ecc/` (key, certificates, `<site>.conf.removed`; no renewals), which a later `--ssl` reuses or replaces, and its account at the CA, made on first use. Same with the real acme.sh 3.1.8;
+5. the webroot of an acme.sh registration from before the run that an `update --ssl` on a site with HTTPS moved from the site directory to `/var/lib/e2sp/acme` (`settle_left_over`), if another part fails then: `update --wp --ssl` on a site that has WordPress is `unchanged`. It is wanted, the config served that directory before, and a repeat has nothing to do; the log says it.
 
 **Invariant: e2sp's rollback and `recovery` never destroy anything this run did not create.** So a failed spawn names its exact leftovers, e.g. `rm -r /var/www/html/<site>`, and never `e2sp delete --force`: that removes everything carrying the name, including an acme.sh registration that existed before. (`delete` itself removes what the user asked for; its recovery may repeat that command.) If others than root can replace the site directory or one above it (open modes of `/var/www/html`), there is no command for it: `rm -r` goes by path, so root would remove whatever they have put there since. A person must look.
 
