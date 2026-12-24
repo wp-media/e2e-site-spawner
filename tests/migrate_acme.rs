@@ -377,6 +377,33 @@ fn a_webroot_in_another_open_directory_fails_the_site_as_root() {
     assert_moved(&site, &new);
 }
 
+/// A certificate that is also for another site of e2sp, which still has its old config:
+/// that site comes first, as told, and nobody has to edit a config.
+#[test]
+#[ignore]
+fn a_certificate_for_two_sites_waits_for_the_other_one_as_root() {
+    let _root = root_test_lock();
+    if !may_run("a_certificate_for_two_sites_waits_for_the_other_one_as_root") {
+        return;
+    }
+    let [a, b] = ["migrate-two-a.e2sp.test", "migrate-two-b.e2sp.test"].map(Site::fresh);
+    let new = respawn_legacy_https(&a);
+    respawn_legacy_https(&b);
+    let conf = format!("{}/{}.conf", Site::acme_dir(a.0), a.0);
+    let registration = std::fs::read_to_string(&conf).unwrap();
+    std::fs::write(&conf, format!("{registration}Le_Alt='{}'\n", b.0)).unwrap();
+    let out = migrate(&a, 1);
+    let commands = format!(
+        "sudo e2sp migrate-acme {} && sudo e2sp migrate-acme {}",
+        b.0, a.0
+    );
+    assert!(out.contains(&commands), "{out}");
+    assert_not_moved(&a, &legacy_https_config_of(&a), "the other site is old");
+    migrate(&b, 0);
+    migrate(&a, 0);
+    assert_moved(&a, &new);
+}
+
 /// An old config from a backup, whose renewals fail.
 #[test]
 #[ignore]

@@ -20,7 +20,7 @@ use crate::nginx::challenge_proof::{
 };
 use crate::nginx::config::{ConfigCheckError, NginxConfig};
 use crate::nginx::https_block::has_tls;
-use crate::nginx::managed::deactivated_config_path;
+use crate::nginx::managed::{ConfigFileState, config_file_state, deactivated_config_path};
 use crate::nginx::reload_proof::reload_nginx_proven;
 use crate::nginx::{ReloadError, overwrite_nginx_file};
 use crate::utils::challenge_check::{
@@ -439,12 +439,32 @@ impl<'a, H: MigrationHost> SiteRun<'a, H> {
         site_failed(self.site, &why);
         if is_known {
             let new = self.new.as_deref().unwrap_or(&self.before);
-            error_line(meaning(new, &self.site.root));
+            if self.waits_for(name) {
+                let site = &self.site.site_name;
+                error_line(&format!(
+                    "  '{name}' is another site of e2sp, which has not been moved yet. Move it first, then this one: sudo e2sp migrate-acme {name} && sudo e2sp migrate-acme {site}\n  Only if that one needs this one first, too, add the lines by hand."
+                ));
+            } else {
+                error_line(meaning(new, &self.site.root));
+            }
             for line in how_to_add_locations(&self.site.root) {
                 error_line(&line);
             }
         }
         ErrorCode::ChallengeNotServed
+    }
+
+    /// Whether `name` is another active site of e2sp whose config still has the lines of
+    /// an older one: moving that site is all it takes.
+    fn waits_for(&self, name: &str) -> bool {
+        let of_other = |path: &str, file: &str| Path::new(path).with_file_name(file);
+        let config = of_other(&self.site.nginx_config_file_path, &format!("{name}.conf"));
+        let root = of_other(&self.site.root, name);
+        let (config, root) = (config.to_string_lossy(), root.to_string_lossy());
+        let is_old = |text: String| with_new_locations(&text, &root).is_some_and(|new| new != text);
+        name != self.site.site_name
+            && config_file_state(&config) == ConfigFileState::Managed
+            && fs::read_to_string(&*config).is_ok_and(is_old)
     }
 
     /// Warns about another block for `name` that does not serve the directory
@@ -1183,6 +1203,36 @@ pub(super) mod tests {
             [host.webroot(0), host.webroot(1)],
             [ACME_CHALLENGE_ROOT, open.0]
         );
+    }
+
+    /// Its config is old and e2sp's: nobody has to edit anything.
+    #[test]
+    fn a_name_of_another_old_site_is_told_to_come_first() {
+        let names = &[(ROOT, "b.test")][..];
+        let other = |config: &str| config.replace("a.test", "b.test");
+        let edited = old_config().replace("# Serve ACME challenges", "# mine");
+        for (config, waits) in [
+            (Some(other(&old_config())), true),
+            (Some(other(&new_config())), false),
+            (Some(other(&edited)), false),
+            (
+                Some("server { listen 80; server_name b.test; }".into()),
+                false,
+            ),
+            (None, false),
+        ] {
+            let host = FakeHost::new(&old_config(), names).failing(&[("ask", 1)]);
+            if let Some(config) = &config {
+                fs::write(host.dir.path().join("b.test.conf"), config).unwrap();
+            }
+            let (ended, lines) = host.run();
+            assert_eq!(ended, failed(ChallengeNotServed, RolledBack));
+            let command = "sudo e2sp migrate-acme b.test && sudo e2sp migrate-acme a.test";
+            assert_eq!(lines.contains(command), waits, "{config:?}: {lines}");
+        }
+        // Not about the site itself.
+        let host = FakeHost::new(&old_config(), names).failing(&[("ask", 0)]);
+        assert!(!host.run().1.contains("another site of e2sp"));
     }
 
     #[test]
