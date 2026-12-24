@@ -1250,10 +1250,9 @@ pub fn registrations_on_disk(site_name: &str) -> Vec<AcmeDir> {
 }
 
 /// The certificate home in the `account.conf` of `config_home`, else that itself, as
-/// in acme.sh.
+/// in acme.sh. Also if the file cannot be read ([`acme_conf::read`]).
 fn saved_cert_home(config_home: &Path) -> PathBuf {
-    let account = fs::read(config_home.join("account.conf")).unwrap_or_default();
-    let account = String::from_utf8_lossy(&account);
+    let account = acme_conf::read(&config_home.join("account.conf")).unwrap_or_default();
     let saved = acme_conf::value(&account, "CERT_HOME").filter(|home| home.starts_with('/'));
     saved.map_or(config_home.to_path_buf(), PathBuf::from)
 }
@@ -1993,6 +1992,19 @@ mod tests {
         ] {
             assert_eq!(home(account), dir.path(), "{account:?}");
         }
+    }
+
+    /// `activate` would wait for a writer for ever, and every other command for it.
+    #[test]
+    fn test_saved_cert_home_never_waits() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let account = dir.path().join("account.conf");
+        nix::unistd::mkfifo(&account, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let (done, home) = std::sync::mpsc::channel();
+        let config_home = dir.path().to_path_buf();
+        std::thread::spawn(move || done.send(saved_cert_home(&config_home)));
+        let home = home.recv_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(home.as_deref(), Ok(dir.path()));
     }
 
     /// Whichever of the two directories `--info` names, and wherever.

@@ -88,7 +88,7 @@ src/
 │   └── utils.rs             # create/append config files, reload, managed-marker checks
 └── utils/
     ├── acme_bin.rs          # locate acme.sh: PATH, else trusted /root/.acme.sh/acme.sh
-    ├── acme_conf.rs         # acme.sh's <domain>.conf: read a value, change only the webroot line, remember it and put it back
+    ├── acme_conf.rs         # acme.sh's <domain>.conf: read it (at most 1 MiB, never waiting) or a value, change only the webroot line, remember it and put it back
     ├── acme_dir.rs          # acme.sh's two directories of a domain (RSA, ECC): paths, `--ecc`, registrations before and since a run
     ├── bounded_process.rs   # run a command under a wall-clock limit (own process group, SIGKILL on expiry, parent-death SIGTERM): WP-CLI, acme.sh, curl/tar, nginx
     ├── bounded_process/signals.rs # SIGINT/TERM/HUP to e2sp: SIGKILL the run's group, then die of the signal

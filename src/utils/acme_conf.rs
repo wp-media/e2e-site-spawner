@@ -10,8 +10,9 @@
 //! acme.sh has no lock: what e2sp writes while acme.sh renews the same domain may
 //! be overwritten.
 
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::nginx::conf_scan::normalize_config_path;
@@ -21,6 +22,44 @@ use crate::utils::untrusted::inline;
 
 /// The setting with the webroot.
 const WEBROOT: &str = "Le_Webroot";
+
+/// The largest file of acme.sh that is read. Real ones have a few KB.
+const MAX_CONF_BYTES: u64 = 1024 * 1024;
+
+/// Reads a settings file of acme.sh, never waiting for anything. Follows symlinks, as
+/// acme.sh does.
+///
+/// Opened once, without blocking, and judged by what was opened: a FIFO put there, also
+/// at the last moment, would hold up e2sp, and with it the lock of the host.
+///
+/// # Arguments
+///
+/// * `path` - A domain conf, or `account.conf`.
+///
+/// # Returns
+///
+/// The text; bytes that are not UTF-8 are replaced.
+///
+/// # Errors
+///
+/// It cannot be read, is no regular file, or is larger than [`MAX_CONF_BYTES`].
+pub fn read(path: &Path) -> io::Result<String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("it is no regular file"));
+    }
+    let mut content = Vec::new();
+    // One byte more tells "too large" from "exactly at the limit".
+    file.take(MAX_CONF_BYTES + 1).read_to_end(&mut content)?;
+    if content.len() as u64 > MAX_CONF_BYTES {
+        let why = format!("it is larger than {MAX_CONF_BYTES} bytes");
+        return Err(io::Error::other(why));
+    }
+    Ok(String::from_utf8_lossy(&content).into_owned())
+}
 
 /// Reads `key` from an acme.sh domain conf without sourcing or evaluating it.
 ///
@@ -279,6 +318,37 @@ mod tests {
         let head = b"Le_Domain='a.test'\nLe_Alt='no'\n".as_slice();
         let tail = b"\nLe_API='https://ca/dir'\nSAVED_X='\xff $(x) \\'\n".as_slice();
         [head, webroot.as_bytes(), tail].concat()
+    }
+
+    #[test]
+    fn only_a_regular_file_of_a_sane_size_is_read() {
+        let dir = TempDir::new().unwrap();
+        let path = file(&dir, "Le_Webroot='/x'");
+        let link = dir.path().join("link");
+        symlink(&path, &link).unwrap();
+        for path in [&path, &link] {
+            let text = read(path).unwrap();
+            assert_eq!(webroot(&text), Some("/x"));
+            assert!(text.contains('\u{fffd}'), "{text}");
+        }
+
+        let set_size = |size| {
+            let file = OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_len(size).unwrap();
+        };
+        set_size(MAX_CONF_BYTES);
+        assert!(read(&path).is_ok());
+        set_size(MAX_CONF_BYTES + 1);
+        let refused = |path: &Path| read(path).unwrap_err().to_string();
+        assert!(refused(&path).contains("larger than"));
+
+        // Both would never end.
+        let fifo = dir.path().join("fifo");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        for path in [&*fifo, Path::new("/dev/zero"), dir.path()] {
+            assert!(refused(path).contains("no regular file"), "{path:?}");
+        }
+        assert!(read(&dir.path().join("none")).is_err());
     }
 
     /// A file with [`conf`] of `webroot`, mode `0600`.

@@ -1,7 +1,6 @@
 //! What the registrations of a site in acme.sh ask of `migrate-acme`.
 
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::cli::renewal::{OTHER_FORM, Webroot};
@@ -37,8 +36,8 @@ impl Registered {
     pub(super) fn read(confs: Vec<PathBuf>, site_root: &str) -> Self {
         let mut found = Self::default();
         for conf in confs {
-            match fs::read(&conf) {
-                Ok(text) => found.add(conf, &String::from_utf8_lossy(&text), site_root),
+            match acme_conf::read(&conf) {
+                Ok(text) => found.add(conf, &text, site_root),
                 Err(e) => {
                     let line = format!("'{}' cannot be read: {e}", conf.display());
                     found.stuck.push(line);
@@ -153,6 +152,7 @@ mod tests {
     use tempfile::TempDir;
 
     const SITE: &str = "/var/www/html/a.test";
+    use std::fs;
 
     /// The registrations with these webroots and other names.
     fn registered(confs: &[(&str, &str)]) -> Registered {
