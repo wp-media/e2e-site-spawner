@@ -66,7 +66,8 @@ trust_certificate() {
 # Pebble and the proxy in front of it.
 #   PEBBLE_VA_NOSLEEP          no random 0-5 s sleep before a validation
 #   PEBBLE_WFE_NONCEREJECT=0   no random badNonce (default 5 %)
-#   PEBBLE_AUTHZREUSE=0        validate every order (default: reuse at 50 %)
+#   PEBBLE_AUTHZREUSE=0        validate every order (default: reuse at 50 %);
+#                              needs the patch in docker/nginx/Dockerfile
 start_servers() {
     pebble-challtestsrv -dnsserver 127.0.0.1:8053 -management 127.0.0.1:8055 \
         -defaultIPv4 127.0.0.1 -defaultIPv6 "" \
