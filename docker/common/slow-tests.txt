@@ -4,6 +4,7 @@
 # counts as 2.5 s, the average of the others. A name that no longer exists fails
 # the run.
 reused_name_with_an_opcache_that_never_looks_is_refused_as_root 82
+setup_of_a_closed_site_asks_php_first_as_root 80
 test_hanging_nginx_ends_at_the_limit_and_undoes_as_root 68
 test_unload_survives_a_failing_or_hanging_nginx_as_root 61
 test_unload_after_a_first_reload_killed_at_its_limit_as_root 60
@@ -15,6 +16,7 @@ half_installed_closed_site_is_completed_by_a_repeat_as_root 37
 test_non_admin_update_and_manual_finish_as_root 36
 every_address_of_an_old_site_must_serve_challenges_as_root 36
 reused_name_with_a_slow_opcache_is_waited_for_as_root 34
+reused_name_with_another_php_is_waited_for_as_root 32
 golden_update_ssl_old_site_as_root 34
 spawn_setup_steps_fail_without_showing_a_password_as_root 33
 spawn_setup_returns_working_logins_as_root 33

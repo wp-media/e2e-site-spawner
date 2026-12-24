@@ -649,6 +649,66 @@ fn reused_name_with_a_slow_opcache_is_waited_for_as_root() {
     assert!(can_log_in(&site, &url, "test", &password));
 }
 
+/// The open file is in the OPcache of another PHP version than the one of the new site: a
+/// request that nginx got for the deleted site can still end there, so that one is asked
+/// and waited for, too.
+#[test]
+#[ignore]
+fn reused_name_with_another_php_is_waited_for_as_root() {
+    let _root = root_test_lock();
+    if !e2e_image_or_skip("reused_name_with_another_php_is_waited_for_as_root", WHY) {
+        return;
+    }
+    let _php = PhpSettings::set("opcache.revalidate_freq=20\n");
+    let site = Site::fresh("closed-reuse.e2sp.test");
+    leave_an_open_config_in_opcache(&site);
+    let out = e2sp(&["spawn", site.0, "--setup", "--php", "8.3"]);
+    password_of(&out, "test");
+    assert!(log(&out).contains(WAITS_FOR_PHP), "{out:?}");
+    assert_open_and_ours(&site);
+}
+
+/// PHP is asked before the setup of a site that is closed already, too: it may have the
+/// file in OPcache from a time when the site was open.
+#[test]
+#[ignore]
+fn setup_of_a_closed_site_asks_php_first_as_root() {
+    let _root = root_test_lock();
+    if !e2e_image_or_skip("setup_of_a_closed_site_asks_php_first_as_root", WHY) {
+        return;
+    }
+    let _php = PhpSettings::set("opcache.validate_timestamps=0\n");
+    let site = Site::fresh("closed-again.e2sp.test");
+    spawn_static(&site);
+    let failing = FailingWpCli::install(["core", "install"]);
+    let out = e2sp(&["update", site.0, "--wp", "--setup"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    drop(failing);
+    // Open for a while. Written into the file, which keeps its owner.
+    let closed = std::fs::read_to_string(wp_config(&site)).unwrap();
+    let (_, rest) = closed.split_once(GUARD_END).unwrap();
+    std::fs::write(wp_config(&site), format!("<?php{rest}")).unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    let is_open = || ask(&site, "/", "").starts_with("HTTP/1.1 302 ");
+    assert!((0..3).all(|_| is_open()));
+    std::fs::write(wp_config(&site), &closed).unwrap();
+    assert!(is_open(), "PHP does not look at the disk");
+
+    let out = e2sp(&["update", site.0, "--setup"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let text = log(&out);
+    assert!(text.contains(WAITS_FOR_PHP), "{text}");
+    assert!(text.contains("sudo systemctl restart php8.5-fpm"), "{text}");
+    // It is not closed for PHP.
+    assert!(!text.contains(CLOSED_NOTE), "{text}");
+    let installed = wp(&site, &["core", "is-installed"]);
+    assert!(!installed.status.success(), "{installed:?}");
+
+    PhpSettings::restart();
+    password_of(&e2sp(&["update", site.0, "--setup"]), "test");
+    assert_open_and_ours(&site);
+}
+
 /// PHP cannot take the guard out of an OPcache that never looks: the setup succeeds,
 /// but says that PHP has to be restarted.
 #[test]
