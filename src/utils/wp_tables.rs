@@ -195,8 +195,9 @@ pub fn find_unfinished(runner: &impl RunStep) -> Option<Unfinished> {
 pub struct FoundUser {
     /// The login; untrusted.
     pub login: String,
-    /// The account was used: somebody has logged in, made an application password or
-    /// asked for a new password. An installation does none of that.
+    /// There is a trace of use, which an installation does not leave: a session, an
+    /// application password, or the key for a new password. No proof of the opposite:
+    /// WordPress removes the session of somebody who logs out.
     pub is_used: bool,
 }
 

@@ -179,7 +179,7 @@ enum Progress {
     /// Not installed.
     New,
     /// It counts as installed, but the site is still closed: an earlier setup was
-    /// interrupted, so parts may be missing. Nobody but that setup has been in.
+    /// interrupted, so parts may be missing. Nothing shows that anybody else has been in.
     Interrupted,
 }
 

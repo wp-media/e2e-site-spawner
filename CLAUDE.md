@@ -185,7 +185,7 @@ outside the sites (open phases): `docs/plans/acme-challenge-dir.md`.
   `guard_probe::wait_until_closed` (PHP can still run the open file of a deleted site of
   that name), and only `RunStep::open_site`, right after the first step of the plan, opens
   it. Never close a site that was open. An installed WordPress on a closed site is
-  completed only if it has no user but the expected administrator, never used.
+  completed only if it has no user but the expected administrator, without a trace of use.
 - **Template substitution.** `NginxConfig::generate_config` fills the
   `!{{…}}!` placeholders. Add new placeholders in both the template asset and
   the generator together.

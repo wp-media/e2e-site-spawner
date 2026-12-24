@@ -3,8 +3,8 @@
 //!
 //! - Before WordPress had its address it refuses its own installer, so every repeat
 //!   would fail ([`refine`]).
-//! - After that e2sp completes the installation of a closed site, but only if nobody
-//!   else has been in ([`check_users`]).
+//! - After that e2sp completes the installation of a closed site, but only if nothing
+//!   shows that somebody else has been in ([`check_users`]).
 
 use std::path::Path;
 
@@ -50,7 +50,8 @@ pub(super) fn refine(unknown: TargetRefusal, cli: &WpCli, target: Target) -> Tar
 }
 
 /// Refuses to complete an installation that is not only the one of this setup. An
-/// interrupted setup leaves the administrator of its profile, never used, or nobody.
+/// interrupted setup leaves the administrator of its profile, without a trace of use, or
+/// nobody. Who has logged in and out again leaves no trace ([`FoundUser::is_used`]).
 ///
 /// # Arguments
 ///
@@ -74,9 +75,16 @@ pub(super) fn check_users(
             recovery: Vec::new(),
         })
     };
+    // Not only a new database: an administrator can add files, too.
+    let start_over = format!(
+        "If nothing in the site is needed, its files included, remove it and create it again: sudo e2sp delete {site_name}"
+    );
     let Some(users) = users else {
-        let line = "cannot tell which users an interrupted installation has left: the database cannot be asked";
-        return refused(ErrorCode::SetupPreflightFailed, vec![line.to_string()]);
+        let lines = vec![
+            "cannot tell which users an interrupted installation has left: the database cannot be asked, or the table of users is missing or damaged".to_string(),
+            format!("  If a repeat says the same, a person must look, or start over. {start_over}"),
+        ];
+        return refused(ErrorCode::SetupPreflightFailed, lines);
     };
     let advice = match users {
         [] => return Ok(()),
@@ -95,10 +103,7 @@ pub(super) fn check_users(
             names.join(", ")
         ),
         advice,
-        // Not only a new database: an administrator can add files, too.
-        format!(
-            "  Or start over. If nothing in the site is needed, its files included, remove it and create it again: sudo e2sp delete {site_name}"
-        ),
+        format!("  Or start over. {start_over}"),
     ];
     refused(ErrorCode::WordpressIncomplete, lines)
 }
@@ -348,6 +353,7 @@ mod tests {
 
     #[test]
     fn only_the_own_unused_administrator_may_be_there() {
+        let way_out = ": sudo e2sp delete a.test";
         assert_eq!(users_checked(&[]), Ok(()));
         assert_eq!(users_checked(&[("boss", false)]), Ok(()));
         for users in [
@@ -359,11 +365,12 @@ mod tests {
             let refusal = users_checked(users).unwrap_err();
             assert_eq!(refusal.code, ErrorCode::WordpressIncomplete);
             assert!(refusal.recovery.is_empty(), "{users:?}");
-            let way_out = ": sudo e2sp delete a.test";
             assert!(refusal.reason.ends_with(way_out), "{refusal:?}");
         }
         let unknown = check_users(None, "boss", "a.test").unwrap_err();
         assert_eq!(unknown.code, ErrorCode::SetupPreflightFailed);
+        assert!(unknown.reason.ends_with(way_out), "{unknown:?}");
+        assert!(unknown.recovery.is_empty());
     }
 
     /// The names come from the database, so they are cleaned.
