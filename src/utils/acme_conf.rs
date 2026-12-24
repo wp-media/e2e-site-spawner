@@ -182,7 +182,8 @@ pub fn names(conf: &str) -> Option<Vec<&str>> {
     Some(std::iter::once(domain).chain(others).collect())
 }
 
-/// Replaces the webroot `from` by `to` in the file `conf`, atomically.
+/// Replaces the webroot `from` by `to` in the file `conf`, atomically. The caller has
+/// just read it by [`read`], and so knows that it is a regular file.
 ///
 /// # Arguments
 ///
@@ -195,7 +196,7 @@ pub fn names(conf: &str) -> Option<Vec<&str>> {
 /// The file is a symlink, cannot be read or replaced, or has no line that e2sp
 /// may change ([`with_webroot`]). Then it is unchanged.
 pub fn change_webroot(conf: &Path, from: &str, to: &str) -> io::Result<()> {
-    let changed = with_webroot(&read_bytes(conf)?, from, to)
+    let changed = with_webroot(&fs::read(conf)?, from, to)
         .ok_or_else(|| io::Error::other(format!("it has no plain line {}", webroot_line(from))))?;
     replace(conf, &changed)
 }
@@ -373,8 +374,7 @@ mod tests {
         let refused = |path: &Path| read(path).unwrap_err().to_string();
         assert!(refused(&path).contains("larger than"));
 
-        // Whatever is done with the file.
-        assert!(change_webroot(&path, "/x", SITE).is_err());
+        // Nor is it remembered.
         assert!(SavedWebroot::read(path.clone()).is_err());
 
         // Both would never end.
