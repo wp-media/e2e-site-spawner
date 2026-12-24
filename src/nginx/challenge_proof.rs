@@ -153,7 +153,9 @@ pub fn prove_challenges_served<'a>(
 
 /// A rule for all sites in the files that Nginx loads (e.g. `deny all;` in `http`) that a
 /// location of the site may lift for itself: the new location for challenges would inherit
-/// it. A rule that no location lifts counted for the CA before, too. Pure.
+/// it. A rule that no location lifts counted for the CA before, too, except a filter by
+/// content type (e.g. `sub_filter_types text/plain;`): the new location has another type.
+/// Pure.
 ///
 /// # Arguments
 ///
@@ -574,6 +576,8 @@ mod tests {
     fn text_that_is_not_seen_is_no_proof() {
         for line in [
             "include snippets/mine.conf;",
+            // Next to those of the templates, but not one of them.
+            "include fastcgi.conf;",
             "location /x { include /etc/nginx/snippets/fastcgi-php.conf; }",
             "rewrite_by_lua_file /srv/x.lua;",
             "location /x { content_by_lua_block { -- don't } }",
@@ -626,6 +630,7 @@ mod tests {
             "rewrite ^/(.*)$ https://$host$1 permanent;",
             "rewrite ^(.*)$ https://$host/$1 permanent;",
             "rewrite ^/x(.*)$ https://$host$1 permanent;",
+            "rewrite ^/old/(.*)$ https://$host/$1 permanent;",
             "rewrite ^(.*)$ https://$host$2 permanent;",
             "rewrite ^(.*)$ $1 last;",
             "rewrite ^/(.*)$ https://b.test/$1 permanent;",
@@ -727,10 +732,12 @@ mod tests {
             (page, "418"),
             (&*redirect, "301"),
             ("error_page 302 = @x;", "302"),
+            ("error_page 302 = @x;", "none"),
         ] {
             let early = match code {
                 "418" => "if ($uri) { return 418; }",
                 "301" => "return 301 https://$host$request_uri;",
+                "none" => "return https://$host$request_uri;",
                 _ => "rewrite ^ https://$host$request_uri;",
             };
             let (inside, _) = lines.split_once(" location").unwrap_or((lines, ""));
@@ -853,6 +860,12 @@ mod tests {
             assert_eq!(found.as_deref(), rule.strip_suffix(';'), "{line}");
             // It counts today, too: `location = /robots.txt` is not for the CA.
             assert_eq!(find(rule, &current()), None, "{rule}");
+        }
+        // The CA may have been answered by any location whose path is not one file's.
+        for location in ["location ~ .", "location ^~ /.well", "location ~* \\.x$"] {
+            let config = format!("server {{ {location} {{ allow all; }} }}");
+            let found = find("deny all;", &config);
+            assert_eq!(found.as_deref(), Some("deny all"), "{location}");
         }
         for rule in ["", "gzip on;", "allow all;", "map $a $b { }", "brotli on;"] {
             assert_eq!(find(rule, &lifting("allow all; gzip off;")), None, "{rule}");

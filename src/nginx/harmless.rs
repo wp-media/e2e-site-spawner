@@ -182,15 +182,31 @@ pub(super) fn is_harmless_around_servers(directive: &Directive) -> bool {
 pub(super) fn is_harmless(directive: &Directive) -> bool {
     let words: Vec<&str> = directive.words.iter().map(String::as_str).collect();
     match words[..] {
-        ["add_header", header, ..] => {
-            !FRAMING_HEADERS.contains(&header.to_ascii_lowercase().as_str())
-        }
+        ["add_header", header, ref rest @ ..] => is_harmless_header(header, rest),
+        // The value of a variable can be anything.
+        ["charset", ref charset @ ..] => !charset.iter().any(|word| word.contains('$')),
         ["set", variable, value] => is_harmless_set(variable, value),
         [name, ..] => {
             HARMLESS.contains(&name) || HARMLESS_PREFIXES.iter().any(|p| name.starts_with(p))
         }
         [] => false,
     }
+}
+
+/// Whether an own header leaves the rest of the answer as it is. A line break in the value
+/// can end all headers, so that the CA takes the others for the token.
+///
+/// # Arguments
+///
+/// * `name` - Its name.
+/// * `rest` - The value, maybe `always`.
+fn is_harmless_header(name: &str, rest: &[&str]) -> bool {
+    let is_plain = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    let has_line_break = |word: &&str| word.contains(['\n', '\r']);
+    !name.is_empty()
+        && name.chars().all(is_plain)
+        && !FRAMING_HEADERS.contains(&name.to_ascii_lowercase().as_str())
+        && !rest.iter().any(has_line_break)
 }
 
 /// Whether the `rule` for a whole block may be another one inside of `location`, a block of
@@ -364,13 +380,55 @@ mod tests {
 
     #[test]
     fn a_header_may_not_say_where_the_answer_ends() {
-        for header in ["Content-Length", "transfer-encoding", "CONTENT-ENCODING"] {
+        for header in [
+            "Content-Length",
+            "transfer-encoding",
+            "CONTENT-ENCODING",
+            "Connection",
+            "Trailer",
+            "upgrade",
+            "''",
+            "X-A:",
+            "'X A'",
+            "$x",
+        ] {
             assert!(!is_harmless_line(&format!("add_header {header} 3;")));
         }
-        for header in ["X-Frame-Options", "Content-Security-Policy", "Link"] {
+        for header in ["X-Frame-Options", "Content-Security-Policy", "Link", "x_1"] {
             assert!(is_harmless_line(&format!("add_header {header} 3 always;")));
         }
         assert!(!is_harmless_line("add_header;"));
+    }
+
+    /// Seen with the real nginx: with the closing quote in the first column the CA gets a
+    /// broken answer.
+    #[test]
+    fn a_header_may_not_have_a_line_break() {
+        for value in [
+            "\"default-src 'self';\n  img-src *;\n\" always",
+            "\"a\n  b\"",
+            "'a\rb'",
+            // nginx reads these as line breaks.
+            "\"a\\nb\"",
+            "a\\rb",
+        ] {
+            let line = format!("add_header Content-Security-Policy {value};");
+            assert!(!is_harmless_line(&line), "{line}");
+        }
+        let one = "add_header Content-Security-Policy \"default-src 'self'; img-src *;\" always;";
+        assert!(is_harmless_line(one));
+    }
+
+    #[test]
+    fn a_charset_may_not_be_a_variable() {
+        for (line, expected) in [
+            ("charset utf-8;", true),
+            ("charset off;", true),
+            ("charset $http_x;", false),
+            ("charset \"$charset\";", false),
+        ] {
+            assert_eq!(is_harmless_line(line), expected, "{line}");
+        }
     }
 
     #[test]
