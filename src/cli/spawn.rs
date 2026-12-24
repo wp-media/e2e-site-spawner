@@ -757,7 +757,7 @@ fn issue_certificate(
         let text = format!("✗ The directory for ACME challenges cannot be used: {e}");
         ProvisionError::report(ErrorCode::FilesystemFailed, text)
     })?;
-    let before = ssl::registration_before_run(&config.site_name).map_err(|e| ssl_failed(&e))?;
+    let before = ssl::registrations_before_run(&config.site_name).map_err(|e| ssl_failed(&e))?;
     steps.push(SpawnSteps::AcmeRegistration { before });
     ssl::generate_ssl(config, ACME_CHALLENGE_ROOT).map_err(|e| ssl_failed(&e))?;
     out!("✓ SSL certificates generated and installed successfully");

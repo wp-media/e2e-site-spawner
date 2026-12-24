@@ -41,6 +41,7 @@ use crate::nginx::config::{NginxConfig, validate_nginx_configuration};
 use crate::nginx::ensure_regular_nginx_file;
 use crate::nginx::managed::{SiteConfigs, UpdateRefusal, update_refusal};
 use crate::utils::acme_bin::acme_binary;
+use crate::utils::acme_dir::{AcmeDir, EarlierRegistrations};
 use crate::utils::db::create_db_name;
 use crate::utils::diag::{error_line, take_error_lines, take_undone};
 use crate::utils::download_url::DownloadUrl;
@@ -299,7 +300,7 @@ fn apply_update(
         setup,
         login,
         ended_setup: None,
-        registered_before: None,
+        registrations: None,
         locations: AddedLocations::default(),
     };
     run_parts(&mut parts, &steps, &mut records);
@@ -308,7 +309,9 @@ fn apply_update(
     let Err(error) = update_outcome(&config.site_name, &records) else {
         return Ok(with_lost_logins(report::updated(report), setup.as_ref()));
     };
-    let left = left_behind(&records, removable(&config, parts.registered_before));
+    let before = parts.registrations.as_ref();
+    let new = before.map(EarlierRegistrations::made_since);
+    let left = left_behind(&records, removable(&config, new.as_deref()));
     let acme = acme_path(acme_binary());
     let mut recovery = recovery_commands(&left, &config, &acme);
     recovery.extend_from_slice(setup.as_ref().map_or(&[], EndedSetup::recovery));
@@ -417,9 +420,9 @@ struct SiteUpdate<'a> {
     login: LoginOutput,
     /// The setup once it ended, for the report.
     ended_setup: Option<EndedSetup>,
-    /// Whether acme.sh tracked the site before the `Ssl` step ran it; `None`: it did
+    /// The acme.sh registrations from before the `Ssl` step ran it; `None`: it did
     /// not run.
-    registered_before: Option<bool>,
+    registrations: Option<EarlierRegistrations>,
     /// The challenge locations that the `Ssl` step added.
     locations: AddedLocations,
 }
@@ -487,11 +490,11 @@ impl SiteUpdate<'_> {
     /// [`serve_challenges`], [`update_with_ssl`].
     fn add_ssl(&mut self) -> Result<(), StepError> {
         self.url_switch.allow_ssl_step(self.config)?;
-        let registered_before = check_ssl_fits(&Host, self.config)?;
+        let before = check_ssl_fits(&Host, self.config)?;
         let locations = &mut self.locations;
         serve_challenges(&Host, self.config, locations)?;
-        self.registered_before = Some(registered_before);
-        update_with_ssl(&Host, self.config, registered_before, locations)
+        let before = self.registrations.insert(before);
+        update_with_ssl(&Host, self.config, before, locations)
     }
 }
 
@@ -573,20 +576,20 @@ fn ssl_dir_referenced(nginx_config: &NginxConfig) -> bool {
 /// # Arguments
 ///
 /// * `nginx_config` - The updated site.
-/// * `registered_before` - Whether acme.sh tracked the site before this run asked
-///   it for a certificate; `None`: it did not.
+/// * `new` - The site's acme.sh registrations that this run made; `None`: it did not
+///   ask acme.sh for a certificate.
 ///
 /// # Returns
 ///
 /// The certificate is left out while the config refers to it: acme.sh must go
 /// on renewing it then.
-fn removable(nginx_config: &NginxConfig, registered_before: Option<bool>) -> Vec<Left> {
+fn removable(nginx_config: &NginxConfig, new: Option<&[&AcmeDir]>) -> Vec<Left> {
     let mut removable = vec![Left::Database(create_db_name(&nginx_config.site_name))];
-    if let Some(registered_before) = registered_before
+    if let Some(new) = new
         && !ssl_dir_referenced(nginx_config)
     {
         removable.push(Left::SslDirectory);
-        removable.extend((!registered_before).then_some(Left::AcmeRegistration));
+        removable.extend(new.iter().map(|dir| Left::AcmeRegistration(dir.key_type)));
     }
     removable
 }
@@ -734,6 +737,7 @@ mod tests {
     use crate::cli::update_steps::{FAILED, LEFT_MODIFIED, ver, wp_step};
     use crate::nginx::conf_scan::config_references_path;
     use crate::test_support::{e2e_image_or_skip, root_test_lock};
+    use crate::utils::acme_dir::KeyType;
     use crate::utils::diag;
     use tempfile::TempDir;
 
@@ -1119,17 +1123,19 @@ mod tests {
         let config = config_in(tmp.path());
         let write = |text: &str| fs::write(&config.nginx_config_file_path, text).unwrap();
         let database = || Left::Database("wp_example_com".into());
+        let [_, new] = &AcmeDir::both(tmp.path(), "example.com");
         // Unreadable: nobody knows.
-        assert_eq!(removable(&config, Some(false)), [database()]);
+        assert_eq!(removable(&config, Some(&[new])), [database()]);
         write("# /etc/nginx/ssl/example.com/fullchain.pem");
-        assert_eq!(removable(&config, Some(false)), [database()]);
+        assert_eq!(removable(&config, Some(&[new])), [database()]);
         write(ORIGINAL_CONFIG);
         // acme.sh was not asked for one.
         assert_eq!(removable(&config, None), [database()]);
         let directory = || Left::SslDirectory;
-        assert_eq!(removable(&config, Some(true)), [database(), directory()]);
-        let all = [database(), directory(), Left::AcmeRegistration];
-        assert_eq!(removable(&config, Some(false)), all);
+        assert_eq!(removable(&config, Some(&[])), [database(), directory()]);
+        let registration = Left::AcmeRegistration(KeyType::Ecc);
+        let all = [database(), directory(), registration];
+        assert_eq!(removable(&config, Some(&[new])), all);
     }
 
     #[test]

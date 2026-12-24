@@ -341,7 +341,7 @@ The numbers are those of the phases; code and tests refer to them.
 | `database` | ``mysql -e 'DROP DATABASE IF EXISTS `wp_…`'``, then the next row: the grant outlives the database |
 | Grant of a dropped database | `mysql -e '…'`: revokes only if there is a grant. A plain `REVOKE` fails without one, which would stop a script before the reload |
 | Database after an unanswered `CREATE` | none: nothing proves that it is this run's (invariant above); `message` names the way out, after a timeout and a lost connection |
-| `acme_registration` | `<resolved acme.sh path> --remove -d <site>` |
+| `acme_registration` | `<resolved acme.sh path> --remove -d <site>`, with `--ecc` for a certificate with an ECC key (acme.sh's default): without it acme.sh may look in the directory of an RSA one |
 | Webroot of an `acme_registration` from before the run | none: `--remove` would take what is not this run's. The step's `message` has the file and the line to put back |
 | `site_directory`, `ssl_directory`, download directory | `rm -r <path>`; none for a site directory that others can replace (`safe_dir::is_out_of_reach`) |
 | `nginx_config` | `rm /etc/nginx/conf.d/<site>.conf` |
@@ -375,14 +375,14 @@ The numbers are those of the phases; code and tests refer to them.
 | Part | Constant | Seconds |
 |---|---|---|
 | Longest single step | `max(ACME_ISSUE_TIMEOUT, WP_CLI_NETWORK_TIMEOUT)` | 900 |
-| Rollback, acme.sh: `--info`, `--remove` | 2 × `ACME_LOCAL_TIMEOUT` | 600 |
+| Rollback, acme.sh: `--remove`, once per kind of key (a run registers one) | 2 × `ACME_LOCAL_TIMEOUT` | 600 |
 | Rollback, database: connect, `DROP`, `REVOKE`, then connect and `KILL` | 5 × `DB_IO_TIMEOUT` (it also limits each connect as a whole) | 600 |
 | Rollback, nginx: `-t`, reload | 2 × `NGINX_TIMEOUT` | 120 |
 | Check for challenges, before `--setup` | `CHALLENGE_CHECK_TIMEOUT` + 30 | 90 |
 | **Sum** | | **2310** |
 | Room for the steps that ran normally | | 90 |
 
-This is the worst case: a language download that hangs after the database exists. A hung certificate request has no database yet: 900 + 600 + 120 = 1620 s for `spawn`, 2070 s for `update --ssl` (up to 8 nginx commands and the check for challenges; also in `constants.rs`). The non-admin user is one local step (300 s). The rollback also reloads after a *first* reload killed at its limit, but then those 60 s replace the longest step. A run in which every step hits its limit needs about two hours; waiting for that helps nobody. `delete` alone stays below it even if everything hangs: nginx 4 × 60 s, acme.sh 2 × 300 s, MySQL 10 × 120 s (look for leftovers: connect, `SELECT`, connect, `KILL`; drop: the five of the table and a `SELECT`), 2040 s in all.
+This is the worst case: a language download that hangs after the database exists. A hung certificate request has no database yet: 900 + 600 + 120 = 1620 s for `spawn`, 2070 s for `update --ssl` (up to 8 nginx commands and the check for challenges; also in `constants.rs`). The non-admin user is one local step (300 s). The rollback also reloads after a *first* reload killed at its limit, but then those 60 s replace the longest step. A run in which every step hits its limit needs about two hours; waiting for that helps nobody. `delete` alone stays below it even if everything hangs: nginx 4 × 60 s, acme.sh 3 × 300 s (`--info`, two `--remove`), MySQL 10 × 120 s (look for leftovers: connect, `SELECT`, connect, `KILL`; drop: the five of the table and a `SELECT`), 2340 s in all.
 
 - **Tests of the 60 s nginx limit** overlap on purpose, or their hangs would add up (six runs: 60 s → 6 min). They delete the lock file as soon as a run has it (`let_the_next_run_overlap`), so the next run locks a new file: no switch in e2sp, and it shows why nobody else may delete the file.
 - **Not covered:** see the README. New for callers: two runs of one name no longer collide, but the lock does not reserve a name, so "it was free before my run" proves nothing if another caller may use it too.
@@ -519,7 +519,7 @@ In a **resumed** switch and in the no-op the SSL step does not run (`UrlSwitch::
 - `error.code`: the code of the only `failed` entry, or `update_failed` with several. `skipped` and `undone` do not count.
 - `message`: the first line of the first `failed` entry; `details`: the other error lines in order.
 - `state`: `partial` if any entry is `changed`, if a failed one is `partial`, if `ssl` was undone (its files stay), if the restore failed or with `MaybeNewPhp` after a restore; else `rolled_back` if anything was undone or rolled back; else `unchanged`.
-- `recovery`: after `ReloadFailed`, a failed reload before the steps (also if a second failure joined it and has another code), or `Restored` with `MaybeNewPhp`, `nginx -t && nginx -s reload`. After `Restored` with an `ssl` step that is undone, or whose own restore had failed (it keeps the certificates then), before that `acme.sh --remove -d <site>` (only a registration of this run) and `rm -r /etc/nginx/ssl/<site>`, both only if the config no longer refers to the directory (`removable`). A failed step: the same commands, or those for the database, for each failed entry of `rollback`. Else `[]`, and always after a failed last restore: a person must repair the config.
+- `recovery`: after `ReloadFailed`, a failed reload before the steps (also if a second failure joined it and has another code), or `Restored` with `MaybeNewPhp`, `nginx -t && nginx -s reload`. After `Restored` with an `ssl` step that is undone, or whose own restore had failed (it keeps the certificates then), before that `acme.sh --remove -d <site> [--ecc]` (only a registration of this run) and `rm -r /etc/nginx/ssl/<site>`, both only if the config no longer refers to the directory (`removable`). A failed step: the same commands, or those for the database, for each failed entry of `rollback`. Else `[]`, and always after a failed last restore: a person must repair the config.
 - `error.rollback`: what was taken back, in execution order; `null` if nothing was tried. `rolled_back` never comes with `null`, as in the other commands. The same shape and step codes as for `spawn`:
 
 | What ran | Entries |

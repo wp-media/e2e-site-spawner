@@ -91,7 +91,7 @@ pub const NGINX_CONF_PREFIX: &str = "/etc/nginx";
 /// ```text
 /// /root/.acme.sh/
 /// ├── account.conf
-/// └── example.com_ecc/        # `_ecc` suffix is used for ECC certs (acme.sh default)
+/// └── example.com_ecc/        # ECC certs (acme.sh default); RSA ones: `example.com/`
 ///     ├── example.com.conf    # Renewal configuration
 ///     ├── example.com.key     # Private key
 ///     └── fullchain.cer       # Certificate + intermediates
@@ -657,9 +657,9 @@ const fn longer_secs(a: Duration, b: Duration) -> u64 {
 }
 
 // A limit that outgrows the wait must not go unnoticed. The rollback runs
-// acme.sh twice (`--info`, `--remove`), waits for MySQL at most five times
-// (connect, `DROP`, `REVOKE`, then connect and `KILL`) and runs nginx twice
-// (`-t`, reload). The check for challenges can take its whole time without a fault,
+// acme.sh at most twice (`--remove`, once per kind of key), waits for MySQL at most
+// five times (connect, `DROP`, `REVOKE`, then connect and `KILL`) and runs nginx
+// twice (`-t`, reload). The check for challenges can take its whole time without a fault,
 // on a host with many addresses.
 const _: () = assert!(
     HOST_LOCK_WAIT.as_secs()
@@ -674,8 +674,8 @@ const _: () = assert!(
 // The same for `update --ssl`, whose nginx has more to do. Every command of the
 // checks for challenges is counted at its limit, too: before the certificate `-t`,
 // reload and the check itself (`-T`, names looked up once more, all addresses),
-// then the hanging `--issue`, then the undo: `--info`, `--remove`, `-t`, reload, and
-// both again at the end of the update.
+// then the hanging `--issue`, then the undo: two `--remove`, `-t`, reload,
+// and the last two again at the end of the update.
 const _: () = assert!(
     HOST_LOCK_WAIT.as_secs()
         >= ACME_ISSUE_TIMEOUT.as_secs()

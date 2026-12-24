@@ -42,7 +42,7 @@ use crate::nginx::{
     self, SiteConfigEntry, SiteConfigEntryKind, list_site_config_entries,
     read_regular_file_no_follow,
 };
-use crate::utils::acme_conf::SavedWebroot;
+use crate::utils::acme_dir::EarlierRegistrations;
 use crate::utils::db;
 use crate::utils::php::{self, PhpVersion};
 use crate::utils::sites::{self, FileCreationError};
@@ -109,9 +109,8 @@ pub enum SpawnSteps {
     /// [`crate::utils::ssl::rollback_acme_registration`]); one from before gets
     /// its webroot back.
     AcmeRegistration {
-        /// The webroot of the registration from before this spawn, if there was
-        /// one.
-        before: Option<SavedWebroot>,
+        /// The registrations from before this spawn, if any, with their webroots.
+        before: EarlierRegistrations,
     },
 
     /// When SSL certificates were generated and installed.

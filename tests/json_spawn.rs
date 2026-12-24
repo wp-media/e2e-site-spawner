@@ -1297,6 +1297,55 @@ fn spawn_rollback_fails_as_root() {
     assert_nothing_left(&site);
 }
 
+/// acme.sh's directory for a certificate with an RSA key, empty; removed on drop.
+struct RsaDirectory(String);
+
+impl RsaDirectory {
+    /// Creates it for `site`. Panics if it exists.
+    fn create(site: &Site) -> Self {
+        let path = format!("/root/.acme.sh/{}", site.0);
+        assert!(!Path::new(&path).exists(), "{path} already exists");
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for RsaDirectory {
+    /// Removes it, if it is still empty.
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_dir(&self.0) {
+            eprintln!("cleanup failed: remove {}: {e}", self.0);
+        }
+    }
+}
+
+/// A new certificate next to acme.sh's directory for one with an RSA key: only with
+/// `--ecc` does the command of `recovery` find its registration.
+#[test]
+#[ignore]
+fn spawn_recovery_unregisters_beside_an_rsa_directory_as_root() {
+    let _root = root_test_lock();
+    if !image_with_acme_or_skip("spawn_recovery_unregisters_beside_an_rsa_directory_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-two-keys.e2sp.test");
+    let _rsa = RsaDirectory::create(&site);
+    let refuse = "case \"$1\" in --install-cert | --remove) echo injected >&2; exit 1 ;; esac\n\
+                  exec /usr/local/bin/acme.sh \"$@\"";
+    let stubs = Stubs::new().with("acme.sh", refuse);
+    let out = stubs.e2sp(&["spawn", site.0, "--no-wp", "--ssl", "--json"]);
+
+    let error = document(&out).error.expect("error");
+    assert_eq!((&*error.code, &*error.state), ("ssl_failed", "partial"));
+    let stub = stubs.0.path().join("acme.sh").display().to_string();
+    let unregister = format!("{stub} --remove -d {} --ecc", site.0);
+    assert_eq!(error.recovery, [&*unregister]);
+    let command = unregister.replace(&stub, "/usr/local/bin/acme.sh");
+    let run = Command::new("sh").args(["-c", &command]).output().unwrap();
+    assert!(run.status.success(), "{run:?}");
+    assert_unregistered(&site);
+}
+
 /// nginx breaks for good at the last step, so the rollback cannot reload it.
 /// The document has nginx's words for both; if it is lost, the log has the
 /// command that is left to run.

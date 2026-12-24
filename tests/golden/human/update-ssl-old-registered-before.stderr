@@ -7,6 +7,6 @@ Error output:
     | [e2sp-fake-acme] Reload error for: golden-up-old.e2sp.test (injected by
     | E2SP_FAKE_ACME_FAIL=install)
   acme.sh still tracks this certificate; re-run `e2sp update golden-up-old.e2sp.test --ssl` to reuse it,
-  or `e2sp delete golden-up-old.e2sp.test` / `acme.sh --remove -d golden-up-old.e2sp.test` to stop renewals.
+  or `e2sp delete golden-up-old.e2sp.test` / `acme.sh --remove -d golden-up-old.e2sp.test --ecc` to stop renewals.
   The new lines for ACME challenges stay in the Nginx config: acme.sh may need them to renew the certificate.
 ✗ Update of site 'golden-up-old.e2sp.test' finished with errors.

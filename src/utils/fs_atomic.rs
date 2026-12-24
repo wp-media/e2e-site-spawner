@@ -30,12 +30,7 @@ pub fn replace_contents(
     content: &[u8],
     like: &fs::Metadata,
 ) -> io::Result<()> {
-    // Closed to others until it has the owner and mode of the target.
-    let file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(temp)?;
+    let file = create_closed(temp)?;
     let replaced = fill(&file, content, like).and_then(|()| fs::rename(temp, target));
     if replaced.is_err() {
         // Best effort: the first error is the one worth reporting.
@@ -44,12 +39,24 @@ pub fn replace_contents(
     replaced
 }
 
+/// Creates the file `path`, which must not exist, closed to others: it may get
+/// secrets before it has the owner and mode of the file it replaces.
+fn create_closed(path: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
 /// Writes `content` to the new `file`, copies owner and mode of `like`, flushes.
 fn fill(mut file: &fs::File, content: &[u8], like: &fs::Metadata) -> io::Result<()> {
     file.write_all(content)?;
     // chown first: it may clear setuid/setgid bits, which the mode then restores.
     fchown(file, Some(like.uid()), Some(like.gid()))?;
     file.set_permissions(fs::Permissions::from_mode(like.mode() & 0o7777))?;
+    // Without it, a power failure after the rename could leave an empty file. No
+    // test can tell: until then readers see the new contents either way.
     file.sync_all()
 }
 
@@ -123,6 +130,8 @@ fn link_then_unlink(from: &Path, to: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::root_test_lock;
+    use std::os::unix::fs::chown;
     use tempfile::TempDir;
 
     /// Contents, owner and mode; no temporary file stays.
@@ -144,6 +153,56 @@ mod tests {
             assert_ne!(after.ino(), before.ino(), "changed in place");
             assert!(!temp.exists());
         }
+    }
+
+    /// The file of another user stays theirs. Root only: nobody else may give a
+    /// file away.
+    #[test]
+    #[ignore]
+    fn test_replace_contents_keeps_a_foreign_owner_as_root() {
+        let _root = root_test_lock();
+        let temp_dir = TempDir::new().unwrap();
+        let (target, temp) = (temp_dir.path().join("a"), temp_dir.path().join("t"));
+        // Setuid and setgid bits as well, which a chown after the chmod would clear.
+        for mode in [0o600, 0o6755] {
+            fs::write(&target, "old").unwrap();
+            chown(&target, Some(4321), Some(1234)).unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(mode)).unwrap();
+            let before = fs::metadata(&target).unwrap();
+
+            replace_contents(&target, &temp, b"new", &before).unwrap();
+
+            let after = fs::metadata(&target).unwrap();
+            assert_eq!((after.uid(), after.gid()), (4321, 1234));
+            assert_eq!(after.mode() & 0o7777, mode);
+        }
+    }
+
+    /// The same without root: who cannot keep the owner must not replace the file.
+    #[test]
+    fn test_replace_contents_fails_if_the_owner_cannot_be_kept() {
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let temp_dir = TempDir::new().unwrap();
+        let (target, temp) = (temp_dir.path().join("a"), temp_dir.path().join("t"));
+        fs::write(&target, "old").unwrap();
+        let of_root = fs::metadata("/").unwrap();
+        let error = replace_contents(&target, &temp, b"new", &of_root).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "old");
+        assert!(!temp.exists());
+    }
+
+    /// Needs a umask that is not stricter, as everywhere.
+    #[test]
+    fn test_create_closed_makes_a_private_new_file() {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("t");
+        let mode = create_closed(&path).unwrap().metadata().unwrap().mode();
+        assert_eq!(mode & 0o7777, 0o600);
+        let error = create_closed(&path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
     }
 
     #[test]

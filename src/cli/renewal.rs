@@ -13,6 +13,7 @@
 //! - A registration with any other webroot belongs to somebody else's setup and is
 //!   left alone; silently only if it does not name the site directory.
 
+use std::cell::LazyCell;
 use std::fs;
 use std::path::Path;
 
@@ -23,7 +24,7 @@ use crate::nginx::config::NginxConfig;
 use crate::utils::acme_conf;
 use crate::utils::challenge_check::{NotServed, Served, check_served_to_ca};
 use crate::utils::diag;
-use crate::utils::ssl::registered_domain_conf;
+use crate::utils::ssl::registrations;
 use crate::utils::term::out;
 use crate::utils::untrusted::inline;
 
@@ -45,8 +46,10 @@ impl Concern {
     /// # Arguments
     ///
     /// * `site_name` - The site.
-    fn warning(&self, site_name: &str) -> (WarningCode, String) {
-        let renewals = format!("⚠ Renewals of the certificate of '{site_name}'");
+    /// * `conf` - The registration, if known. There can be two.
+    fn warning(&self, site_name: &str, conf: Option<&Path>) -> (WarningCode, String) {
+        let conf = conf.map_or(String::new(), |conf| format!(" ('{}')", conf.display()));
+        let renewals = format!("⚠ Renewals of the certificate of '{site_name}'{conf}");
         match self {
             Self::Exposed(why) => (
                 WarningCode::ChallengeDirExposed,
@@ -108,9 +111,10 @@ impl Settled {
     }
 }
 
-/// Checks the acme.sh registration of a site that just got its certificate, and
-/// moves its challenge files out of the site if it still has the site directory.
-/// Prints and records a warning if that cannot be done.
+/// Checks the acme.sh registrations of a site that just got its certificate
+/// (acme.sh renews one per type of key), and moves the challenge files out of the
+/// site for each that still has the site directory. Prints and records a warning for
+/// each that cannot be.
 ///
 /// Nginx must have been told to load the config, which must not be taken back
 /// without the registration.
@@ -120,28 +124,31 @@ impl Settled {
 /// * `config` - The site.
 pub(super) fn settle_renewals(config: &NginxConfig) {
     let site_name = &config.site_name;
-    let (conf, settled) = match registered_domain_conf(site_name) {
-        // acme.sh has no record, so it renews nothing.
-        Ok(None) => return,
-        Ok(Some(conf)) => {
-            let probe = || check_served_to_ca(site_name, Path::new(&config.root));
-            let settled = settle(&conf, &config.root, probe);
-            (Some(conf), settled)
-        }
-        Err(e) => (None, Err(Concern::Unknown(e))),
+    let warn = |conf: Option<&Path>, concern: Concern| {
+        let (code, text) = concern.warning(site_name, conf);
+        diag::warn(code, conf, &text);
     };
-    let Settled { moved, concern } = settled.unwrap_or_else(|concern| Settled {
-        moved: false,
-        concern: Some(concern),
-    });
-    if moved {
+    let registrations = match registrations(site_name) {
+        Ok(registrations) => registrations,
+        Err(e) => return warn(None, Concern::Unknown(e)),
+    };
+    // Nginx is asked at most once: the answer is the same for all.
+    let served = LazyCell::new(|| check_served_to_ca(site_name, Path::new(&config.root)));
+    let mut any_moved = false;
+    // None: acme.sh renews nothing.
+    for conf in registrations.iter().map(|registration| registration.conf()) {
+        match settle(&conf, &config.root, || (*served).clone()) {
+            Ok(Settled { moved, concern }) => {
+                any_moved |= moved;
+                concern.into_iter().for_each(|c| warn(Some(&conf), c));
+            }
+            Err(concern) => warn(Some(&conf), concern),
+        }
+    }
+    if any_moved {
         out!(
             "✓ acme.sh renews the certificate through '{ACME_CHALLENGE_ROOT}' now, not through the site directory"
         );
-    }
-    if let Some(concern) = concern {
-        let (code, text) = concern.warning(site_name);
-        diag::warn(code, conf.as_deref(), &text);
     }
 }
 
@@ -401,8 +408,11 @@ mod tests {
                 " could not check",
             ),
         ] {
-            let (found, text) = concern.warning("a.test");
+            let (_, unknown) = concern.warning("a.test", None);
+            assert!(unknown.contains("'a.test' "), "{unknown}");
+            let (found, text) = concern.warning("a.test", Some(Path::new("/acme/a.conf")));
             assert_eq!(found, code);
+            assert!(text.contains("('/acme/a.conf')"), "{text}");
             assert!(text.contains(says), "{text}");
             assert_eq!(text.contains(" work"), found == ChallengeDirExposed);
             assert!(

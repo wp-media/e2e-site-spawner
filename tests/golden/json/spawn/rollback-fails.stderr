@@ -50,6 +50,6 @@ Reverting: acme.sh registration for site: json-stuck.e2sp.test
 ✗ Failed to remove 'json-stuck.e2sp.test' from acme.sh: Failed to remove site json-stuck.e2sp.test from acme:
 Error output:
     | acme.sh: injected
-  Run `acme.sh --remove -d json-stuck.e2sp.test` to stop its renewals.
+  Run `acme.sh --remove -d json-stuck.e2sp.test --ecc` to stop its renewals.
 ✗ Nginx may still serve site 'json-stuck.e2sp.test': '/etc/nginx/conf.d/json-stuck.e2sp.test.conf' could not be removed. Remove it, then run: sudo nginx -t && sudo systemctl reload nginx
 Site creation process reverted for site: json-stuck.e2sp.test

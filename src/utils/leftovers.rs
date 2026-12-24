@@ -88,7 +88,7 @@ impl fmt::Display for Leftover {
 /// * `configured` - Site names of every config in `conf.d`
 ///   ([`crate::nginx::conf_scan::config_site_names`]).
 /// * `acme_registration` - Whether acme.sh registers the domain
-///   ([`crate::utils::ssl::is_registered_with_acme_if_installed`], asked
+///   ([`crate::utils::ssl::registrations_if_installed`], asked
 ///   once by the caller, which needs the verdict too).
 pub fn find_leftovers(
     site_name: &str,
