@@ -7388,6 +7388,63 @@ admin_user = "Non-Admin"
         }
     }
 
+    /// Of two valid certificates the site gets the one that it can renew, removed or
+    /// active; one with a foreign webroot only if there is no other. The CA is never
+    /// asked.
+    #[test]
+    #[ignore]
+    fn test_two_keys_prefer_the_certificate_the_site_renews_as_root() {
+        let _root = root_test_lock();
+        let test = "test_two_keys_prefer_the_certificate_the_site_renews_as_root";
+        if !fake_or_pebble_acme_or_skip(test) {
+            return;
+        }
+        const FOREIGN: &str = "/srv/elsewhere";
+        let (mut cleanup, _rsa) = two_keys_guard("two-keys-foreign.e2sp.test");
+        let site = SslTestSite(cleanup.site.0);
+        let (own, dirs) = (site.root(), [rsa_dir(&site), site.acme_dir()]);
+        let confs = domain_confs(&site);
+        // For RSA and ECC: the webroot, and whether it is registered. Then the one used.
+        let cases = [
+            ([Some((&*own, false)), Some((FOREIGN, true))], 0),
+            ([Some((FOREIGN, true)), Some((&*own, false))], 1),
+            ([Some((FOREIGN, true)), Some((&*own, true))], 1),
+            ([Some((FOREIGN, true)), Some((FOREIGN, true))], 0),
+            ([None, Some((FOREIGN, true))], 1),
+        ];
+        for (certificates, used) in cases {
+            for update in [false, true] {
+                for ((dir, conf), certificate) in dirs.iter().zip(&confs).zip(certificates) {
+                    let _ = std::fs::remove_dir_all(dir);
+                    if let Some((webroot, active)) = certificate {
+                        let removed = format!("{conf}.removed");
+                        let conf = if active { conf } else { &removed };
+                        put_certificate(&site, dir, conf, webroot, true);
+                    }
+                }
+                let chain = std::fs::read(format!("{}/fullchain.cer", dirs[used])).unwrap();
+
+                if update {
+                    pebble_ok(&mut cleanup, &["spawn", site.0, "--no-wp"]);
+                    e2sp_ordering(&mut cleanup, &["update", site.0, "--ssl"], 0);
+                } else {
+                    e2sp_ordering(&mut cleanup, &["spawn", site.0, "--ssl", "--no-wp"], 0);
+                }
+
+                let what = format!("{certificates:?}, update: {update}");
+                assert_eq!(Some(installed_serial(&site)), serial_of(&chain), "{what}");
+                for (conf, certificate) in confs.iter().zip(certificates) {
+                    if let Some((FOREIGN, _)) = certificate {
+                        let text = std::fs::read_to_string(conf).unwrap();
+                        assert!(text.contains(&webroot_line(FOREIGN)), "{what}: {text}");
+                    }
+                }
+                pebble_ok(&mut cleanup, &["delete", site.0]);
+                cleanup.delete_site = false;
+            }
+        }
+    }
+
     /// An empty RSA directory next to the registered certificate, which has expired:
     /// the renewal command that e2sp prints names the right one. The real acme.sh
     /// renews with it, run as printed, and the printed re-run then finds HTTPS live.
@@ -7435,6 +7492,41 @@ admin_user = "Non-Admin"
             renew,
             [format!("acme.sh --renew -d {} --ecc --force", site.0)]
         );
+    }
+
+    /// Two real certificates, the one with e2sp's webroot removed, the other active
+    /// for somebody else's setup: acme.sh's cron renews what the site then has.
+    #[test]
+    #[ignore]
+    fn test_pebble_two_keys_site_gets_the_renewable_one_as_root() {
+        let _root = root_test_lock();
+        if !pebble_acme_or_skip("test_pebble_two_keys_site_gets_the_renewable_one_as_root") {
+            return;
+        }
+        const FOREIGN: &str = "/srv/two-keys-elsewhere";
+        let _foreign = RemoveOnDrop(FOREIGN.to_string());
+        let (mut cleanup, _rsa) = two_keys_guard("two-keys-cron.e2sp.test");
+        let site = SslTestSite(cleanup.site.0);
+        let spawn = ["spawn", site.0, "--ssl", "--no-wp"];
+        pebble_ok(&mut cleanup, &spawn);
+        let issue = ["--issue", "-d", site.0, "--webroot", CHALLENGE_ROOT];
+        let rsa = ["--keylength", "2048", "--server", "letsencrypt"];
+        let (code, out) = real_acme(&[&issue[..], &rsa].concat());
+        assert_eq!(code, Some(0), "{out}");
+        pebble_ok(&mut cleanup, &["delete", site.0]);
+        cleanup.delete_site = false;
+        let [_, ecc] = domain_confs(&site);
+        std::fs::rename(format!("{ecc}.removed"), &ecc).unwrap();
+        set_webroot(&ecc, FOREIGN);
+
+        e2sp_ordering(&mut cleanup, &spawn, 0);
+        let before = installed_serial(&site);
+        // Not successful as a whole: nobody serves the other webroot.
+        let (_, out) = real_acme(&["--cron", "--force"]);
+
+        let renewed = installed_serial(&site);
+        assert_ne!(renewed, before, "{out}");
+        assert_serves_serial(&site, &renewed);
     }
 
     /// The real acme.sh with a real certificate of each kind: after a `spawn` it

@@ -142,14 +142,14 @@ What each end of a `spawn --ssl` leaves (tested, but for the last row; * with th
 | the same with an earlier one * | gone | the earlier `Le_Webroot`, put back **before** the config goes |
 | the same, and it cannot be put back | gone | new; `partial`, no command, the message has the line |
 | killed during `--issue` * | new (HTTP block) | new: a renewal works |
-| two earlier registrations (RSA, ECC) * | as above | each as its row says; the certificate comes from the better one (RSA if equal) |
+| two earlier registrations (RSA, ECC) * | as above | each as its row says; the certificate comes from the better one: valid and renewable by this site, then valid, then RSA |
 | killed in the rollback of a late failure, before `acme.sh --remove` | gone | new: as before P3, renewals fail for a site that does not exist |
 
 What later phases use:
 
 - `utils::acme_conf`: `value`, `webroot`, `change_webroot(conf, from, to)` (one plain line, no other mention of the setting, `to` without special characters; atomic, never through a symlink), `SavedWebroot` (`read`, `put_back`; any form of the line). A kill during the rename leaves `.<site>.conf.<pid>.<random>.tmp`, closed to all but root, next to the conf.
 - `utils::acme_dir`: `AcmeDir`, one of the [two directories](#two-directories) of a domain: path, confs, `args(command)` with `--ecc` for the ECC one. `EarlierRegistrations`: what was registered before a run, with its webroots; `made_since()` is what the run has registered.
-- `utils::ssl`: `generate_ssl(config, webroot)`, `registrations(site)`, `registrations_before_run(site)`, `rollback_acme_registration(site, before)`. Only `generate_ssl` chooses a directory (`most_useful`: ready, restorable, expired, incomplete, none); everything else works on all of them.
+- `utils::ssl`: `generate_ssl(config, webroot)`, `registrations(site)`, `registrations_before_run(site)`, `rollback_acme_registration(site, before)`. Only `generate_ssl` chooses a directory (`most_useful`: first a valid one whose webroot is the site directory or `ACME_CHALLENGE_ROOT`, as another one is not renewed; then ready, restorable, expired, incomplete, none; then RSA); everything else works on all of them.
 - `cli::renewal::settle_renewals(config)`: after the final reload, probes once on 127.0.0.1 and moves every registration with the site directory out of the site. Never fails; one warning for each that stays.
 - `rollback_order` (`utils::sites`): an earlier registration comes first.
 - `CHALLENGE_ROOT` (`tests/support/mod.rs`), `leave_registration`, `assert_renews` (`tests/integration_tests.rs`).

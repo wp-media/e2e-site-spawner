@@ -74,8 +74,7 @@ const MIN_CERTIFICATE_VALIDITY_SECS: u64 = 24 * 60 * 60;
 /// its log output — lets the caller pick the right invocation and refuse to
 /// install a certificate that does not exist.
 ///
-/// Ordered by use: of a domain's two directories the greater one counts
-/// ([`most_useful`]).
+/// Ordered by use: [`most_useful`] compares a domain's two directories.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum AcmeCertificateState {
     /// acme.sh has no certificate directory for this name: nothing was attempted yet.
@@ -665,7 +664,10 @@ fn describe_issuance_failure(site_name: &str, webroot: &str, acme_output: &str) 
 /// Which of a domain's directories is of most use, and its state.
 ///
 /// Only a valid certificate counts, so one directory never hides that of the other.
-/// Of two equal ones the RSA directory wins, as with acme.sh itself.
+/// Of two valid ones the one that this site can renew ([`renews_for_site`]) goes
+/// first, as the renewals of the other may fail. One that is alone is used all the
+/// same, as the CA limits new ones. Of two equal ones the RSA directory wins, as with
+/// acme.sh itself.
 ///
 /// # Arguments
 ///
@@ -676,12 +678,35 @@ fn most_useful<'a>(dirs: &'a [AcmeDir; 2], site_root: &str) -> (AcmeCertificateS
         true => classify_acme_cert_dir(&dir.path, &dir.site_name, site_root),
         false => AcmeCertificateState::Absent,
     };
+    let rank = |dir: &AcmeDir| {
+        let state = state(dir);
+        (renews_for_site(state, dir, site_root), state)
+    };
     let [rsa, ecc] = dirs;
-    let (of_rsa, of_ecc) = (state(rsa), state(ecc));
+    let (of_rsa, of_ecc) = (rank(rsa), rank(ecc));
     if of_ecc > of_rsa {
-        (of_ecc, ecc)
+        (of_ecc.1, ecc)
     } else {
-        (of_rsa, rsa)
+        (of_rsa.1, rsa)
+    }
+}
+
+/// Whether `dir` has a valid certificate whose renewal looks for its token where
+/// this site serves it ([`is_webroot_of_site`]).
+///
+/// # Arguments
+///
+/// * `state` - That of `dir`.
+/// * `dir` - One of the domain's directories.
+/// * `site_root` - The site directory.
+fn renews_for_site(state: AcmeCertificateState, dir: &AcmeDir, site_root: &str) -> bool {
+    match state {
+        // Else it would not be restorable.
+        AcmeCertificateState::Restorable => true,
+        AcmeCertificateState::Ready => {
+            fs::read_to_string(dir.conf()).is_ok_and(|conf| is_webroot_of_site(&conf, site_root))
+        }
+        _ => false,
     }
 }
 
@@ -782,9 +807,8 @@ fn decide_cert_dir_state(
 }
 
 /// Whether a removed acme.sh domain conf can be restored for this site: it
-/// must name exactly this domain (`Le_Domain`) and, as `Le_Webroot`, one of the
-/// two directories in which a config of e2sp's looks for tokens: the site's own or
-/// [`ACME_CHALLENGE_ROOT`]. Any other belongs to somebody else's setup.
+/// must name exactly this domain (`Le_Domain`) and a webroot of this site
+/// ([`is_webroot_of_site`]).
 ///
 /// # Arguments
 ///
@@ -796,9 +820,15 @@ fn decide_cert_dir_state(
 ///
 /// `true` only if both values parse ([`acme_conf::value`]) and match.
 fn removed_registration_matches(conf: &str, site_name: &str, site_root: &str) -> bool {
-    let is_known = |webroot| webroot == site_root || webroot == ACME_CHALLENGE_ROOT;
-    acme_conf::value(conf, "Le_Domain") == Some(site_name)
-        && acme_conf::webroot(conf).is_some_and(is_known)
+    acme_conf::value(conf, "Le_Domain") == Some(site_name) && is_webroot_of_site(conf, site_root)
+}
+
+/// Whether the domain conf `conf` has, as `Le_Webroot`, one of the two directories
+/// in which a config of e2sp's looks for tokens: the site's own or
+/// [`ACME_CHALLENGE_ROOT`]. Any other belongs to somebody else's setup (pure).
+fn is_webroot_of_site(conf: &str, site_root: &str) -> bool {
+    acme_conf::webroot(conf)
+        .is_some_and(|webroot| webroot == site_root || webroot == ACME_CHALLENGE_ROOT)
 }
 
 /// Restores a removed acme.sh registration: `<domain>.conf.removed` becomes
@@ -2132,6 +2162,48 @@ mod tests {
                 let found = most_useful(&dirs, TEST_WEBROOT);
                 assert_eq!(found, expected, "{of_rsa:?} {of_ecc:?}");
             }
+        }
+    }
+
+    /// Of two valid certificates the one that this site can renew is used, whichever
+    /// kind it is, removed or active. A foreign one still goes before a new issuance.
+    #[test]
+    fn test_most_useful_directory_is_one_the_site_can_renew() {
+        use AcmeCertificateState::*;
+        const FOREIGN: &str = "/srv/elsewhere";
+        if !command_exists("openssl") {
+            println!("openssl is not installed - skipping");
+            return;
+        }
+        let foreign = (Ready, FOREIGN);
+        let cases = [
+            ((Restorable, TEST_WEBROOT), foreign, 0),
+            ((Restorable, ACME_CHALLENGE_ROOT), foreign, 0),
+            (foreign, (Restorable, TEST_WEBROOT), 1),
+            (foreign, (Ready, TEST_WEBROOT), 1),
+            (foreign, (Ready, ACME_CHALLENGE_ROOT), 1),
+            ((Ready, TEST_WEBROOT), foreign, 0),
+            (foreign, foreign, 0),
+            (foreign, (Expired, TEST_WEBROOT), 0),
+            ((Expired, TEST_WEBROOT), foreign, 1),
+            ((Incomplete, TEST_WEBROOT), foreign, 1),
+            ((Absent, TEST_WEBROOT), foreign, 1),
+        ];
+        for (of_rsa, of_ecc, used) in cases {
+            let home = TempDir::new().unwrap();
+            let dirs = AcmeDir::both(home.path(), "example.com");
+            for (dir, (state, webroot)) in dirs.iter().zip([of_rsa, of_ecc]) {
+                put_in_state(dir, state);
+                let conf = REMOVED_CONF.replace(TEST_WEBROOT, webroot);
+                for path in [dir.conf(), dir.removed_conf()] {
+                    if path.exists() {
+                        fs::write(path, &conf).unwrap();
+                    }
+                }
+            }
+            let expected = ([of_rsa, of_ecc][used].0, &dirs[used]);
+            let found = most_useful(&dirs, TEST_WEBROOT);
+            assert_eq!(found, expected, "{of_rsa:?} {of_ecc:?}");
         }
     }
 
