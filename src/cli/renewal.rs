@@ -11,14 +11,15 @@
 //! - What is not as it should be is a warning: the site works, and nothing is
 //!   reverted.
 //! - A registration with any other webroot belongs to somebody else's setup and is
-//!   left alone; silently only if it does not name the site directory.
+//!   left alone. That is a warning if it names the site directory in another form,
+//!   or if it is a directory and the only registration there is.
 
 use std::cell::LazyCell;
 use std::fs;
 use std::path::Path;
 
 use crate::cli::outcome::WarningCode;
-use crate::constants::ACME_CHALLENGE_ROOT;
+use crate::constants::{ACME_CHALLENGE_ROOT, CHALLENGE_LIVE_TIMEOUT};
 use crate::nginx::conf_scan::config_references_path;
 use crate::nginx::config::NginxConfig;
 use crate::utils::acme_conf;
@@ -38,6 +39,9 @@ enum Concern {
     NotServed(String),
     /// Nobody can tell whether they work, or where they write (why).
     Unknown(String),
+    /// They write into a directory of somebody else's setup (its webroot). Whether
+    /// Nginx serves that for this site was not checked.
+    Foreign(String),
 }
 
 impl Concern {
@@ -65,6 +69,13 @@ impl Concern {
                 WarningCode::ChallengeNotServed,
                 format!(
                     "{renewals} may fail, or write into the site directory: e2sp could not check it: {why}"
+                ),
+            ),
+            Self::Foreign(webroot) => (
+                WarningCode::ChallengeNotServed,
+                format!(
+                    "{renewals} may fail: acme.sh writes their challenge files into '{}', and e2sp has not checked that Nginx serves them for this site",
+                    inline(webroot)
                 ),
             ),
         }
@@ -133,13 +144,19 @@ pub(super) fn settle_renewals(config: &NginxConfig) {
         Err(e) => return warn(None, Concern::Unknown(e)),
     };
     // Nginx is asked at most once: the answer is the same for all.
-    let served = LazyCell::new(|| check_served_to_ca(site_name, Path::new(&config.root)));
+    let served = LazyCell::new(|| {
+        check_served_to_ca(site_name, Path::new(&config.root), CHALLENGE_LIVE_TIMEOUT)
+    });
+    let is_only_one = registrations.len() == 1;
     let mut any_moved = false;
     // None: acme.sh renews nothing.
     for conf in registrations.iter().map(|registration| registration.conf()) {
         match settle(&conf, &config.root, || (*served).clone()) {
             Ok(Settled { moved, concern }) => {
                 any_moved |= moved;
+                // Next to another one the site does not use it (`ssl::generate_ssl`).
+                let matters = |c: &Concern| is_only_one || !matches!(c, Concern::Foreign(_));
+                let concern = concern.filter(matters);
                 concern.into_iter().for_each(|c| warn(Some(&conf), c));
             }
             Err(concern) => warn(Some(&conf), concern),
@@ -184,6 +201,11 @@ fn settle(
         _ if names_site_directory(&text, site_root) => Err(Concern::Exposed(
             "its webroot is not written the way e2sp can change it".to_string(),
         )),
+        // Anything else is no directory, e.g. a DNS API.
+        Some(webroot) if webroot.starts_with('/') => Ok(Settled {
+            moved: false,
+            concern: Some(Concern::Foreign(webroot.to_string())),
+        }),
         _ => Ok(Settled::default()),
     }
 }
@@ -357,11 +379,20 @@ mod tests {
 
     #[test]
     fn somebody_elses_webroot_is_left_alone() {
-        for webroot in ["/srv/x", "dns_cf", "", "/var/www/html/a.test.old,/srv/x"] {
+        for (webroot, is_directory) in [
+            ("/srv/x", true),
+            ("/var/www/html/a.test.old,/srv/x", true),
+            ("dns_cf", false),
+            ("", false),
+        ] {
             let dir = TempDir::new().unwrap();
             let (path, before) = conf(&dir, webroot, "no");
             let settled = settle(&path, SITE, no_probe);
-            assert_eq!(settled, Ok(Settled::default()), "{webroot}");
+            let expected = Settled {
+                moved: false,
+                concern: is_directory.then(|| Concern::Foreign(webroot.into())),
+            };
+            assert_eq!(settled, Ok(expected), "{webroot}");
             assert_eq!(fs::read_to_string(&path).unwrap(), before);
         }
     }

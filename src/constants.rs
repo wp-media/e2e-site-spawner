@@ -672,17 +672,16 @@ const _: () = assert!(
 );
 
 // The same for `update --ssl`, whose nginx has more to do. Every command of the
-// checks for challenges is counted at its limit, too: before the certificate `-t`,
-// reload and the check itself (`-T`, names looked up once more, all addresses),
-// then the hanging `--issue`, then the undo: two `--remove`, `-t`, reload,
-// and the last two again at the end of the update.
+// checks for challenges is counted at its limit, too: before the certificate a
+// reload and two checks (each `-T`, names looked up once more, all addresses) or
+// `-t`, a reload and one check, then the hanging `--issue`, then the undo: two
+// `--remove`, `-t`, reload, and the last two again at the end of the update.
 const _: () = assert!(
     HOST_LOCK_WAIT.as_secs()
         >= ACME_ISSUE_TIMEOUT.as_secs()
             + 2 * ACME_LOCAL_TIMEOUT.as_secs()
-            + 8 * NGINX_TIMEOUT.as_secs()
-            + CHALLENGE_CHECK_TIMEOUT.as_secs()
-            + 30
+            + 9 * NGINX_TIMEOUT.as_secs()
+            + 2 * (CHALLENGE_CHECK_TIMEOUT.as_secs() + 30)
 );
 
 // ===== WordPress setup profile defaults (`--setup`, built-in `default` profile) =====

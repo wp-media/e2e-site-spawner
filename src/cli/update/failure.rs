@@ -269,6 +269,20 @@ mod tests {
         }
     }
 
+    /// Nginx goes on running challenge locations that were taken back.
+    #[test]
+    fn recovery_reloads_nginx_if_a_step_could_not() {
+        for (worked, expected) in [(true, vec![]), (false, vec![RELOAD_NGINX])] {
+            let mut records = run([StepOutcome::Unchanged, FAILED], None, &[true]);
+            records.add_undone(vec![if worked {
+                RollbackStep::done(StepCode::NginxReload)
+            } else {
+                RollbackStep::failed(StepCode::NginxReload, "x")
+            }]);
+            assert_eq!(recovery(&records, None), expected);
+        }
+    }
+
     /// The second failure of nginx hides the code of the first, not its command.
     #[test]
     fn recovery_reloads_nginx_if_the_early_reload_failed_too() {

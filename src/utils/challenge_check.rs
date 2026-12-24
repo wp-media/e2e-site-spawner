@@ -7,33 +7,36 @@
 //! ([`crate::nginx::listen`]). An address on which not even a file in the site
 //! directory is served has nothing to do with the site (Debian's default block on
 //! `[::]:80`, a status page on `127.0.0.1:80`): the CA cannot have used it before
-//! either, so it does not count. If a block there names the site, though, the caller
-//! is told (`Served::unless`). To find that out, a file is put into the site for a
-//! moment, but only where the other one was not served.
+//! either, so it does not count. If a block there names the site, though, or nobody
+//! can tell, the caller is told (`Served::unless`). To find that out, a file is put
+//! into the site for a moment, but only where the other one was not served.
+//!
+//! Refused although the CA might get through: a port that wants the PROXY protocol
+//! (`listen … proxy_protocol`) and names the site or is the only one, and a host
+//! with so many addresses that do not answer that [`crate::constants::CHALLENGE_CHECK_TIMEOUT`] ends
+//! the check.
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::constants::{
-    CHALLENGE_CHECK_TIMEOUT, CHALLENGE_LIVE_TIMEOUT, CHALLENGE_REQUEST_TIMEOUT,
-};
+use crate::constants::{CHALLENGE_CHECK_TIMEOUT, CHALLENGE_REQUEST_TIMEOUT, WEB_SERVER_USER};
 use crate::nginx::config::dump_nginx_configuration;
-use crate::nginx::listen::WebAddresses;
+use crate::nginx::listen::web_addresses;
 use crate::utils::challenge_dir::ensure_challenge_dir;
 use crate::utils::challenge_probe::{
-    ProbeFailure, Scheme, Target, ask_for_challenge, check_challenge_served,
+    ProbeCause, ProbeFailure, Scheme, Target, ask_for_challenge, check_challenge_served,
 };
 use crate::utils::safe_dir::SafeDir;
 
 /// The directory outside the sites is served wherever the site is.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Served {
-    /// Another address where a block names the site, but serves neither directory
-    /// (what it answers): the CA must not be sent there.
+    /// Another address where the CA must not be sent (what it answers): a block
+    /// there names the site, but serves neither directory; or it does not serve the
+    /// one outside, and nobody can tell whether it serves the site.
     pub unless: Option<String>,
 }
 
@@ -64,15 +67,20 @@ impl fmt::Display for NotServed {
 ///
 /// * `name` - Validated name of the site.
 /// * `site_root` - The site directory.
+/// * `patience` - How long to wait for a reload that was just asked for
+///   ([`crate::constants::CHALLENGE_LIVE_TIMEOUT`]), else zero.
 ///
-/// Waits up to [`CHALLENGE_LIVE_TIMEOUT`] for a reload that was just asked for.
 /// Normally takes a second per address, and ends within
 /// [`CHALLENGE_CHECK_TIMEOUT`] + 30 s, plus `nginx -T`.
 ///
 /// # Errors
 ///
 /// See [`NotServed`].
-pub fn check_served_to_ca(name: &str, site_root: &Path) -> Result<Served, NotServed> {
+pub fn check_served_to_ca(
+    name: &str,
+    site_root: &Path,
+    patience: Duration,
+) -> Result<Served, NotServed> {
     let outside = ensure_challenge_dir().map_err(|e| NotServed::Unknown(e.to_string()))?;
     let host = Host {
         name,
@@ -81,7 +89,7 @@ pub fn check_served_to_ca(name: &str, site_root: &Path) -> Result<Served, NotSer
         addresses: addresses_of_nginx(name).map_err(NotServed::Unknown)?,
         began: Instant::now(),
     };
-    check(&host, CHALLENGE_LIVE_TIMEOUT)
+    check(&host, patience)
 }
 
 /// The addresses that count, looked up in what Nginx loads, each with whether a
@@ -91,18 +99,14 @@ pub fn check_served_to_ca(name: &str, site_root: &Path) -> Result<Served, NotSer
 ///
 /// `nginx -T` failed, or a host name is unknown.
 fn addresses_of_nginx(site: &str) -> Result<Vec<(IpAddr, bool)>, String> {
-    let found = WebAddresses::in_dump(&dump_nginx_configuration()?, site);
-    let mut addresses: BTreeMap<IpAddr, bool> = found.ips;
-    for (host, names_site) in found.hosts {
+    let found = web_addresses(&dump_nginx_configuration()?, site, |host| {
         // `nginx -T` has just looked it up, within its own time limit.
-        let resolved = (&*host, 0)
+        let resolved = (host, 0)
             .to_socket_addrs()
             .map_err(|e| format!("'{host}', on which Nginx listens, cannot be looked up: {e}"))?;
-        for address in resolved {
-            *addresses.entry(address.ip()).or_default() |= names_site;
-        }
-    }
-    Ok(addresses.into_iter().collect())
+        Ok(resolved.map(|address| address.ip()).collect())
+    })?;
+    Ok(found.into_iter().collect())
 }
 
 /// What [`check`] asks. A trait, so that the tests can answer.
@@ -149,15 +153,19 @@ fn check(host: &impl Asked, mut patience: Duration) -> Result<Served, NotServed>
             is_served = true;
             continue;
         };
-        if host.site(address).map_err(NotServed::Unknown)? {
-            return Err(NotServed::OnlySite(format!(
-                "on {address}, where files in the site directory are served, {failure}"
-            )));
-        }
         let why = format!("on {address}, {failure}");
-        if names_site {
-            result.unless.get_or_insert_with(|| why.clone());
-        }
+        let doubt = match host.site(address) {
+            Ok(true) => {
+                return Err(NotServed::OnlySite(format!(
+                    "on {address}, where files in the site directory are served, {failure}"
+                )));
+            }
+            Err(unknown) if names_site => return Err(NotServed::Unknown(unknown)),
+            // Refusing would let any PHP of the site prevent its certificate.
+            Err(unknown) => Some(format!("{why}, and {unknown}")),
+            Ok(false) => names_site.then(|| why.clone()),
+        };
+        result.unless = result.unless.or(doubt);
         refusal.get_or_insert(why);
     }
     let nowhere = || "Nginx accepts no connection on port 80".to_string();
@@ -212,16 +220,24 @@ impl Asked for Host<'_> {
     fn site(&self, address: IpAddr) -> Result<bool, String> {
         let unknown = |why: String| {
             format!(
-                "on {address}, nobody can tell whether files in the site directory are served: {why}"
+                "nobody can tell whether files in the site directory are served on {address}: {why}"
             )
         };
         let inside = SiteChallengeDir::open(self.site_root).map_err(|e| unknown(e.to_string()))?;
         match ask_for_challenge(&inside.dir, &self.target(address)) {
             Ok(()) => Ok(true),
-            Err(failure) if failure.is_final() => Err(unknown(failure.to_string())),
+            Err(failure) if failure.is_final() || is_refused_for_now(&failure) => {
+                Err(unknown(failure.to_string()))
+            }
             Err(_) => Ok(false),
         }
     }
+}
+
+/// Whether Nginx only had too many requests just now (`limit_req`): that does not
+/// tell what it serves.
+fn is_refused_for_now(failure: &ProbeFailure) -> bool {
+    matches!(failure.cause, ProbeCause::Status(429 | 503))
 }
 
 /// The challenge directory of a site. What of it had to be created is removed on
@@ -249,6 +265,9 @@ impl SiteChallengeDir {
             let level = opened.dir.subdir_or_create(name)?;
             let holder = std::mem::replace(&mut opened.dir, level);
             if is_new {
+                // So that a run that is killed leaves nothing that the site cannot
+                // remove. Best effort: only root can do it.
+                let _ = opened.dir.give_new_to(WEB_SERVER_USER);
                 opened.created.push((holder, name));
             }
         }
@@ -269,7 +288,6 @@ impl Drop for SiteChallengeDir {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::challenge_probe::ProbeCause;
     use std::cell::RefCell;
     use std::fs;
     use tempfile::TempDir;
@@ -417,11 +435,37 @@ mod tests {
         assert_eq!(result(&[named, OTHER]), Ok(Served::default()));
     }
 
+    /// Only for an address of the site: else any PHP of it could prevent its
+    /// certificate by a symlink, on every host with Debian's default block.
     #[test]
-    fn it_is_an_error_if_nobody_can_tell_whose_the_address_is() {
+    fn nobody_can_tell_is_an_error_only_where_a_block_names_the_site() {
         let unknown = Answers { site: None, ..OLD };
+        let named = Answers {
+            named: true,
+            ..unknown
+        };
         let expected = NotServed::Unknown("nobody can tell".into());
-        assert_eq!(result(&[SERVED, unknown]), Err(expected));
+        assert_eq!(result(&[SERVED, named]), Err(expected));
+
+        let unless = result(&[unknown, SERVED]).unwrap().unless.unwrap();
+        let why =
+            "on 10.0.0.1, 'http://a.test/x' answers with HTTP status 404, and nobody can tell";
+        assert_eq!(unless, why);
+        assert!(matches!(result(&[unknown]), Err(NotServed::Neither(_))));
+    }
+
+    #[test]
+    fn too_many_requests_say_nothing_about_what_is_served() {
+        let failure = |cause| ProbeFailure {
+            cause,
+            url: String::new(),
+        };
+        for status in [429, 503] {
+            assert!(is_refused_for_now(&failure(ProbeCause::Status(status))));
+        }
+        for cause in [ProbeCause::Status(404), ProbeCause::WrongContent] {
+            assert!(!is_refused_for_now(&failure(cause)));
+        }
     }
 
     /// The reload is over by the time the first address has answered.

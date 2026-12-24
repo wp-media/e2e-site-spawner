@@ -48,7 +48,7 @@ use std::path::{Path, PathBuf};
 
 use nix::fcntl::AtFlags;
 use nix::sys::stat::{Mode, fchmod, mkdirat};
-use nix::unistd::{Gid, Uid, fchown, fchownat};
+use nix::unistd::{Gid, Uid, User, fchown, fchownat};
 use walkdir::OpenOptions;
 use walkdir::cursor::{Cursor, Dir, ReadDirBuffer};
 use walkdir::os::unix::{MetadataExt as _, OpenOptionsExt as _};
@@ -452,12 +452,36 @@ impl SafeDir {
     ///
     /// It is not empty, or cannot be read or changed.
     pub(crate) fn set_new_mode(&self, mode: u32) -> io::Result<()> {
-        if !self.names()?.is_empty() {
-            let path = self.path.display();
-            let error = format!("'{path}' was replaced while it was being created");
-            return Err(io::Error::other(error));
-        }
+        self.require_new()?;
         self.set_mode(mode)
+    }
+
+    /// Makes the user `owner` the owner of a directory that this process has just
+    /// created, as [`Self::set_new_mode`]: whoever owns it can remove what is in it.
+    ///
+    /// # Errors
+    ///
+    /// There is no such user, the directory is not empty, or its owner cannot be
+    /// changed.
+    pub(crate) fn give_new_to(&self, owner: &str) -> io::Result<()> {
+        let user = User::from_name(owner)?.ok_or(io::ErrorKind::NotFound)?;
+        self.require_new()?;
+        fchown(&self.dir, Some(user.uid), None).map_err(|e| name_path(&self.path, e))
+    }
+
+    /// Checks that a directory this process has just created is empty: else somebody
+    /// has put another one in its place.
+    ///
+    /// # Errors
+    ///
+    /// It is not, or cannot be read.
+    fn require_new(&self) -> io::Result<()> {
+        if self.names()?.is_empty() {
+            return Ok(());
+        }
+        let path = self.path.display();
+        let error = format!("'{path}' was replaced while it was being created");
+        Err(io::Error::other(error))
     }
 
     /// Creates the subdirectory `name`, which must not exist.

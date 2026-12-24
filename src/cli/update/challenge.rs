@@ -14,7 +14,7 @@ use super::Host;
 use super::nginx::{Fallback, NginxHost, read_nginx_config_backup, restore_nginx_config};
 use crate::cli::outcome::{ErrorCode, RollbackStep, SiteState, StepCode};
 use crate::cli::update_steps::StepError;
-use crate::constants::ACME_CHALLENGE_ROOT;
+use crate::constants::{ACME_CHALLENGE_ROOT, CHALLENGE_LIVE_TIMEOUT};
 use crate::nginx::challenge::{ChallengeLocations, LocationText, lines_to_add, with_locations};
 use crate::nginx::config::NginxConfig;
 use crate::nginx::overwrite_nginx_file;
@@ -27,7 +27,7 @@ use crate::utils::term::{err, out};
 pub(super) trait ChallengeHost: NginxHost {
     /// Creates the directory, see [`ensure_challenge_dir`].
     fn make_challenge_dir(&self) -> Result<(), String>;
-    /// See [`check_served_to_ca`]; waits for a reload that somebody just asked for.
+    /// See [`check_served_to_ca`]; waits for a reload that was just asked for.
     fn check_served(&self, nginx_config: &NginxConfig) -> Result<(), NotServed>;
 }
 
@@ -39,22 +39,34 @@ impl ChallengeHost for Host {
     fn check_served(&self, nginx_config: &NginxConfig) -> Result<(), NotServed> {
         let root = Path::new(&nginx_config.root);
         // Another answer for the name is told at the end (`cli::renewal`).
-        check_served_to_ca(&nginx_config.site_name, root).map(drop)
+        check_served_to_ca(&nginx_config.site_name, root, CHALLENGE_LIVE_TIMEOUT).map(drop)
     }
 }
 
 /// The locations that this run has added to the site's config, as long as they are
-/// there.
+/// there, and what is known against the ones it has.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct AddedLocations {
     /// What the config had before; `None`: nothing was added, or it is taken back.
     before: Option<ChallengeLocations>,
+    /// Why Nginx was not seen to serve the locations of a current config.
+    doubt: Option<NotServed>,
 }
 
 impl AddedLocations {
     /// Whether they are in the config.
     pub(super) fn are_there(&self) -> bool {
         self.before.is_some()
+    }
+
+    /// Says, after acme.sh got no certificate, that Nginx was not seen to serve the
+    /// challenges before: a likelier cause than those that acme.sh knows.
+    pub(super) fn report_doubt(&self) {
+        if let Some(why) = &self.doubt {
+            error_line(&format!(
+                "  Before that, e2sp could not see Nginx serve ACME challenges from '{ACME_CHALLENGE_ROOT}': {why}"
+            ));
+        }
     }
 
     /// What the config must be if the changes of all steps are to be undone at the
@@ -125,7 +137,8 @@ impl AddedLocations {
 ///   it as it is.
 /// - One that has the locations is proof enough, as for `spawn --ssl`. Nginx only
 ///   gets a reload if it does not serve them: a run that was killed before its own
-///   leaves that, and the CA would refuse the certificate.
+///   leaves that, and the CA would refuse the certificate. If that does not help,
+///   [`AddedLocations::report_doubt`] tells it once acme.sh has failed.
 ///
 /// # Arguments
 ///
@@ -153,16 +166,23 @@ pub(super) fn serve_challenges(
     })?;
     let config = read_nginx_config_backup(nginx_config).map_err(|()| unusable())?;
     let locations = ChallengeLocations::of(&config, &nginx_config.root);
-    match locations.http {
-        LocationText::New => {
+    let changed = with_new_locations(&config, &nginx_config.root);
+    match (locations.http, changed) {
+        (LocationText::New, _) => {
+            // Somebody may just have asked for a reload, e.g. the command before.
             if host.check_served(nginx_config).is_err() {
                 // The end of the update reports a reload that does not work.
                 let _ = host.reload_quietly();
+                added.doubt = host.check_served(nginx_config).err();
             }
             Ok(())
         }
-        LocationText::Old => add_locations(host, nginx_config, &config, locations, added),
-        LocationText::Unknown => check(host)
+        (LocationText::Old, Some(new)) => {
+            let texts = [config.as_str(), new.as_str()];
+            add_locations(host, nginx_config, texts, locations, added)
+        }
+        // Edited, so e2sp has no text for it.
+        (LocationText::Unknown, _) | (LocationText::Old, None) => check(host)
             .and_then(|()| reload(host))
             .and_then(|()| ask(host, nginx_config, EDITED))
             .map_err(StepError::unchanged),
@@ -174,7 +194,7 @@ pub(super) fn serve_challenges(
 /// # Arguments
 ///
 /// * `host`, `nginx_config`, `added` - See [`serve_challenges`].
-/// * `config` - The site's config.
+/// * `texts` - The site's config as it is, and with the current locations.
 /// * `locations` - Those it has.
 ///
 /// # Errors
@@ -183,13 +203,12 @@ pub(super) fn serve_challenges(
 fn add_locations(
     host: &impl ChallengeHost,
     nginx_config: &NginxConfig,
-    config: &str,
+    [config, new]: [&str; 2],
     locations: ChallengeLocations,
     added: &mut AddedLocations,
 ) -> Result<(), StepError> {
     let path = &nginx_config.nginx_config_file_path;
-    let new = with_new_locations(config, &nginx_config.root).unwrap_or_default();
-    if let Err(e) = overwrite_nginx_file(path, &new) {
+    if let Err(e) = overwrite_nginx_file(path, new) {
         error_line(&format!(
             "✗ Failed to add the locations for ACME challenges to the Nginx config: {e}"
         ));
@@ -493,20 +512,24 @@ mod tests {
     #[test]
     fn a_current_config_is_proof_enough() {
         let (_, new) = old_and_new();
+        let again = vec!["directory", "ask", "reload", "ask"];
         // Not loaded yet: also if that fails, the text decides.
-        let not_loaded = vec![("ask", 0), ("reload", 0)];
-        for (fails, calls) in [
-            (vec![], vec!["directory", "ask"]),
-            (not_loaded, vec!["directory", "ask", "reload"]),
+        for (fails, calls, has_doubt) in [
+            (vec![], vec!["directory", "ask"], false),
+            (vec![("ask", 0)], again.clone(), false),
+            (vec![("ask", 0), ("reload", 0), ("ask", 1)], again, true),
         ] {
             let ended = serve(&new, &fails);
             assert_eq!((ended.result, &*ended.lines), (Ok(()), ""));
             let expected: Vec<_> = calls.into_iter().map(|call| (call, New)).collect();
             assert_eq!(ended.calls, expected);
-            assert_eq!(
-                (ended.config, ended.added),
-                (new.clone(), Default::default())
-            );
+            assert_eq!(ended.config, new);
+            assert!(!ended.added.are_there());
+            // Only said if acme.sh fails.
+            ended.added.report_doubt();
+            let lines = take_error_lines().join("\n");
+            assert_eq!(lines.contains(": injected"), has_doubt, "{lines}");
+            assert_eq!(lines.is_empty(), !has_doubt);
         }
     }
 

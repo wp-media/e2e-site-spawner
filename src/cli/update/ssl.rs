@@ -179,6 +179,7 @@ pub(super) fn update_with_ssl(
     }
     if let Err(e) = host.issue(nginx_config) {
         error_line(&format!("✗ SSL generation failed: {e}"));
+        locations.report_doubt();
         remove_ssl_directory(ssl_root);
         let state = undo_registration(host, nginx_config, before, locations);
         return Err(StepError::undone(ErrorCode::SslFailed, state));
@@ -698,6 +699,7 @@ fn remove_ssl_directory(ssl_root: &str) -> SslDirCleanup {
 mod tests {
     use super::super::tests::{ORIGINAL_CONFIG, config_in, nginx_writable_tmp};
     use super::*;
+    use crate::cli::update::challenge::serve_challenges;
     use crate::cli::update::nginx::NginxHost;
     use crate::cli::update_steps::StepFailure;
     use crate::constants::NGINX_HTTPS_CONFIG_MARKER;
@@ -1096,6 +1098,31 @@ mod tests {
         let lines = diag::take_error_lines().join("\n");
         assert!(!lines.contains("emove"), "nobody checked its use: {lines}");
         assert!(tmp.path().join("ssl").exists());
+    }
+
+    /// Without a certificate nothing needs the locations that were added before.
+    #[test]
+    fn a_directory_that_cannot_be_created_takes_the_locations_back() {
+        let tmp = nginx_writable_tmp();
+        let config = http_site(&tmp);
+        let old = include_str!("../../../tests/support/legacy/http.conf.template")
+            .replace("!{{site_name}}!", &config.site_name)
+            .replace("!{{site_path}}!", &config.root)
+            .replace("!{{php_fpm_socket}}!", "/var/run/php/php8.5-fpm.sock");
+        fs::write(&config.nginx_config_file_path, &old).unwrap();
+        let mut added = unchanged();
+        assert_eq!(serve_challenges(&working(), &config, &mut added), Ok(()));
+        let on_disk = || fs::read_to_string(&config.nginx_config_file_path).unwrap();
+        assert!(added.are_there() && on_disk() != old);
+        fs::create_dir(tmp.path().join("ssl")).unwrap();
+
+        let ended = update_with_ssl(&working(), &config, &none(), &mut added);
+
+        let expected = StepError::undone(ErrorCode::FilesystemFailed, SiteState::RolledBack);
+        assert_eq!(ended, Err(expected));
+        assert_eq!(on_disk(), old);
+        diag::take_error_lines();
+        diag::take_undone();
     }
 
     /// A killed `--ssl` leaves the directory, maybe still empty.

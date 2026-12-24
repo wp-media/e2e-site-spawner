@@ -23,57 +23,58 @@ const HTTP_PORT: u16 = 80;
 /// The ports that the CA uses.
 const WEB_PORTS: [u16; 2] = [HTTP_PORT, 443];
 
-/// The addresses of [`WEB_PORTS`] in the config, each with whether a block there
-/// names the site (`server_name`, exactly).
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct WebAddresses {
-    /// Where to connect to reach them. A wildcard is an address of the loopback
-    /// that no other `listen` names, so that its own blocks answer (for IPv6 there
-    /// is only `::1`).
-    pub ips: BTreeMap<IpAddr, bool>,
-    /// Host names, which Nginx looks up when it loads the config.
-    pub hosts: BTreeMap<String, bool>,
+/// Where to connect to reach what listens on [`WEB_PORTS`], each address with
+/// whether a block there names the site (`server_name`, exactly).
+///
+/// Every `listen` counts wherever it is, so also one in an `include`d file (whose
+/// block is not known then) or a `stream` block. A wildcard is an address of the
+/// loopback that no other `listen` has, so that its own blocks answer (for IPv6
+/// there is only `::1`). Host names and short forms like `127.1` take one, too, so
+/// they are looked up first.
+///
+/// # Arguments
+///
+/// * `dump` - From [`crate::nginx::config::dump_nginx_configuration`].
+/// * `site` - Validated site name.
+/// * `look_up` - The addresses of a host name, as Nginx gets them when it loads the
+///   config.
+///
+/// # Errors
+///
+/// That of `look_up`.
+pub fn web_addresses(
+    dump: &str,
+    site: &str,
+    look_up: impl Fn(&str) -> Result<Vec<IpAddr>, String>,
+) -> Result<BTreeMap<IpAddr, bool>, String> {
+    let mut found: BTreeMap<IpAddr, bool> = BTreeMap::new();
+    for (_, text) in dump_sections(dump) {
+        for (host, names_site) in listen_hosts(text, site) {
+            let addresses = host
+                .parse()
+                .map_or_else(|_| look_up(&host), |ip| Ok(vec![ip]))?;
+            for address in addresses {
+                *found.entry(address).or_default() |= names_site;
+            }
+        }
+    }
+    let (wildcards, mut found): (BTreeMap<_, _>, BTreeMap<_, _>) =
+        found.into_iter().partition(|(ip, _)| ip.is_unspecified());
+    for (wildcard, names_site) in wildcards {
+        if let Some(ip) = reach_wildcard(wildcard, &found) {
+            *found.entry(ip).or_default() |= names_site;
+        }
+    }
+    Ok(found)
 }
 
-impl WebAddresses {
-    /// Reads them from the whole configuration.
-    ///
-    /// Every `listen` counts wherever it is, so also one in an `include`d file
-    /// (whose block is not known then) or a `stream` block.
-    ///
-    /// # Arguments
-    ///
-    /// * `dump` - From [`crate::nginx::config::dump_nginx_configuration`].
-    /// * `site` - Validated site name.
-    pub fn in_dump(dump: &str, site: &str) -> Self {
-        let mut found = Self::default();
-        let mut wildcards = BTreeMap::new();
-        for (_, text) in dump_sections(dump) {
-            for (host, names_site) in listen_hosts(text, site) {
-                let known = match host.parse::<IpAddr>() {
-                    Ok(ip) if ip.is_unspecified() => wildcards.entry(ip).or_default(),
-                    Ok(ip) => found.ips.entry(ip).or_default(),
-                    Err(_) => found.hosts.entry(host).or_default(),
-                };
-                *known |= names_site;
-            }
-        }
-        for (wildcard, names_site) in wildcards {
-            if let Some(ip) = found.reach_wildcard(wildcard) {
-                *found.ips.entry(ip).or_default() |= names_site;
-            }
-        }
-        found
-    }
-
-    /// An address on which the blocks of `wildcard` answer. All of `127.0.0.0/8`
-    /// is this host.
-    fn reach_wildcard(&self, wildcard: IpAddr) -> Option<IpAddr> {
-        let mut loopback = (1..=u8::MAX).map(|last| IpAddr::from([127, 0, 0, last]));
-        match wildcard {
-            IpAddr::V4(_) => loopback.find(|ip| !self.ips.contains_key(ip)),
-            IpAddr::V6(_) => loopback_for(wildcard),
-        }
+/// An address on which the blocks of `wildcard` answer, as it is none of `taken`.
+/// All of `127.0.0.0/8` is this host.
+fn reach_wildcard(wildcard: IpAddr, taken: &BTreeMap<IpAddr, bool>) -> Option<IpAddr> {
+    let mut loopback = (1..=u8::MAX).map(|last| IpAddr::from([127, 0, 0, last]));
+    match wildcard {
+        IpAddr::V4(_) => loopback.find(|ip| !taken.contains_key(ip)),
+        IpAddr::V6(_) => loopback_for(wildcard),
     }
 }
 
@@ -188,43 +189,53 @@ fn port_range(text: &str) -> Option<RangeInclusive<u16>> {
 mod tests {
     use super::*;
 
-    /// [`WebAddresses::in_dump`] of one file, as text; host names last.
+    /// The names that the tests know; Nginx also takes short forms of an address.
+    fn look_up(host: &str) -> Result<Vec<IpAddr>, String> {
+        let addresses: &[&str] = match host {
+            "localhost" => &["127.0.0.1", "::1"],
+            "web.example.com" => &["10.0.0.9"],
+            "127.1" => &["127.0.0.1"],
+            "0" => &["0.0.0.0"],
+            _ => return Err(format!("{host} is unknown")),
+        };
+        Ok(addresses.iter().map(|ip| ip.parse().unwrap()).collect())
+    }
+
+    /// [`web_addresses`] of one file for `a.test`.
+    fn marked(config: &str) -> Vec<(String, bool)> {
+        let dump = format!("# configuration file /etc/nginx/nginx.conf:\n{config}\n");
+        let found = web_addresses(&dump, "a.test", look_up).unwrap();
+        found
+            .iter()
+            .map(|(ip, named)| (ip.to_string(), *named))
+            .collect()
+    }
+
+    /// The addresses alone.
     fn found(config: &str) -> Vec<String> {
-        found_in(&format!(
-            "# configuration file /etc/nginx/nginx.conf:\n{config}\n"
-        ))
+        marked(config).into_iter().map(|(ip, _)| ip).collect()
     }
 
     /// The same of a whole dump.
     fn found_in(dump: &str) -> Vec<String> {
-        let found = WebAddresses::in_dump(dump, "a.test");
-        let ips = found.ips.keys().map(ToString::to_string);
-        ips.chain(found.hosts.into_keys()).collect()
+        let found = web_addresses(dump, "a.test", look_up).unwrap();
+        found.keys().map(ToString::to_string).collect()
     }
 
     #[test]
     fn an_address_of_a_block_that_names_the_site_is_marked() {
-        let marked = |config: &str| {
-            let dump = format!("# configuration file /x:\n{config}\n");
-            let found = WebAddresses::in_dump(&dump, "a.test");
-            let ips = found
-                .ips
-                .into_iter()
-                .map(|(ip, named)| (ip.to_string(), named));
-            ips.chain(found.hosts).collect::<Vec<_>>()
-        };
         let mark = |address: &str, named| (address.to_string(), named);
         // Whatever the order, and in any of several blocks.
         let config = "server { server_name b.test A.test; listen 10.0.0.5; }
             server { listen 80; server_name b.test; }
-            server { listen localhost; server_name a.test; }
+            server { listen web.example.com; server_name a.test; }
             server { listen 10.0.0.6; server_name *.test xa.test a.test.b; }
             server { listen 10.0.0.5; server_name c.test; }";
         let expected = [
             mark("10.0.0.5", true),
             mark("10.0.0.6", false),
+            mark("10.0.0.9", true),
             mark("127.0.0.1", false),
-            mark("localhost", true),
         ];
         assert_eq!(marked(config), expected);
         assert_eq!(
@@ -234,6 +245,27 @@ mod tests {
         // The names of another block do not count.
         let nested = "http { server_name a.test; server { listen 80; } }";
         assert_eq!(marked(nested), [mark("127.0.0.1", false)]);
+    }
+
+    /// Else only the block with the name would be asked, and never the wildcard's.
+    #[test]
+    fn a_wildcard_is_not_reached_where_a_host_name_leads() {
+        let site = "server { listen 80; server_name a.test; }";
+        for status in ["localhost:80", "127.1:80"] {
+            let v6 = (status == "localhost:80").then(|| ("::1".to_string(), false));
+            let expected: Vec<_> = [("127.0.0.1", false), ("127.0.0.2", true)]
+                .map(|(ip, named)| (ip.to_string(), named))
+                .into_iter()
+                .chain(v6)
+                .collect();
+            let config = format!("server {{ listen {status}; }} {site}");
+            assert_eq!(marked(&config), expected, "{status}");
+        }
+        // Also a wildcard.
+        assert_eq!(found("server { listen 0:80; }"), ["127.0.0.1"]);
+        let unknown = "# configuration file /x:\nserver { listen no.test; }\n";
+        let error = web_addresses(unknown, "a.test", look_up).unwrap_err();
+        assert_eq!(error, "no.test is unknown");
     }
 
     #[test]
@@ -258,9 +290,8 @@ mod tests {
             ("[2001:DB8::1]:80", "2001:db8::1"),
             ("[::1]", "::1"),
             // Names.
-            ("localhost:80", "localhost"),
-            ("localhost", "localhost"),
-            ("Web.example.com:443 ssl", "web.example.com"),
+            ("127.1:80", "127.0.0.1"),
+            ("Web.example.com:443 ssl", "10.0.0.9"),
             // Port ranges (nginx 1.15.10).
             ("75-85", "127.0.0.1"),
             ("10.0.0.5:400-500", "10.0.0.5"),
