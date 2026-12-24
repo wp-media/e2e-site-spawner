@@ -18,8 +18,8 @@ use nix::sys::signal::Signal;
 
 use spawn_env::*;
 use support::{
-    CHALLENGE_PARENT, CHALLENGE_ROOT, WithoutChallengeDir, e2e_image_or_skip, fake_acme_or_skip,
-    reload_completely, root_test_lock, wait_for_pending_reloads,
+    CHALLENGE_PARENT, CHALLENGE_ROOT, WithoutChallengeDir, challenge_tokens, e2e_image_or_skip,
+    fake_acme_or_skip, reload_completely, root_test_lock, wait_for_pending_reloads,
 };
 
 /// [`e2e_image_or_skip`] and [`fake_acme_or_skip`].
@@ -254,6 +254,27 @@ fn an_address_that_does_not_serve_the_directory_refuses_the_site_as_root() {
     assert_moved(&site, &new);
 }
 
+/// Removes on drop the files that a killed e2sp has left for the CA outside the sites:
+/// those that were not there before. Nothing else does, and later tests look for them.
+struct LeftTokens(Vec<String>);
+
+impl LeftTokens {
+    /// Notes what is there now.
+    fn since_now() -> Self {
+        Self(challenge_tokens(CHALLENGE_ROOT))
+    }
+}
+
+impl Drop for LeftTokens {
+    fn drop(&mut self) {
+        let now = challenge_tokens(CHALLENGE_ROOT).into_iter();
+        for token in now.filter(|token| !self.0.contains(token)) {
+            let path = format!("{CHALLENGE_ROOT}/.well-known/acme-challenge/{token}");
+            support::remove_test_path(&path);
+        }
+    }
+}
+
 /// Killed at every program that runs once the config has changed: renewals work, also
 /// after a reload by somebody else, and a repeat finishes the site.
 #[test]
@@ -263,6 +284,7 @@ fn a_killed_move_can_renew_and_is_finished_by_a_repeat_as_root() {
     if !may_run("a_killed_move_can_renew_and_is_finished_by_a_repeat_as_root") {
         return;
     }
+    let _tokens = LeftTokens::since_now();
     let site = Site::fresh("migrate-killed.e2sp.test");
     let new = respawn_legacy_https(&site);
     let hang = "{ : >\"$dir/hangs\"; exec sleep 600; }";
