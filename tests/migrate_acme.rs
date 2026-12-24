@@ -475,7 +475,8 @@ fn an_edited_config_moves_once_it_has_the_lines_as_root() {
     std::fs::write(config_of(&site), &by_hand).unwrap();
     let out = migrate(&site, 0);
     assert!(out.contains("(1 changed, "), "{out}");
-    assert!(out.contains("written or edited by hand"), "{out}");
+    // Both blocks have the lines, so nobody is told to add them.
+    assert!(!out.contains('⚠'), "{out}");
     assert_eq!(config(&site), by_hand);
     assert_eq!(webroot_of(&site).as_deref(), Some(CHALLENGE_ROOT));
 }
@@ -714,6 +715,138 @@ fn a_deactivated_site_without_a_proof_stays_as_root() {
     }
     migrate(&site, 0);
     activate(&site);
+    assert_moved(&site, &new);
+}
+
+/// Every line that e2sp takes for harmless (`nginx::harmless`), in both blocks of a
+/// deactivated site and around them: the site moves, and nginx serves the token.
+#[test]
+#[ignore]
+fn harmless_lines_let_the_ca_through_as_root() {
+    let _root = root_test_lock();
+    if !may_run("harmless_lines_let_the_ca_through_as_root") {
+        return;
+    }
+    // Before the site, so that nginx still finds it when that is removed.
+    let dhparam = tempfile::NamedTempFile::new().unwrap();
+    let site = Site::fresh("migrate-harmless.e2sp.test");
+    let new = respawn_legacy_https(&site);
+    let ssl = format!("{}/{}", NoSslParent::PATH, site.0);
+    let made = Command::new("openssl")
+        .args(["dhparam", "-dsaparam", "-out"])
+        .args([dhparam.path().to_str().unwrap(), "2048"])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    // The lines as a person copies them from a new config.
+    let start = new.find("   # Serve ACME challenges").unwrap();
+    let locations = &new[start..new.find("   # WordPress front controller").unwrap()];
+    let others = "location ~ /\\. { deny all; }\n\
+         location / { deny all; location ~ . { return 403; } }\n\
+         location @down { return 503; }\n";
+    let block = |listen: &str| {
+        let lines = include_str!("support/harmless/server.conf")
+            .replace("!{{listen}}!", listen)
+            .replace("!{{site_name}}!", site.0)
+            .replace("!{{ssl_path}}!", &ssl)
+            .replace("!{{dhparam}}!", dhparam.path().to_str().unwrap());
+        format!("server {{\n{lines}\n{locations}\n{others}}}\n")
+    };
+    let marker = new.lines().next().unwrap();
+    let around = include_str!("support/harmless/around.conf");
+    let config = format!("{marker}\n{around}\n{}{}", block("80"), block("443 ssl"));
+    deactivate_with(&site, &config);
+
+    let out = migrate(&site, 0);
+    assert!(out.contains("(1 changed, "), "{out}");
+    assert_eq!(std::fs::read_to_string(off(&site)).unwrap(), config);
+    assert_eq!(webroot_of(&site).as_deref(), Some(CHALLENGE_ROOT));
+    activate(&site);
+    // The status alone is no proof: the `error_page` of the lines has 200.
+    let path = ".well-known/acme-challenge/token";
+    let token = TestFile::create(format!("{CHALLENGE_ROOT}/{path}"), "the key");
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o644);
+    std::fs::set_permissions(&token.0, mode).unwrap();
+    for (scheme, port) in [("http", 80), ("https", 443)] {
+        let address = format!("{}:{port}:127.0.0.1", site.0);
+        let url = format!("{scheme}://{}/{path}", site.0);
+        // As the CA does it, and with everything packed that can be.
+        for options in [&[][..], &["--compressed"][..]] {
+            let mut curl = Command::new("curl");
+            curl.args(["-ksS", "--resolve", &address, &url]);
+            let out = curl.args(options).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "the key", "{out:?}");
+        }
+    }
+}
+
+/// A rule for the whole block that the CA only gets past because another location lifts
+/// it, or because the token is in the site directory: the new location would inherit it.
+/// The real acme.sh in the same cases: `test_pebble_migration_refuses_a_deactivated_site_
+/// with_a_rule_for_all_as_root`.
+#[test]
+#[ignore]
+fn a_rule_for_the_whole_block_refuses_a_deactivated_site_as_root() {
+    let _root = root_test_lock();
+    if !may_run("a_rule_for_the_whole_block_refuses_a_deactivated_site_as_root") {
+        return;
+    }
+    let site = Site::fresh("migrate-rule.e2sp.test");
+    let new = respawn_legacy_https(&site);
+    let old = legacy_https_config_of(&site);
+    for (rule, named) in [
+        (
+            "if (!-f $request_filename) { return 404; }",
+            "`if (!-f $request_filename)`",
+        ),
+        (
+            "if (!-e $request_filename) { return 404; }",
+            "`if (!-e $request_filename)`",
+        ),
+        ("deny all;", "`deny all`"),
+        ("satisfy any; auth_basic QA; deny all;", "`satisfy any`"),
+        ("limit_rate 1;", "`limit_rate 1`"),
+    ] {
+        let config = old
+            .replacen(
+                "    listen 443 ssl http2;",
+                &format!("    listen 443 ssl http2;\n    {rule}"),
+                1,
+            )
+            .replacen(
+                "\n    location / {",
+                "\n    location / {\n        allow all; auth_basic off; limit_rate 0;",
+                1,
+            );
+        deactivate_with(&site, &config);
+        let out = migrate(&site, 1);
+        assert!(out.contains(named), "{out}");
+        assert!(out.contains("sudo e2sp activate "), "{out}");
+        assert_eq!(std::fs::read_to_string(off(&site)).unwrap(), config);
+        assert_eq!(webroot_of(&site), Some(root_of(&site)));
+        activate(&site);
+        assert_eq!(answers_to_ca(&site), ["200", "200"], "{rule}");
+    }
+    // The same for a rule in another file, for all sites. One that nothing lifts, or that
+    // only `location = /robots.txt` does, is in nobody's way: it counts today as well.
+    let lifting = old.replacen(
+        "\n    location / {",
+        "\n    location / {\n        allow all;",
+        1,
+    );
+    for (config, is_moved) in [(&lifting, false), (&old, true)] {
+        deactivate_with(&site, config);
+        let rule = OtherConfig::load("deny all;\n");
+        let out = migrate(&site, if is_moved { 0 } else { 1 });
+        assert_eq!(out.contains("line for all sites"), !is_moved, "{out}");
+        assert_eq!(
+            webroot_of(&site) == Some(root_of(&site)),
+            !is_moved,
+            "{out}"
+        );
+        drop(rule);
+        activate(&site);
+    }
     assert_moved(&site, &new);
 }
 

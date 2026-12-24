@@ -24,6 +24,9 @@ pub mod conf_scan;
 /// Which configs use a directory that is to be removed.
 pub mod dir_use;
 
+/// Which directives do not change what e2sp's locations for ACME challenges answer.
+mod harmless;
+
 /// Whether e2sp's HTTPS block in a site config is active (parsed, not
 /// searched).
 pub mod https_block;

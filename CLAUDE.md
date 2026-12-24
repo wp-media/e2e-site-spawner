@@ -75,6 +75,7 @@ src/
 │   ├── config.rs            # NginxConfig, NginxProtocol, config generation & `nginx -t`
 │   ├── challenge.rs         # where a config looks for ACME tokens: old / new / unknown text, replace and exact undo (pure)
 │   ├── challenge_proof.rs   # does the text of a config alone prove that renewals work? For a site that nginx does not serve: every `server` block must (pure)
+│   ├── harmless.rs          # for that: the list of directives that cannot keep a token from the CA; all others refuse (pure)
 │   ├── conf_scan.rs         # cross-site checks: shared DB names, letter-case variants, `nginx -T` dump / path references
 │   ├── dir_use.rs           # which configs use a directory (nginx -T, conf.d): before one is removed, or a person is told to
 │   ├── includes.rs          # `nginx -T` as nginx reads it: each file where it is `include`d (pure)
@@ -142,6 +143,7 @@ tests/
 ├── golden/json/{spawn,delete,toggle,update,migrate}/ # whole documents and their logs; regenerate like golden/human
 ├── golden/human/            # golden files; regenerate, never edit by hand (docker/README.md)
 └── support/
+    ├── harmless/            # every directive that nginx::harmless accepts: the real nginx is tried with them, so a new one goes in here, too
     ├── legacy/              # nginx templates of e2sp 0.1.x / early 0.2.0, as they were; never edit
     ├── json.rs              # strict reader of the --json document
     ├── mod.rs               # root-test safety gates, shared with unit tests (crate::test_support)
@@ -394,9 +396,9 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 1632 unit + 76 integration + 38 golden + 244 JSON + 27 README + 18 closed-site + 18 migrate-acme + 33 e2e-shard
-pass; 419 are `#[ignore]`d (58 unit + 163 integration + 33 golden + 122 JSON + 7 README + 16 closed-site + 20 migrate-acme: root / Nginx / MySQL / WP-CLI /
-network / acme.sh), all green in the Docker e2e stack on both databases (the 23
+**zero warnings**. `cargo test --locked`: 1651 unit + 76 integration + 38 golden + 244 JSON + 27 README + 18 closed-site + 18 migrate-acme + 33 e2e-shard
+pass; 422 are `#[ignore]`d (58 unit + 164 integration + 33 golden + 122 JSON + 7 README + 16 closed-site + 22 migrate-acme: root / Nginx / MySQL / WP-CLI /
+network / acme.sh), all green in the Docker e2e stack on both databases (the 24
 `test_pebble_*` ones in its Pebble leg, skipped elsewhere).
 **Keep it green — do not introduce new fmt/clippy violations, test failures, or
 rustdoc warnings.**

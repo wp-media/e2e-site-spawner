@@ -181,12 +181,12 @@ Undo order: unregister, then take the locations back.
 
 Every site that e2sp manages, or the named one, sorted, under the host lock. At the start `nginx -t`, the directory, and a proven reload: if one fails, no site is touched. Then per site:
 
-1. Registrations with the site directory (trailing `/` allowed) are to be moved. None, DNS, a path outside `/var/www`: `unchanged`, the path is told; another one below it: `failed` ([P5.2](#p52-deactivated-sites-check-at-the-end-done)). The site directory in another form (a list, other quotes), or a name in `Le_Domain`/`Le_Alt` that nginx cannot be asked for (`*.x`): `failed`, the rest is done.
+1. Registrations with the site directory (also as `//`, `/./` or with a trailing `/`) are to be moved; one with the new directory, spelled in whatever way, needs the new config, too. None, DNS, a path outside `/var/www`: `unchanged`, the path is told; another one below it: `failed` ([P5.2](#p52-deactivated-sites-check-at-the-end-done)). The site directory in another form (a list, other quotes), or a name in `Le_Domain`/`Le_Alt` that nginx cannot be asked for (`*.x`): `failed`, the rest is done.
 2. `with_locations` to `migrated()`, if that changes the text; `nginx -t`; proven reload. The reload also if only the registration is old: the text may not be loaded.
 3. `check_served_to_ca` for every name of the certificates, without patience: after the proof no old worker answers.
 4. Rewrite `Le_Webroot`, always last.
 
-`unchanged` for a moved site needs a successful step 3. **Warned** whenever `has_tls` is true and HTTPS is not `New`, also if the site works.
+`unchanged` for a moved site needs a successful step 3. **Warned** whenever a `server` block with TLS does not have the lines (`any_tls_block_lacks_locations`), also if the site works.
 
 What each end leaves (unit test each, root test or real acme.sh where marked *; the model test `no_path_breaks_a_renewal` checks every combination of failures and a kill between any two steps):
 
@@ -227,8 +227,13 @@ A deactivated site moves only if text proves everything, as neither `nginx -t` n
 
 1. **Every `server` block** in it has e2sp's two locations, compared as parsed directives, and nothing else about that path (`nginx::challenge_proof`, pure).
 2. No `include` but the two of the template, no Lua: text that is not seen.
-3. Every block has every name of the certificate, and no `rewrite` or `return` before the location leads elsewhere than to the same path of these names.
-4. Nothing else may serve the site now (`challenge_check::who_serves_deactivated`): no config uses the site directory (`dir_use`, deactivated ones too), and no block that answers for its names has a `SiteTie`. It may renew the site today, without the new directory.
+3. Every block has every name of the certificate, and no `rewrite` or `return` before the location leads elsewhere than to the same path of these names (`$request_uri`, `$uri`, or `$1` of a regular expression for the whole path).
+4. <a id="harmless"></a>**Every other line of a block, and around the blocks, is on the list of `nginx::harmless`.** The new location inherits it; the location that answered before may have lifted it for itself. Reproduced with the real acme.sh, renewed before a move and failed after it: `if (!-f $request_filename) { return 404; }`; `deny all;` or `auth_basic` with `satisfy any` in the HTTPS block and `allow all;` in `location /`.
+   - The list has what is certain from nginx's documentation; the rest, also what e2sp does not know, refuses with the line. A root test has nginx serve a token with every listed directive (nginx 1.26; 1.24 by hand).
+   - An `if` counts only if its condition has nothing but variables of the request (no file test, no `$request_filename`, no variable of somebody's own), and it only sets such values, returns, or redirects as in rule 3. Not if an `error_page` is there for the code it returns: that may look into the site.
+   - What is inside of other locations cannot take the request away: `^~` keeps regular expressions out, nested ones are only looked for in the location that nginx has picked, and an exact or longer path is refused by rule 1.
+5. No rule for all sites (`http` in the files that nginx loads) that is not on the list is lifted by a location of the site (`lifted_rule_for_all_sites`): reproduced with `auth_basic` in `conf.d` and `auth_basic off;` in `location /`. One that nothing lifts refused the CA before, too.
+6. Nothing else may serve the site now (`challenge_check::who_serves_deactivated`): no config uses the site directory (`dir_use`, deactivated ones too), and no block that answers for its names has a `SiteTie`. It may renew the site today, without the new directory.
 
 | Stops at | Left behind | Renewal once active | e2sp does |
 |---|---|---|---|
@@ -246,15 +251,16 @@ A deactivated site moves only if text proves everything, as neither `nginx -t` n
 Other than planned, because the code or the core rule says so:
 
 - **Blocks are compared one by one, not by e2sp's markers** (planned: `ChallengeLocations` and `has_tls`). The marker does not tell of a second block without TLS, nor of one before it. So lines that a person has added are a proof, too, comments or not. `any_tls_block_lacks_locations` also closes that gap in the warning for active sites.
+- **New: a list of what does no harm instead of what does** (rule 4, after the audit of P5.2): nobody can name every directive that refuses a request.
 - **New: redirects and names** (rule 3). `return 301 https://other…` in the text would have been taken for proven.
-- **New: blocks with a variable** (rule 4): `root /var/www/html/$host` serves a deactivated site, and `dir_users` cannot see it (root test).
+- **New: blocks with a variable** (rule 6): `root /var/www/html/$host` serves a deactivated site, and `dir_users` cannot see it (root test).
 - **Both `.conf` and `.conf.deactivated`:** the active one counts, as for every command, and moves by nginx's answer: refusing would leave the site exposed. No command can activate the other one while the first is there; a warning names it if its lines are not current. If the active one is not e2sp's, the name is no site: nothing moves, and the scan tells its registration.
 - **Temporary file of a deactivated config** is named after `<site>.conf`, so that `delete` finds what a killed run left.
-- **Not seen:** a foreign webroot that leads below `/var/www` by a symlink.
+- **Not seen:** a foreign webroot that leads below `/var/www` by a symlink. An old line that acme.sh writes back after the check at the end, which for the last or only site comes right after its move: renewals work, but expose the site until the next run. An `error_page` for all sites (in `nginx.conf`) that sends what an `if` of the site returns to a location that looks into the site directory.
 
 Added after the audit of P5.1 (each reproduced, root test):
 
-- **A site's registration with another path below `/var/www`** (`/var/www/html`, another site's directory, a list): `failed`, `challenge_dir_exposed`, with the line to set (`Registered::misplaced`); it was "nothing to change". Another spelling of the site directory (`//`, `/./`) is the site directory (`Webroot::of`), for `--ssl`, too; `..` is not, as a symlink can lead elsewhere.
+- **A site's registration with another path below `/var/www`** (`/var/www/html`, another site's directory, a list): `failed`, `challenge_dir_exposed`, with the line to set (`Registered::misplaced`); it was "nothing to change". Another spelling of the site directory (`//`, `/./`) is the site directory (`Webroot::of`), and one of the new directory is the new directory, for `--ssl`, too; `..` is not, as a symlink can lead elsewhere, and is told as it is written.
 - **A certificate that names another site of e2sp** whose config is still old: the message says to move that one first. No second round in the same run: it would print a failure and then a success for one site.
 
 ### P6: JSON, warnings, docs (done)

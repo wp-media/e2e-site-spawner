@@ -788,11 +788,15 @@ fn removed_registration_matches(conf: &str, site_name: &str, site_root: &str) ->
 }
 
 /// Whether the domain conf `conf` has, as `Le_Webroot`, one of the two directories
-/// in which a config of e2sp's looks for tokens: the site's own or
+/// in which a config of e2sp's looks for tokens, however it is spelled: the site's own or
 /// [`ACME_CHALLENGE_ROOT`]. Any other belongs to somebody else's setup (pure).
 fn is_webroot_of_site(conf: &str, site_root: &str) -> bool {
-    acme_conf::webroot(conf)
-        .is_some_and(|webroot| webroot == site_root || webroot == ACME_CHALLENGE_ROOT)
+    let is_served = |webroot| {
+        [site_root, ACME_CHALLENGE_ROOT]
+            .iter()
+            .any(|dir| acme_conf::is_spelling_of(webroot, dir))
+    };
+    acme_conf::webroot(conf).is_some_and(is_served)
 }
 
 /// Restores a removed acme.sh registration: `<domain>.conf.removed` becomes
@@ -2347,6 +2351,18 @@ mod tests {
             decide_cert_dir_state(&facts, "example.com", TEST_WEBROOT),
             AcmeCertificateState::Restorable
         );
+    }
+
+    /// acme.sh writes into the same directory.
+    #[test]
+    fn test_decide_cert_dir_state_restores_registration_in_another_spelling() {
+        let outside = format!("{ACME_CHALLENGE_ROOT}/");
+        for webroot in [&*outside, &TEST_WEBROOT.replacen('/', "//", 1)] {
+            let conf = REMOVED_CONF.replace(TEST_WEBROOT, webroot);
+            let facts = unregistered_facts(Some(&conf));
+            let state = decide_cert_dir_state(&facts, "example.com", TEST_WEBROOT);
+            assert_eq!(state, AcmeCertificateState::Restorable, "{webroot}");
+        }
     }
 
     #[test]

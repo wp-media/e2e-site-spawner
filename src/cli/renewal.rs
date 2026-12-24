@@ -27,7 +27,7 @@ use crate::cli::migrate::registered::writes_into_open_dir;
 use crate::cli::outcome::WarningCode;
 use crate::constants::{ACME_CHALLENGE_ROOT, CHALLENGE_LIVE_TIMEOUT};
 use crate::nginx::challenge::{ChallengeLocations, lines_to_add};
-use crate::nginx::conf_scan::{config_references_path, normalize_config_path};
+use crate::nginx::conf_scan::config_references_path;
 use crate::nginx::config::NginxConfig;
 use crate::nginx::reload_proof::reload_nginx_proven;
 use crate::utils::acme_conf;
@@ -278,7 +278,7 @@ enum Proof {
 /// Where acme.sh puts the challenge files of a registration, seen from its site.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Webroot<'a> {
-    /// [`ACME_CHALLENGE_ROOT`].
+    /// [`ACME_CHALLENGE_ROOT`], maybe in another spelling, which works as well.
     Outside,
     /// The site directory, in the form that e2sp can change; its value, which may be
     /// another spelling of the path.
@@ -302,22 +302,16 @@ impl<'a> Webroot<'a> {
     /// * `site_root` - The site directory.
     pub(super) fn of(conf: &'a str, site_root: &str) -> Self {
         match acme_conf::webroot(conf) {
-            Some(ACME_CHALLENGE_ROOT) => Self::Outside,
-            Some(webroot) if is_spelling_of(webroot, site_root) => Self::InSite(webroot),
+            Some(webroot) if acme_conf::is_spelling_of(webroot, ACME_CHALLENGE_ROOT) => {
+                Self::Outside
+            }
+            Some(webroot) if acme_conf::is_spelling_of(webroot, site_root) => Self::InSite(webroot),
             _ if names_site_directory(conf, site_root) => Self::InSiteOtherwise,
             _ if acme_conf::lacks_validation(conf) => Self::Missing,
             Some(webroot) if webroot.starts_with('/') => Self::Foreign(webroot),
             _ => Self::NoDirectory,
         }
     }
-}
-
-/// Whether `path` is `dir` (absolute, in its shortest spelling), maybe with `//`, `/./`
-/// or a `/` at the end (pure). Not with `..`, which a symlink can lead elsewhere.
-fn is_spelling_of(path: &str, dir: &str) -> bool {
-    path.starts_with('/')
-        && !path.split('/').any(|level| level == "..")
-        && normalize_config_path(path, "/").as_deref() == Some(dir)
 }
 
 /// [`settle_renewals`] on the file `conf`.
@@ -532,6 +526,16 @@ mod tests {
         let inside = format!("{SITE}/");
         for (value, expected) in [
             (ACME_CHALLENGE_ROOT, Webroot::Outside),
+            ("/var/lib/e2sp/acme/", Webroot::Outside),
+            ("/var/lib//e2sp/./acme", Webroot::Outside),
+            (
+                "/var/lib/e2sp/x/../acme",
+                Webroot::Foreign("/var/lib/e2sp/x/../acme"),
+            ),
+            (
+                "/var/lib/e2sp/acme/x",
+                Webroot::Foreign("/var/lib/e2sp/acme/x"),
+            ),
             (&*inside, Webroot::InSite(&inside)),
             (
                 "/var/www//html/./a.test",

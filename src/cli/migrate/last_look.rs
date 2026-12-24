@@ -2,12 +2,15 @@
 //!
 //! - **Again:** acme.sh has no lock. If its cron renews a site at the moment in which
 //!   e2sp changes its record, it writes its old line back. So all records are read once
-//!   more, long after that moment.
+//!   more. For a site that others followed, that is some time later; for the last or only
+//!   one it is right away. An old line that comes back after that is not seen: renewals
+//!   work, but write into the site directory again, until the next run finds it.
 //! - **Foreign:** a certificate that acme.sh renews for a domain that is no site of e2sp,
 //!   e.g. of a hand-written config, can write into the same open directories. e2sp does
 //!   not know what serves it, so it only tells.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use super::registered::{Registered, open_dir, writes_into_open_dir};
@@ -97,27 +100,27 @@ fn exposed_again(site: &str, found: &Registered) -> Vec<String> {
 /// * `cert_home` - acme.sh's certificate home.
 /// * `sites` - Every site that e2sp manages.
 pub(super) fn warn_about_foreign(cert_home: &Path, sites: &[&str]) {
+    let open_dir = open_dir().display();
     let warn = |conf: &Path, text: String| {
         diag::warn(WarningCode::ChallengeDirExposed, Some(conf), &text);
     };
-    match foreign_confs(cert_home, sites) {
-        Ok(found) => {
-            for Foreign { domain, conf } in found {
-                let text = format!(
-                    "⚠ '{domain}' is no site that e2sp manages, but acme.sh writes the challenge files for its certificate below '{}', where local users may redirect them ('{}'). e2sp leaves it as it is: give it a webroot that only root can change.",
-                    open_dir().display(),
-                    conf.display()
-                );
-                warn(&conf, text);
-            }
-        }
-        Err(why) => warn(
-            cert_home,
-            format!(
-                "⚠ e2sp could not check whether acme.sh writes into '{}' for other domains: {why}",
-                open_dir().display()
-            ),
-        ),
+    let Found {
+        foreign,
+        unreadable,
+    } = foreign_confs(cert_home, sites);
+    for Foreign { domain, conf } in foreign {
+        let text = format!(
+            "⚠ '{domain}' is no site that e2sp manages, but acme.sh writes the challenge files for its certificate below '{open_dir}', where local users may redirect them ('{}'). e2sp leaves it as it is: give it a webroot that only root can change.",
+            conf.display()
+        );
+        warn(&conf, text);
+    }
+    for (path, e) in unreadable {
+        let text = format!(
+            "⚠ e2sp could not check whether acme.sh writes into '{open_dir}' for other domains: '{}' cannot be read: {e}",
+            path.display()
+        );
+        warn(&path, text);
     }
 }
 
@@ -130,27 +133,37 @@ struct Foreign {
     conf: PathBuf,
 }
 
-/// The registrations that [`warn_about_foreign`] is about, sorted.
-///
-/// # Errors
-///
-/// The home, or a domain conf in it, cannot be read.
-fn foreign_confs(cert_home: &Path, sites: &[&str]) -> Result<Vec<Foreign>, String> {
-    let unreadable = |path: &Path, e| format!("'{}' cannot be read: {e}", path.display());
-    let dirs = registered_domains(cert_home).map_err(|e| unreadable(cert_home, e))?;
-    let mut found = Vec::new();
-    for dir in dirs {
-        if sites.contains(&dir.site_name.as_str()) {
-            continue;
-        }
+/// What [`warn_about_foreign`] is about, each sorted.
+#[derive(Debug, Default)]
+struct Found {
+    /// The registrations that write below `/var/www`.
+    foreign: Vec<Foreign>,
+    /// The domain confs, or the home, that cannot be read, and why. One hides nothing of
+    /// the others.
+    unreadable: Vec<(PathBuf, io::Error)>,
+}
+
+/// Looks through acme.sh's certificate home. For the arguments see
+/// [`warn_about_foreign`].
+fn foreign_confs(cert_home: &Path, sites: &[&str]) -> Found {
+    let mut found = Found::default();
+    let dirs = registered_domains(cert_home).unwrap_or_else(|e| {
+        found.unreadable.push((cert_home.to_path_buf(), e));
+        Vec::new()
+    });
+    let is_foreign = |dir: &AcmeDir| !sites.contains(&dir.site_name.as_str());
+    for dir in dirs.into_iter().filter(is_foreign) {
         let conf = dir.conf();
-        let text = fs::read(&conf).map_err(|e| unreadable(&conf, e))?;
-        if writes_into_open_dir(&String::from_utf8_lossy(&text)) {
-            let domain = dir.site_name;
-            found.push(Foreign { domain, conf });
+        match fs::read(&conf) {
+            Err(e) => found.unreadable.push((conf, e)),
+            Ok(text) if writes_into_open_dir(&String::from_utf8_lossy(&text)) => {
+                let domain = dir.site_name;
+                found.foreign.push(Foreign { domain, conf });
+            }
+            Ok(_) => {}
         }
     }
-    Ok(found)
+    found
 }
 
 #[cfg(test)]
@@ -357,7 +370,9 @@ mod tests {
             foreign("b.test_ecc", "b.test"),
             foreign("c.test", "c.test"),
         ];
-        assert_eq!(foreign_confs(home.path(), &["a.test"]).unwrap(), expected);
+        let found = foreign_confs(home.path(), &["a.test"]);
+        assert_eq!(found.foreign, expected);
+        assert!(found.unreadable.is_empty());
 
         take();
         warn_about_foreign(home.path(), &["a.test"]);
@@ -365,5 +380,38 @@ mod tests {
         warn_about_foreign(&home.path().join("none"), &[]);
         let unknown = format!("{:?}", take());
         assert!(unknown.contains("could not check"), "{unknown}");
+    }
+
+    /// The others are told all the same.
+    #[test]
+    fn a_record_that_cannot_be_read_hides_no_other() {
+        let open = webroot("/var/www");
+        let home = home(&[
+            ("a.test", "a.test", &open),
+            ("b.test", "b.test", ""),
+            ("c.test", "c.test", &open),
+            ("d.test", "d.test", ""),
+        ]);
+        // A regular file that nobody can read from its start, not even root.
+        for domain in ["b.test", "d.test"] {
+            let conf = home.path().join(domain).join(format!("{domain}.conf"));
+            fs::remove_file(&conf).unwrap();
+            std::os::unix::fs::symlink("/proc/self/mem", conf).unwrap();
+        }
+        take();
+        warn_about_foreign(home.path(), &[]);
+        let told: Vec<_> = take()
+            .iter()
+            .map(|warning| format!("{warning:?}"))
+            .collect();
+        for (text, expected) in told.iter().zip([
+            "'a.test' is no site",
+            "'c.test' is no site",
+            "b.test.conf' cannot be read",
+            "d.test.conf' cannot be read",
+        ]) {
+            assert!(text.contains(expected), "{text}");
+        }
+        assert_eq!(told.len(), 4);
     }
 }
