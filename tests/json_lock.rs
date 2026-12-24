@@ -684,14 +684,17 @@ fn every_command_works_under_the_lock_as_root() {
     assert_unregistered(&site);
 }
 
-/// Fills `pipe`, whose other users do not write now, so that the next write to
-/// it blocks.
+/// What [`fill`] writes. e2sp prints no NUL, whatever a random password holds.
+const FILLING: u8 = b'\0';
+
+/// Fills `pipe` with [`FILLING`], so that the next write to it blocks. Its other
+/// users do not write now.
 fn fill(mut pipe: &std::io::PipeWriter) {
     use nix::fcntl::{FcntlArg, OFlag, fcntl};
     fcntl(pipe, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).unwrap();
     // Single bytes at the end: a larger write needs room for all of it.
     for chunk in [4096, 1] {
-        while pipe.write(&vec![b'x'; chunk]).is_ok() {}
+        while pipe.write(&vec![FILLING; chunk]).is_ok() {}
     }
     fcntl(pipe, FcntlArg::F_SETFL(OFlag::empty())).unwrap();
 }
@@ -729,7 +732,7 @@ fn the_login_is_printed_without_the_lock_as_root() {
     assert!(next.status.success(), "{next:?}");
     assert!(blocked, "it did not wait for its reader");
     assert!(run.child.wait().unwrap().success(), "{}", run.log());
-    let after_filling = printed.rsplit_once("xx").unwrap().1;
+    let after_filling = printed.rsplit_once(char::from(FILLING)).unwrap().1;
     assert!(after_filling.contains("\n  Password: "), "{after_filling}");
 }
 

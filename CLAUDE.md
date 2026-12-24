@@ -329,7 +329,7 @@ All new code MUST be tested and MUST NOT break existing passing tests.
   run before every release). The last one runs the acme.sh tests with the real
   acme.sh against Pebble (image `ACME=pebble`, runner `--acme pebble`): run it
   when you touch `utils::ssl` or `utils::acme_bin`. The database jobs split the
-  tests over 3 containers (`docker/run-shards.sh`, also usable locally); it fails
+  tests over 4 containers (`docker/run-shards.sh`, also usable locally); it fails
   if any test ran in none, and new tests or binaries need no change there.
   Use it for root tests by default; they must pass on both databases (run both
   when you touch `utils::db`).
@@ -370,7 +370,7 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 1421 unit + 73 integration + 37 golden + 201 JSON + 27 README + 33 e2e-shard
+**zero warnings**. `cargo test --locked`: 1426 unit + 73 integration + 37 golden + 201 JSON + 27 README + 33 e2e-shard
 pass; 328 are `#[ignore]`d (54 unit + 143 integration + 32 golden + 93 JSON + 6 README: root / Nginx / MySQL / WP-CLI /
 network / acme.sh), all green in the Docker e2e stack on both databases (the 15
 `test_pebble_*` ones in its Pebble leg, skipped elsewhere).

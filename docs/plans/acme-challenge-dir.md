@@ -97,10 +97,14 @@ No caller yet. What later phases use:
 
 - `utils::challenge_dir::ensure_challenge_dir() -> io::Result<SafeDir>`: creates what is missing (`0755` under any umask), changes nothing that exists, returns the open `acme-challenge` directory. The error names the refused level (symlink, foreign owner, writable for others, or closed to nginx: then with the `chmod` to run). Every level from `/` on is checked, so a symlinked `/var` or `/var/lib` is refused, too.
 - `utils::challenge_probe::check_challenge_served(&dir, &Target { name, scheme, address }, patience)`. `dir` can also be the `acme-challenge` of a site (P5, step 4). `patience`: `CHALLENGE_LIVE_TIMEOUT` (10 s) after a reload, else zero.
-  - **Time:** success takes 1 s per name and address (5 right answers in a row, a new file each time), a failure `patience` plus at most 10 s. Old workers answered for up to 0.22 s after a reload (300 HTTPS sites). An nginx that takes more than a second to load its config could still fool it.
-  - `ProbeFailure { cause, url }` prints as one clean sentence (`Display`), `url` is raw. `ProbeCause`: `NoConnection`, `TimedOut`, `TooManyRedirects`, `Tls`, `Status`, `WrongContent`, `Other`; `NoFile` and `NoCurl` say nothing about nginx.
+  - **Time:** success normally takes 1 s (5 right answers in a row, a new file each time). Whatever the answers are, one call ends within `patience` + 11 s: no request starts later than `patience` + 5 s, and one takes at most 6 s (2 s more if something keeps a killed `curl`'s output open). A host that needs up to 1 s per answer passes.
+  - **Reloads:** old workers normally answer for up to 0.22 s after one (300 HTTPS sites), but 3 s with slow DNS, and for good if it fails after `nginx -s reload` exited 0. The probe cannot see that: see [P5](#p5-e2sp-migrate-acme-site_name).
+  - **False "not served":** `limit_req` with about 1 request/s and no burst answers the second request with 503. The site stays as it is.
+  - **Asked from this host:** `allow`/`deny`, `geo` and `satisfy any` may treat the CA differently. A name without a block of its own is answered by a neighbour's, and all new sites share the directory: served, too.
+  - `ProbeFailure { cause, url }` prints as one clean sentence (`Display`), `url` is raw. `ProbeCause`: `NoConnection`, `TimedOut`, `TooSlow` (right, but not 5 in time; no `url`), `TooManyRedirects`, `Tls`, `Status`, `WrongContent`, `Other`; `NoFile` and `NoCurl` say nothing about nginx.
   - Redirects reach only ports 80 and 443 of `address`, for every host; at most 5 (Let's Encrypt: 10, same ports). Not checked: where the DNS really sends the CA.
 - **Success proves that the directory is served now, not by what.** The site's PHP runs as nginx's user and can read the file; a symlink in the site to the new directory works as well (root test). So for an `Unknown` config a local user can fake it and later take it away: the renewal then fails. They could always break it, as the site directory is theirs to replace. Where the text can prove it (`ChallengeLocations`), the text decides.
+- <a id="addresses"></a>**Which addresses to probe (P3-P5):** 127.0.0.1 and every address with a `listen` for port 80 **or 443** in `nginx -T` (`[::1]` for `[::]`). Reproduced: port 80 redirects, e2sp's block has `listen 443`, a hand-written one for the same name `listen <server IP>:443` with the old location: 127.0.0.1 is served, the server's address gives 404. Skip an address where port 80 accepts no TCP connection: the CA cannot start there. If none is left: not served.
 - A killed run leaves a file of 43 random characters, like the token of a killed acme.sh.
 
 ### P3: new webroot of `spawn --ssl` (done)
@@ -136,7 +140,8 @@ What later phases use:
 **Goal:** the config serves the new directory before acme.sh uses it.
 
 0. **Switch from P3:** `SslHost::issue` (`cli/update/ssl.rs`) passes `ACME_CHALLENGE_ROOT` instead of the site directory, after `ensure_challenge_dir`. Then `keep_out_of_unserved_directory` (`utils::ssl`) has no use: remove it with its test. `settle_renewals` once the final reload worked, and only if this run made the HTTPS block: one that is reused with the site directory keeps that until then. It may also have the new one already (the undo below covers both). Texts that say `update --ssl` uses the site: README (SSL requirements, leftovers), `json-output.md` (leftover 2), `SiteState`, `ACME_CHALLENGE_ROOT`; README's "From" of the two warnings. Tests: those that call `assert_renewable_registration` with `site.root()`, `test_pebble_interrupted_issue_leaves_token_as_root`, `test_challenge_update_of_old_config_uses_the_site_as_root` (then: gets the new locations), golden files of `update` with "The webroot path".
-1. In `update_with_ssl`, before `issue` (which may also only restore a registration, without any validation): port 80 block `Old` → `with_locations`, `nginx -t`, reload, probe. `Unknown` → go on only if the probe works, else refuse with `lines_to_add`; nothing changed.
+   **Open from P3:** `settle_renewals` probes 127.0.0.1 only. Give it [all addresses](#addresses), with the function that step 1 needs anyway, else a reused registration can move although one address does not serve the new directory.
+1. In `update_with_ssl`, before `issue` (which may also only restore a registration, without any validation): port 80 block `Old` → `with_locations`, `nginx -t`, reload, probe on [all addresses](#addresses). `Unknown` → go on only if every probe works, else refuse with `lines_to_add`; nothing changed.
 2. Undo after a later failure of the step. Decide by the `AcmeRollbackAction`, not by the `bool` of `release_acme_registration`, which is `true` for "kept", too:
 
    | Registration | Locations | State |
@@ -164,13 +169,17 @@ What later phases use:
 
 **Goal:** every managed site, active or deactivated (or the named one), is moved. Under the host lock. If `nginx -t` fails at the start: nothing is done.
 
-At the start also a quiet reload (`cli::catch_up`): nginx may run an older config than the one on the disk, and then a probe or "nothing to do" says nothing about later.
+At the start also a quiet reload (`cli::catch_up`): nginx may run an older config than the one on the disk. **Exit 0 does not prove that it was loaded:** if a port cannot be bound, `nginx -t` passes, `nginx -s reload` returns 0, and the old config keeps running (reproduced: a port in use; the only `listen 80` changed to `listen <IP>:80`). So:
+
+- **Proof of a reload: new worker processes.** The master (`/run/nginx.pid`) must have a child that was not there before the reload; without one it kept its old config (reproduced). Wait up to `CHALLENGE_LIVE_TIMEOUT`, also at the start. None there: nothing is done, "nginx did not load its configuration, see its error log". None after step 3: like a failed reload.
+- **Text says what is on the disk, a probe what runs: an active site needs both.** `Old` text cannot pass wrongly after step 3 (an old config still running gives 404: refused). `New` text can, without a probe: renewals fail until nginx loads it. So never `unchanged`, and never step 5, without a successful probe.
+- **Time:** the first probe after a reload has patience `CHALLENGE_LIVE_TIMEOUT`, all others zero, so one takes at most 21 s and 11 s. After step 3 the first failure ends the site. No probe starts more than 300 s after the site began: then it is handled like a failed probe. Check at compile time that `HOST_LOCK_WAIT` covers 1200 s (below) + 300 s + 23 s + 5 `NGINX_TIMEOUT` (`-T`, twice `-t` and reload).
 
 Per site:
-1. Registrations `<site>` and `<site>_ecc` (cron renews both). None → `unchanged`. Webroot already new → `unchanged` only if the config is new **and** (`has_tls` is false or HTTPS is `New`), or else if the probe works; if not, go on with 3 (e.g. an old config from a backup). Never `unchanged` for a deactivated site whose text does not prove it (below): `failed`, with the lines.
+1. Registrations `<site>` and `<site>_ecc` (cron renews both). None → `unchanged`. Webroot already new → `unchanged` if the probe of step 4 works; if not, go on with 3 (e.g. an old config from a backup), or, if the text is `New` already: `failed`, nginx does not serve what is on the disk. Never `unchanged` for a deactivated site whose text does not prove it (below): `failed`, with the lines.
 2. The webroot must be the site root (trailing `/` allowed). DNS mode, a list, another path → left alone, reported.
 3. `with_locations` to `migrated()`, `nginx -t`, reload.
-4. Probe every name in `Le_Domain` and `Le_Alt`: over HTTP, redirects followed, on 127.0.0.1 **and on every address with a `listen` for port 80 in `nginx -T`** (a block for the server's own address answers the CA, but not 127.0.0.1; `[::]` if the name has an AAAA record). For the addresses other than 127.0.0.1 only what was served before must be served after: before step 3, probe with a file in the site (`safe_dir`).
+4. Probe every name in `Le_Domain` and `Le_Alt`: over HTTP, redirects followed, on [all addresses](#addresses) (IPv6 only if the name has an AAAA record). For the addresses other than 127.0.0.1 only what was served before must be served after: before step 3, probe with a file in the site (`safe_dir`).
 5. Rewrite `Le_Webroot`. **Always last.** Then the warning `challenge_dir_exposed` of P3 can name this command as the way out; now it names only the cause.
 
 - **Edited config:** probe works → step 5; else nothing changes, print `lines_to_add`.
