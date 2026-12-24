@@ -1,17 +1,17 @@
 # Plan: ACME challenges outside the sites
 
-**Status (2026-12-24):** P1-P4 done. P5 and P6 open. One question [waits for the user](#open-question).
+**Status (2026-12-24):** P1-P4 and P5.1 done. P5.2 and P6 open. One question [waits for the user](#open-question).
 
 ## TLDR
 
 - **The hole:** the real acme.sh runs as root and writes its HTTP-01 token by path into `<site root>/.well-known/acme-challenge`. Site roots are `0777`, so any local user or site PHP can redirect that write. Reproduced: a root-only file became world-readable for good, and root created and deleted a file in a root-only directory.
 - **The fix:** acme.sh writes to the root-owned `/var/lib/e2sp/acme`. nginx looks there first and **falls back to the site directory**, so a site whose config is new but whose registration is old still renews.
-- **Existing sites** need a migration of nginx config and acme.sh registration, without a new certificate: `e2sp migrate-acme`. **Until it has run they stay exposed**, deactivated ones too.
-- Six small phases. P3 and P4 are released together.
+- **Existing sites** need a migration of nginx config and acme.sh registration, without a new certificate: `e2sp migrate-acme`. **Until it has run they stay exposed**. It moves active sites; deactivated ones wait for P5.2.
+- Small phases. P3, P4 and P5 are released together.
 
 ## Open question
 
-Explicit command `e2sp migrate-acme`, run once after the upgrade, or automatic migration of all sites by the first run of the new e2sp? **Recommended: the command.** Automatic cannot be forgotten, but a command for one site would then change the configs of others. Blocks P5 and P6 only.
+Explicit command `e2sp migrate-acme`, run once after the upgrade, or automatic migration of all sites by the first run of the new e2sp? **Recommended: the command.** Automatic cannot be forgotten, but a command for one site would then change the configs of others. The command is built (P5.1); automatic would only call `cli::migrate::migrate_acme`. Blocks only the upgrade step of P6.
 
 ## Facts (by experiment)
 
@@ -63,13 +63,16 @@ Real acme.sh 3.1.8 with Pebble in the e2e image, unless another version is named
 | config new, registration old | renewal works, site still exposed |
 | HTTPS block without the locations, reached through a redirect | worked with the site as webroot, **404 with the new one**. `nginx -t` cannot see it (reproduced on a deactivated site) |
 | site deactivated | renewal fails, but root still writes into the site: exposed |
+| a port of the new config is in use | `nginx -t` passes, `nginx -s reload` exits 0; the master tries five times, 2.5 s, writes `still could not bind()` into its error log and keeps its old workers |
+| `/run/nginx.pid` is missing | `nginx -t` makes an empty one; `nginx -s reload` exits 1 |
 
 **Old config text:** the challenge lines (HTTP) and the insertion point (HTTPS) are the same in every template of the git history (from `53c53a1` on, so in 0.1.0-0.1.2 and early builds of 0.2.0); only the markers and the PHP socket changed. So exact text matching covers every unedited site.
 
 ## Rules
 
 - `/var/lib/e2sp`, `acme`, `.well-known`, `acme-challenge`: `root:root` `0755`. `/var/lib` must be a real root-owned directory, not group/world-writable. A symlink or foreign owner is refused, never repaired. `delete` and rollback keep the directory (shared).
-- **Never an old config with a new registration**, not even after a failure: the renewal would fail weeks later, and nothing says so (one known gap: `settle_left_over` in P4). So: config first, registration last; undo in reverse; if the registration cannot be taken back, the new locations stay.
+- **Never an old config with a new registration**, not even after a failure: the renewal would fail weeks later, and nothing says so. So: config first, registration last; undo in reverse; if the registration cannot be taken back, the new locations stay.
+- **Loaded, not only written.** Before a registration changes, the reload is proven ([how](#proof)): a site can make an old config look right by a symlink.
 - **Served before, so served after.** The registration changes only once e2sp has seen, or can prove from the text, that every server block of the site that may answer the CA serves the new directory (what it cannot see: [addresses](#addresses)).
 - Exact text or nothing: an edited config is never changed.
 - A token left by a killed acme.sh stays there for good: public and tiny, documented, no cleanup code.
@@ -84,8 +87,9 @@ Every phase ends with the validation suite of `CLAUDE.md` green, root tests on M
 | P2 directory and probe: **done** | - | P1 | S | medium |
 | P3 new webroot of `spawn --ssl`: **done** | P1, P2 | - | M | medium |
 | P4 `update --ssl` on old http-only sites: **done** | P3 | - | M | high |
-| P5 `migrate-acme` | P4, user | - | M | high |
-| P6 JSON, warning, docs | P4, P5 | - | S | low |
+| P5.1 `migrate-acme`, active sites: **done** | P4 | - | M | high |
+| P5.2 deactivated sites, check at the end | P5.1 | P6 | M | high |
+| P6 JSON, warning, docs | P5.1, user | P5.2 | S | low |
 
 Stack: no new dependency. Rust 1.100 std and the crates in `Cargo.toml`, nginx, `curl`, acme.sh.
 
@@ -113,9 +117,9 @@ New sites and new HTTPS blocks have the locations. What later phases use:
 What later phases use:
 
 - `utils::challenge_dir::ensure_challenge_dir() -> io::Result<SafeDir>`: creates what is missing (`0755` under any umask), changes nothing that exists, returns the open `acme-challenge` directory. The error names the refused level (symlink, foreign owner, writable for others, or closed to nginx: then with the `chmod` to run). Every level from `/` on is checked, so a symlinked `/var` or `/var/lib` is refused, too.
-- `utils::challenge_probe::check_challenge_served(&dir, &Target { name, scheme, address }, patience)`. `dir` can also be the `acme-challenge` of a site (P5, step 4). `patience`: `CHALLENGE_LIVE_TIMEOUT` (10 s) after a reload, else zero.
+- `utils::challenge_probe::check_challenge_served(&dir, &Target { name, scheme, address }, patience)`. `patience`: `CHALLENGE_LIVE_TIMEOUT` (10 s) after a reload, else zero.
   - **Time:** success normally takes 1 s (5 right answers in a row, a new file each time). Whatever the answers are, one call ends within `patience` + 11 s: no request starts later than `patience` + 5 s, and one takes at most 6 s (2 s more if something keeps a killed `curl`'s output open). A host that needs up to 1 s per answer passes.
-  - **Reloads:** old workers normally answer for up to 0.22 s after one (300 HTTPS sites), but 3 s with slow DNS, and for good if it fails after `nginx -s reload` exited 0. The probe cannot see that: see [P5](#p5-e2sp-migrate-acme-site_name).
+  - **Reloads:** old workers normally answer for up to 0.22 s after one (300 HTTPS sites), but 3 s with slow DNS, and for good if it fails after `nginx -s reload` exited 0. The probe cannot see that: see [P5.1](#proof).
   - **False "not served":** `limit_req` with about 1 request/s and no burst answers the second request with 503. The site stays as it is.
   - **Asked from this host:** `allow`/`deny`, `geo` and `satisfy any` may treat the CA differently. A name without a block of its own is answered by a neighbour's, and all new sites share the directory: served, too.
   - `ProbeFailure { cause, url }` prints as one clean sentence (`Display`), `url` is raw. `ProbeCause`: `NoConnection`, `TimedOut`, `TooSlow` (right, but not 5 in time; no `url`), `TooManyRedirects`, `Tls`, `Status`, `WrongContent`, `Other`; `NoFile` and `NoCurl` say nothing about nginx.
@@ -196,65 +200,87 @@ What later phases use:
 
 - `cli::update::challenge`: `serve_challenges`, `AddedLocations`. Undo order: unregister, then take the locations back.
 - `utils::challenge_check::check_served_to_ca(name, site_root, patience)`: the probe on [all addresses](#addresses), for active sites. Normally 1 s per address; no new address after `CHALLENGE_CHECK_TIMEOUT` (60 s), so at most 90 s, plus `nginx -T`. Measured: 50 addresses that serve the site take 54 s. `NotServed` says which of "only the site directory", "neither" and "cannot tell" it is; `Served::unless`: another block names the site and serves neither, or nobody can tell whose an address is.
-- `cli::renewal::settle_left_over(config)`: the same as `settle_renewals` for an `--ssl` that finds HTTPS live, so that a repeat finishes a run that was killed. Only if the text of **both** blocks is `New`, as an answer can be faked by the site; asks nginx only for a registration that has the site directory. An edited or older config is left to P5, without a word (P6, point 2).
+- `cli::renewal::settle_left_over(config)`: the same as `settle_renewals` for an `--ssl` that finds HTTPS live, so that a repeat finishes a run that was killed. Only if the text of **both** blocks is `New`, as an answer can be faked by the site; asks nginx only for a registration that has the site directory. An edited or older config is left to `migrate-acme`, without a word (P6, point 2).
 - `nginx::listen::WebServers`: `addresses()` of every `listen` for ports 80 and 443, anywhere, and the `tie(address, url)` of the block that answers. `/proc/net/tcp` cannot replace it: nginx binds one `0.0.0.0:80` for all.
-- **No proof of the reload here:** if nginx kept its old config, the probe gets a 404, and the change is taken back.
-  - **Known gap in `settle_left_over`, accepted until P5 has its proof of a reload:** there the text is `New` already, but `nginx -s reload` can return 0 and nginx go on with an older config (a port in use). If the site then also links its own `acme-challenge` to the new directory, the probe succeeds and the registration is moved: an old config with a new registration, against the [core rule](#rules). Renewals work as long as the link stays, or once nginx loads the file. P5 must use its proof here, too.
+- **No proof of the reload when acme.sh is to be asked:** if nginx kept its old config, the probe gets a 404, and the change is taken back. Before a registration *moves* (`settle_renewals`, `settle_left_over`) there is one (since P5.1, [how](#proof)): the text can be `New` and nginx run an older one, which a symlink of the site makes look right (root test; without the proof it moves).
 - **Order, because of takeovers:** nginx serves the site while it is made, and whoever finds a WordPress that nobody has installed becomes its administrator (reproduced: 10 of 10 while `settle_renewals` lay in between). So everything about nginx and acme.sh comes before the files of WordPress, in `spawn` and `update` (`--php`, `--ssl`, final reload, `settle_renewals`, `--wp`, `--setup`), and nothing that takes time between them and `core install`; root tests watch it (`e2sp_with_nothing_slow_before_setup`). After it comes nothing, either, or a kill loses the passwords.
   - The order alone did not close the gap (`update --wp --ssl --setup` was taken over 12 of 12 times); [`utils::wp_guard`](wp-auto-setup.md) does: with `--setup` WordPress answers no web request until it is installed. An old registration with neither directory served: `challenge_not_served`, not "work".
 - `legacy_config_of`, `respawn_legacy`, `load_config` (`tests/support/spawn_env.rs`).
 
-### P5: `e2sp migrate-acme [SITE_NAME]`
+### P5.1: `e2sp migrate-acme [SITE_NAME]`, active sites (done)
 
-**Goal:** every managed site, active or deactivated (or the named one), is moved. Under the host lock. If `nginx -t` fails at the start: nothing is done.
+Every site that e2sp manages, or the named one, sorted, under the host lock. At the start `nginx -t`, the directory, and a proven reload: if one fails, no site is touched. Then per site:
 
-At the start also a quiet reload (`cli::catch_up`): nginx may run an older config than the one on the disk. **Exit 0 does not prove that it was loaded:** if a port cannot be bound, `nginx -t` passes, `nginx -s reload` returns 0, and the old config keeps running (reproduced: a port in use; the only `listen 80` changed to `listen <IP>:80`). So:
+1. Registrations with the site directory (trailing `/` allowed) are to be moved. None, DNS, another path: `unchanged`, another path is told. The site directory in another form (a list, other quotes), or a name in `Le_Domain`/`Le_Alt` that nginx cannot be asked for (`*.x`): `failed`, the rest is done.
+2. `with_locations` to `migrated()`, if that changes the text; `nginx -t`; proven reload. The reload also if only the registration is old: the text may not be loaded.
+3. `check_served_to_ca` for every name of the certificates, without patience: after the proof no old worker answers.
+4. Rewrite `Le_Webroot`, always last.
 
-- **Proof of a reload: new worker processes** (also for `settle_left_over`, see the known gap in [P4](#p4-update---ssl-on-old-http-only-sites-done)). The master (`/run/nginx.pid`) must have a child that was not there before the reload; without one it kept its old config (reproduced). Wait up to `CHALLENGE_LIVE_TIMEOUT`, also at the start. None there: nothing is done, "nginx did not load its configuration, see its error log". None after step 3: like a failed reload.
-- **Text says what is on the disk, a probe what runs: an active site needs both.** `Old` text cannot pass wrongly after step 3 (an old config still running gives 404: refused). `New` text can, without a probe: renewals fail until nginx loads it. So never `unchanged`, and never step 5, without a successful probe.
-- **Time:** the first probe after a reload has patience `CHALLENGE_LIVE_TIMEOUT`, all others zero (`check_served_to_ca` takes it as an argument). One check asks every address: normally 1 s each, at most 90 s (`CHALLENGE_CHECK_TIMEOUT` + 30), plus `nginx -T` and the look-up of names in `listen` (60 s each). After step 3 the first failure ends the site. No check starts more than 300 s after the site began: then it is handled like a failed one. Check at compile time that `HOST_LOCK_WAIT` covers 1200 s (below) + 300 s + 90 s + 7 `NGINX_TIMEOUT` (`-T` and names, `-T` of `dir_users`, twice `-t` and reload).
+`unchanged` for a moved site needs a successful step 3. **Warned** whenever `has_tls` is true and HTTPS is not `New`, also if the site works.
 
-Per site:
-1. Registrations `<site>` and `<site>_ecc` (cron renews both; `ssl::registrations`). None → `unchanged`. Webroot already new → `unchanged` if the probe of step 4 works; if not, go on with 3 (e.g. an old config from a backup), or, if the text is `New` already: `failed`, nginx does not serve what is on the disk. Never `unchanged` for a deactivated site whose text does not prove it (below): `failed`, with the lines.
-2. The webroot must be the site root (trailing `/` allowed). DNS mode, a list, another path → left alone, reported.
-3. `with_locations` to `migrated()`, `nginx -t`, reload.
-4. Probe every name in `Le_Domain` and `Le_Alt`: over HTTP, redirects followed, on [all addresses](#addresses) (IPv6 only if the name has an AAAA record). Which of them count is decided by `check_served_to_ca`; no probe before step 3 is needed for that.
-5. Rewrite `Le_Webroot`. **Always last.** Then the warning `challenge_dir_exposed` of P3 can name this command as the way out; now it names only the cause.
-
-- **Edited config:** probe works → step 5; else nothing changes, print `lines_to_add`.
-- **Warn whenever `has_tls` is true and HTTPS is not `New`** (`Unknown`, or `None`: hand-written), also if the probe works: a redirect added later, or a proxy that comes over HTTPS, reaches a block without the locations. The warning has `lines_to_add`.
-- **Deactivated site:** no probe is possible, and neither `nginx -t` nor `activate` sees a missing location. Reproduced with the real acme.sh: old port 80 block + hand-made redirect + an `Unknown` or hand-written HTTPS block renewed before and got a 404 after. So change it only if the text proves everything; else leave config **and** registration, report "activate it, then run this again" (still exposed):
-  - port 80 is `Old` or `New`;
-  - every block with TLS is recognised: `https` is `New` after the change, or `None` with `has_tls` false. A hand-written block next to e2sp's counts: `https_block` needs a count of the `server` blocks with TLS;
-  - no `include` but the two of the template (its text is not seen);
-  - no other config uses the site directory (`dir_use::dir_users`): one that serves the name from there renews it today although the site is deactivated.
-- **At the end:** read every registration again (race with cron) and scan `/root/.acme.sh`: a webroot under `/var/www` of something e2sp does not manage gets a warning, no change.
-- One failure does not stop the others; exit 1 at the end. No new site after 1200 s (`HOST_LOCK_WAIT` is 2470 s; check at compile time); the rest is `skipped`.
+What each end leaves (unit test each, root test or real acme.sh where marked *; the model test `no_path_breaks_a_renewal` checks every combination of failures and a kill between any two steps):
 
 | Stops at | Left behind | Renewal | e2sp does |
 |---|---|---|---|
-| directory refused | nothing | as before | error, names it |
-| `nginx -t` | nothing | as before | restores the config |
-| reload | nothing | as before | restores, says nginx may not have loaded it |
-| probe | nothing | as before | restores, reloads, prints the lines |
-| killed after the config change | config new, registration old | works | next run finishes |
-| registration not writable | same | works | keeps the config, `failed` |
+| directory refused *, no proven reload at the start * | nothing | as before | error, no site is touched |
+| config not writable | nothing | as before | `failed` |
+| `nginx -t` * | nothing | as before | restores the config |
+| reload fails * or is not proven * | nothing | as before | restores, reloads |
+| probe *, more than 300 s | nothing | as before | restores, reloads, prints the lines |
+| the last three, and another registration of the site is moved already | config new | better than before | keeps the config: the old one would break that registration |
+| killed after the config change * | config new, registration old | works | next run finishes |
+| registration not writable * | same | works | keeps the config, `failed` |
 | killed during the rename | old or new file, never half | works | next run finishes |
-| deactivated, not proven by its text | nothing | as before | `failed`, "activate it first" |
-| cron overwrites the line | config new, registration old | works | end check: `failed`, run again |
+| edited config, or an HTTPS block by hand *, that does not serve the directory | nothing | as before | prints the lines |
+| deactivated * | nothing | as before | `failed`, "activate it, then run this again" |
+| cron overwrites the line | config new, registration old | works | nothing: next run (P5.2) |
 
 "Works" still means exposed.
 
-**Done when:** each row a stub can trigger is tested, and with the real acme.sh the attack before and after, without a race: symlinked `acme-challenge`, challenge hangs (`AcmeFault::StalledChallenge`), acme.sh killed. Before: the token is in the victim directory. After: it is untouched and a renewal works. The `chmod` race stays a manual experiment (a timing test would be flaky). Second run: all `unchanged`. Each of the four rules for deactivated sites, and an active site whose hand-written HTTPS block fails behind a redirect, with the real acme.sh: refused, and still renews.
+Other than planned, because the code or the core rule says so:
+
+- **Old config with a moved registration** (e.g. from a backup): replaced without asking nginx first, as the site can fake that answer; and never taken back but after a failed `nginx -t`.
+- **No look-up of AAAA records:** `check_served_to_ca` asks every address and decides which count (P4).
+- **No patience after a reload:** the proof is stronger, and a refused site ends 10 s earlier.
+- **The directory is checked once at the start**, not per site: it is the same for all.
+- **Sites with capital letters** in their name (from 0.1.x) are `failed` if they have a registration: no command acts on them.
+- The warning `challenge_dir_exposed` names the command.
+
+<a id="proof"></a>**Proof of a reload** (`nginx::reload_proof::reload_nginx_proven`): the master in `/run/nginx.pid` is idle (else a reload of somebody else, which has read an older text, would count); its serving workers are noted; `nginx -s reload`; then there is a new worker, and every old one has gone or renamed itself to `… is shutting down`. A new worker alone is no proof: one that crashed is replaced, with the old config. The master idle again without a new worker: not loaded, known at once (2.5 s for a port in use), else 10 s at most. Restarted meanwhile, no or a wrong pid file, `master_process off`: no proof, so nothing moves. Only `/proc` is read; no systemd.
+
+What later phases use:
+
+- `cli::migrate::migrate_acme(only)`: returns `Report::Migration { sites }` (`MigrationReport`: site, status, code, messages; serializable) also as a part of the error `migration_incomplete`. `state` is the greatest of all sites; `partial` as soon as one was moved.
+- `cli::migrate::steps` (pure): `Situation`, `Step`, `End`; `cli::migrate::site`: runs them on a `MigrationHost`; `cli::migrate::registered::Registered`: what the registrations ask for; `Kind` in `cli::migrate`: active, deactivated, capital letters.
+- `cli::renewal::Webroot::of`: whose a webroot is; `acme_conf::names`.
+- Time: no new site after 1200 s (`MIGRATION_TIMEOUT`), no further name after 300 s in a site; `HOST_LOCK_WAIT` is checked at compile time.
+- `respawn_legacy_https`, `make_legacy_https`, `OtherConfig` (`tests/support/spawn_env.rs`); `kill_stalled_renewal` (`tests/integration_tests.rs`): the attack without a race.
+
+### P5.2: deactivated sites, check at the end
+
+**Goal:** a deactivated site moves if its text proves enough, and nothing that is still exposed is overlooked. Now such a site is `failed` (`refuse_deactivated` in `cli::migrate`), also if it is moved already.
+
+1. **Deactivated site.** No probe is possible, and neither `nginx -t` nor `activate` sees a missing location. Reproduced with the real acme.sh: old port 80 block + hand-made redirect + an `Unknown` or hand-written HTTPS block renewed before and got a 404 after. So change it only if the text proves everything; else leave config **and** registration, "activate it, then run this again" (still exposed). All four:
+   - port 80 is `Old` or `New`;
+   - every block with TLS is recognised: `https` is `New` after the change, or `None` with `has_tls` false. A hand-written block next to e2sp's counts: `https_block` needs a count of the `server` blocks with TLS (then use it in `has_unknown_tls` of `migrate::site`, too);
+   - no `include` but the two of the template (its text is not seen);
+   - no other config uses the site directory (`dir_use::dir_users`): one that serves the name from there renews it today although the site is deactivated. The same if both `.conf` and `.conf.deactivated` exist.
+
+   Then: write the config, registration last. No `nginx -t` and no reload, as nginx does not load the file; exact text replacement, and `activate` runs `nginx -t` and undoes its rename. `overwrite_nginx_file` accepts only names that end with `.conf`: it needs the deactivated one as well. In `steps.rs` this is one more way through (`WriteConfig` → `MoveRegistrations`) with its own row in the model test. Moved already: `unchanged` if the four hold, else `failed` with the lines. If the registration cannot be written, the config stays.
+2. **At the end** read the registrations of every site of the run again: one that has the site directory once more (cron has renewed it at the same moment and written its old line back) is `failed`, "run this again".
+3. **Then scan acme.sh's home** (`ssl::acme_dirs` knows a custom one) for domain confs with a webroot below `/var/www` that belong to no site of e2sp: warning `challenge_dir_exposed`, `path` = the conf; no change, exit code as without it. Only without `SITE_NAME`.
+4. The time of 2 and 3 must fit into the compile-time check in `constants.rs` (reading files only: no acme.sh per site).
+
+**Done when:** each of the four rules has a unit test and one root test where it refuses; with the real acme.sh a deactivated site is moved, activated, and renews, also behind a redirect; the rewritten line is found (a stub that puts it back during the run); a foreign conf is told; the second run is all `unchanged`, deactivated sites included. README ("Deactivated site"), help and golden files follow.
 
 ### P6: JSON, warning, docs
 
 **Goal:** the migration cannot be overlooked, and scripts can run it.
 
-1. `--json`: `{"sites": [{"site", "status", "code", "messages"}]}`, sorted; `status` `changed`, `unchanged`, `failed`, `skipped`. New error code: `migration_incomplete` (`challenge_not_served` exists since P4, the warnings `challenge_dir_exposed` and `challenge_not_served`, `path` = the registration, since P3). Additions only.
-2. `update --ssl` on a site that has HTTPS: still "nothing to change", plus that warning if its registration is exposed (done for a site whose config is `New`: `settle_left_over`). `activate`: warn if the registration is new and the config does not prove that the new directory is served (the same function as in P5).
+1. `--json`: `{"sites": [{"site", "status", "code", "messages"}]}`, sorted; `status` `changed`, `unchanged`, `failed`, `skipped`. The command returns that already (P5.1), and `migration_incomplete` is in the code list. Left: `json_arg()` and its help block; take the command out of `json::WITHOUT_JSON` (`tests/support/json.rs`; a test fails until then) and the exception in `every_command_documents_its_json_output`; reader, contract and golden tests; the columns "From" and "no `--json` yet" in the README; the contract in `json-output.md`. Additions only.
+2. `update --ssl` on a site that has HTTPS: still "nothing to change", plus that warning if its registration is exposed (done for a site whose config is `New`: `settle_left_over`). `activate`: warn if the registration is new and the config does not prove that the new directory is served (the same function as in P5.2).
 3. `json-output.md`: the leftovers were corrected in P3 and P4.
-4. README: the command, **the upgrade step**, the directory, the leftover token, "an old config from a backup, or an HTTPS block written by hand: run `migrate-acme`, or add these lines"; no way back to an older e2sp after the migration (below). Close the open point in `wp-auto-setup.md`.
+4. README (the command is described since P5.1): **the upgrade step**, the leftover token, no way back to an older e2sp after the migration (below). Close the open point in `wp-auto-setup.md`.
 
 **Done when:** contract tests and README examples pass on both databases.
 
@@ -263,13 +289,13 @@ Per site:
 | Risk | Mitigation |
 |---|---|
 | Nobody runs the command | Upgrade step in README and release notes; warning in `update --ssl` |
-| e2sp edits a file of acme.sh | One line, exact match, atomic; five versions tested; read again at the end |
-| acme.sh writes the same file in the same instant | About a millisecond, no lock exists. End check; a lost renewal date only renews early |
+| e2sp edits a file of acme.sh | One line, exact match, atomic; five versions tested; read again at the end (P5.2) |
+| acme.sh writes the same file in the same instant | About a millisecond, no lock exists. End check (P5.2); a lost renewal date only renews early |
 | Hand-edited configs | Exact text or nothing; the probe decides |
 | nginx does not answer on 127.0.0.1:80 | Probe fails: registration unchanged, the message says so |
 | AppArmor or SELinux on the QA server (not checked) | The probe finds it before a registration changes |
 | Old config restored from a backup | README; `migrate-acme` repairs it |
-| **After the migration** an admin adds an HTTPS block and a redirect by hand: worked with the site as webroot, now a silent 404 | README with the lines; `migrate-acme` can be run again any time and finds it (step 1 probes) |
+| **After the migration** an admin adds an HTTPS block and a redirect by hand: worked with the site as webroot, now a silent 404 | README with the lines; `migrate-acme` can be run again any time and finds it (it asks nginx) |
 | An older e2sp is installed again after the migration: it writes old configs, and may reuse a registration with the new webroot | README and release notes: no downgrade; `migrate-acme` of the new version repairs it |
 | `/var/lib/e2sp` is removed: acme.sh creates it again, before 3.1.1 with cron's umask, so perhaps unreadable for nginx | Every `--ssl` and `migrate-acme` creates it; README: do not remove it |
 

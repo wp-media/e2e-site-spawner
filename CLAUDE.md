@@ -58,7 +58,9 @@ src/
 │   ├── update.rs            # update: check_update (changes nothing) → run_parts: PHP, SSL, final nginx result, WordPress, URL switch, setup; a record per part
 │   ├── update/              # php.rs, ssl.rs, wordpress.rs: the steps and their undo; challenge.rs: old config gets the challenge locations before acme.sh runs, and keeps them while a registration may need them; nginx.rs: final nginx result; failure.rs: error and `recovery` (pure); report.rs: `result` of --json, read from the disk
 │   ├── catch_up.rs          # nothing to change on the disk: check and reload nginx before saying so (delete, toggles, update)
-│   ├── renewal.rs           # after spawn/update --ssl, before WordPress is there: moves reused registrations out of the site once Nginx serves the outside directory, else a warning; a repeated --ssl does what a killed one did not
+│   ├── renewal.rs           # after spawn/update --ssl, before WordPress is there: moves reused registrations out of the site once Nginx has loaded the config (proven) and serves the outside directory, else a warning; a repeated --ssl does what a killed one did not
+│   ├── migrate.rs           # migrate-acme: sites from an older e2sp, one or all: which ones, time, summary; deactivated ones are refused
+│   ├── migrate/             # steps.rs: what comes next and what a failure leads to (pure; a model test covers every path and kill); site.rs: runs the steps for an active site; registered.rs: what its acme.sh registrations ask for
 │   ├── recovery.rs          # what a failed spawn leaves: `state`, `recovery` commands (`update` shares them), rollback report (pure)
 │   ├── https_urls.rs        # update --ssl beyond the certificate: already-on-https no-op, WordPress URLs to https, resume, messages
 │   ├── spawn_checks.rs      # spawn preflight: existing SSL dir / database, DB name length (nothing changed)
@@ -69,6 +71,7 @@ src/
 │   └── update_steps.rs      # update sub-steps and Records: outcome, code, state, lines of every part (pure data shared by update, https_urls and setup/update)
 ├── nginx/
 │   ├── command.rs           # run_nginx: every nginx command, bounded in time and output
+│   ├── reload_proof.rs      # reload_nginx_proven: exit 0 of a reload proves nothing; new workers, and no old one that serves, do
 │   ├── config.rs            # NginxConfig, NginxProtocol, config generation & `nginx -t`
 │   ├── challenge.rs         # where a config looks for ACME tokens: old / new / unknown text, replace and exact undo (pure)
 │   ├── conf_scan.rs         # cross-site checks: shared DB names, letter-case variants, `nginx -T` dump / path references
@@ -130,6 +133,7 @@ tests/
 ├── closed_site.rs           # #[ignore] root: with --setup nobody but e2sp can install the new WordPress, also after a kill or a failure
 ├── json_lock.rs             # host lock and --wait (+ #[ignore] root cases)
 ├── json_toggle.rs           # activate / deactivate --json: every ending (+ #[ignore] root cases)
+├── migrate_acme.rs          # migrate-acme: every ending a stub can cause, SIGKILL between the steps, not loaded configs (#[ignore] root)
 ├── json_update.rs           # update --json: every kind of ending, logins of --setup, recovery run as given (+ #[ignore] root cases)
 ├── readme_examples.rs       # README guide for --json: its JSON and shell examples (+ #[ignore] root: every branch), all codes and commands named
 ├── golden/json/codes.txt    # every published --json code, append only
@@ -175,6 +179,9 @@ outside the sites (open phases): `docs/plans/acme-challenge-dir.md`.
   `is_managed_by_this_tool()` directly: classification fails closed (symlink,
   non-regular, unreadable or marker-less → `Unmanaged`), so hand-written or
   third-party configs are never touched.
+- **A reload is a request, not a fact.** `nginx -s reload` exits 0 also if Nginx keeps its
+  old configuration. Before anything relies on the new one for good (a registration of
+  acme.sh moves out of the site), call `nginx::reload_proof::reload_nginx_proven()`.
 - **No success without a reload.** A command that finds nothing to change
   reloads Nginx quietly (`cli::catch_up`) before it reports success: an earlier
   run may have been killed before its reload.
@@ -385,9 +392,9 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 1542 unit + 74 integration + 38 golden + 205 JSON + 27 README + 18 closed-site + 33 e2e-shard
-pass; 381 are `#[ignore]`d (56 unit + 158 integration + 32 golden + 113 JSON + 6 README + 16 closed-site: root / Nginx / MySQL / WP-CLI /
-network / acme.sh), all green in the Docker e2e stack on both databases (the 19
+**zero warnings**. `cargo test --locked`: 1588 unit + 75 integration + 38 golden + 206 JSON + 27 README + 18 closed-site + 18 migrate-acme + 33 e2e-shard
+pass; 400 are `#[ignore]`d (57 unit + 161 integration + 33 golden + 113 JSON + 6 README + 16 closed-site + 14 migrate-acme: root / Nginx / MySQL / WP-CLI /
+network / acme.sh), all green in the Docker e2e stack on both databases (the 21
 `test_pebble_*` ones in its Pebble leg, skipped elsewhere).
 **Keep it green — do not introduce new fmt/clippy violations, test failures, or
 rustdoc warnings.**
