@@ -1384,6 +1384,29 @@ pub fn database_exists(db_name: &str, conn: Option<&mut Conn>) -> Result<bool, D
     }
 }
 
+/// Whether the database `db_name` holds nothing: no table, view, routine or event (a
+/// trigger needs a table). A missing database counts as empty.
+///
+/// # Arguments
+///
+/// * `db_name` - The database name.
+///
+/// # Errors
+///
+/// See [`database_exists`].
+pub fn database_is_empty(db_name: &str) -> Result<bool, DbError> {
+    validate_db_name(db_name)?;
+    let query = "SELECT (SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = ?) \
+         + (SELECT COUNT(*) FROM INFORMATION_SCHEMA.ROUTINES WHERE ROUTINE_SCHEMA = ?) \
+         + (SELECT COUNT(*) FROM INFORMATION_SCHEMA.EVENTS WHERE EVENT_SCHEMA = ?)";
+    let mut conn = create_connection(&DbConfig::default())?;
+    let found: Option<u64> =
+        run_bounded(&mut conn, &DbLimits::PRODUCTION, TimeoutHint::None, |c| {
+            c.exec_first(query, (db_name, db_name, db_name))
+        })?;
+    Ok(found == Some(0))
+}
+
 /// Whether `INFORMATION_SCHEMA.SCHEMATA` lists `db_name` (no validation).
 ///
 /// # Arguments

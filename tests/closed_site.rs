@@ -944,10 +944,19 @@ fn database_of_a_killed_setup_has_a_way_out_as_root() {
     let args = ["update", site.0, "--wp", "--setup"];
     kill_before_the_config(&site, &args);
     let _database = Database::create("wp_closed_db_e2sp_test");
+    // Not if there is anything in it: then nobody knows whose it is.
+    assert!(Database::sql(
+        "CREATE VIEW wp_closed_db_e2sp_test.x AS SELECT 1"
+    ));
+    let out = e2sp(&args);
+    let text = log(&out);
+    assert!(text.contains("A person must look first"), "{text}");
+    assert!(!text.contains("DROP"), "{text}");
+    assert!(Database::sql("DROP VIEW wp_closed_db_e2sp_test.x"));
     let out = e2sp(&args);
     assert_eq!(out.status.code(), Some(1));
     let text = log(&out);
-    assert!(text.contains("Look inside first."), "{text}");
+    assert!(text.contains("the database is empty"), "{text}");
     let (_, statement) = text.split_once("e2sp command again: DROP").unwrap();
     let statement = format!("DROP{}", statement.lines().next().unwrap());
     assert_eq!(statement, "DROP DATABASE `wp_closed_db_e2sp_test`;");

@@ -23,6 +23,8 @@ pub(super) trait WordpressHost {
     fn check_root(&self, root: &str) -> Result<(), FileCreationError>;
     /// See [`db::database_exists`].
     fn database_exists(&self, db_name: &str) -> Result<bool, DbError>;
+    /// See [`db::database_is_empty`].
+    fn database_is_empty(&self, db_name: &str) -> Result<bool, DbError>;
     /// See [`sites::put_wordpress_in_site_directory`].
     fn install_files(&self, root: &str, url: &DownloadUrl) -> Result<(), FileCreationError>;
     /// See [`db::create_wordpress_database`].
@@ -47,6 +49,10 @@ impl WordpressHost for NewWordpress {
 
     fn database_exists(&self, db_name: &str) -> Result<bool, DbError> {
         db::database_exists(db_name, None)
+    }
+
+    fn database_is_empty(&self, db_name: &str) -> Result<bool, DbError> {
+        db::database_is_empty(db_name)
     }
 
     fn install_files(&self, root: &str, url: &DownloadUrl) -> Result<(), FileCreationError> {
@@ -160,7 +166,9 @@ fn check_wordpress_fits(
             ));
             error_line("  This may indicate a previous WordPress installation.");
             let advice = if is_closed(Path::new(root)) {
-                interrupted_advice(&db_name, &wp_configs_naming_db(SITES_PATH, &db_name))
+                let is_empty = host.database_is_empty(&db_name).unwrap_or(false);
+                let maybe_used_by = wp_configs_naming_db(SITES_PATH, &db_name);
+                interrupted_advice(&db_name, is_empty, &maybe_used_by)
             } else {
                 vec!["  Please check and clean up any existing database if needed.".to_string()]
             };
@@ -176,14 +184,19 @@ fn check_wordpress_fits(
 }
 
 /// What to do about the database of a site that is still closed (pure): most likely e2sp
-/// was killed right after it had made the database. That is not proven, so how to drop
-/// it is only told if no `wp-config.php` was found that may use it.
+/// was killed right after it had made the database, which is empty then. How to drop it is
+/// only told if it is, and if no `wp-config.php` was found that may use it.
 ///
 /// # Arguments
 ///
 /// * `db_name` - The database.
+/// * `is_empty` - It is proven to hold nothing ([`db::database_is_empty`]).
 /// * `maybe_used_by` - From [`wp_configs_naming_db`].
-fn interrupted_advice(db_name: &str, maybe_used_by: &[String]) -> Vec<String> {
+fn interrupted_advice(db_name: &str, is_empty: bool, maybe_used_by: &[String]) -> Vec<String> {
+    if !is_empty {
+        let line = "  A person must look first: it holds data, or e2sp cannot tell, so it is not what an interrupted --setup leaves.";
+        return vec![line.to_string()];
+    }
     if !maybe_used_by.is_empty() {
         let files = maybe_used_by.join(", ");
         return vec![format!(
@@ -191,7 +204,7 @@ fn interrupted_advice(db_name: &str, maybe_used_by: &[String]) -> Vec<String> {
         )];
     }
     vec![
-        "  Probably an interrupted --setup has left it: the site is still closed, and no wp-config.php was found that names it. Look inside first."
+        "  Probably an interrupted --setup has left it: the site is still closed, the database is empty, and no wp-config.php was found that names it."
             .to_string(),
         format!(
             "  If nobody needs it, drop only it as MySQL root, then run the same e2sp command again: DROP DATABASE `{db_name}`;"
@@ -574,6 +587,10 @@ mod tests {
             Ok(self.fails == Part::DatabaseTaken)
         }
 
+        fn database_is_empty(&self, _: &str) -> Result<bool, DbError> {
+            Err(no_server())
+        }
+
         fn install_files(&self, _: &str, _: &DownloadUrl) -> Result<(), FileCreationError> {
             if self.fails == Part::Files {
                 self.calls.borrow_mut().push("files");
@@ -735,11 +752,15 @@ mod tests {
     /// The command only if nobody seems to use the database, and never as proven unused.
     #[test]
     fn a_database_that_an_interrupted_setup_left_has_a_way_out() {
-        let free = interrupted_advice("wp_x_com", &[]).join("\n");
-        assert!(free.contains("Look inside first."), "{free}");
+        let free = interrupted_advice("wp_x_com", true, &[]).join("\n");
+        assert!(free.contains("the database is empty"), "{free}");
         assert!(free.ends_with(": DROP DATABASE `wp_x_com`;"), "{free}");
-        let used = interrupted_advice("wp_x_com", &["/a".into(), "/b".into()]).join("\n");
+        let used = interrupted_advice("wp_x_com", true, &["/a".into(), "/b".into()]);
+        let used = used.join("\n");
         assert!(used.ends_with("cannot be read: /a, /b") && !used.contains("DROP"));
+        let full = interrupted_advice("wp_x_com", false, &[]).join("\n");
+        assert!(full.contains("A person must look first"), "{full}");
+        assert!(!full.contains("DROP"), "{full}");
     }
 
     /// PHP has to be restarted: the site directory is fine.
