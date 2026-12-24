@@ -53,6 +53,9 @@ const PROGRAM: &str = "PROGRAM";
 /// `table_type` of a real table, in contrast to a view or a sequence.
 const BASE_TABLE: &str = "BASE TABLE";
 
+/// Not more users are looked up: more than one is wrong already ([`find_users`]).
+const MAX_USERS: usize = 5;
+
 /// Name of the options table, without the prefix.
 const OPTIONS: &str = "options";
 
@@ -185,6 +188,45 @@ pub fn find_unfinished(runner: &impl RunStep) -> Option<Unfinished> {
         database: listing.database,
         options_table,
     })
+}
+
+/// Somebody whom a WordPress knows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundUser {
+    /// The login; untrusted.
+    pub login: String,
+    /// There is a trace of use, which an installation does not leave: a session, an
+    /// application password, or the key for a new password. No proof of the opposite:
+    /// WordPress removes the session of somebody who logs out.
+    pub is_used: bool,
+}
+
+/// Who has an account in a WordPress that counts as installed. Only reads, and runs no
+/// plugin, theme or other code of WordPress.
+///
+/// # Arguments
+///
+/// * `runner` - Runs WP-CLI for the site.
+///
+/// # Returns
+///
+/// At most [`MAX_USERS`]; `None` if the database cannot be asked.
+pub fn find_users(runner: &impl RunStep) -> Option<Vec<FoundUser>> {
+    let prefix = table_prefix(runner)?;
+    let sql = format!(
+        "SELECT user_activation_key <> '' OR EXISTS(SELECT 1 FROM `{prefix}usermeta` WHERE user_id = `{prefix}users`.ID \
+         AND meta_key IN ('session_tokens', '_application_passwords')), user_login \
+         FROM `{prefix}users` ORDER BY ID LIMIT {MAX_USERS}"
+    );
+    let user = |line: &str| {
+        let (is_used, login) = line.split_once('\t')?;
+        Some(FoundUser {
+            login: login.to_string(),
+            // Whatever is not clear counts as used.
+            is_used: is_used != "0",
+        })
+    };
+    query(runner, &sql)?.lines().map(user).collect()
 }
 
 /// `wp db reset --yes`: drops the database and creates it again, empty.
@@ -493,5 +535,36 @@ mod tests {
         let step = reset_step();
         assert_eq!(step.args, ["db", "reset", "--yes", HOST_CLIENT_OPTIONS]);
         assert_eq!(step.stdin, None);
+    }
+
+    /// Anything unclear counts as used, and one bad line makes all of it worthless.
+    #[test]
+    fn users_are_listed_with_whether_they_were_used() {
+        let user = |login: &str, is_used| FoundUser {
+            login: login.into(),
+            is_used,
+        };
+        for (answer, users) in [
+            (Some(""), Some(vec![])),
+            (Some("0\ttest\n"), Some(vec![user("test", false)])),
+            (
+                Some("1\ttest\nNULL\ta\\tb\n0\t\n"),
+                Some(vec![
+                    user("test", true),
+                    user("a\\tb", true),
+                    user("", false),
+                ]),
+            ),
+            (Some("0\ttest\nWarning\n"), None),
+            (None, None),
+        ] {
+            let site = site(&[], answer);
+            assert_eq!(find_users(&site), users, "{answer:?}");
+            let asked = site.asked.borrow();
+            assert!(asked[0].contains(" FROM `wp_users` ORDER BY"), "{asked:?}");
+        }
+        let mut unknown = site(&[], Some(""));
+        unknown.prefix = Some("`\n");
+        assert_eq!(find_users(&unknown), None);
     }
 }

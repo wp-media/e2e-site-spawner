@@ -40,6 +40,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
 
+use colored::Colorize;
 use nix::unistd::{Group, User};
 
 use crate::constants::{
@@ -47,14 +48,17 @@ use crate::constants::{
     WP_CLI_PATH, WP_CLI_STATE_DIR,
 };
 use crate::utils::bounded_process::{self, Input, ProcError, exit_code, timed_out_message};
+use crate::utils::guard_probe::is_still_closed;
 use crate::utils::php::PhpVersion;
 use crate::utils::redact::hide_secrets;
 use crate::utils::safe_dir::open_dir_nofollow;
+use crate::utils::term::err;
 use crate::utils::trust::{
     FileFacts, FileKind, ROOT_UID, UntrustedDir, check_dir_trust, check_regular_file,
     first_untrusted_parent, trusted_parents,
 };
 use crate::utils::untrusted::{inline, quoted};
+use crate::utils::wp_guard;
 
 /// `PATH` given to the sandboxed process (no root-specific entries).
 const SANDBOX_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
@@ -434,6 +438,8 @@ pub struct WpCli {
     wp_path: PathBuf,
     /// WordPress root (`--path`).
     site_root: PathBuf,
+    /// PHP-FPM version of the site, if known.
+    fpm: Option<PhpVersion>,
 }
 
 /// Something that can run a [`WpCliStep`]; lets callers swap in a mock.
@@ -448,6 +454,21 @@ pub trait RunStep {
     ///
     /// Any [`WpCliError`].
     fn run(&self, step: &WpCliStep) -> Result<String, WpCliError>;
+
+    /// Lets visitors in. Called as soon as WordPress is installed; nothing to do for
+    /// a runner without a real site.
+    ///
+    /// # Errors
+    ///
+    /// Why the site is still closed.
+    fn open_site(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Whether the site is closed to visitors now ([`wp_guard::is_closed`]).
+    fn is_closed(&self) -> bool {
+        false
+    }
 }
 
 impl WpCli {
@@ -462,6 +483,7 @@ impl WpCli {
             php,
             wp_path: PathBuf::from(WP_CLI_PATH),
             site_root: site_root.to_path_buf(),
+            fpm: None,
         }
     }
 
@@ -473,7 +495,10 @@ impl WpCli {
     /// * `site_root` - WordPress root passed as `--path`.
     /// * `php` - The site's PHP-FPM version.
     pub fn for_site(site_root: &Path, php: PhpVersion) -> Self {
-        Self::new(site_root, select_php_cli(php, Path::new(PHP_CLI_DIR)))
+        Self {
+            fpm: Some(php),
+            ..Self::new(site_root, select_php_cli(php, Path::new(PHP_CLI_DIR)))
+        }
     }
 
     /// The PHP CLI choice, so the CLI layer can warn on
@@ -590,6 +615,33 @@ impl RunStep for WpCli {
     fn run(&self, step: &WpCliStep) -> Result<String, WpCliError> {
         WpCli::run(self, step)
     }
+
+    /// See [`wp_guard::open_site`]. Says so if PHP does not go along
+    /// ([`is_still_closed`]): that is no reason to fail, as WordPress is installed.
+    fn open_site(&self) -> Result<(), String> {
+        wp_guard::open_site(&self.site_root).map_err(|e| e.to_string())?;
+        if let Some(fpm) = self
+            .fpm
+            .filter(|fpm| is_still_closed(&self.site_root, *fpm))
+        {
+            err!("{}", still_closed_warning(fpm));
+        }
+        Ok(())
+    }
+
+    /// See [`wp_guard::is_closed`].
+    fn is_closed(&self) -> bool {
+        wp_guard::is_closed(&self.site_root)
+    }
+}
+
+/// The warning about a site that is open on the disk, but not for the PHP-FPM `fpm`
+/// (pure).
+fn still_closed_warning(fpm: PhpVersion) -> String {
+    format!(
+        "{} PHP-FPM {fpm} still answers for the site with 503: its OPcache keeps the wp-config.php that kept the site closed. Restart it: sudo systemctl restart php{fpm}-fpm",
+        "⚠".yellow()
+    )
 }
 
 /// Interprets the timezone check's stdout (pure).

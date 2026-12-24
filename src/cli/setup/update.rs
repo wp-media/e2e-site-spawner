@@ -23,26 +23,26 @@ use crate::constants::{NGINX_CONF_D_PATH, SITES_SSL_PATH};
 use crate::nginx::config::NginxConfig;
 use crate::nginx::https_block::HttpsBlock;
 use crate::utils::diag::{self, error_line};
+use crate::utils::guard_probe::wait_until_closed;
 use crate::utils::php::PhpVersion;
 use crate::utils::setup_profile::{NonAdminUser, SetupProfile};
 use crate::utils::term::err;
 use crate::utils::wp_cli::{RunStep, WpCli, WpCliStep};
+use crate::utils::wp_guard::has_wp_config;
 use crate::utils::wp_setup::{
     ADMIN_ROLE, Expectation, NonAdminState, Scheme, SetupStep, SiteUrl, SslOutcome, StepKind,
-    WpSetupError, complete_admin_steps, is_installed_before, plan_setup, restore_roles_step,
-    run_plan_tracking, set_non_admin_role_step, setup_scheme,
+    WpSetupError, complete_admin_steps, is_installed_before, plan_completion, plan_setup,
+    plan_setup_on, restore_roles_step, run_plan_tracking, set_non_admin_role_step, setup_scheme,
 };
+use crate::utils::wp_tables::find_users;
 
 use super::end::{EndedSetup, SetupEnd};
-use super::incomplete::{Target, refine};
+use super::incomplete::{Target, check_users, refine};
 use super::{
     LoginOutput, PreparedSetup, SetupCommand, announce_setup, non_admin_lines, password_text,
     prepare_setup, print_setup_done, print_setup_summary, role_line, setup_failure_lines,
     setup_summary_lines, update_setup_command,
 };
-
-/// File whose presence marks a WordPress site (created by `--wp`/`spawn`).
-const WP_CONFIG_FILE: &str = "wp-config.php";
 
 /// Message for a site without `wp-config.php`.
 const NOT_WORDPRESS: &str = "not a WordPress site (use --wp --setup)";
@@ -98,7 +98,7 @@ pub fn prepare_update_setup(
     wp_requested: bool,
 ) -> Result<PreparedSetup, CommandError> {
     let command = SetupCommand::Update;
-    let prepared = prepare_setup(profile, profile_name, site_name, site_root, php, command)?;
+    let mut prepared = prepare_setup(profile, profile_name, site_name, site_root, php, command)?;
     let has_config = has_wp_config(site_root);
     if target_check_needed(wp_requested, has_config) {
         // Only its secrets matter here, so any URL will do
@@ -108,8 +108,9 @@ pub fn prepare_update_setup(
             site_root,
             then: "run the same e2sp command again.",
         };
-        check_target(&prepared.cli, has_config, &plan, target)
+        let progress = check_target(&prepared, has_config, &plan, target)
             .map_err(|refusal| refusal.into_error(command))?;
+        prepared.interrupted = progress == Progress::Interrupted;
     }
     Ok(prepared)
 }
@@ -151,20 +152,6 @@ fn target_check_needed(wp_requested: bool, has_wp_config: bool) -> bool {
     !wp_requested || has_wp_config
 }
 
-/// Whether the site root holds `wp-config.php`.
-///
-/// # Arguments
-///
-/// * `site_root` - The site's root directory.
-///
-/// # Returns
-///
-/// `true` if `<site_root>/wp-config.php` exists (symlinks followed, like
-/// the `--wp` step's own check).
-pub(in crate::cli) fn has_wp_config(site_root: &Path) -> bool {
-    site_root.join(WP_CONFIG_FILE).exists()
-}
-
 /// Whether setup may run on a site (pure, D11).
 ///
 /// # Arguments
@@ -184,6 +171,39 @@ pub fn setup_precondition(has_wp_config: bool, installed: bool) -> Result<(), St
         return Err(ALREADY_INSTALLED.to_string());
     }
     Ok(())
+}
+
+/// How far WordPress is on a site on which setup may run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Progress {
+    /// Not installed.
+    New,
+    /// It counts as installed, but the site is still closed: an earlier setup was
+    /// interrupted, so parts may be missing. Nothing shows that anybody else has been in.
+    Interrupted,
+}
+
+/// Decides about a refused site by whether it is closed (pure).
+///
+/// # Arguments
+///
+/// * `checked` - From [`inspect_setup_target`].
+/// * `closed` - From [`RunStep::is_closed`].
+///
+/// # Errors
+///
+/// The refusal, unless it is an installed WordPress on a closed site.
+fn progress_of(
+    checked: Result<(), TargetRefusal>,
+    closed: bool,
+) -> Result<Progress, TargetRefusal> {
+    match checked {
+        Ok(()) => Ok(Progress::New),
+        Err(refusal) if closed && refusal.code == ErrorCode::WordpressAlreadyInstalled => {
+            Ok(Progress::Interrupted)
+        }
+        Err(refusal) => Err(refusal),
+    }
 }
 
 /// Applies [`setup_precondition`], asking WP-CLI only when there is a config.
@@ -222,27 +242,39 @@ fn inspect_setup_target(
 }
 
 /// [`inspect_setup_target`] that recognizes an interrupted installation
-/// ([`incomplete::refine`](super::incomplete::refine)).
+/// ([`incomplete::refine`](super::incomplete::refine), [`Progress::Interrupted`]).
 ///
 /// # Arguments
 ///
-/// * `cli` - The site's WP-CLI.
+/// * `setup` - The setup about to run.
 /// * `has_wp_config`, `plan` - See [`inspect_setup_target`].
 /// * `target` - The site.
 ///
 /// # Errors
 ///
-/// See [`inspect_setup_target`]; also `wordpress_incomplete`.
+/// See [`inspect_setup_target`]; also `wordpress_incomplete`, for an interrupted
+/// installation with other users, too ([`incomplete::check_users`](super::incomplete::check_users)).
 fn check_target(
-    cli: &WpCli,
+    setup: &PreparedSetup,
     has_wp_config: bool,
     plan: &[SetupStep],
     target: Target,
-) -> Result<(), TargetRefusal> {
-    inspect_setup_target(cli, has_wp_config, plan).map_err(|refusal| match refusal.code {
+) -> Result<Progress, TargetRefusal> {
+    let cli = &setup.cli;
+    let checked = inspect_setup_target(cli, has_wp_config, plan);
+    let progress = progress_of(checked, cli.is_closed()).map_err(|refusal| match refusal.code {
         ErrorCode::SetupPreflightFailed => refine(refusal, cli, target),
         _ => refusal,
-    })
+    })?;
+    if progress == Progress::Interrupted {
+        let users = find_users(cli);
+        check_users(
+            users.as_deref(),
+            setup.resolved.admin_user(),
+            target.site_name,
+        )?;
+    }
+    Ok(progress)
 }
 
 /// Whether `update --setup` may run after the update steps (pure, D13).
@@ -270,8 +302,9 @@ pub fn setup_allowed(any_step_failed: bool, finish_ok: bool) -> Result<(), &'sta
     Ok(())
 }
 
-/// Runs the setup of an updated site: re-checks the target (D11), runs the
-/// plan and shows the login. Reports every failure itself; never reverts
+/// Runs the setup of an updated site: re-checks the target (D11), on a closed site
+/// after making sure that PHP keeps it closed ([`wait_until_closed`]), runs the plan and
+/// shows the login. Reports every failure itself; never reverts
 /// anything.
 ///
 /// # Arguments
@@ -299,14 +332,25 @@ fn run_update_setup(
         site_root,
         then: &format!("run: {rerun}"),
     };
-    let checked = check_target(&setup.cli, has_wp_config(site_root), &plan, target);
-    if let Err(refusal) = checked {
-        error_line(&format!("✗ {}", refusal.reason));
-        return (SetupEnd::Refused(refusal.code), refusal.recovery);
+    let (cli, login) = (&setup.cli, ctx.login);
+    let show = || show_login(setup, &url, login);
+    if cli.is_closed()
+        && let Err(why) = wait_until_closed(site_root)
+    {
+        error_line(&format!("✗ WordPress cannot be installed: {why}"));
+        return (SetupEnd::Refused(ErrorCode::PhpUnavailable), Vec::new());
     }
-    let end = apply_setup(&setup.cli, setup, &url, site_name, ctx.login, || {
-        show_login(setup, &url, ctx.login)
-    });
+    let end = match check_target(setup, has_wp_config(site_root), &plan, target) {
+        Ok(Progress::New) => apply_setup(cli, setup, &url, site_name, login, show),
+        Ok(Progress::Interrupted) => {
+            let plan = plan_completion(&setup.resolved, &url);
+            apply_plan(cli, setup, &plan, &url, site_name, login, show)
+        }
+        Err(refusal) => {
+            error_line(&format!("✗ {}", refusal.reason));
+            return (SetupEnd::Refused(refusal.code), refusal.recovery);
+        }
+    };
     (end, Vec::new())
 }
 
@@ -325,20 +369,7 @@ fn show_login(setup: &PreparedSetup, url: &SiteUrl, login: LoginOutput) -> Resul
     }
 }
 
-/// Runs the plan of a setup, then shows the login.
-///
-/// # Arguments
-///
-/// * `runner` - Runs the steps ([`PreparedSetup`]'s own in production).
-/// * `setup` - The setup.
-/// * `url` - Site URL to install with.
-/// * `site_name` - For the re-run hint.
-/// * `login` - Where the logins go, also after a failed step.
-/// * `show_login` - Shows them; fails if a generated password is lost.
-///
-/// # Returns
-///
-/// See [`run_update_setup`].
+/// [`apply_plan`] with the plan for a WordPress that is not installed.
 fn apply_setup(
     runner: &impl RunStep,
     setup: &PreparedSetup,
@@ -347,24 +378,76 @@ fn apply_setup(
     login: LoginOutput,
     show_login: impl FnOnce() -> Result<(), ()>,
 ) -> SetupEnd {
-    let plan = plan_setup(&setup.resolved, url);
+    let plan = plan_setup_on(runner, &setup.resolved, url);
+    apply_plan(runner, setup, &plan, url, site_name, login, show_login)
+}
+
+/// Runs the plan of a setup, then shows the login.
+///
+/// # Arguments
+///
+/// * `runner` - Runs the steps ([`PreparedSetup`]'s own in production).
+/// * `setup` - The setup.
+/// * `plan` - Its plan.
+/// * `url` - Site URL to install with.
+/// * `site_name` - For the re-run hint.
+/// * `login` - Where the logins go, also after a failed step.
+/// * `show_login` - Shows them; fails if a generated password is lost.
+///
+/// # Returns
+///
+/// See [`run_update_setup`].
+fn apply_plan(
+    runner: &impl RunStep,
+    setup: &PreparedSetup,
+    plan: &[SetupStep],
+    url: &SiteUrl,
+    site_name: &str,
+    login: LoginOutput,
+    show_login: impl FnOnce() -> Result<(), ()>,
+) -> SetupEnd {
     announce_setup(&setup.profile_name);
-    if let Err((failed, error)) = run_plan_tracking(runner, &plan) {
+    if let Err((failed, error)) = run_plan_tracking(runner, plan) {
+        let end = SetupEnd::of_failure(plan, failed, &error.source);
+        if end == SetupEnd::InstallUnknown && runner.is_closed() {
+            let rerun = update_setup_command(site_name, &[], &setup.profile_name);
+            let lines = still_closed_lines(&error, setup, &rerun);
+            lines.iter().for_each(|line| error_line(line));
+            return SetupEnd::StillClosed;
+        }
         match login {
             LoginOutput::Terminal => {
-                let lines =
-                    update_setup_failure_lines(&error, failed, &plan, setup, url, site_name);
+                let lines = update_setup_failure_lines(&error, failed, plan, setup, url, site_name);
                 report_setup_failure(&lines, setup_failure_lines(&error, setup.php).len());
             }
             LoginOutput::Document => {
-                let lines = document_failure_lines(&error, failed, &plan, setup, site_name);
+                let lines = document_failure_lines(&error, failed, plan, setup, site_name);
                 lines.iter().for_each(|line| error_line(line));
             }
         }
-        return SetupEnd::of_failure(&plan, failed, &error.source);
+        return end;
     }
     show_login().map_or(SetupEnd::LoginLost, |()| SetupEnd::Finished)
 }
+
+/// Lines about a first step that failed on a closed site (pure), with or without
+/// `--json`. No login: nobody can use it, and a repeat sets new passwords.
+///
+/// # Arguments
+///
+/// * `error` - The failed step.
+/// * `setup` - The setup that ran.
+/// * `rerun` - Runs the setup again.
+fn still_closed_lines(error: &WpSetupError, setup: &PreparedSetup, rerun: &str) -> Vec<String> {
+    let mut lines = setup_failure_lines(error, setup.php);
+    lines.push(format!(
+        "  Fix the cause and re-run: {rerun} (it finishes the installation, also one that WordPress takes for complete)"
+    ));
+    lines
+}
+
+/// What a site that is still closed after a failed or skipped setup answers.
+const CLOSED_NOTE: &str = "  Until a setup has installed WordPress, the site is closed: its PHP pages answer every visitor with 503.";
 
 /// Prints the report of a failed setup step without `--json`. Only the cause is
 /// recorded for the error: the rest may hold a generated password, which must
@@ -423,8 +506,10 @@ fn document_failure_lines(
                 lines.extend(existing_user_lines(setup, user, &[password.to_string()]));
             }
         }
-        // It did nothing, and the cause says so. The rest is no failed step.
+        // The first did nothing, and the cause says so; the second has its own lines
+        // (`still_closed_lines`). The rest is no failed step.
         SetupEnd::FoundInstalled
+        | SetupEnd::StillClosed
         | SetupEnd::Finished
         | SetupEnd::LoginLost
         | SetupEnd::Skipped
@@ -526,8 +611,9 @@ fn update_setup_failure_lines(
                 lines.extend(unconfirmed_user_lines(setup, user));
             }
         }
-        // It did nothing, and the cause says so. The rest is no failed step.
+        // As in `document_failure_lines`.
         SetupEnd::FoundInstalled
+        | SetupEnd::StillClosed
         | SetupEnd::Finished
         | SetupEnd::LoginLost
         | SetupEnd::Skipped
@@ -1024,7 +1110,7 @@ fn skipped_setup_lines(site_name: &str, rerun: &Rerun, profile_name: &str) -> Ve
 }
 
 /// Runs `update --setup` after the update steps, or reports why it is
-/// skipped.
+/// skipped. Says so if the site is still closed then.
 ///
 /// # Arguments
 ///
@@ -1052,6 +1138,7 @@ pub(in crate::cli) fn setup_after_update(
         )
         .iter()
         .for_each(|line| error_line(line));
+        note_if_closed(&prepared.cli);
         return EndedSetup {
             setup: prepared,
             end: SetupEnd::Skipped,
@@ -1068,10 +1155,21 @@ pub(in crate::cli) fn setup_after_update(
         diag::warn(WarningCode::HttpsBlockInactive, None, &text);
     }
     let (end, recovery) = run_update_setup(nginx_config, &ctx);
+    // Else PHP does not run what the note promises.
+    if end != SetupEnd::Refused(ErrorCode::PhpUnavailable) {
+        note_if_closed(&ctx.setup.cli);
+    }
     EndedSetup {
         setup: ctx.setup,
         end,
         recovery,
+    }
+}
+
+/// Prints [`CLOSED_NOTE`] if it applies: never after a success, which opens the site.
+fn note_if_closed(runner: &impl RunStep) {
+    if runner.is_closed() {
+        error_line(CLOSED_NOTE);
     }
 }
 
@@ -1101,6 +1199,7 @@ mod tests {
     use crate::constants::SITES_PATH;
     use crate::utils::setup_profile::{OptionValue, ResolvedSetup, Secret, resolve};
     use crate::utils::wp_cli::{PhpCliChoice, WpCliError, WpCliStep};
+    use crate::utils::wp_guard::WP_CONFIG_FILE;
     use crate::utils::wp_setup::SetupFailure;
     use std::cell::RefCell;
     use std::collections::BTreeMap;
@@ -1512,6 +1611,27 @@ mod tests {
         assert_eq!(shell_quote(""), "''");
     }
 
+    /// Only an installed WordPress on a closed site is an interrupted setup.
+    #[test]
+    fn progress_depends_on_whether_the_site_is_closed() {
+        let refused = |code| {
+            Err(TargetRefusal {
+                code,
+                reason: "x".to_string(),
+                recovery: Vec::new(),
+            })
+        };
+        let of = |checked, closed| progress_of(checked, closed).map_err(|refusal| refusal.code);
+        assert_eq!(of(Ok(()), false), Ok(Progress::New));
+        assert_eq!(of(Ok(()), true), Ok(Progress::New));
+        let installed = ErrorCode::WordpressAlreadyInstalled;
+        assert_eq!(of(refused(installed), true), Ok(Progress::Interrupted));
+        assert_eq!(of(refused(installed), false), Err(installed));
+        for code in [ErrorCode::NotWordpress, ErrorCode::SetupPreflightFailed] {
+            assert_eq!(of(refused(code), true), Err(code));
+        }
+    }
+
     // --- update_setup_failure_lines ---------------------------------------------
 
     /// A prepared setup for [`ROOT`] on PHP 8.3 (no I/O) with `resolved`.
@@ -1521,6 +1641,7 @@ mod tests {
             cli: cli(),
             profile_name: "default".to_string(),
             php: PhpVersion::parse("8.3").expect("version"),
+            interrupted: false,
         }
     }
 
@@ -2519,5 +2640,92 @@ mod tests {
         );
         let lines = crate::utils::diag::take_error_lines();
         assert!(lines[0].starts_with("✗ setup skipped: "), "{lines:?}");
+    }
+
+    // --- closed sites -----------------------------------------------------------
+
+    /// A closed site: the call `fail_at` fails, and so does opening it with `stuck`.
+    struct ClosedSite {
+        /// Runs the steps.
+        steps: FailAt,
+        /// The site cannot be opened.
+        stuck: bool,
+        /// Whether it is closed, and how many steps had run when it was opened.
+        closed: RefCell<(bool, usize)>,
+    }
+
+    impl ClosedSite {
+        /// See the fields.
+        fn new(fail_at: usize, stuck: bool) -> Self {
+            Self {
+                steps: FailAt {
+                    fail_at,
+                    error: failed(1, "Error: boom"),
+                    calls: RefCell::new(0),
+                },
+                stuck,
+                closed: RefCell::new((true, 0)),
+            }
+        }
+    }
+
+    impl RunStep for ClosedSite {
+        fn run(&self, step: &WpCliStep) -> Result<String, WpCliError> {
+            self.steps.run(step)
+        }
+
+        fn open_site(&self) -> Result<(), String> {
+            if self.stuck {
+                return Err("edited".to_string());
+            }
+            *self.closed.borrow_mut() = (false, *self.steps.calls.borrow());
+            Ok(())
+        }
+
+        fn is_closed(&self) -> bool {
+            self.closed.borrow().0
+        }
+    }
+
+    /// Whatever keeps the site closed, a repeat is the way out, and no password is
+    /// shown that it would replace. The same with `--json`.
+    #[test]
+    fn a_first_step_that_fails_on_a_closed_site_asks_for_a_repeat() {
+        let setup = prepared();
+        for login in [LoginOutput::Terminal, LoginOutput::Document] {
+            for (site, cause) in [
+                (ClosedSite::new(0, false), "failed (exit 1): Error: boom"),
+                (
+                    ClosedSite::new(usize::MAX, true),
+                    "opened to visitors: edited",
+                ),
+            ] {
+                let show = || panic!("a failed setup shows no login");
+                let end = apply_setup(&site, &setup, &url(), SITE, login, show);
+                assert_eq!(end, SetupEnd::StillClosed);
+                assert_eq!(*site.steps.calls.borrow(), 1);
+                let lines = crate::utils::diag::take_error_lines();
+                assert!(lines[0].contains(cause), "{lines:?}");
+                let last = lines.last().unwrap();
+                assert!(last.contains("re-run: sudo e2sp update example.com --setup (it"));
+                let password = setup.resolved.admin_password().expose();
+                assert!(!lines.join("\n").contains(password));
+                note_if_closed(&site);
+                assert_eq!(crate::utils::diag::take_error_lines(), [CLOSED_NOTE]);
+            }
+        }
+    }
+
+    /// Open right after the first step: a later failure is one of an open site.
+    #[test]
+    fn a_later_failure_leaves_the_site_open() {
+        let (setup, site) = (prepared(), ClosedSite::new(2, false));
+        let show = || panic!("a failed setup shows no login");
+        let end = apply_setup(&site, &setup, &url(), SITE, LoginOutput::Document, show);
+        assert!(matches!(end, SetupEnd::Unfinished(_)), "{end:?}");
+        assert_eq!(*site.closed.borrow(), (false, 1));
+        crate::utils::diag::take_error_lines();
+        note_if_closed(&site);
+        assert_eq!(crate::utils::diag::take_error_lines(), [""; 0]);
     }
 }

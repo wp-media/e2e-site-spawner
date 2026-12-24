@@ -633,6 +633,14 @@ pub const CHALLENGE_LIVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// second, so this is enough for about 50; the last one can take 30 s more.
 pub const CHALLENGE_CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Limit of one request that asks PHP-FPM for the `wp-config.php` that keeps a site
+/// closed (see [`crate::utils::guard_probe`]); a millisecond normally.
+pub const GUARD_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long to wait for PHP to run that file instead of an older one in OPcache: a
+/// little more than `opcache.revalidate_freq = 60`, a usual setting (PHP's own is 2).
+pub const GUARD_LIVE_TIMEOUT: Duration = Duration::from_secs(65);
+
 /// Lock file that keeps e2sp runs apart ([`crate::utils::host_lock`]). `/run`
 /// belongs to root and is emptied at boot; the file itself is never deleted.
 pub const HOST_LOCK_PATH: &str = "/run/e2sp.lock";
@@ -640,9 +648,14 @@ pub const HOST_LOCK_PATH: &str = "/run/e2sp.lock";
 /// How long a run waits for the host lock unless `--wait` says otherwise.
 ///
 /// Covers a run that hangs in its longest step and then hits every limit of
-/// the rollback (2310 s, checked below), plus 90 s for what ran normally. A
-/// run in which every step hangs needs about two hours: not worth waiting for.
-pub const HOST_LOCK_WAIT: Duration = Duration::from_secs(2400);
+/// the rollback, with all waits that need no fault (2380 s, checked below), plus
+/// [`NORMAL_STEPS`]. A run in which every step hangs needs about two hours: not worth
+/// waiting for.
+pub const HOST_LOCK_WAIT: Duration = Duration::from_secs(2470);
+
+/// Time for all that ran normally in such a run, e.g. the certificate and the
+/// download.
+const NORMAL_STEPS: Duration = Duration::from_secs(90);
 
 /// Longest `--wait`: a day.
 pub const HOST_LOCK_MAX_WAIT: Duration = Duration::from_secs(86_400);
@@ -656,32 +669,64 @@ const fn longer_secs(a: Duration, b: Duration) -> u64 {
     }
 }
 
-// A limit that outgrows the wait must not go unnoticed. The rollback runs
-// acme.sh at most twice (`--remove`, once per kind of key), waits for MySQL at most
-// five times (connect, `DROP`, `REVOKE`, then connect and `KILL`) and runs nginx
-// twice (`-t`, reload). The check for challenges can take its whole time without a fault,
-// on a host with many addresses.
+/// Longest check that Nginx serves challenge files: the last address, asked just before
+/// the limit, can take 30 s more ([`CHALLENGE_CHECK_TIMEOUT`]).
+const CHALLENGE_CHECK_SECS: u64 = CHALLENGE_CHECK_TIMEOUT.as_secs() + 30;
+
+/// Longest check that the HTTPS block of e2sp works: the last round, begun just before
+/// the limit, asks two addresses ([`crate::utils::tls_probe`]). A block with more
+/// `listen` lines takes longer.
+const HTTPS_CHECK_SECS: u64 = HTTPS_LIVE_TIMEOUT.as_secs() + 2 * TLS_PROBE_TIMEOUT.as_secs();
+
+/// Longest wait for PHP to run the `wp-config.php` that keeps a site closed: the last
+/// question can be asked just before the limit.
+const GUARD_CHECK_SECS: u64 = GUARD_LIVE_TIMEOUT.as_secs() + GUARD_REQUEST_TIMEOUT.as_secs();
+
+// A limit that outgrows the wait must not go unnoticed. The checks for challenges, for
+// HTTPS and for PHP can take their whole time without a fault (many addresses, HTTPS
+// that does not work, an earlier site of the same name), so they are always added.
+//
+// `spawn`. The rollback runs acme.sh at most twice (`--remove`, once per kind of key),
+// waits for MySQL at most five times (connect, `DROP`, `REVOKE`, then connect and
+// `KILL`) and runs nginx twice (`-t`, reload). It never asks for HTTPS.
 const _: () = assert!(
     HOST_LOCK_WAIT.as_secs()
         >= longer_secs(ACME_ISSUE_TIMEOUT, WP_CLI_NETWORK_TIMEOUT)
             + 2 * ACME_LOCAL_TIMEOUT.as_secs()
             + 5 * DB_IO_TIMEOUT.as_secs()
             + 2 * NGINX_TIMEOUT.as_secs()
-            + CHALLENGE_CHECK_TIMEOUT.as_secs()
-            + 30
+            + CHALLENGE_CHECK_SECS
+            + GUARD_CHECK_SECS
+            + NORMAL_STEPS.as_secs()
 );
 
-// The same for `update --ssl`, whose nginx has more to do. Every command of the
-// checks for challenges is counted at its limit, too: before the certificate a
-// reload and two checks (each `-T`, names looked up once more, all addresses) or
-// `-t`, a reload and one check, then the hanging `--issue`, then the undo: two
-// `--remove`, `-t`, reload, and the last two again at the end of the update.
+// `update --ssl` with a certificate request that hangs. Every command of the checks for
+// challenges is counted at its limit, too: before the certificate a reload and two checks
+// (each `-T`, names looked up once more, all addresses) or `-t`, a reload and one
+// check, then the hanging `--issue`, then the undo: two `--remove`, `-t`, reload, and
+// the last two again at the end of the update. There is no HTTPS block to ask for
+// then, and with `--setup` no WordPress is added, so PHP is not asked.
 const _: () = assert!(
     HOST_LOCK_WAIT.as_secs()
         >= ACME_ISSUE_TIMEOUT.as_secs()
             + 2 * ACME_LOCAL_TIMEOUT.as_secs()
             + 9 * NGINX_TIMEOUT.as_secs()
-            + 2 * (CHALLENGE_CHECK_TIMEOUT.as_secs() + 30)
+            + 2 * CHALLENGE_CHECK_SECS
+            + NORMAL_STEPS.as_secs()
+);
+
+// `update` that gets its certificate and hangs later. Added up although no single run
+// has all of it: three checks for challenges (the third one settles the renewals),
+// three for HTTPS (an `--ssl` that was there before, the URLs, the address of the
+// wizard), PHP, and the database that is dropped if `wp-config.php` cannot be written.
+const _: () = assert!(
+    HOST_LOCK_WAIT.as_secs()
+        >= longer_secs(ACME_ISSUE_TIMEOUT, WP_CLI_NETWORK_TIMEOUT)
+            + 5 * DB_IO_TIMEOUT.as_secs()
+            + 3 * CHALLENGE_CHECK_SECS
+            + 3 * HTTPS_CHECK_SECS
+            + GUARD_CHECK_SECS
+            + NORMAL_STEPS.as_secs()
 );
 
 // ===== WordPress setup profile defaults (`--setup`, built-in `default` profile) =====

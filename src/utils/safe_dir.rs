@@ -36,17 +36,17 @@ mod lookup;
 mod remove;
 
 pub(crate) use lookup::{MAX_LINKS, names_reversed};
-pub(crate) use remove::{is_out_of_reach, may_remove_site, remove_site, remove_tree};
+pub(crate) use remove::{empty_site, is_out_of_reach, may_remove_site, remove_site, remove_tree};
 
 use lookup::{Missing, Walk};
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, Metadata};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use nix::fcntl::AtFlags;
+use nix::fcntl::{AtFlags, renameat};
 use nix::sys::stat::{Mode, fchmod, mkdirat};
 use nix::unistd::{Gid, Uid, User, fchown, fchownat};
 use walkdir::OpenOptions;
@@ -376,6 +376,38 @@ impl SafeDir {
         max_bytes: u64,
         refused: impl FnOnce(&FileFacts) -> bool,
     ) -> io::Result<String> {
+        let (_, bytes) = self.open_and_read(name, max_bytes, refused)?;
+        String::from_utf8(bytes).map_err(|_| {
+            let error = io::Error::new(
+                io::ErrorKind::InvalidData,
+                "stream did not contain valid UTF-8",
+            );
+            name_path(&self.path.join(name), error)
+        })
+    }
+
+    /// [`Self::read_text_file`] for a file of any encoding.
+    ///
+    /// # Arguments
+    ///
+    /// * `name`, `max_bytes` - See [`Self::read_text_file`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::read_text_file`], but it need not be UTF-8.
+    pub(crate) fn read_file(&self, name: &str, max_bytes: u64) -> io::Result<Vec<u8>> {
+        self.open_and_read(name, max_bytes, |_| false)
+            .map(|(_, content)| content)
+    }
+
+    /// [`Self::read_file`], unless `refused` is true for the file. Also returns the
+    /// open file.
+    fn open_and_read(
+        &self,
+        name: &str,
+        max_bytes: u64,
+        refused: impl FnOnce(&FileFacts) -> bool,
+    ) -> io::Result<(File, Vec<u8>)> {
         let path = self.path.join(name);
         let file = self.open_nofollow(OsStr::new(name), libc::O_NONBLOCK)?;
         let meta = file.metadata().map_err(|e| name_path(&path, e))?;
@@ -389,15 +421,81 @@ impl SafeDir {
         if refused(&FileFacts::from_metadata(&meta)) {
             return refuse(&not_the_sites());
         }
-        let mut text = String::new();
+        let mut content = Vec::new();
         // One byte more than allowed tells "too large" from "exactly at the limit".
-        file.take(max_bytes + 1)
-            .read_to_string(&mut text)
+        (&file)
+            .take(max_bytes + 1)
+            .read_to_end(&mut content)
             .map_err(|e| name_path(&path, e))?;
-        if text.len() as u64 > max_bytes {
+        if content.len() as u64 > max_bytes {
             return refuse(&format!("is larger than {max_bytes} bytes"));
         }
-        Ok(text)
+        Ok((file, content))
+    }
+
+    /// Changes the file `name`: readers see the old content or the new one,
+    /// never a part. It keeps its owner and mode.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - A single file name.
+    /// * `temp` - Name of the file through which it is replaced; must not exist. Only
+    ///   a run that is killed leaves it.
+    /// * `max_bytes` - See [`Self::read_file`].
+    /// * `edit` - Gets the content, returns the new one; `None` changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::read_file`]; that of `edit`; the new file cannot be written; or
+    /// somebody has replaced `name` meanwhile. The file is unchanged then.
+    pub(crate) fn edit_file(
+        &self,
+        name: &str,
+        temp: &str,
+        max_bytes: u64,
+        edit: impl FnOnce(&[u8]) -> io::Result<Option<Vec<u8>>>,
+    ) -> io::Result<()> {
+        let (old, content) = self.open_and_read(name, max_bytes, |_| false)?;
+        let Some(new_content) = edit(&content)? else {
+            return Ok(());
+        };
+        let new = self.create_closed_file(temp)?;
+        let replaced = fill_like(&new, &new_content, &old)
+            .and_then(|()| self.require_same(name, &old))
+            .and_then(|()| Ok(renameat(&self.dir, temp, &self.dir, name)?));
+        if replaced.is_err() {
+            // Best effort: the first error is the one worth reporting.
+            let _ = self.remove_own_file(OsStr::new(temp), &new);
+        }
+        replaced.map_err(|e| name_path(&self.path.join(name), e))
+    }
+
+    /// Creates the file `name`, which must not exist, closed to everybody but root: it
+    /// may get secrets before it has the owner and mode of the file it replaces.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::create_file`].
+    fn create_closed_file(&self, name: &str) -> io::Result<File> {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true).mode(0o600);
+        self.dir
+            .open_file_with(name, &options)
+            .map_err(|e| name_path(&self.path.join(name), e))
+    }
+
+    /// Checks that the entry `name` is still the file behind `file` (same device and
+    /// inode). As in [`Self::remove_own_file`], this only narrows the race.
+    ///
+    /// # Errors
+    ///
+    /// It is not, or the `stat` error.
+    fn require_same(&self, name: &str, file: &File) -> io::Result<()> {
+        let (own, current) = (file.metadata()?, self.dir.symlink_metadata(name)?);
+        if (own.dev(), own.ino()) == (current.dev(), current.ino()) {
+            return Ok(());
+        }
+        Err(io::Error::other("somebody has just replaced it"))
     }
 
     /// Removes the entry `name` if it is still the file behind `file` (same
@@ -567,6 +665,22 @@ impl SafeDir {
             path.display()
         ))
     }
+}
+
+/// Writes `content` to the new file `new`, gives it owner and permissions of `old`, and
+/// flushes it: after a power failure the name must not lead to an empty file.
+///
+/// # Errors
+///
+/// The first step that failed.
+fn fill_like(mut new: &File, content: &[u8], old: &File) -> io::Result<()> {
+    let like = old.metadata()?;
+    new.write_all(content)?;
+    let owner = (Uid::from_raw(like.uid()), Gid::from_raw(like.gid()));
+    fchown(new, Some(owner.0), Some(owner.1))?;
+    // Never a setuid bit that somebody may have put on the old file.
+    fchmod(new, Mode::from_bits_truncate(like.mode() & 0o777))?;
+    new.sync_all()
 }
 
 /// The last name of `path`.
@@ -1261,6 +1375,29 @@ mod tests {
     }
 
     /// The error of an entry deep in the tree names it.
+    /// Only the entry of the site root stays, not one of that name further down.
+    #[test]
+    fn empty_site_keeps_one_entry_and_follows_nothing() {
+        let fixture = Fixture::new();
+        let site = fixture.site();
+        fs::create_dir_all(site.join("a/b")).unwrap();
+        for file in ["keep.php", "other.php", "a/keep.php", "a/b/x"] {
+            fs::write(site.join(file), "").unwrap();
+        }
+        symlink(fixture.outside(), site.join("link")).unwrap();
+        let owner = Some(Uid::from_raw(own_uid()));
+        for _ in 0..2 {
+            empty_site(&site, owner, "keep.php").unwrap();
+            assert_eq!(fixture.open_site().names().unwrap(), ["keep.php"]);
+        }
+        // Nothing to do there; a link is not followed, and stays.
+        empty_site(&site.join("missing"), owner, "keep.php").unwrap();
+        let link = fixture.swap_for_link(&site);
+        empty_site(&site, owner, "keep.php").unwrap();
+        assert!(link.join("keep.php").exists());
+        fixture.assert_outside_untouched();
+    }
+
     #[test]
     fn remove_tree_names_what_it_cannot_remove() {
         if own_uid() == ROOT_UID {
@@ -1376,6 +1513,64 @@ mod tests {
             fs::read_to_string(fixture.site().join("file")).unwrap(),
             "kept"
         );
+        fixture.assert_outside_untouched();
+    }
+
+    #[test]
+    fn edit_file_replaces_the_file_and_keeps_its_mode() {
+        let fixture = Fixture::new();
+        let (site, path) = (fixture.open_site(), fixture.site().join("text"));
+        fs::write(&path, "old").unwrap();
+        // Never the setuid bit.
+        set_mode(&path, 0o4640);
+        let reader = File::open(&path).unwrap();
+        let edit = |text: &[u8]| Ok(Some([text, b" and new"].concat()));
+        site.edit_file("text", ".temp", 100, edit).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "old and new");
+        assert_eq!(mode_of(&path), 0o640);
+        assert!(!fixture.site().join(".temp").exists());
+        // Whoever has it open reads the old one to the end.
+        assert_eq!(io::read_to_string(reader).unwrap(), "old");
+
+        let inode = fs::metadata(&path).unwrap().ino();
+        let nothing = |_: &[u8]| Ok(None);
+        site.edit_file("text", ".temp", 100, nothing).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+    }
+
+    /// After each failure the file is what it was, and no temporary one is left.
+    #[test]
+    fn edit_file_changes_nothing_if_it_fails() {
+        let fixture = Fixture::new();
+        let (site, path) = (fixture.open_site(), fixture.site().join("text"));
+        fs::write(&path, "old").unwrap();
+        let edited = |_: &[u8]| Ok(Some(b"new".to_vec()));
+
+        let refused = |_: &[u8]| Err(io::Error::other("refused"));
+        let error = site.edit_file("text", ".temp", 100, refused);
+        assert_eq!(error.unwrap_err().to_string(), "refused");
+        let error = site.edit_file("text", ".temp", 2, edited).unwrap_err();
+        assert!(error.to_string().contains("larger than 2"), "{error}");
+        // Somebody puts his own file there while it is being edited.
+        let swapped = |_: &[u8]| {
+            fs::remove_file(&path)?;
+            fs::write(&path, "his")?;
+            Ok(Some(b"new".to_vec()))
+        };
+        let error = site.edit_file("text", ".temp", 100, swapped);
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("just replaced it"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "his");
+        assert!(!fixture.site().join(".temp").exists());
+
+        // Neither the file nor the temporary one may be a link.
+        let private = fixture.outside().join("private");
+        symlink(&private, fixture.site().join(".temp")).unwrap();
+        let error = site.edit_file("text", ".temp", 100, edited);
+        assert_eq!(error.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        let error = site.edit_file(".temp", ".other", 100, edited);
+        assert_link_refused(error, &fixture.site().join(".temp"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "his");
         fixture.assert_outside_untouched();
     }
 

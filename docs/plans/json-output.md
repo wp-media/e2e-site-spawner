@@ -7,7 +7,7 @@
 - `e2sp <command> --json` prints **exactly one JSON document on stdout**. Human text goes to stderr as a live log. Without the flag, stdout and stderr keep their text.
 - The document says whether the run worked (`ok`), what exists now (`result`, including every WordPress user **with password**), why it failed (`error.code`), what is left behind (`error.state`) and the exact commands that finish or undo it (`error.recovery`).
 - Exit codes: 0 success, 1 failure, 2 usage error, 3 (JSON mode only) the document could not be written.
-- One lock per host makes overlapping runs wait, up to 2400 s by default, adjustable with `--wait <SECONDS>`.
+- One lock per host makes overlapping runs wait, up to 2470 s by default, adjustable with `--wait <SECONDS>`.
 
 ## Decisions
 
@@ -371,7 +371,7 @@ The numbers are those of the phases; code and tests refer to them.
 - **Order:** before it only root, acme.sh, WP-CLI phar and config file; after it everything about the site. Do not move a check out. A new command locks unless `run_command` exempts it. Freed before `spawn`'s login summary and before the document.
 - **Frees itself:** return, panic, signals, `kill -9`. Checked: during `acme.sh --issue` only e2sp has the file open (close-on-exec), and after `kill -9` the lock is free at once. acme.sh itself then gets SIGTERM, but its current child (e.g. `curl`) lives on **until it ends by itself**, not just a moment; WP-CLI's PHP was gone within a second.
 
-**Why 2400 s:** a run that hangs in its longest step and then hits every limit of the rollback still ends in time (rows checked against the code; `constants.rs` breaks the build if a limit outgrows the wait):
+**Why 2470 s:** a run that hangs in its longest step and then hits every limit of the rollback still ends in time (rows checked against the code; `constants.rs` breaks the build if a limit outgrows the wait):
 
 | Part | Constant | Seconds |
 |---|---|---|
@@ -380,10 +380,11 @@ The numbers are those of the phases; code and tests refer to them.
 | Rollback, database: connect, `DROP`, `REVOKE`, then connect and `KILL` | 5 × `DB_IO_TIMEOUT` (it also limits each connect as a whole) | 600 |
 | Rollback, nginx: `-t`, reload | 2 × `NGINX_TIMEOUT` | 120 |
 | Check for challenges, before WordPress | `CHALLENGE_CHECK_TIMEOUT` + 30 | 90 |
-| **Sum** | | **2310** |
-| Room for the steps that ran normally | | 90 |
+| Wait for PHP to see that a site is closed, before WordPress (only if its name is used again) | `GUARD_LIVE_TIMEOUT` + `GUARD_REQUEST_TIMEOUT` | 70 |
+| **Sum** | | **2380** |
+| Room for the steps that ran normally | `NORMAL_STEPS` | 90 |
 
-This is the worst case: a language download that hangs after the database exists. A hung certificate request has no database yet: 900 + 600 + 120 = 1620 s for `spawn`, 2220 s for `update --ssl` (up to 9 nginx commands and two checks for challenges; also in `constants.rs`). The non-admin user is one local step (300 s). The rollback also reloads after a *first* reload killed at its limit, but then those 60 s replace the longest step. A run in which every step hits its limit needs about two hours; waiting for that helps nobody. `delete` alone stays below it even if everything hangs: nginx 4 × 60 s, acme.sh 3 × 300 s (`--info`, two `--remove`), MySQL 10 × 120 s (look for leftovers: connect, `SELECT`, connect, `KILL`; drop: the five of the table and a `SELECT`), 2340 s in all.
+This is the worst case: a language download that hangs after the database exists. A hung certificate request has no database yet: 900 + 600 + 120 = 1620 s for `spawn`, 2220 s for `update --ssl` (up to 9 nginx commands and two checks for challenges). An `update` that hangs after its certificate adds up to 1900 s at most: 900, 600 for the database, three checks for challenges (270), three whether HTTPS works (3 × 20: `HTTPS_LIVE_TIMEOUT` + 2 × `TLS_PROBE_TIMEOUT`, e.g. for the address of the wizard) and 70 for PHP. All three sums, each with the 90 s, are in `constants.rs`. The non-admin user is one local step (300 s). The rollback also reloads after a *first* reload killed at its limit, but then those 60 s replace the longest step. A run in which every step hits its limit needs about two hours; waiting for that helps nobody. `delete` alone stays below it even if everything hangs: nginx 4 × 60 s, acme.sh 3 × 300 s (`--info`, two `--remove`), MySQL 10 × 120 s (look for leftovers: connect, `SELECT`, connect, `KILL`; drop: the five of the table and a `SELECT`), 2340 s in all.
 
 - **Tests of the 60 s nginx limit** overlap on purpose, or their hangs would add up (six runs: 60 s → 6 min). They delete the lock file as soon as a run has it (`let_the_next_run_overlap`), so the next run locks a new file: no switch in e2sp, and it shows why nobody else may delete the file.
 - **Not covered:** see the README. New for callers: two runs of one name no longer collide, but the lock does not reserve a name, so "it was free before my run" proves nothing if another caller may use it too.
@@ -539,12 +540,13 @@ Entry `setup`. `installed` and `users`:
 | Outcome | Status, code | `installed` | `users` |
 |---|---|---|---|
 | All steps done | `changed` | `true` | all, `created: true` |
-| Skipped because a step or nginx failed | `skipped` | `false`: this run checked it, or added the files | `[]` |
+| Skipped because a step or nginx failed | `skipped` | `false`: this run checked it, or added the files; `null` if it found an interrupted setup on a closed site | `[]` |
 | Second check: already installed | `failed`, `wordpress_already_installed` | `true` | `[]`: these passwords are not the site's |
 | Second check: no `wp-config.php` | `failed`, `not_wordpress` | object is `null` | |
 | Second check could not run | `failed`, `setup_preflight_failed` | `null` | `[]`: `core install` never started |
-| Second check: an interrupted install | `failed`, `wordpress_incomplete` | `null` | `[]`: the same |
-| `core install` never started | `failed`, `wordpress_setup_failed` | `false` | `[]` |
+| Closed site: PHP runs another `wp-config.php` | `failed`, `php_unavailable` | `null` | `[]`: the same |
+| Second check: an interrupted install, or one with unexpected users | `failed`, `wordpress_incomplete` | `null` | `[]`: the same |
+| `core install` never started | `failed`, `wordpress_setup_failed` | `false`; `null` as above | `[]` |
 | `core install` started, any failure | `failed`, `wordpress_setup_failed` | `null` | all; administrator `created: null`, others `false` |
 | `core install` says already installed | `failed`, `wordpress_already_installed` | `true` | `[]` |
 | A later step failed | `failed`, `wordpress_setup_failed` | `true` | all; `created` is `true` for finished steps, `null` for the failed one, `false` for steps not reached |
@@ -560,7 +562,7 @@ Entry `setup`. `installed` and `users`:
 | before the first table | none | works |
 | before the options have a row | all empty, the options table missing or not | `wordpress_incomplete`, `recovery` |
 | before `siteurl` | the options have a row, e.g. only `cron` | `wordpress_incomplete`, `recovery: []` |
-| later | `siteurl` is there | `wordpress_already_installed` |
+| later | `siteurl` is there | closed site: completed, or `wordpress_incomplete`, `recovery: []` if there are users that this setup would not have made; else `wordpress_already_installed` |
 
   - `recovery` also needs: every table is one of WordPress's with the site's prefix (no view, no other table), there is no routine, event or trigger, the site's account has the rights to see all that (`SEES_ALL_SQL`: a reset also deletes what it cannot see), the database is the one e2sp makes for this site, and no other site or `wp-config.php` may use it. On any doubt `[]`, and the text says why; if somebody else may use the database, it has no command at all.
   - Asked with `wp db query`: the account, server and client of the reset. `--defaults` in both: WP-CLI skips the host's MySQL option files otherwise, and in the MySQL image the client then looks for the wrong socket. If the database cannot be asked, `setup_preflight_failed` stays.
@@ -569,6 +571,7 @@ Entry `setup`. `installed` and `users`:
 - The second user's `created` is `wp_setup::non_admin_state(plan, failed)`: `Created` → `true`, `Unknown` → `null`, `NotCreated` → `false`; after a failed `core install` it is `NotCreated`, as in the table.
 - **Log and `details` are the same lines** (`document_failure_lines`), never with a password: the cause, `Login: see the JSON result`, the commands to finish by hand. The one for a second user that was not created says to use its password from the document, also one from the profile, which the caller may not know. Without `--json` only the cause is recorded, as the printed lines hold passwords.
 - After a `core install` that may have worked, the text says so instead of "WordPress was not installed", which would contradict `installed: null`. Human output decides by `SetupEnd` too and shows the administrator's login, never recorded for the error: a generated password must be shown at least once.
+- **Closed site** (`SetupEnd::StillClosed`, `utils::wp_guard`): the first step failed and no visitor can get in, so a repeat with the same administrator completes everything with new passwords. The text has only the cause, that command and a note that the site is closed: no login, no commands by hand, nothing for a lost document. `installed` and `users` are as in the table. The next two points are about sites whose WordPress was added without `--setup`.
 - **Half an administrator:** WordPress counts as installed as soon as its options exist, then come the roles, the user and its role. So the text after such a failure has `wp role reset --all`, `wp user create` and `wp user set-role` for the administrator (`restore_roles_step`, `complete_admin_steps`): run in order they are right in every case. The first one would take capabilities from the standard roles that a plugin added: it is for a new site only.
 - **"Already installed" is proof only as a line of its own** (`check_fresh_install`): WP-CLI repeats the command, title included. As a part of a line without WP-CLI's success line it is `InstallUnknown`.
 - **Lost document:** a reset command for each generated password whose user exists or may exist (`created` not `false`); after `InstallUnknown` also that the user may be missing.

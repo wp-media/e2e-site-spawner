@@ -244,7 +244,7 @@ pub fn build_cli() -> Command {
                 .arg(
                     Arg::new("setup")
                         .long("setup")
-                        .help(format!("Install and configure WordPress with WP-CLI (admin and non-admin user, title, permalinks, ...) so no setup wizard is needed; requires WP-CLI at {WP_CLI_PATH}"))
+                        .help(format!("Install and configure WordPress with WP-CLI (admin and non-admin user, title, permalinks, ...) so no setup wizard is needed; until it is installed, WordPress answers every visitor with 503; requires WP-CLI at {WP_CLI_PATH}"))
                         .action(clap::ArgAction::SetTrue)
                         .conflicts_with("no-wp"),
                 )
@@ -376,7 +376,7 @@ pub fn build_cli() -> Command {
                 .arg(
                     Arg::new("setup")
                         .long("setup")
-                        .help(format!("Install and configure WordPress (including an admin and a non-admin user) with WP-CLI after the other steps (only if they and the final nginx validation and reload all succeeded); refused if the site has no wp-config.php (use --wp --setup) or is already installed; requires WP-CLI at {WP_CLI_PATH}"))
+                        .help(format!("Install and configure WordPress (including an admin and a non-admin user) with WP-CLI after the other steps (only if they and the final nginx validation and reload all succeeded); refused if the site has no wp-config.php (use --wp --setup) or is already installed; also finishes and opens a site that an interrupted --setup left closed (503); requires WP-CLI at {WP_CLI_PATH}"))
                         .action(clap::ArgAction::SetTrue),
                 )
                 // `update --setup` conflicts with nothing, so `requires`
@@ -540,7 +540,7 @@ mod tests {
         build_cli().try_get_matches_from(std::iter::once("e2sp").chain(args.iter().copied()))
     }
 
-    /// Every subcommand with `--wait` waits 2400 s unless told otherwise, and
+    /// Every subcommand with `--wait` waits 2470 s unless told otherwise, and
     /// takes 0 to 86400 s.
     #[test]
     fn wait_has_a_default_and_limits_on_every_locking_command() {
@@ -551,7 +551,7 @@ mod tests {
                 assert_eq!(site_name(args), "x.com");
                 Ok::<_, clap::Error>(lock_wait(args).as_secs())
             };
-            assert_eq!(wait(&[]).unwrap(), 2400, "{command}");
+            assert_eq!(wait(&[]).unwrap(), 2470, "{command}");
             assert_eq!(wait(&["--wait", "0"]).unwrap(), 0);
             assert_eq!(wait(&["--wait=86400"]).unwrap(), 86_400);
             for bad in ["86401", "-1", "1.5", "5s", "", "99999999999999999999"] {

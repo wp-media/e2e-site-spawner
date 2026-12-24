@@ -1592,6 +1592,54 @@ fn update_setup_after_a_failed_reload_settles_the_renewals_as_root() {
     assert_eq!(webroot_of(&site).as_deref(), Some(CHALLENGE_ROOT));
 }
 
+/// The same on a site that an interrupted `--wp --setup` has left closed: the commands
+/// of `recovery` work as given, then the printed one, and only that opens the site.
+#[test]
+#[ignore]
+fn a_failed_reload_on_a_closed_site_has_a_way_out_as_root() {
+    let _root = root_test_lock();
+    if !may_run("a_failed_reload_on_a_closed_site_has_a_way_out_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-shut.e2sp.test");
+    respawn_legacy(&site);
+    register_with_site_directory(&site, &[]);
+    let wp_cli = SimulatedWpCli::install();
+    wp_cli.set("fails", "core install");
+    let out = Stubs::new()
+        .wordpress(&WORDPRESS_FILES, "")
+        .e2sp(&update_args(&site, &["--wp", "--setup"]));
+    failed(&out, "wordpress_setup_failed", "partial");
+    wp_cli.set("fails", "");
+    let is_closed = || {
+        let config = format!("/var/www/html/{}/wp-config.php", site.0);
+        let config = std::fs::read_to_string(config).unwrap();
+        config.contains("closed until WordPress is installed")
+    };
+
+    let both = update_args(&site, &["--ssl", "--setup"]);
+    let out = last_reload_fails().e2sp(&both);
+    let (error, result) = failed(&out, "nginx_reload_failed", "partial");
+    let command = format!("update {} --ssl", site.0);
+    assert_eq!(error.recovery, [RELOAD, &format!("{E2SP} {command}")]);
+    assert_eq!(endings(&result).last(), Some(&("setup", "skipped")));
+    let log = log(&out);
+    // One command to run, and one note.
+    let printed = format!("Run: sudo e2sp {command} --setup\n");
+    assert!(log.contains(&printed), "{log}");
+    assert_eq!(log.matches("sudo e2sp ").count(), 1, "{log}");
+    assert_eq!(log.matches("the site is closed").count(), 1, "{log}");
+
+    recover(&error);
+    assert!(is_closed());
+    assert_eq!(webroot_of(&site).as_deref(), Some(CHALLENGE_ROOT));
+    let result = updated(&e2sp(&both));
+    let expected = [("ssl", "unchanged"), ("setup", "changed")];
+    assert_eq!(endings(&result), expected);
+    assert_site(&result, &format!("https://{}", site.0), "8.5", true);
+    assert!(!is_closed());
+}
+
 /// The wizard stores the address it is opened with: `https` once that works, whether
 /// this update enabled it or an earlier one, and not before.
 #[test]
@@ -2294,6 +2342,68 @@ fn update_setup_ends_as_root() {
         assert_eq!(logins(wordpress(&result)), both(yes, None));
         assert_eq!(generated_passwords(wordpress(&result)), wp_cli.passwords());
     });
+}
+
+/// `core install` fails on a site that is still closed to visitors: a repeat completes
+/// it, whatever WordPress thinks of it, and until then nobody knows if it is installed.
+/// Only then the site is open.
+#[test]
+#[ignore]
+fn update_setup_completes_a_closed_site_as_root() {
+    let _root = root_test_lock();
+    if !may_run("update_setup_completes_a_closed_site_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-closed.e2sp.test");
+    spawn_static(&site);
+    let wp_cli = SimulatedWpCli::install();
+    let is_closed = || {
+        let config = format!("/var/www/html/{}/wp-config.php", site.0);
+        let config = std::fs::read_to_string(config).unwrap();
+        config.contains("closed until WordPress is installed")
+    };
+    let note = "Until a setup has installed WordPress, the site is closed: its PHP pages answer every visitor with 503.";
+    let failing = |stubs: Stubs, flags: &[&str], code: &str| {
+        let (error, result) = failed(&stubs.e2sp(&update_args(&site, flags)), code, "partial");
+        assert!(is_closed());
+        (error, result)
+    };
+
+    wp_cli.set("fails", "core install");
+    let archive = Stubs::new().wordpress(&WORDPRESS_FILES, "");
+    let (error, result) = failing(archive, &["--wp", "--setup"], "wordpress_setup_failed");
+    assert_eq!(error.details.last().unwrap(), note);
+    assert_eq!(error.recovery, [""; 0]);
+    let rerun = format!("re-run: sudo e2sp update {} --setup (", site.0);
+    assert!(error.details.join("\n").contains(&rerun), "{error:?}");
+    assert_eq!(wordpress(&result).installed, None);
+    assert_eq!(logins(wordpress(&result)), both(None, Some(false)));
+
+    // As if WP-CLI had been killed after WordPress counted as installed.
+    wp_cli.installed("", "");
+    wp_cli.set("fails", "eval");
+    let (error, result) = failing(Stubs::new(), &["--setup"], "wordpress_setup_failed");
+    assert!(
+        error
+            .message
+            .contains("finish the interrupted installation")
+    );
+    assert_eq!(error.details.last().unwrap(), note);
+    assert_eq!(logins(wordpress(&result)), both(None, Some(false)));
+
+    // Skipped: nobody has looked at how complete it is.
+    wp_cli.installed("", "");
+    let broken = Stubs::nginx("-s reload", 1, NGINX_FAILS);
+    let flags = ["--php", "8.3", "--setup"];
+    let (_, result) = failing(broken, &flags, "nginx_reload_failed");
+    assert_eq!(endings(&result).last(), Some(&("setup", "skipped")));
+    assert_eq!(wordpress(&result).installed, None);
+    assert_eq!(wordpress(&result).users, []);
+
+    let result = updated(&update(&site, &["--setup"]));
+    assert_eq!(logins(wordpress(&result)), both(Some(true), Some(true)));
+    assert!(!is_closed());
+    assert_refused(&update(&site, &["--setup"]), "wordpress_already_installed");
 }
 
 /// The title is WP-CLI's answer for an installed WordPress, and WP-CLI repeats

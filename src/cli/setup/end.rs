@@ -29,6 +29,9 @@ pub(in crate::cli) enum SetupEnd {
     FoundInstalled,
     /// `core install` failed after it had started, or may have.
     InstallUnknown,
+    /// The first step failed after it had started, or may have, or the site could not
+    /// be opened. It is closed ([`crate::utils::wp_guard`]): a repeat finishes it.
+    StillClosed,
     /// WordPress is installed, but a later step failed; what became of the
     /// second user, if the profile has one.
     Unfinished(Option<NonAdminState>),
@@ -60,6 +63,7 @@ impl SetupEnd {
             SetupFailure::Command(error) if never_started(error) => Self::NeverStarted,
             SetupFailure::Command(_)
             | SetupFailure::OutputTruncated
+            | SetupFailure::NotOpened(_)
             | SetupFailure::Mismatch { .. } => Self::InstallUnknown,
         }
     }
@@ -76,7 +80,7 @@ impl SetupEnd {
             Self::Refused(code) => Some((code, SiteState::Unchanged)),
             Self::NeverStarted => Some((failed, SiteState::Unchanged)),
             Self::FoundInstalled => Some((installed, SiteState::Unchanged)),
-            Self::InstallUnknown | Self::Unfinished(_) | Self::LoginLost => {
+            Self::InstallUnknown | Self::StillClosed | Self::Unfinished(_) | Self::LoginLost => {
                 Some((failed, SiteState::Partial))
             }
         }
@@ -99,7 +103,7 @@ impl SetupEnd {
             }
             Self::Refused(ErrorCode::WordpressAlreadyInstalled) => Some(true),
             Self::Skipped | Self::NeverStarted => Some(false),
-            Self::Refused(_) | Self::InstallUnknown => None,
+            Self::Refused(_) | Self::InstallUnknown | Self::StillClosed => None,
         }
     }
 
@@ -109,7 +113,7 @@ impl SetupEnd {
         let (admin, non_admin) = match self {
             Self::Finished | Self::LoginLost => (Some(true), Some(true)),
             Self::Unfinished(state) => (Some(true), state.and_then(exists)),
-            Self::InstallUnknown => (None, Some(false)),
+            Self::InstallUnknown | Self::StillClosed => (None, Some(false)),
             Self::Skipped | Self::Refused(_) | Self::NeverStarted | Self::FoundInstalled => {
                 return None;
             }
@@ -166,7 +170,11 @@ impl EndedSetup {
 
     /// Whether WordPress is installed now; `None` if unknown.
     pub(in crate::cli) fn installed(&self) -> Option<bool> {
-        self.end.installed()
+        match self.end {
+            // Nothing was done about what an earlier run had left.
+            SetupEnd::Skipped | SetupEnd::NeverStarted if self.setup.interrupted => None,
+            end => end.installed(),
+        }
     }
 
     /// Name of the requested profile.
@@ -184,6 +192,10 @@ impl EndedSetup {
     /// Lines for stderr if the document is lost: how to replace each generated
     /// password that is, or may be, in use. Never a password.
     pub(in crate::cli) fn lost_document_lines(&self) -> Vec<String> {
+        if self.end == SetupEnd::StillClosed {
+            // A repeat sets new passwords, and nobody can use the old ones.
+            return Vec::new();
+        }
         let users = self.users();
         let what = match self.end {
             SetupEnd::InstallUnknown => {
@@ -326,6 +338,9 @@ mod tests {
             let end = SetupEnd::of_failure(&plan, 0, &source);
             assert_eq!(end, SetupEnd::InstallUnknown, "{source:?}");
         }
+        let not_opened = SetupFailure::NotOpened("x".to_string());
+        let end = SetupEnd::of_failure(&plan, 0, &not_opened);
+        assert_eq!(end, SetupEnd::InstallUnknown);
         let end = SetupEnd::of_failure(&plan, 0, &SetupFailure::AlreadyInstalled);
         assert_eq!(reported(end), (Some(true), vec![]));
     }
@@ -393,6 +408,7 @@ mod tests {
                 vec![],
             ),
             (SetupEnd::InstallUnknown, partial, None, both(None, no)),
+            (SetupEnd::StillClosed, partial, None, both(None, no)),
             (
                 SetupEnd::Unfinished(Some(NonAdminState::Unknown)),
                 partial,
@@ -476,11 +492,26 @@ mod tests {
         }
         for end in [
             SetupEnd::Skipped,
+            SetupEnd::StillClosed,
             SetupEnd::NeverStarted,
             SetupEnd::FoundInstalled,
             SetupEnd::Refused(ErrorCode::NotWordpress),
         ] {
             assert_eq!(resets(end).1, [""; 0], "{end:?}");
+        }
+    }
+
+    #[test]
+    fn nobody_knows_what_an_interrupted_setup_has_installed() {
+        for (end, of_a_new_site) in [
+            (SetupEnd::Skipped, Some(false)),
+            (SetupEnd::NeverStarted, Some(false)),
+            (SetupEnd::StillClosed, None),
+        ] {
+            let mut ended = EndedSetup::for_tests(end);
+            assert_eq!(ended.installed(), of_a_new_site, "{end:?}");
+            ended.setup.interrupted = true;
+            assert_eq!(ended.installed(), None, "{end:?}");
         }
     }
 }

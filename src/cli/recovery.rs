@@ -75,6 +75,7 @@ impl Left {
             | FileCreationError::FileWriteFailed(_)
             | FileCreationError::DownloadFailed(_)
             | FileCreationError::PermissionSetFailed(_)
+            | FileCreationError::NotClosed(_)
             | FileCreationError::PathTraversal(_) => None,
         }
     }

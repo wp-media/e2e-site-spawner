@@ -49,6 +49,7 @@ use crate::utils::sites::{self, FileCreationError};
 use crate::utils::term::out;
 use crate::utils::validators::validate_site_name;
 use crate::utils::wp_config_scan::wp_configs_naming_db;
+use crate::utils::wp_guard::has_wp_config;
 use crate::utils::wp_setup::config_has_https;
 use colored::*;
 use std::fs;
@@ -205,8 +206,8 @@ pub(super) fn leftover_hint(error: &FileCreationError) -> Option<String> {
 
 /// The stable code for WordPress files that were not installed (pure):
 /// `wordpress_download_failed` if the download failed (also without `curl`) or no
-/// intact archive is proven (also without `tar`), else `filesystem_failed`, e.g.
-/// for a full disk.
+/// intact archive is proven (also without `tar`), `php_unavailable` if PHP does not run
+/// what keeps the site closed, else `filesystem_failed`, e.g. for a full disk.
 ///
 /// # Arguments
 ///
@@ -214,6 +215,8 @@ pub(super) fn leftover_hint(error: &FileCreationError) -> Option<String> {
 pub(super) fn install_failure_code(error: &FileCreationError) -> ErrorCode {
     if error.is_download_failure() {
         ErrorCode::WordpressDownloadFailed
+    } else if error.is_not_closed() {
+        ErrorCode::PhpUnavailable
     } else {
         ErrorCode::FilesystemFailed
     }
@@ -874,14 +877,16 @@ fn file_exists(file: &Path) -> Option<bool> {
 /// * `is_active` - Whether the config ends in `.conf`.
 /// * `content` - The config's content.
 /// * `sites_root` - Directory holding the site roots; WordPress is detected
-///   by `<sites_root>/<name>/wp-config.php`.
+///   by `<sites_root>/<name>/wp-config.php` (see [`has_wp_config`]).
 fn managed_site_info(name: &str, is_active: bool, content: &str, sites_root: &Path) -> SiteInfo {
+    let root = sites_root.join(name);
     SiteInfo {
         name: name.to_string(),
         is_managed: true,
         is_symlink: false,
         has_ssl: config_has_https(content),
-        has_wordpress: file_exists(&sites_root.join(name).join("wp-config.php")),
+        has_wordpress: file_exists(&root.join("wp-config.php"))
+            .map(|exists| exists && has_wp_config(&root)),
         php_version: detect_site_php_version(content),
         is_active,
     }

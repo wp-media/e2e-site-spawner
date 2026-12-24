@@ -12,6 +12,9 @@
 //! - `option update timezone_string` is a silent no-op for names WordPress'
 //!   `sanitize_option` rejects, so the value is read back and compared.
 //!
+//! The first step of every plan installs WordPress. Right after it the site is opened
+//! to visitors ([`crate::utils::wp_guard`]): nobody else can install it any more.
+//!
 //! Secrets (user passwords, option values) travel on stdin only; nothing in
 //! this module prints or formats stdin.
 //!
@@ -243,6 +246,8 @@ pub enum SetupFailure {
     /// The command printed too much output to check it
     /// ([`crate::utils::bounded_process::OUTPUT_LIMIT`]).
     OutputTruncated,
+    /// WordPress is installed, but the site could not be opened to visitors: why.
+    NotOpened(String),
     /// A read-back value differs from the one written.
     Mismatch {
         /// Value that was written.
@@ -262,7 +267,7 @@ impl SetupFailure {
                 expected,
                 actual: hide_secrets(&actual, secrets),
             },
-            Self::AlreadyInstalled | Self::OutputTruncated => self,
+            Self::AlreadyInstalled | Self::OutputTruncated | Self::NotOpened(_) => self,
         }
     }
 }
@@ -274,6 +279,11 @@ impl fmt::Display for SetupFailure {
             Self::Command(e) => write!(f, "{e}"),
             Self::AlreadyInstalled => f.write_str(ALREADY_INSTALLED_MESSAGE),
             Self::OutputTruncated => f.write_str(OUTPUT_TRUNCATED),
+            Self::NotOpened(why) => write!(
+                f,
+                "WordPress is installed, but the site could not be opened to visitors: {}",
+                inline(why)
+            ),
             Self::Mismatch { expected, actual } => {
                 write!(
                     f,
@@ -391,6 +401,77 @@ fn core_install_step(setup: &ResolvedSetup, url: &SiteUrl) -> SetupStep {
     )
 }
 
+/// Label of [`complete_install_step`].
+const COMPLETE_INSTALL_LABEL: &str = "finish the interrupted installation of WordPress";
+
+/// PHP that finishes a `core install` which was interrupted anywhere after WordPress
+/// had its address, i.e. counted as installed. Can be repeated. Runs after the
+/// variables of [`complete_install_code`]; the password comes on stdin.
+///
+/// `wp_install` adds whatever is missing, but would create the sample content twice,
+/// and leaves an existing user as it is. The password is stored with slashes, as
+/// `core install` does: WordPress adds them to what comes from the login form, too.
+const COMPLETE_INSTALL_PHP: &str = r#"
+$password = wp_slash( rtrim( stream_get_contents( STDIN ), "\n" ) );
+foreach ( array( 'send_password_change_email', 'send_email_change_email' ) as $mail ) {
+	add_filter( $mail, '__return_false' );
+}
+if ( ! function_exists( 'wp_new_blog_notification' ) ) {
+	function wp_new_blog_notification() {}
+}
+$has_content = $GLOBALS['wpdb']->get_var( "SELECT ID FROM {$GLOBALS['wpdb']->posts} LIMIT 1" );
+if ( $has_content && ! function_exists( 'wp_install_defaults' ) ) {
+	function wp_install_defaults( $user_id ) {}
+}
+require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+update_option( 'siteurl', $url );
+update_option( 'home', $url );
+$installed = wp_install( $title, $login, $email, true, '', $password );
+$user = $installed['user_id'];
+if ( ! is_wp_error( $user ) ) {
+	$user = wp_update_user( array(
+		'ID' => $user,
+		'user_pass' => $password,
+		'user_email' => $email,
+		'role' => 'administrator',
+	) );
+}
+if ( is_wp_error( $user ) ) {
+	WP_CLI::error( $user->get_error_message() );
+}
+"#;
+
+/// `value` as a PHP string (pure).
+fn php_string(value: &str) -> String {
+    format!("'{}'", value.replace('\\', r"\\").replace('\'', r"\'"))
+}
+
+/// [`COMPLETE_INSTALL_PHP`] for `setup` and `url` (pure). Never has the password.
+fn complete_install_code(setup: &ResolvedSetup, url: &SiteUrl) -> String {
+    let values = [
+        ("url", url.to_string()),
+        ("title", setup.title().to_string()),
+        ("login", setup.admin_user().to_string()),
+        ("email", setup.admin_email().to_string()),
+    ];
+    let set = |(name, value): (&str, String)| format!("${name} = {};\n", php_string(&value));
+    let variables: String = values.into_iter().map(set).collect();
+    variables + COMPLETE_INSTALL_PHP
+}
+
+/// Step 1 for a site whose `core install` was interrupted, but which WordPress takes
+/// for installed ([`plan_completion`]).
+fn complete_install_step(setup: &ResolvedSetup, url: &SiteUrl) -> SetupStep {
+    let code = complete_install_code(setup, url);
+    step(
+        COMPLETE_INSTALL_LABEL.to_string(),
+        &["eval", &code, &format!("--url={url}")],
+        Some(format!("{}\n", setup.admin_password().expose())),
+        Expectation::Success,
+        WP_CLI_LOCAL_TIMEOUT,
+    )
+}
+
 /// Step 2 (only for a non-default locale): install and activate the
 /// language. It downloads from wordpress.org, hence the network limit.
 fn language_step(locale: &str) -> Option<SetupStep> {
@@ -432,6 +513,22 @@ fn permalink_step(structure: Option<&str>) -> Option<SetupStep> {
             WP_CLI_LOCAL_TIMEOUT,
         )
     })
+}
+
+/// Has WordPress choose its permalinks: what `core install` does itself, but on a
+/// closed site in vain, as it asks the site whether they work. Changes nothing if there
+/// are some.
+const DEFAULT_PERMALINKS_PHP: &str = "require_once ABSPATH . 'wp-admin/includes/upgrade.php'; wp_install_maybe_enable_pretty_permalinks();";
+
+/// The step of [`DEFAULT_PERMALINKS_PHP`].
+fn default_permalinks_step() -> SetupStep {
+    step(
+        "set the default permalinks of WordPress".to_string(),
+        &["eval", DEFAULT_PERMALINKS_PHP],
+        None,
+        Expectation::Success,
+        WP_CLI_LOCAL_TIMEOUT,
+    )
 }
 
 /// `user create`, password on stdin for `--prompt` (D7). WP-CLI sends no email
@@ -608,6 +705,56 @@ pub fn plan_setup(setup: &ResolvedSetup, url: &SiteUrl) -> Vec<SetupStep> {
     steps
 }
 
+/// The plan for a WordPress that is not installed: [`plan_setup`], on a site that is
+/// closed with what cannot work before it is opened.
+///
+/// # Arguments
+///
+/// * `runner` - Of the site.
+/// * `setup`, `url` - See [`plan_setup`].
+pub fn plan_setup_on(
+    runner: &impl RunStep,
+    setup: &ResolvedSetup,
+    url: &SiteUrl,
+) -> Vec<SetupStep> {
+    if runner.is_closed() {
+        plan_closed_setup(setup, url)
+    } else {
+        plan_setup(setup, url)
+    }
+}
+
+/// [`plan_setup`] for a site that is closed until its first step has succeeded (pure).
+/// If the profile leaves the permalinks to WordPress, the second step sets them.
+///
+/// # Arguments
+///
+/// See [`plan_setup`].
+fn plan_closed_setup(setup: &ResolvedSetup, url: &SiteUrl) -> Vec<SetupStep> {
+    let mut plan = plan_setup(setup, url);
+    if setup.permalink_structure().is_none() {
+        let mut permalinks = default_permalinks_step();
+        permalinks.cli.args.push(admin_user_flag(setup));
+        plan.insert(1, permalinks);
+    }
+    plan
+}
+
+/// [`plan_closed_setup`] for a site whose earlier setup was interrupted after WordPress
+/// counted as installed (pure): its first step completes the installation, with the
+/// administrator and the new password of `setup`. Only for a site that is closed
+/// ([`crate::utils::wp_guard`]) and has no other user than this administrator, never
+/// used ([`crate::utils::wp_tables::find_users`]).
+///
+/// # Arguments
+///
+/// See [`plan_setup`].
+pub fn plan_completion(setup: &ResolvedSetup, url: &SiteUrl) -> Vec<SetupStep> {
+    let mut plan = plan_closed_setup(setup, url);
+    plan[0] = complete_install_step(setup, url);
+    plan
+}
+
 /// Whether the stdout of `core install` says that it installed WordPress (pure).
 ///
 /// Only a whole line counts: `--prompt` makes WP-CLI repeat the command first,
@@ -707,7 +854,9 @@ pub fn run_setup(runner: &impl RunStep, plan: &[SetupStep]) -> Result<(), WpSetu
 }
 
 /// Runs `plan` in order, printing `✓ <label>` after each step; stops at the
-/// first failure (later steps are not run) and reports where that was.
+/// first failure (later steps are not run) and reports where that was. A site that is
+/// closed when it begins is opened ([`RunStep::open_site`]) after the first step; if
+/// that fails, that step failed.
 ///
 /// # Arguments
 ///
@@ -724,11 +873,31 @@ pub fn run_plan_tracking(
     plan: &[SetupStep],
 ) -> Result<(), (usize, WpSetupError)> {
     let secrets = secrets_of(plan);
+    // Before anything has changed: a site that was open needs no `wp-config.php` that
+    // e2sp can write.
+    let mut is_closed = runner.is_closed();
     for (index, step) in plan.iter().enumerate() {
-        run_step(runner, step, &secrets).map_err(|error| (index, error))?;
+        run_step(runner, step, &secrets)
+            .and_then(|()| match std::mem::take(&mut is_closed) {
+                true => open_after(runner, step),
+                false => Ok(()),
+            })
+            .map_err(|error| (index, error))?;
         out!("{} {}", "✓".green(), step.cli.label);
     }
     Ok(())
+}
+
+/// Opens the site after `step`, which has installed WordPress.
+///
+/// # Errors
+///
+/// [`SetupFailure::NotOpened`].
+fn open_after(runner: &impl RunStep, step: &SetupStep) -> Result<(), WpSetupError> {
+    runner.open_site().map_err(|why| WpSetupError {
+        step: step.cli.label.clone(),
+        source: SetupFailure::NotOpened(why),
+    })
 }
 
 /// Whether `stderr` contains a WP-CLI fatal error line (pure).
@@ -1849,5 +2018,125 @@ mod tests {
         }
         let install = &plan(&p)[0];
         assert!(install.stdin_secret, "the password is secret");
+    }
+
+    /// Notes when the site is opened: after how many steps.
+    struct Opening {
+        /// Labels of the steps that have run.
+        ran: RefCell<Vec<String>>,
+        /// How many of them had run when the site was opened.
+        opened_after: RefCell<Vec<usize>>,
+        /// Answer to [`RunStep::open_site`].
+        answer: Result<(), String>,
+        /// Whether the first step fails.
+        fails: bool,
+        /// Whether the site is closed.
+        closed: bool,
+    }
+
+    impl RunStep for Opening {
+        fn run(&self, step: &WpCliStep) -> Result<String, WpCliError> {
+            self.ran.borrow_mut().push(step.label.clone());
+            if self.fails {
+                return Err(failed("Error: boom"));
+            }
+            Ok("UTC\n".to_string())
+        }
+
+        fn open_site(&self) -> Result<(), String> {
+            let count = self.ran.borrow().len();
+            self.opened_after.borrow_mut().push(count);
+            self.answer.clone()
+        }
+
+        fn is_closed(&self) -> bool {
+            self.closed
+        }
+    }
+
+    /// Never before the first step has succeeded, and nothing goes on if it cannot be
+    /// opened.
+    #[test]
+    fn the_site_is_opened_once_right_after_the_first_step() {
+        let steps = plan(&profile());
+        let run_on = |closed, fails, answer| {
+            let runner = Opening {
+                closed,
+                ran: RefCell::default(),
+                opened_after: RefCell::default(),
+                answer,
+                fails,
+            };
+            let result = run_plan_tracking(&runner, &steps);
+            let ran = runner.ran.borrow().len();
+            (result, ran, runner.opened_after.into_inner())
+        };
+        let run = |fails, answer| run_on(true, fails, answer);
+        assert_eq!(run(false, Ok(())), (Ok(()), steps.len(), vec![1]));
+        // Nor is a site touched that was open: its config may be one e2sp cannot write.
+        let refused = Err("a symlink".to_string());
+        assert_eq!(run_on(false, false, refused), (Ok(()), steps.len(), vec![]));
+        let (result, ran, opened) = run(true, Ok(()));
+        assert_eq!((result.unwrap_err().0, ran), (0, 1));
+        assert_eq!(opened, [0; 0]);
+        let (result, ran, _) = run(false, Err("stuck\u{1b}[1m".to_string()));
+        let (index, error) = result.unwrap_err();
+        assert_eq!((index, ran), (0, 1));
+        assert_eq!(
+            error.to_string(),
+            "setup step 'install WordPress' failed: WordPress is installed, but the site could not be opened to visitors: stuck"
+        );
+    }
+
+    /// Only the first step differs. Its values cannot leave their PHP strings, and
+    /// the password is on stdin only.
+    #[test]
+    fn a_completion_replaces_the_first_step_only() {
+        let profile = SetupProfile {
+            title: Some(r"It's \\ $x {$y}".to_string()),
+            ..profile()
+        };
+        let setup = resolved(&profile);
+        let url = SiteUrl::new(Scheme::Https, "example.com");
+        let (new, completion) = (plan_setup(&setup, &url), plan_completion(&setup, &url));
+        assert_eq!(completion[1..], new[1..]);
+        let first = &completion[0];
+        assert_eq!(first.cli.stdin, new[0].cli.stdin);
+        assert!(first.stdin_secret);
+        assert_eq!(first.expect, Expectation::Success);
+        let [eval, code, flag] = &first.cli.args[..] else {
+            panic!("{first:?}");
+        };
+        assert_eq!((&**eval, &**flag), ("eval", "--url=https://example.com"));
+        assert!(code.starts_with("$url = 'https://example.com';\n$title = 'It\\'s "));
+        assert!(code.ends_with(COMPLETE_INSTALL_PHP));
+        assert!(!code.contains(setup.admin_password().expose()));
+    }
+
+    /// Only if the profile has none, and only on a closed site: else `core install` has
+    /// done it.
+    #[test]
+    fn a_closed_site_gets_the_default_permalinks_after_it_was_opened() {
+        let url = SiteUrl::new(Scheme::Http, "example.com");
+        let own = resolved(&profile());
+        assert_eq!(plan_closed_setup(&own, &url), plan_setup(&own, &url));
+        let setup = resolved(&SetupProfile {
+            permalink_structure: Some(String::new()),
+            ..profile()
+        });
+        let (open, closed) = (plan_setup(&setup, &url), plan_closed_setup(&setup, &url));
+        assert_eq!(closed[..1], open[..1]);
+        assert_eq!(closed[2..], open[1..]);
+        assert_eq!(plan_completion(&setup, &url)[1..], closed[1..]);
+        let flag = format!("--user={}", setup.admin_user());
+        assert_eq!(closed[1].cli.args, ["eval", DEFAULT_PERMALINKS_PHP, &flag]);
+    }
+
+    #[test]
+    fn php_string_escapes_what_ends_a_string() {
+        assert_eq!(php_string("a $b \"c\""), "'a $b \"c\"'");
+        assert_eq!(php_string("it's"), r"'it\'s'");
+        assert_eq!(php_string(r"\"), r"'\\'");
+        assert_eq!(php_string(r"\'"), r"'\\\''");
     }
 }

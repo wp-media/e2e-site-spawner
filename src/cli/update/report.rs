@@ -12,10 +12,10 @@ use crate::cli::outcome::{
 };
 use crate::cli::setup::end::EndedSetup;
 use crate::cli::setup::login_url;
-use crate::cli::setup::update::has_wp_config;
 use crate::cli::update_steps::{Records, StepOutcome, StepRecord, UpdatePart, UpdateStep};
 use crate::nginx::config::NginxConfig;
 use crate::nginx::https_block::HttpsBlock;
+use crate::utils::wp_guard::has_wp_config;
 use crate::utils::wp_setup::{Scheme, SiteUrl, config_has_https};
 
 /// The report of a finished run.

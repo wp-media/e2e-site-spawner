@@ -3,17 +3,18 @@
 
 use std::path::Path;
 
-use super::Host;
 use crate::cli::commands::{install_failure_code, leftover_hint};
 use crate::cli::outcome::{ErrorCode, RollbackStep, StepCode};
 use crate::cli::update_steps::StepError;
-use crate::constants::{DB_CHARSET, DB_HOST, DB_PASSWORD, DB_USER, WEB_SERVER_USER};
+use crate::constants::{DB_CHARSET, DB_HOST, DB_PASSWORD, DB_USER, SITES_PATH, WEB_SERVER_USER};
 use crate::nginx::config::NginxConfig;
 use crate::utils::db::{self, DbError, DropOutcome};
 use crate::utils::diag::{error_line, record_undone};
 use crate::utils::download_url::DownloadUrl;
 use crate::utils::sites::{self, FileCreationError, GRANT_LEFT};
 use crate::utils::term::out;
+use crate::utils::wp_config_scan::wp_configs_naming_db;
+use crate::utils::wp_guard::{Access, has_wp_config, is_closed};
 
 /// What the step does to the host. A trait, so that the tests can make each
 /// part fail.
@@ -22,6 +23,8 @@ pub(super) trait WordpressHost {
     fn check_root(&self, root: &str) -> Result<(), FileCreationError>;
     /// See [`db::database_exists`].
     fn database_exists(&self, db_name: &str) -> Result<bool, DbError>;
+    /// See [`db::database_is_empty`].
+    fn database_is_empty(&self, db_name: &str) -> Result<bool, DbError>;
     /// See [`sites::put_wordpress_in_site_directory`].
     fn install_files(&self, root: &str, url: &DownloadUrl) -> Result<(), FileCreationError>;
     /// See [`db::create_wordpress_database`].
@@ -36,7 +39,10 @@ pub(super) trait WordpressHost {
     fn hand_over_files(&self, root: &str) -> Result<(), FileCreationError>;
 }
 
-impl WordpressHost for Host {
+/// This host, for a new WordPress that is open or closed to visitors.
+pub(super) struct NewWordpress(pub(super) Access);
+
+impl WordpressHost for NewWordpress {
     fn check_root(&self, root: &str) -> Result<(), FileCreationError> {
         sites::check_site_root(root)
     }
@@ -45,8 +51,12 @@ impl WordpressHost for Host {
         db::database_exists(db_name, None)
     }
 
+    fn database_is_empty(&self, db_name: &str) -> Result<bool, DbError> {
+        db::database_is_empty(db_name)
+    }
+
     fn install_files(&self, root: &str, url: &DownloadUrl) -> Result<(), FileCreationError> {
-        sites::put_wordpress_in_site_directory(root, url)
+        sites::put_wordpress_in_site_directory(root, url, self.0)
     }
 
     fn create_database(&self, db_name: &str) -> Result<String, DbError> {
@@ -58,7 +68,15 @@ impl WordpressHost for Host {
     }
 
     fn write_wp_config(&self, root: &str, db_name: &str) -> Result<(), FileCreationError> {
-        sites::create_wp_config_file(root, db_name, DB_USER, DB_PASSWORD, DB_HOST, DB_CHARSET)
+        sites::create_wp_config_file(
+            root,
+            db_name,
+            DB_USER,
+            DB_PASSWORD,
+            DB_HOST,
+            DB_CHARSET,
+            self.0,
+        )
     }
 
     fn create_uploads_directory(&self, root: &str) -> Result<(), FileCreationError> {
@@ -147,7 +165,14 @@ fn check_wordpress_fits(
                 "✗ Database '{db_name}' already exists for site '{site_name}'. Cannot update."
             ));
             error_line("  This may indicate a previous WordPress installation.");
-            error_line("  Please check and clean up any existing database if needed.");
+            let advice = if is_closed(Path::new(root)) {
+                let is_empty = host.database_is_empty(&db_name).unwrap_or(false);
+                let maybe_used_by = wp_configs_naming_db(SITES_PATH, &db_name);
+                interrupted_advice(&db_name, is_empty, &maybe_used_by)
+            } else {
+                vec!["  Please check and clean up any existing database if needed.".to_string()]
+            };
+            advice.iter().for_each(|line| error_line(line));
             Err(StepError::unchanged(ErrorCode::DatabaseExists))
         }
         Err(e) => {
@@ -156,6 +181,35 @@ fn check_wordpress_fits(
             Err(StepError::unchanged(database_check_code(&e)))
         }
     }
+}
+
+/// What to do about the database of a site that is still closed (pure): most likely e2sp
+/// was killed right after it had made the database, which is empty then. How to drop it is
+/// only told if it is, and if no `wp-config.php` was found that may use it.
+///
+/// # Arguments
+///
+/// * `db_name` - The database.
+/// * `is_empty` - It is proven to hold nothing ([`db::database_is_empty`]).
+/// * `maybe_used_by` - From [`wp_configs_naming_db`].
+fn interrupted_advice(db_name: &str, is_empty: bool, maybe_used_by: &[String]) -> Vec<String> {
+    if !is_empty {
+        let line = "  A person must look first: it holds data, or e2sp cannot tell, so it is not what an interrupted --setup leaves.";
+        return vec![line.to_string()];
+    }
+    if !maybe_used_by.is_empty() {
+        let files = maybe_used_by.join(", ");
+        return vec![format!(
+            "  A person must look first: these files name it or cannot be read: {files}"
+        )];
+    }
+    vec![
+        "  Probably an interrupted --setup has left it: the site is still closed, the database is empty, and no wp-config.php was found that names it."
+            .to_string(),
+        format!(
+            "  If nobody needs it, drop only it as MySQL root, then run the same e2sp command again: DROP DATABASE `{db_name}`;"
+        ),
+    ]
 }
 
 /// The stable code of a failed check for the database (pure):
@@ -180,7 +234,9 @@ fn install_files(
 ) -> Result<(), StepError> {
     host.install_files(root, url).map_err(|e| {
         error_line(&format!("✗ Failed to install WordPress files: {e}"));
-        error_line("  Ensure the site directory exists and is writable.");
+        if !e.is_not_closed() {
+            error_line("  Ensure the site directory exists and is writable.");
+        }
         StepError::partial(install_failure_code(&e))
     })?;
     out!("✓ WordPress files installed successfully in site directory");
@@ -305,7 +361,8 @@ fn print_leftover_hint(error: &FileCreationError) {
 }
 
 /// Refuses `update --wp` on a site that already has a `wp-config.php`, before
-/// [`update_with_wordpress`] changes anything.
+/// [`update_with_wordpress`] changes anything. One that only keeps the site closed, from
+/// an interrupted `--wp --setup`, does not count ([`has_wp_config`]).
 ///
 /// # Arguments
 ///
@@ -315,10 +372,10 @@ fn print_leftover_hint(error: &FileCreationError) {
 ///
 /// `already_enabled` (already reported) when the file exists.
 pub(super) fn refuse_existing_wordpress(nginx_config: &NginxConfig) -> Result<(), StepError> {
-    let wp_config_path = format!("{}/wp-config.php", nginx_config.root);
-    if !Path::new(&wp_config_path).exists() {
+    if !has_wp_config(Path::new(&nginx_config.root)) {
         return Ok(());
     }
+    let wp_config_path = format!("{}/wp-config.php", nginx_config.root);
     error_line(&format!(
         "✗ WordPress seems to already exist for site '{}'. Cannot update.",
         nginx_config.site_name
@@ -354,6 +411,14 @@ impl WpNextSteps {
             Self::AutomaticSetup
         } else {
             Self::Wizard
+        }
+    }
+
+    /// Who may reach the new WordPress until then (pure).
+    pub(super) fn access(self) -> Access {
+        match self {
+            Self::Wizard | Self::HttpsWizard => Access::Open,
+            Self::AutomaticSetup => Access::Closed,
         }
     }
 
@@ -402,6 +467,7 @@ mod tests {
     use crate::cli::outcome::SiteState::{Partial, Unchanged};
     use crate::cli::update_steps::{StepFailure, ver};
     use crate::utils::diag;
+    use crate::utils::wp_guard;
     use std::cell::RefCell;
     use std::fs;
     use tempfile::TempDir;
@@ -519,6 +585,10 @@ mod tests {
             self.part("check", Part::DatabaseCheck)
                 .map_err(|_| no_server())?;
             Ok(self.fails == Part::DatabaseTaken)
+        }
+
+        fn database_is_empty(&self, _: &str) -> Result<bool, DbError> {
+            Err(no_server())
         }
 
         fn install_files(&self, _: &str, _: &DownloadUrl) -> Result<(), FileCreationError> {
@@ -669,5 +739,57 @@ mod tests {
         let too_long = db::validate_db_name(&"x".repeat(65)).unwrap_err();
         assert_eq!(database_check_code(&too_long), ErrorCode::InvalidSiteName);
         assert_eq!(database_check_code(&no_server()), ErrorCode::DatabaseFailed);
+    }
+
+    /// Closed to visitors only if e2sp itself finishes the installation.
+    #[test]
+    fn only_a_setup_closes_the_new_wordpress() {
+        assert_eq!(WpNextSteps::for_setup(false).access(), Access::Open);
+        assert_eq!(WpNextSteps::HttpsWizard.access(), Access::Open);
+        assert_eq!(WpNextSteps::for_setup(true).access(), Access::Closed);
+    }
+
+    /// The command only if nobody seems to use the database, and never as proven unused.
+    #[test]
+    fn a_database_that_an_interrupted_setup_left_has_a_way_out() {
+        let free = interrupted_advice("wp_x_com", true, &[]).join("\n");
+        assert!(free.contains("the database is empty"), "{free}");
+        assert!(free.ends_with(": DROP DATABASE `wp_x_com`;"), "{free}");
+        let used = interrupted_advice("wp_x_com", true, &["/a".into(), "/b".into()]);
+        let used = used.join("\n");
+        assert!(used.ends_with("cannot be read: /a, /b") && !used.contains("DROP"));
+        let full = interrupted_advice("wp_x_com", false, &[]).join("\n");
+        assert!(full.contains("A person must look first"), "{full}");
+        assert!(!full.contains("DROP"), "{full}");
+    }
+
+    /// PHP has to be restarted: the site directory is fine.
+    #[test]
+    fn a_site_that_php_does_not_close_has_its_own_code() {
+        let error = |cause| FileCreationError::DownloadLeft {
+            cause: Box::new(cause),
+            path: "/x".into(),
+        };
+        let not_closed = FileCreationError::NotClosed("restart it".into());
+        assert_eq!(not_closed.to_string(), "restart it");
+        assert_eq!(
+            install_failure_code(&error(not_closed)),
+            ErrorCode::PhpUnavailable
+        );
+        let other = FileCreationError::FileWriteFailed("x".into());
+        assert_eq!(
+            install_failure_code(&error(other)),
+            ErrorCode::FilesystemFailed
+        );
+    }
+
+    /// What an interrupted `--wp --setup` left does not keep `--wp` from going on.
+    #[test]
+    fn a_site_that_is_only_closed_has_no_wordpress_yet() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = build_spawn_config("x.com", false, ver("8.5"));
+        config.root = tmp.path().to_string_lossy().into_owned();
+        wp_guard::close_new_site(tmp.path()).unwrap();
+        assert_eq!(refuse_existing_wordpress(&config), Ok(()));
     }
 }

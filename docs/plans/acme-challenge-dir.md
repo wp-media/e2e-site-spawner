@@ -201,7 +201,7 @@ What later phases use:
 - **No proof of the reload here:** if nginx kept its old config, the probe gets a 404, and the change is taken back.
   - **Known gap in `settle_left_over`, accepted until P5 has its proof of a reload:** there the text is `New` already, but `nginx -s reload` can return 0 and nginx go on with an older config (a port in use). If the site then also links its own `acme-challenge` to the new directory, the probe succeeds and the registration is moved: an old config with a new registration, against the [core rule](#rules). Renewals work as long as the link stays, or once nginx loads the file. P5 must use its proof here, too.
 - **Order, because of takeovers:** nginx serves the site while it is made, and whoever finds a WordPress that nobody has installed becomes its administrator (reproduced: 10 of 10 while `settle_renewals` lay in between). So everything about nginx and acme.sh comes before the files of WordPress, in `spawn` and `update` (`--php`, `--ssl`, final reload, `settle_renewals`, `--wp`, `--setup`), and nothing that takes time between them and `core install`; root tests watch it (`e2sp_with_nothing_slow_before_setup`). After it comes nothing, either, or a kill loses the passwords.
-  - **Open: the order does not close the gap** (measured, a stranger asks for `install.php` every 20 ms, 12 runs each): `update --wp --ssl --setup` was taken over 12 of 12 times, as before P4 (12 of 12); `spawn --ssl --setup` never, but it failed 12 of 12 times (before P4: 11 of 12), as the stranger's tables make `core install` refuse. About 0.1 s between `wp-config.php` and `core install` is enough. Before `wp-config.php` exists, `setup-config.php` may be a second way in (not tested). It needs a WordPress that answers no web request until `core install` is done, also after a failure or a kill. An old registration with neither directory served: `challenge_not_served`, not "work".
+  - The order alone did not close the gap (`update --wp --ssl --setup` was taken over 12 of 12 times); [`utils::wp_guard`](wp-auto-setup.md) does: with `--setup` WordPress answers no web request until it is installed. An old registration with neither directory served: `challenge_not_served`, not "work".
 - `legacy_config_of`, `respawn_legacy`, `load_config` (`tests/support/spawn_env.rs`).
 
 ### P5: `e2sp migrate-acme [SITE_NAME]`
@@ -229,7 +229,7 @@ Per site:
   - no `include` but the two of the template (its text is not seen);
   - no other config uses the site directory (`dir_use::dir_users`): one that serves the name from there renews it today although the site is deactivated.
 - **At the end:** read every registration again (race with cron) and scan `/root/.acme.sh`: a webroot under `/var/www` of something e2sp does not manage gets a warning, no change.
-- One failure does not stop the others; exit 1 at the end. No new site after 1200 s (`HOST_LOCK_WAIT` is 2400 s; check at compile time); the rest is `skipped`.
+- One failure does not stop the others; exit 1 at the end. No new site after 1200 s (`HOST_LOCK_WAIT` is 2470 s; check at compile time); the rest is `skipped`.
 
 | Stops at | Left behind | Renewal | e2sp does |
 |---|---|---|---|

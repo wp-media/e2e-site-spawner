@@ -65,7 +65,7 @@ src/
 │   ├── setup.rs             # --setup preflight, spawn setup run, summary, failure hints
 │   ├── setup/end.rs         # how update --setup ended → code, state, `installed`, reported logins (pure); the credentials rule
 │   ├── setup/update.rs      # update --setup: context, guards, re-run plan, manual-finish commands
-│   ├── setup/incomplete.rs  # an interrupted install blocks --setup: `wordpress_incomplete`, reset in `recovery` only if there is nothing but its empty tables
+│   ├── setup/incomplete.rs  # an interrupted install blocks --setup: `wordpress_incomplete`, reset in `recovery` only if there is nothing but its empty tables; unexpected users
 │   └── update_steps.rs      # update sub-steps and Records: outcome, code, state, lines of every part (pure data shared by update, https_urls and setup/update)
 ├── nginx/
 │   ├── command.rs           # run_nginx: every nginx command, bounded in time and output
@@ -112,7 +112,10 @@ src/
     ├── trust.rs             # root-trust rules (owner, no g/w-write, real dirs): config + acme.sh
     ├── untrusted.rs         # site/child output made safe to print (clean_line, quoted `    | ` blocks)
     ├── validators.rs        # RFC-1035 domain (site-name) validation
-    ├── wp_tables.rs         # does a database hold a WordPress without address, and is it proven empty? (bounded `wp db query`)
+    ├── wp_tables.rs         # does a database hold a WordPress without address, and is it proven empty? which users does it have? (bounded `wp db query`)
+    ├── fpm.rs               # has a PHP-FPM run one script (FastCGI on its socket, no nginx), within a time limit
+    ├── guard_probe.rs       # does every running PHP-FPM run the guard of wp_guard, not an older wp-config.php in OPcache?
+    ├── wp_guard.rs          # with --setup: wp-config.php answers visitors with 503 until WordPress is installed; close, write the config, open; has_wp_config
     ├── wp_config_scan.rs    # wp-config.php files that may use a database (before a DROP is suggested)
     ├── wp_cli.rs            # sandboxed WP-CLI runner (as www-data, env -i, cwd /, per-step timeout)
     ├── wp_urls.rs           # siteurl/home http → https: read (wp eval), decide (pure), WP-CLI writes
@@ -124,6 +127,7 @@ tests/
 ├── json_contract.rs         # --json contract, read by strict structs (+ #[ignore] root cases)
 ├── json_spawn.rs            # spawn --json: every ending, logins, passwords nowhere else (+ #[ignore] root cases)
 ├── json_delete.rs           # delete --json: every ending, recovery run as given (+ #[ignore] root cases)
+├── closed_site.rs           # #[ignore] root: with --setup nobody but e2sp can install the new WordPress, also after a kill or a failure
 ├── json_lock.rs             # host lock and --wait (+ #[ignore] root cases)
 ├── json_toggle.rs           # activate / deactivate --json: every ending (+ #[ignore] root cases)
 ├── json_update.rs           # update --json: every kind of ending, logins of --setup, recovery run as given (+ #[ignore] root cases)
@@ -176,6 +180,12 @@ outside the sites (open phases): `docs/plans/acme-challenge-dir.md`.
   run may have been killed before its reload.
 - **Activate/deactivate by rename.** `.conf` ⇄ `.conf.deactivated`; no file
   contents change; `list` derives the state from the extension.
+- **A new WordPress is closed until `--setup` has installed it** (`utils::wp_guard`):
+  nothing of WordPress may be on the disk before `close_new_site` **and**
+  `guard_probe::wait_until_closed` (PHP can still run the open file of a deleted site of
+  that name), and only `RunStep::open_site`, right after the first step of the plan, opens
+  it. Never close a site that was open. An installed WordPress on a closed site is
+  completed only if it has no user but the expected administrator, without a trace of use.
 - **Template substitution.** `NginxConfig::generate_config` fills the
   `!{{…}}!` placeholders. Add new placeholders in both the template asset and
   the generator together.
@@ -260,7 +270,7 @@ The codebase uses a deliberate two-layer strategy — follow it:
   profiles/plan → `utils::{setup_profile,setup_config,wp_setup}` (CLI glue in
   `cli::setup`), siteurl/home → https → `utils::wp_urls` (CLI glue in
   `cli::https_urls`; HTTPS live → `nginx::https_block` + `utils::tls_probe`), any printed site/child
-  output → `utils::untrusted` (secrets in it → `utils::redact`), host lock → `utils::host_lock` (CLI glue in `cli::locking`), `update` step types → `cli::update_steps` (no imports from
+  output → `utils::untrusted` (secrets in it → `utils::redact`), `wp-config.php` → `utils::wp_guard`, asking PHP-FPM → `utils::fpm`, host lock → `utils::host_lock` (CLI glue in `cli::locking`), `update` step types → `cli::update_steps` (no imports from
   `cli::update`), shared config → `constants`.
 
 ### Documentation Standards
@@ -375,8 +385,8 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 1495 unit + 73 integration + 38 golden + 205 JSON + 27 README + 33 e2e-shard
-pass; 363 are `#[ignore]`d (56 unit + 158 integration + 32 golden + 111 JSON + 6 README: root / Nginx / MySQL / WP-CLI /
+**zero warnings**. `cargo test --locked`: 1542 unit + 74 integration + 38 golden + 205 JSON + 27 README + 18 closed-site + 33 e2e-shard
+pass; 381 are `#[ignore]`d (56 unit + 158 integration + 32 golden + 113 JSON + 6 README + 16 closed-site: root / Nginx / MySQL / WP-CLI /
 network / acme.sh), all green in the Docker e2e stack on both databases (the 19
 `test_pebble_*` ones in its Pebble leg, skipped elsewhere).
 **Keep it green — do not introduce new fmt/clippy violations, test failures, or

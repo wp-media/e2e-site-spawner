@@ -49,6 +49,31 @@ pub(crate) fn remove_site(path: &Path, web_user: Option<Uid>) -> io::Result<bool
     remove_unless(path, |facts| is_private(facts, web_user))
 }
 
+/// Removes everything in the site root `path` but its entry `keep`; then
+/// [`remove_site`] removes the rest. Nothing to do if `path` is no directory.
+///
+/// # Arguments
+///
+/// * `path`, `web_user` - See [`remove_site`].
+/// * `keep` - A single file name.
+///
+/// # Errors
+///
+/// See [`remove_site`].
+pub(crate) fn empty_site(path: &Path, web_user: Option<Uid>, keep: &str) -> io::Result<()> {
+    let emptied = SafeDir::holder_of(path).and_then(|(holder, name)| {
+        if !holder.dir.symlink_metadata(&name)?.is_dir() {
+            return Ok(());
+        }
+        let root = open_dir(&holder, &name, |facts| is_private(facts, web_user))?;
+        empty(root.dir, &root.path, Some(OsStr::new(keep)))
+    });
+    match emptied {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        emptied => emptied,
+    }
+}
+
 /// See [`remove_tree`] and [`remove_site`].
 ///
 /// # Arguments
@@ -118,7 +143,7 @@ fn remove_from(
         return holder.dir.remove_file(name);
     }
     let root = open_dir(holder, name, private)?;
-    empty(root.dir, &root.path)?;
+    empty(root.dir, &root.path, None)?;
     holder.dir.remove_dir(name)
 }
 
@@ -130,21 +155,25 @@ fn remove_from(
 ///
 /// * `dir` - The directory.
 /// * `path` - Its path, for messages.
+/// * `keep` - An entry of `dir` that stays.
 ///
 /// # Errors
 ///
 /// The first entry that cannot be removed, named.
-fn empty(dir: Dir, path: &Path) -> io::Result<()> {
+fn empty(dir: Dir, path: &Path, keep: Option<&OsStr>) -> io::Result<()> {
     let named = |e| name_path(path, e);
     let mut entries = dir.read_dir(ReadDirBuffer::new()).map_err(named)?;
     while let Some(entry) = entries.next() {
         let entry = entry.map_err(named)?;
         let (parent, name) = (entry.parent(), entry.file_name());
+        if keep == Some(name) {
+            continue;
+        }
         let path = path.join(name);
         let removed = if entry.file_type().is_dir() {
             open_real_dir(parent, name)
                 .map_err(|e| name_path(&path, e))
-                .and_then(|child| empty(child, &path))
+                .and_then(|child| empty(child, &path, None))
                 .and_then(|()| parent.remove_dir(name).map_err(|e| name_path(&path, e)))
         } else {
             parent.remove_file(name).map_err(|e| name_path(&path, e))

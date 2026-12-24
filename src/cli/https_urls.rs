@@ -42,7 +42,7 @@ use colored::Colorize;
 use crate::cli::catch_up::NotCaughtUp;
 use crate::cli::outcome::{ErrorCode, SiteState, WarningCode};
 use crate::cli::setup::php_fallback_warning;
-use crate::cli::setup::update::{has_wp_config, manual_step_lines, update_ssl_outcome};
+use crate::cli::setup::update::{manual_step_lines, update_ssl_outcome};
 use crate::cli::update_steps::{
     NginxApply, Records, Reload, StepError, StepOutcome, UpdatePart, UpdateStep,
 };
@@ -55,6 +55,7 @@ use crate::utils::ssl::registrations;
 use crate::utils::term::out;
 use crate::utils::tls_probe::{HttpsProblem, check_https};
 use crate::utils::wp_cli::{RunStep, WpCli, WpCliError, check_phar, ensure_wp_cli_state_dir};
+use crate::utils::wp_guard::has_wp_config;
 use crate::utils::wp_setup::{SslOutcome, is_installed};
 use crate::utils::wp_urls::{
     KeepReason, KeptUrl, SiteUrls, UrlChange, UrlPlan, Verdict, display_url, plan_urls,

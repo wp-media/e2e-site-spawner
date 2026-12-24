@@ -1,7 +1,10 @@
-//! `update --setup` on a site whose installation was interrupted before WordPress
-//! had its address: WordPress refuses its own installer then, so every repeat
-//! would fail. Says so, and how to get out ([`refine`]). e2sp never empties a
-//! database itself.
+//! `update --setup` on a site whose installation was interrupted. e2sp never empties a
+//! database itself, but says how to get out:
+//!
+//! - Before WordPress had its address it refuses its own installer, so every repeat
+//!   would fail ([`refine`]).
+//! - After that e2sp completes the installation of a closed site, but only if nothing
+//!   shows that somebody else has been in ([`check_users`]).
 
 use std::path::Path;
 
@@ -10,10 +13,10 @@ use crate::cli::outcome::ErrorCode;
 use crate::constants::{NGINX_CONF_D_PATH, SITES_PATH};
 use crate::nginx::conf_scan::{DbDrop, config_site_names, db_drop_decision, site_may_use_db};
 use crate::utils::db::create_db_name;
-use crate::utils::untrusted::clean_line;
+use crate::utils::untrusted::{clean_line, inline};
 use crate::utils::wp_cli::WpCli;
 use crate::utils::wp_config_scan::wp_configs_naming_db;
-use crate::utils::wp_tables::{Doubt, Unfinished, find_unfinished, reset_step};
+use crate::utils::wp_tables::{Doubt, FoundUser, Unfinished, find_unfinished, reset_step};
 
 /// The site and what to do after a reset, for the messages.
 #[derive(Debug, Clone, Copy)]
@@ -44,6 +47,75 @@ pub(super) fn refine(unknown: TargetRefusal, cli: &WpCli, target: Target) -> Tar
     };
     let foreign = foreign_use(&found.database, target);
     refusal(&found, foreign.as_deref(), cli, target.then)
+}
+
+/// Refuses to complete an installation that is not only the one of this setup. An
+/// interrupted setup leaves the administrator of its profile, without a trace of use, or
+/// nobody. Who has logged in and out again leaves no trace ([`FoundUser::is_used`]).
+///
+/// # Arguments
+///
+/// * `users` - From [`crate::utils::wp_tables::find_users`].
+/// * `admin` - Login of the administrator of this setup.
+/// * `site_name` - The site.
+///
+/// # Errors
+///
+/// `wordpress_incomplete`, always without `recovery`: a person must look. If the users
+/// are not known, `setup_preflight_failed`.
+pub(super) fn check_users(
+    users: Option<&[FoundUser]>,
+    admin: &str,
+    site_name: &str,
+) -> Result<(), TargetRefusal> {
+    let refused = |code, lines: Vec<String>| {
+        Err(TargetRefusal {
+            code,
+            reason: lines.join("\n"),
+            recovery: Vec::new(),
+        })
+    };
+    // Not only a new database: an administrator can add files, too.
+    let start_over = format!(
+        "If nothing in the site is needed, its files included, remove it and create it again: sudo e2sp delete {site_name}"
+    );
+    let Some(users) = users else {
+        let lines = vec![
+            "cannot tell which users an interrupted installation has left: the database cannot be asked, or the table of users is missing or damaged".to_string(),
+            format!("  If a repeat says the same, a person must look, or start over. {start_over}"),
+        ];
+        return refused(ErrorCode::SetupPreflightFailed, lines);
+    };
+    let advice = match users {
+        [] => return Ok(()),
+        [user] if !user.is_used && user.login == admin => return Ok(()),
+        [user] if !user.is_used => format!(
+            "  If the interrupted setup had another profile, run the same command with a profile whose admin_user is '{}'.",
+            inline(&user.login)
+        ),
+        _ => "  A person must look first: somebody else may have installed or used it, and may have added files."
+            .to_string(),
+    };
+    let names: Vec<String> = users.iter().map(user_text).collect();
+    let lines = vec![
+        format!(
+            "WordPress is only half installed, and not only by this setup, which would leave the user '{admin}' alone: there is {}.",
+            names.join(", ")
+        ),
+        advice,
+        format!("  Or start over. {start_over}"),
+    ];
+    refused(ErrorCode::WordpressIncomplete, lines)
+}
+
+/// `user` for a message (pure).
+fn user_text(user: &FoundUser) -> String {
+    let login = inline(&user.login);
+    if user.is_used {
+        format!("'{login}' (used: logged in, or has a password of an application)")
+    } else {
+        format!("'{login}'")
+    }
 }
 
 /// Why `database` may not be this site's alone; `None` if nothing says so.
@@ -266,5 +338,56 @@ mod tests {
         };
         let text = foreign_use("wp_b_test", target).unwrap();
         assert!(text.contains("not the database e2sp makes"), "{text}");
+    }
+
+    /// [`check_users`] for these users, given with whether they were used, and the
+    /// administrator `boss`.
+    fn users_checked(users: &[(&str, bool)]) -> Result<(), TargetRefusal> {
+        let user = |&(login, is_used): &(&str, bool)| FoundUser {
+            login: login.into(),
+            is_used,
+        };
+        let users: Vec<FoundUser> = users.iter().map(user).collect();
+        check_users(Some(&users), "boss", "a.test")
+    }
+
+    #[test]
+    fn only_the_own_unused_administrator_may_be_there() {
+        let way_out = ": sudo e2sp delete a.test";
+        assert_eq!(users_checked(&[]), Ok(()));
+        assert_eq!(users_checked(&[("boss", false)]), Ok(()));
+        for users in [
+            &[("boss", true)][..],
+            &[("test", false)],
+            &[("test", true)],
+            &[("boss", false), ("evil", false)],
+        ] {
+            let refusal = users_checked(users).unwrap_err();
+            assert_eq!(refusal.code, ErrorCode::WordpressIncomplete);
+            assert!(refusal.recovery.is_empty(), "{users:?}");
+            assert!(refusal.reason.ends_with(way_out), "{refusal:?}");
+        }
+        let unknown = check_users(None, "boss", "a.test").unwrap_err();
+        assert_eq!(unknown.code, ErrorCode::SetupPreflightFailed);
+        assert!(unknown.reason.ends_with(way_out), "{unknown:?}");
+        assert!(unknown.recovery.is_empty());
+    }
+
+    /// The names come from the database, so they are cleaned.
+    #[test]
+    fn the_refusal_names_the_users_and_what_they_mean() {
+        let text = users_checked(&[("te\u{1b}[1mst", false)])
+            .unwrap_err()
+            .reason;
+        assert!(
+            text.contains("user 'boss' alone: there is 'test'."),
+            "{text}"
+        );
+        assert!(text.contains("whose admin_user is 'test'."), "{text}");
+        for users in [&[("boss", true)][..], &[("boss", false), ("evil", true)]] {
+            let text = users_checked(users).unwrap_err().reason;
+            assert!(text.contains("A person must look first"), "{text}");
+            assert!(text.contains("(used: logged in"), "{text}");
+        }
     }
 }

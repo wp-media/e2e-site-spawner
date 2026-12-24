@@ -41,10 +41,12 @@ use crate::utils::db::{self, DropOutcome};
 use crate::utils::diag;
 use crate::utils::download_url::DownloadUrl;
 use crate::utils::fs_new;
+use crate::utils::guard_probe::wait_until_closed;
 use crate::utils::safe_dir::{self, SafeDir, chown_tree, hand_over_tree, remove_site, remove_tree};
 use crate::utils::ssl;
 use crate::utils::term::{err, out};
 use crate::utils::untrusted::{inline, quoted};
+use crate::utils::wp_guard::{self, Access, WP_CONFIG_FILE};
 use nix::unistd::{Gid, Group, Uid, fchown};
 use rand::Rng;
 use std::env;
@@ -69,6 +71,8 @@ pub enum FileCreationError {
     DownloadFailed(String),
     /// Failed to set file or directory permissions
     PermissionSetFailed(String),
+    /// PHP does not run what keeps a new WordPress closed: nothing of it was unpacked
+    NotClosed(String),
     /// Detected attempt at path traversal attack
     PathTraversal(String),
     /// Creating something failed halfway and removing it again failed too
@@ -106,6 +110,7 @@ impl std::fmt::Display for FileCreationError {
             FileCreationError::PermissionSetFailed(msg) => {
                 write!(f, "Failed to set permissions: {}", msg)
             }
+            FileCreationError::NotClosed(msg) => f.write_str(msg),
             FileCreationError::PathTraversal(msg) => write!(f, "Path traversal detected: {}", msg),
             // No advice here: a rollback may still remove it, only the caller knows.
             FileCreationError::Leftover {
@@ -121,15 +126,22 @@ impl std::fmt::Display for FileCreationError {
 impl std::error::Error for FileCreationError {}
 
 impl FileCreationError {
-    /// Whether the cause is [`Self::DownloadFailed`], whatever was left.
-    pub fn is_download_failure(&self) -> bool {
+    /// The error that stopped the creation, whatever was left.
+    fn cause(&self) -> &Self {
         match self {
-            Self::DownloadFailed(_) => true,
-            Self::Leftover { cause, .. } | Self::DownloadLeft { cause, .. } => {
-                cause.is_download_failure()
-            }
-            _ => false,
+            Self::Leftover { cause, .. } | Self::DownloadLeft { cause, .. } => cause.cause(),
+            _ => self,
         }
+    }
+
+    /// Whether the cause is [`Self::DownloadFailed`].
+    pub fn is_download_failure(&self) -> bool {
+        matches!(self.cause(), Self::DownloadFailed(_))
+    }
+
+    /// Whether the cause is [`Self::NotClosed`].
+    pub fn is_not_closed(&self) -> bool {
+        matches!(self.cause(), Self::NotClosed(_))
     }
 }
 
@@ -246,7 +258,7 @@ pub fn revert_site_spawn(
                 }
             }
             SpawnSteps::CreateSiteDirectory | SpawnSteps::CreateWPConfigFile => {
-                let remove = |dir: &str| remove_site_directory(dir).map(|_| ());
+                let remove = remove_new_site_directory;
                 match revert_directory(site_name, "site", Some(&nginx_config.root), remove) {
                     Ok(()) => rollback.done(StepCode::SiteDirectory),
                     Err(e) => rollback.failed(StepCode::SiteDirectory, Left::SiteDirectory, &e),
@@ -603,7 +615,7 @@ pub(crate) const WORDPRESS_DOWNLOAD_LIMITS: DownloadLimits = DownloadLimits {
 
 /// Largest `wp-config-sample.php` read into memory (WordPress ships about
 /// 3 KiB); the site root is world-writable, so its size is not trusted.
-const MAX_WP_CONFIG_SAMPLE_BYTES: u64 = 1024 * 1024;
+pub(crate) const MAX_WP_CONFIG_SAMPLE_BYTES: u64 = 1024 * 1024;
 
 /// File name of the archive inside the private download directory.
 const WORDPRESS_ARCHIVE_NAME: &str = "wordpress.tar.gz";
@@ -627,6 +639,8 @@ struct DownloadTools {
     tar_prefix: &'static [&'static str],
     /// Extractor, called through [`tar_extract_argv`].
     tar: &'static str,
+    /// Name of files that are not extracted, wherever they are in the archive.
+    leave_out: Option<&'static str>,
     /// Wall-clock limit of the extraction (prefix included).
     extract_timeout: std::time::Duration,
 }
@@ -647,6 +661,7 @@ const SYSTEM_TOOLS: DownloadTools = DownloadTools {
         "PATH=/usr/bin:/bin",
     ],
     tar: "tar",
+    leave_out: None,
     extract_timeout: WORDPRESS_EXTRACT_TIMEOUT,
 };
 
@@ -866,8 +881,12 @@ fn archive_is_intact(archive: &Path, tools: DownloadTools) -> bool {
 /// the extracting user, never to uids from the archive; `--same-permissions`
 /// so the archive's modes (0644/0755) apply whatever umask root runs with
 /// (an unprivileged tar would otherwise mask them, e.g. 0600/0700 under 077).
+/// `--exclude` comes first, as it only applies to what follows; without options about
+/// patterns, a name matches at any depth.
 fn tar_extract_argv(tools: DownloadTools, dest: &Path) -> Vec<OsString> {
     let mut argv = tar_argv(tools);
+    let leave_out = tools.leave_out.map(|name| format!("--exclude={name}"));
+    argv.extend(leave_out.map(OsString::from));
     argv.extend(["-xzf", "-", "-C"].map(OsString::from));
     argv.push(dest.into());
     argv.extend(
@@ -973,17 +992,20 @@ fn extract_error(error: ToolError, intact: bool) -> FileCreationError {
 }
 
 /// Downloads `url` to `archive` and extracts it into `site_root` with
-/// `tools`; root opens the archive and hands it to tar on stdin.
+/// `tools`; root opens the archive and hands it to tar on stdin. `before_unpack`
+/// runs once the archive is there, before the site gets its first file.
 ///
 /// # Errors
 ///
-/// [`download_error`] / [`extract_error`] of the failing step.
+/// [`download_error`] / [`extract_error`] of the failing step, or that of
+/// `before_unpack`.
 fn fetch_and_unpack(
     archive: &Path,
     site_root: &Path,
     url: &str,
     limits: &DownloadLimits,
     tools: DownloadTools,
+    before_unpack: impl FnOnce() -> Result<(), FileCreationError>,
 ) -> Result<(), FileCreationError> {
     let mut curl = vec![OsString::from(tools.curl)];
     curl.extend(curl_download_args(url, archive, limits));
@@ -994,6 +1016,7 @@ fn fetch_and_unpack(
             archive.display()
         ))
     })?;
+    before_unpack()?;
     run_tool(
         &tar_extract_argv(tools, site_root),
         Some(file),
@@ -1026,10 +1049,11 @@ fn with_cleanup(
 
 /// Downloads the archive at `url` into a fresh private directory under
 /// `temp_parent` and extracts it into `site_root`; the directory is always
-/// removed.
+/// removed. For `before_unpack` see [`fetch_and_unpack`].
 ///
 /// # Errors
 ///
+/// That of `before_unpack`;
 /// [`FileCreationError::InvalidPath`] if `site_root` is relative (the tools
 /// run from `/`); [`FileCreationError::DownloadFailed`] if curl cannot run or
 /// fails, or the archive cannot be extracted and is not proven intact;
@@ -1044,6 +1068,7 @@ fn download_and_extract(
     limits: &DownloadLimits,
     temp_parent: &Path,
     tools: DownloadTools,
+    before_unpack: impl FnOnce() -> Result<(), FileCreationError>,
 ) -> Result<(), FileCreationError> {
     if !site_root.is_absolute() {
         return Err(FileCreationError::InvalidPath(format!(
@@ -1065,6 +1090,7 @@ fn download_and_extract(
         url,
         limits,
         tools,
+        before_unpack,
     );
     with_cleanup(installed, dir.remove(), &dir_path)
 }
@@ -1082,11 +1108,14 @@ fn download_and_extract(
 ///
 /// * `site_path` - The directory path where WordPress should be installed
 /// * `url` - The validated archive URL
+/// * `access` - [`Access::Closed`] closes the site before its first file is there
+///   ([`wp_guard::close_new_site`]); it then stays closed, also after a failure. A
+///   `wp-config.php` in the archive is left out then: it would open the site
 ///
 /// # Examples
 ///
 /// ```ignore
-/// match put_wordpress_in_site_directory("/var/www/mysite", &DownloadUrl::default()) {
+/// match put_wordpress_in_site_directory("/var/www/mysite", &DownloadUrl::default(), Access::Open) {
 ///     Ok(()) => println!("WordPress installed successfully"),
 ///     Err(e) => eprintln!("Installation failed: {}", e),
 /// }
@@ -1100,10 +1129,13 @@ fn download_and_extract(
 /// the archive cannot be written to `/tmp` (e.g. it is full), or an intact one
 /// cannot be extracted (including where the web server user cannot write) or that outlives [`WORDPRESS_EXTRACT_TIMEOUT`] (killed);
 /// [`FileCreationError::InsufficientPermissions`] if `/tmp` is not a
-/// root-owned, sticky (or not world-writable) directory.
+/// root-owned, sticky (or not world-writable) directory; the site cannot be closed;
+/// [`FileCreationError::NotClosed`] if PHP does not go along
+/// ([`wait_until_closed`]).
 pub fn put_wordpress_in_site_directory(
     site_path: &str,
     url: &DownloadUrl,
+    access: Access,
 ) -> Result<(), FileCreationError> {
     let parent = Path::new(DOWNLOAD_PARENT);
     check_temp_parent(parent, DOWNLOAD_PARENT_OWNER)?;
@@ -1112,8 +1144,30 @@ pub fn put_wordpress_in_site_directory(
         url.as_str(),
         &WORDPRESS_DOWNLOAD_LIMITS,
         parent,
-        SYSTEM_TOOLS,
+        DownloadTools {
+            leave_out: (access == Access::Closed).then_some(WP_CONFIG_FILE),
+            ..SYSTEM_TOOLS
+        },
+        || match access {
+            Access::Open => Ok(()),
+            Access::Closed => close_before_unpacking(Path::new(site_path)),
+        },
     )
+}
+
+/// Closes a site on the disk, and makes sure that PHP sees it.
+///
+/// # Arguments
+///
+/// * `site_root` - Root directory of the site.
+///
+/// # Errors
+///
+/// See [`wp_guard::close_new_site`] and [`wait_until_closed`]. The file stays also
+/// after the second one, for PHP to find it.
+fn close_before_unpacking(site_root: &Path) -> Result<(), FileCreationError> {
+    wp_guard::close_new_site(site_root)?;
+    wait_until_closed(site_root).map_err(|e| FileCreationError::NotClosed(e.to_string()))
 }
 
 /// Creates a WordPress configuration file with database credentials.
@@ -1129,6 +1183,7 @@ pub fn put_wordpress_in_site_directory(
 /// * `db_password` - Database password
 /// * `db_host` - Database host (typically "localhost")
 /// * `db_charset` - Database character set (typically "utf8mb4")
+/// * `access` - Who may reach the new WordPress ([`wp_guard`])
 ///
 /// # Returns
 ///
@@ -1150,7 +1205,8 @@ pub fn put_wordpress_in_site_directory(
 ///     "wordpress",
 ///     "secretpass",
 ///     "localhost",
-///     "utf8mb4"
+///     "utf8mb4",
+///     Access::Open
 /// )?;
 /// ```
 ///
@@ -1159,7 +1215,8 @@ pub fn put_wordpress_in_site_directory(
 /// Returns an error if:
 /// - wp-config-sample.php doesn't exist, isn't readable, or was replaced by
 ///   something root must not read (see [`crate::utils::safe_dir`])
-/// - wp-config.php already exists
+/// - wp-config.php already exists, unless it is only the placeholder of
+///   [`wp_guard::close_new_site`]
 /// - File write operations fail
 pub fn create_wp_config_file(
     site_path: &str,
@@ -1168,6 +1225,7 @@ pub fn create_wp_config_file(
     db_password: &str,
     db_host: &str,
     db_charset: &str,
+    access: Access,
 ) -> Result<(), FileCreationError> {
     let wp_config_sample_content = SafeDir::open(Path::new(site_path))
         .and_then(|site| {
@@ -1185,8 +1243,7 @@ pub fn create_wp_config_file(
         db_charset,
         wp_config_sample_content,
     )?;
-    let wp_config_path = format!("{}/wp-config.php", site_path);
-    create_site_file(&wp_config_path, &wp_config_content)
+    wp_guard::write_config(Path::new(site_path), &wp_config_content, access)
 }
 
 /// Generates WordPress configuration content from the sample template.
@@ -2134,6 +2191,23 @@ fn not_removed(dir_path: &str, error: &io::Error) -> FileCreationError {
 /// As [`remove_directory_if_present`], or the refusal.
 pub fn remove_site_directory(site_path: &str) -> Result<bool, FileCreationError> {
     remove_site(Path::new(site_path), web_server_uid()).map_err(|e| not_removed(site_path, &e))
+}
+
+/// [`remove_site_directory`] for a site that Nginx still serves: its `wp-config.php`
+/// goes last. While other files of WordPress are there without it, or if the removal
+/// stops halfway, any visitor could make his own through `setup-config.php`.
+///
+/// # Arguments
+///
+/// * `site_path` - Root directory of the site
+///
+/// # Errors
+///
+/// As [`remove_site_directory`].
+fn remove_new_site_directory(site_path: &str) -> Result<(), FileCreationError> {
+    safe_dir::empty_site(Path::new(site_path), web_server_uid(), WP_CONFIG_FILE)
+        .map_err(|e| not_removed(site_path, &e))?;
+    remove_site_directory(site_path).map(|_| ())
 }
 
 /// Whether [`remove_site_directory`] would not refuse the site root. Also `true` if
@@ -3272,6 +3346,7 @@ define('AUTH_KEY', 'put your unique phrase here');
             "testpass",
             "localhost",
             "utf8mb4",
+            Access::Open,
         );
 
         assert!(result.is_ok());
@@ -3300,6 +3375,7 @@ define('AUTH_KEY', 'put your unique phrase here');
             "pass",
             "localhost",
             "utf8mb4",
+            Access::Open,
         );
 
         assert!(result.is_err());
@@ -3643,9 +3719,17 @@ require_once ABSPATH . 'wp-settings.php';
                 _ => nix::unistd::mkfifo(&sample, nix::sys::stat::Mode::S_IRWXU).unwrap(),
             }
             let site_path = site.to_str().unwrap();
-            let error = create_wp_config_file(site_path, "db", "user", "pw", "localhost", "utf8")
-                .unwrap_err()
-                .to_string();
+            let error = create_wp_config_file(
+                site_path,
+                "db",
+                "user",
+                "pw",
+                "localhost",
+                "utf8",
+                Access::Open,
+            )
+            .unwrap_err()
+            .to_string();
             assert!(
                 error.contains("Cannot read wp-config-sample.php") && error.contains(why),
                 "{kind}: {error}"
@@ -3849,7 +3933,9 @@ require_once ABSPATH . 'wp-settings.php';
             url: &str,
             tools: DownloadTools,
         ) -> Result<(), FileCreationError> {
-            download_and_extract(site_root, url, &TEST_LIMITS, self.tmp.path(), tools)
+            download_and_extract(site_root, url, &TEST_LIMITS, self.tmp.path(), tools, || {
+                Ok(())
+            })
         }
 
         /// Asserts the private download directory is gone.
@@ -3866,6 +3952,7 @@ require_once ABSPATH . 'wp-settings.php';
         curl: "curl",
         tar_prefix: &[],
         tar: "tar",
+        leave_out: None,
         extract_timeout: WORDPRESS_EXTRACT_TIMEOUT,
     };
 
@@ -4050,9 +4137,16 @@ require_once ABSPATH . 'wp-settings.php';
             protocols: WORDPRESS_DOWNLOAD_LIMITS.protocols,
             ..TEST_LIMITS
         };
-        let err = download_and_extract(f.site.path(), &url, &limits, f.tmp.path(), TEST_TOOLS)
-            .unwrap_err()
-            .to_string();
+        let err = download_and_extract(
+            f.site.path(),
+            &url,
+            &limits,
+            f.tmp.path(),
+            TEST_TOOLS,
+            || Ok(()),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
             err.contains("Command failed with status exit status: 1: curl: (1)"),
             "{err}"
@@ -4501,7 +4595,14 @@ require_once ABSPATH . 'wp-settings.php';
         assert!(error.is_download_failure(), "{error}");
         let nowhere = f.tmp.path().join("absent");
         let url = "file:///nonexistent";
-        let error = download_and_extract(f.site.path(), url, &TEST_LIMITS, &nowhere, TEST_TOOLS);
+        let error = download_and_extract(
+            f.site.path(),
+            url,
+            &TEST_LIMITS,
+            &nowhere,
+            TEST_TOOLS,
+            || Ok(()),
+        );
         assert!(!error.unwrap_err().is_download_failure());
     }
 
@@ -4596,6 +4697,7 @@ require_once ABSPATH . 'wp-settings.php';
             &TEST_LIMITS,
             &missing_parent,
             TEST_TOOLS,
+            || Ok(()),
         )
         .unwrap_err()
         .to_string();
@@ -4618,8 +4720,12 @@ require_once ABSPATH . 'wp-settings.php';
         fs::create_dir(&site_path).unwrap();
         set_path_permissions(&site_path, 0o777).unwrap();
 
-        put_wordpress_in_site_directory(site_path.to_str().unwrap(), &DownloadUrl::default())
-            .unwrap();
+        put_wordpress_in_site_directory(
+            site_path.to_str().unwrap(),
+            &DownloadUrl::default(),
+            Access::Open,
+        )
+        .unwrap();
 
         assert!(site_path.join("wp-config-sample.php").exists());
         assert!(site_path.join("wp-admin").is_dir());
@@ -4632,5 +4738,98 @@ require_once ABSPATH . 'wp-settings.php';
         let index = fs::metadata(site_path.join("index.php")).unwrap();
         assert_eq!(index.uid(), web_uid);
         assert!(!site_path.join(WORDPRESS_ARCHIVE_NAME).exists());
+    }
+
+    /// The archive of a mirror may have a `wp-config.php`, even as a link: with
+    /// `--setup` it must not replace the one that keeps the site closed.
+    #[test]
+    fn an_archive_cannot_bring_its_own_config() {
+        let f = DownloadFixture::new();
+        fake_wordpress_tarball(f.src.path());
+        let packed = f.src.path().join("wordpress").join(WP_CONFIG_FILE);
+        let config = f.site.path().join(WP_CONFIG_FILE);
+        let closed = DownloadTools {
+            leave_out: Some(WP_CONFIG_FILE),
+            ..TEST_TOOLS
+        };
+        for as_link in [false, true] {
+            if as_link {
+                fs::remove_file(&packed).unwrap();
+                std::os::unix::fs::symlink("/elsewhere", &packed).unwrap();
+            } else {
+                fs::write(&packed, "theirs").unwrap();
+            }
+            let archive = file_url(&fake_wordpress_tarball(f.src.path()));
+            fs::write(&config, "ours").unwrap();
+            f.run_with(f.site.path(), &archive, closed).unwrap();
+            assert_eq!(fs::read_to_string(&config).unwrap(), "ours");
+            assert!(f.site.path().join("index.php").exists());
+            fs::remove_file(&config).unwrap();
+            f.run_with(f.site.path(), &archive, closed).unwrap();
+            assert!(fs::symlink_metadata(&config).is_err());
+            // Without `--setup` it is unpacked, as ever.
+            f.run(f.site.path(), &archive).unwrap();
+            assert!(fs::symlink_metadata(&config).is_ok());
+        }
+    }
+
+    /// The whole rollback, not only [`remove_new_site_directory`], keeps the config if
+    /// it stops halfway. Which entry a directory lists first depends on the file system,
+    /// so there are many names, made before the config and after it.
+    #[test]
+    fn a_rollback_that_stops_halfway_leaves_the_config() {
+        if Uid::effective().is_root() {
+            // Modes do not stop root.
+            return;
+        }
+        for (number, config_first) in (0..32).map(|number| (number, number % 2 == 0)) {
+            let tmp = TempDir::new().unwrap();
+            let site = tmp.path().join("site");
+            let (stuck, config) = (
+                site.join(format!("stuck{number}")),
+                site.join(WP_CONFIG_FILE),
+            );
+            fs::create_dir(&site).unwrap();
+            if config_first {
+                fs::write(&config, "").unwrap();
+            }
+            fs::create_dir_all(stuck.join("inner")).unwrap();
+            fs::write(&config, "").unwrap();
+            set_path_permissions(&stuck, 0o555).unwrap();
+
+            let sites = tmp.path().to_str().unwrap().to_string();
+            let nginx = nginx::config::NginxConfig::new("site".into(), sites.clone(), sites, false);
+            let steps = [
+                SpawnSteps::CreateSiteDirectory,
+                SpawnSteps::CreateWPConfigFile,
+            ];
+            let rollback = revert_site_spawn("a.test", &steps, &nginx);
+            assert_eq!(rollback.left, [Left::SiteDirectory]);
+            assert!(config.exists(), "{number}");
+            set_path_permissions(&stuck, 0o755).unwrap();
+        }
+    }
+
+    /// A rollback that stops halfway leaves `wp-config.php`, so nobody can make his own.
+    #[test]
+    fn a_new_site_loses_its_config_last() {
+        let tmp = TempDir::new().unwrap();
+        let site = tmp.path().join("site");
+        let stuck = site.join("stuck");
+        fs::create_dir_all(stuck.join("inner")).unwrap();
+        fs::write(site.join(WP_CONFIG_FILE), "").unwrap();
+        let path = site.to_str().unwrap();
+        if !Uid::effective().is_root() {
+            // Modes do not stop root.
+            set_path_permissions(&stuck, 0o555).unwrap();
+            let error = remove_new_site_directory(path).unwrap_err().to_string();
+            assert!(error.contains("/stuck/inner'"), "{error}");
+            assert!(site.join(WP_CONFIG_FILE).exists());
+            set_path_permissions(&stuck, 0o755).unwrap();
+        }
+        remove_new_site_directory(path).unwrap();
+        assert!(!site.exists());
+        // Nothing to do is no error, as before.
+        remove_new_site_directory(path).unwrap();
     }
 }
