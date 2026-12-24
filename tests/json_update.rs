@@ -1476,9 +1476,83 @@ fn a_repeated_ssl_settles_what_is_left_of_the_renewals_as_root() {
     let outside = format!("{CHALLENGE_ROOT}/.well-known/acme-challenge");
     let link = format!("{root}/.well-known/acme-challenge");
     std::os::unix::fs::symlink(outside, link).unwrap();
-    updated(&e2sp(&ssl));
+    let document = document(&e2sp(&ssl));
+    assert_eq!(document.error, None);
+    assert_left_to_migration(&site, &document.warnings, "challenge_dir_exposed");
     assert_eq!(webroot_of(&site).as_ref(), Some(&root));
     assert_eq!(std::fs::read_to_string(config_of(&site)).unwrap(), mixed);
+}
+
+/// Asserts that the only warning is `code`, about the registration of `site`, and that
+/// it names `migrate-acme`.
+fn assert_left_to_migration(site: &Site, warnings: &[json::Warning], code: &str) {
+    let [warning] = warnings else {
+        panic!("{warnings:?}");
+    };
+    let conf = format!("{}/{}.conf", Site::acme_dir(site.0), site.0);
+    assert_eq!((&*warning.code, &warning.path), (code, &Some(conf)));
+    let command = format!("run: sudo e2sp migrate-acme {}", site.0);
+    assert!(warning.message.ends_with(&command), "{warning:?}");
+}
+
+/// `--ssl` on a site with HTTPS from an older e2sp, or with an edited config: still
+/// "nothing to change" and exit 0, but the command that is needed is named. As told, it
+/// brings the site in order, and then there is no word.
+#[test]
+#[ignore]
+fn a_repeated_ssl_names_the_migration_that_a_site_needs_as_root() {
+    let _root = root_test_lock();
+    if !may_run("a_repeated_ssl_names_the_migration_that_a_site_needs_as_root") {
+        return;
+    }
+    let site = Site::fresh("json-up-migrate.e2sp.test");
+    let ssl = update_args(&site, &["--ssl"]);
+    let ssl_of = |code: Option<&str>| {
+        let before = (
+            std::fs::read(config_of(&site)).unwrap(),
+            registration_of(&site),
+        );
+        let out = e2sp(&ssl);
+        let document = document(&out);
+        assert_eq!(document.error, None);
+        assert_eq!(endings(&document.result.unwrap()), [("ssl", "unchanged")]);
+        match code {
+            Some(code) => assert_left_to_migration(&site, &document.warnings, code),
+            None => assert_eq!(document.warnings, []),
+        }
+        let after = (
+            std::fs::read(config_of(&site)).unwrap(),
+            registration_of(&site),
+        );
+        assert_eq!(after, before);
+        out
+    };
+    respawn_legacy_https(&site);
+    golden_test(&golden_dir(), E2SP, |golden| {
+        let out = ssl_of(Some("challenge_dir_exposed"));
+        golden.check("ssl-needs-migration", 0, &out);
+    });
+    let old = legacy_https_config_of(&site);
+    let edited = old.replace("# Serve ACME challenges", "# mine");
+    load_config(&site, &edited);
+    ssl_of(Some("challenge_dir_exposed"));
+
+    // An old config from a backup: its renewals fail.
+    load_config(&site, &old);
+    assert!(e2sp(&["migrate-acme", site.0]).status.success());
+    ssl_of(None);
+    load_config(&site, &old);
+    ssl_of(Some("challenge_not_served"));
+    // An edited one that nginx serves was moved after nginx had been asked.
+    let current = legacy_https_to_current(&site);
+    load_config(&site, &current.replace("# Serve ACME challenges", "# mine"));
+    ssl_of(None);
+}
+
+/// Has e2sp bring the config of `site` up to date; its text.
+fn legacy_https_to_current(site: &Site) -> String {
+    assert!(e2sp(&["migrate-acme", site.0]).status.success());
+    std::fs::read_to_string(config_of(site)).unwrap()
 }
 
 /// What is told after a last reload that failed is enough, in that order.

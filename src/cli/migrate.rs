@@ -7,6 +7,7 @@
 //! cannot be asked about it. At the end all registrations are read once more
 //! (`last_look`).
 
+pub(super) mod hint;
 mod last_look;
 mod registered;
 mod site;

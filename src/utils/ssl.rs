@@ -1237,6 +1237,27 @@ pub fn registrations_if_installed(site_name: &str) -> Result<Vec<AcmeDir>, Strin
     Ok(Vec::new())
 }
 
+/// [`registrations`] by the files alone, for a hint that must cost nothing: acme.sh is
+/// not run and need not be there. Knows the certificate home that acme.sh has saved in
+/// its `account.conf`, not one that is only in the environment of its cron job.
+///
+/// # Arguments
+///
+/// * `site_name` - Domain (certificate name) to look up
+pub fn registrations_on_disk(site_name: &str) -> Vec<AcmeDir> {
+    let home = saved_cert_home(Path::new(ACME_CONFIG_HOME));
+    registered(AcmeDir::both(&home, site_name))
+}
+
+/// The certificate home in the `account.conf` of `config_home`, else that itself, as
+/// in acme.sh.
+fn saved_cert_home(config_home: &Path) -> PathBuf {
+    let account = fs::read(config_home.join("account.conf")).unwrap_or_default();
+    let account = String::from_utf8_lossy(&account);
+    let saved = acme_conf::value(&account, "CERT_HOME").filter(|home| home.starts_with('/'));
+    saved.map_or(config_home.to_path_buf(), PathBuf::from)
+}
+
 /// Why acme.sh cannot be asked about a registration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum AcmeUnusable {
@@ -1948,6 +1969,30 @@ mod tests {
         let note = acme_tracking_note("example.com", &[KeyType::Rsa, KeyType::Ecc], "spawn");
         let both = "`acme.sh --remove -d example.com` and `acme.sh --remove -d example.com --ecc`";
         assert!(note.contains(both), "{note}");
+    }
+
+    #[test]
+    fn test_saved_cert_home_is_that_of_account_conf() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = |account: Option<&str>| {
+            let path = dir.path().join("account.conf");
+            let _ = fs::remove_file(&path);
+            if let Some(account) = account {
+                fs::write(path, account).unwrap();
+            }
+            saved_cert_home(dir.path())
+        };
+        let saved = "LOG_FILE='/x'\nCERT_HOME='/srv/certs'\n";
+        assert_eq!(home(Some(saved)), Path::new("/srv/certs"));
+        // As acme.sh: without one it is the config home.
+        for account in [
+            None,
+            Some(""),
+            Some("CERT_HOME=''"),
+            Some("#CERT_HOME='/x'"),
+        ] {
+            assert_eq!(home(account), dir.path(), "{account:?}");
+        }
     }
 
     /// Whichever of the two directories `--info` names, and wherever.

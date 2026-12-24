@@ -1,0 +1,4 @@
+Preparing to update site: json-up-migrate.e2sp.test
+✓ SSL is already enabled for site 'json-up-migrate.e2sp.test'; nothing to change
+⚠ At every renewal of the certificate of 'json-up-migrate.e2sp.test' acme.sh writes into a directory where local users can redirect it ('/root/.acme.sh/json-up-migrate.e2sp.test_ecc/json-up-migrate.e2sp.test.conf'). To end that, run: sudo e2sp migrate-acme json-up-migrate.e2sp.test
+✓ Site 'json-up-migrate.e2sp.test' updated successfully

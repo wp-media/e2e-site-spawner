@@ -12,6 +12,7 @@ use crate::cli::catch_up::catch_up;
 use crate::cli::commands::{
     check_case_variant, check_name_and_paths, check_nginx_configuration, unmanaged_refusal,
 };
+use crate::cli::migrate::hint::warn_after_activation;
 use crate::cli::outcome::{
     CommandError, CommandOutput, ErrorCode, Outcome, Report, RollbackStep, SiteState, StepCode,
     ToggleReport,
@@ -101,7 +102,9 @@ pub fn deactivate_site(site_name: &str) -> Outcome {
 
 /// Puts a deactivated site back online.
 ///
-/// Nothing to do but a reload, and no error, if it is active already.
+/// Nothing to do but a reload, and no error, if it is active already. Either way a
+/// warning says if its certificate needs `migrate-acme`; that is read from files, and
+/// never changes how the command ends.
 ///
 /// # Arguments
 ///
@@ -145,7 +148,11 @@ fn toggle_site(site_name: &str, toggle: SiteToggle) -> Outcome {
         _ => reload_nginx,
     };
     let nginx = (validate_nginx_configuration, reload);
-    toggle_site_config(site_name, &configs, toggle, nginx).map(output)
+    let report = toggle_site_config(site_name, &configs, toggle, nginx)?;
+    if toggle == SiteToggle::Activate {
+        warn_after_activation(&nginx_config);
+    }
+    Ok(output(report))
 }
 
 /// The command's output around its `report`.

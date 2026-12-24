@@ -22,6 +22,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::cli::migrate::hint::warn_if_left_to_migration;
 use crate::cli::outcome::WarningCode;
 use crate::constants::{ACME_CHALLENGE_ROOT, CHALLENGE_LIVE_TIMEOUT};
 use crate::nginx::challenge::{ChallengeLocations, lines_to_add};
@@ -173,7 +174,7 @@ pub(super) fn settle_renewals(config: &NginxConfig) {
 /// Only if the text of the config has the locations for [`ACME_CHALLENGE_ROOT`] in
 /// both blocks. An answer of Nginx is no proof here: any PHP of a site with an older
 /// config can give it, by a symlink, and take it back later. Such a site is left as
-/// it is, for `e2sp migrate-acme`.
+/// it is, for `e2sp migrate-acme`, which a warning names if there is something to do.
 ///
 /// # Arguments
 ///
@@ -183,6 +184,8 @@ pub(super) fn settle_left_over(config: &NginxConfig) {
         .is_ok_and(|text| ChallengeLocations::of(&text, &config.root).are_current());
     if is_current {
         settle_each(config, Extent::LeftOver);
+    } else {
+        warn_if_left_to_migration(config);
     }
 }
 
