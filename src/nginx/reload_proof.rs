@@ -12,9 +12,15 @@
 //!
 //! - **A reload that somebody else asked for** may have read the configuration before
 //!   the caller changed it. So the master must be idle before the workers are noted.
+//! - **Workers that start slowly** (busy host, many `worker_connections`): a new process
+//!   has the title of the master until its start-up is over, which the master does not
+//!   wait for. While there is one, nothing is known yet, neither before nor after.
 //! - **Workers that exit slowly** (open connections) do not matter: once told to stop
 //!   they rename themselves and accept nothing more.
 //! - **Nginx restarted meanwhile, no or an old pid file**: an error, never a proof.
+//! - **An upgrade of the program** (SIGUSR2) that is not over: a second master, child of
+//!   the first, has the pid file, and the workers of both serve. An error, too, as the
+//!   first one goes on with its configuration.
 //! - systemd is not needed.
 
 use std::collections::HashSet;
@@ -35,6 +41,10 @@ const MASTER_TITLE: &str = "nginx: master process";
 /// The whole command line of a worker that takes connections. Told to stop, it
 /// becomes `nginx: worker process is shutting down`.
 const SERVING_TITLE: &str = "nginx: worker process";
+
+/// Why nothing can be proven while the masters of two programs run.
+const UPGRADING: &str = "an upgrade of Nginx is not over: \
+    the worker processes of the older master still serve";
 
 /// Reloads Nginx and waits until it is proven that it has loaded the configuration
 /// on the disk. Prints nothing but nginx's output if `nginx -s reload` fails.
@@ -87,7 +97,9 @@ fn prove(
     match loaded {
         Ok(Some(true)) => Ok(()),
         Ok(Some(false)) => Err(not_loaded("it goes on with an older one")),
-        Ok(None) => Err(not_loaded("its old worker processes were not replaced")),
+        Ok(None) => Err(not_loaded(
+            "its old worker processes were not replaced in time",
+        )),
         Err(why) => Err(not_loaded(&why)),
     }
 }
@@ -131,10 +143,47 @@ struct Process {
     started: u64,
 }
 
+/// A child of a master, as it was at one moment.
+struct Child {
+    /// Which one.
+    process: Process,
+    /// The pid of its parent.
+    parent: u32,
+    /// Its command line, see [`Processes::command_line`].
+    title: String,
+}
+
+impl Child {
+    /// Whether it is a worker that takes connections.
+    fn serves(&self) -> bool {
+        self.title == SERVING_TITLE
+    }
+
+    /// Whether it has not said yet what it is (pure). It is a copy of the master, so it
+    /// has the title of that. Its own comes when it is ready, written from the left:
+    /// `nginx: `, then over the rest. So until the last moment it is only that prefix,
+    /// or ends like the one of the master, with the command that started Nginx.
+    ///
+    /// # Arguments
+    ///
+    /// * `master` - The title of the master.
+    fn is_starting(&self, master: &str) -> bool {
+        let command = master.strip_prefix(MASTER_TITLE).unwrap_or(master);
+        self.title == "nginx:" || self.title.ends_with(command)
+    }
+}
+
+/// Those of `children` that take connections (pure).
+fn serving(children: &[Child]) -> HashSet<Process> {
+    let workers = children.iter().filter(|child| child.serves());
+    workers.map(|child| child.process).collect()
+}
+
 /// What the master and its workers are doing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Now {
-    /// The master waits for signals, and there is none for a reload.
+    /// The master waits for signals, there is none for a reload, and all its children
+    /// have said what they are.
     is_idle: bool,
     /// The workers that take connections.
     workers: HashSet<Process>,
@@ -151,7 +200,8 @@ struct Now {
 /// # Returns
 ///
 /// `Some(false)` if it never will: the signal wakes the master before it is sent, so
-/// a master that is idle again has dealt with it. `None` if that is not known yet.
+/// a master that is idle again has dealt with it, and no child can turn out to be a new
+/// worker. `None` if that is not known yet.
 fn verdict(before: &HashSet<Process>, now: &Now) -> Option<bool> {
     let has_new = now.workers.difference(before).next().is_some();
     let has_old = now.workers.intersection(before).next().is_some();
@@ -178,58 +228,87 @@ impl Processes {
     /// The pid file cannot be read, or names no master of Nginx: it does not run, or
     /// did not end properly.
     fn master(&self) -> Result<Process, String> {
-        let file = self.pid_file.display();
-        let pid = fs::read_to_string(&self.pid_file).map_err(|e| {
-            format!(
-                "Nginx does not seem to run, or has lost its pid file: '{file}' cannot be read: {e}"
-            )
-        })?;
-        let master = pid.trim().parse().ok().and_then(|pid| {
+        let master = self.pid_in_file()?.and_then(|pid| {
             let (_, started) = self.parent_and_start(pid)?;
             let is_master = self.command_line(pid).starts_with(MASTER_TITLE);
             is_master.then_some(Process { pid, started })
         });
-        master.ok_or_else(|| {
-            format!("Nginx does not seem to run, or has lost its pid file: '{file}' does not name its master process")
-        })
+        master.ok_or_else(|| self.no_master("does not name its master process"))
+    }
+
+    /// The pid in the pid file; `None` if there is something else in it.
+    ///
+    /// # Errors
+    ///
+    /// It cannot be read.
+    fn pid_in_file(&self) -> Result<Option<u32>, String> {
+        let text = fs::read_to_string(&self.pid_file)
+            .map_err(|e| self.no_master(&format!("cannot be read: {e}")))?;
+        Ok(text.trim().parse().ok())
+    }
+
+    /// The error of a pid file that does not lead to the master.
+    fn no_master(&self, why: &str) -> String {
+        let file = self.pid_file.display();
+        format!(
+            "Nginx does not seem to run, or has lost its pid file: '{file}' {why}. \
+             e2sp needs the pid file there (`pid {file};` in nginx.conf)"
+        )
     }
 
     /// What `master` and its workers are doing.
     ///
     /// # Errors
     ///
-    /// It has ended.
+    /// It has ended or lost the pid file, or an older master has workers that serve.
     fn look(&self, master: Process) -> Result<Now, String> {
-        let gone = || "it was stopped or restarted meanwhile".to_string();
-        // Before the workers: they are complete once it is idle.
+        let gone = || "it was stopped, upgraded or restarted meanwhile".to_string();
+        // Before the children: they are complete once it is idle.
         let status = self.read(master.pid, "status").ok_or_else(gone)?;
-        let workers = self.serving_workers(master.pid)?;
+        let (parent, _) = self.parent_and_start(master.pid).ok_or_else(gone)?;
+        let title = self.command_line(master.pid);
+        let children = self.children([master.pid, parent])?;
+        let (own, others): (Vec<_>, Vec<_>) = children
+            .into_iter()
+            .filter(|child| child.process != master)
+            .partition(|child| child.parent == master.pid);
+        let is_upgrade = self.command_line(parent).starts_with(MASTER_TITLE);
+        let may_serve = |child: &Child| child.serves() || child.is_starting(&title);
+        if is_upgrade && others.iter().any(may_serve) {
+            return Err(UPGRADING.to_string());
+        }
+        // Last: all of the above was about this master, and it has the pid file.
         let (_, started) = self.parent_and_start(master.pid).ok_or_else(gone)?;
-        if started != master.started {
+        if started != master.started || self.pid_in_file()? != Some(master.pid) {
             return Err(gone());
         }
         Ok(Now {
-            is_idle: is_idle(&status),
-            workers,
+            is_idle: is_idle(&status) && !own.iter().any(|child| child.is_starting(&title)),
+            workers: serving(&own),
         })
     }
 
-    /// The children of `master` that take connections.
+    /// All processes whose parent is one of `parents`. Each is looked at only once: with
+    /// one look for those that start and one for those that serve, a worker that gets
+    /// ready in between could be missed by both.
     ///
     /// # Errors
     ///
     /// The list of processes cannot be read.
-    fn serving_workers(&self, master: u32) -> Result<HashSet<Process>, String> {
+    fn children(&self, parents: [u32; 2]) -> Result<Vec<Child>, String> {
         let entries = fs::read_dir(&self.proc)
             .map_err(|e| format!("'{}' cannot be read: {e}", self.proc.display()))?;
         let pids = entries.filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok());
         // One that ends meanwhile takes no more connections.
-        let worker = |pid| {
+        let child = |pid| {
             let (parent, started) = self.parent_and_start(pid)?;
-            let serves = parent == master && self.command_line(pid) == SERVING_TITLE;
-            serves.then_some(Process { pid, started })
+            parents.contains(&parent).then(|| Child {
+                process: Process { pid, started },
+                parent,
+                title: self.command_line(pid),
+            })
         };
-        Ok(pids.filter_map(worker).collect())
+        Ok(pids.filter_map(child).collect())
     }
 
     /// Parent and start time of a process; `None` if it has ended.
@@ -299,6 +378,7 @@ mod tests {
     const BUSY: &str = "State:\tS (sleeping)\nSigPnd:\t0000000000000000\n\
                         ShdPnd:\t0000000000000000\nSigBlk:\t0000000018016a07\n";
 
+    const TITLE: &str = "nginx: master process /usr/sbin/nginx";
     const STOPPING: &str = "nginx: worker process is shutting down";
 
     /// A `/proc` of its own.
@@ -309,7 +389,7 @@ mod tests {
         fn new(workers: &[u32]) -> Self {
             let fake = Self(TempDir::new().unwrap());
             fs::write(fake.0.path().join("pid"), "60\n").unwrap();
-            fake.process(MASTER, 1, "nginx: master process /usr/sbin/nginx");
+            fake.process(MASTER, 1, TITLE);
             fake.status(IDLE);
             workers.iter().for_each(|pid| fake.worker(*pid, 200));
             fake
@@ -335,6 +415,11 @@ mod tests {
 
         fn worker(&self, pid: u32, started: u64) {
             self.process(Process { pid, started }, MASTER.pid, SERVING_TITLE);
+        }
+
+        /// A child of the master that has not finished its start-up.
+        fn starting(&self, pid: u32, started: u64) {
+            self.process(Process { pid, started }, MASTER.pid, TITLE);
         }
 
         fn stop(&self, pid: u32) {
@@ -395,6 +480,136 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(30));
         let text = not_loaded_text(refused);
         assert!(text.contains("older one (see its error log)"), "{text}");
+    }
+
+    /// The master is idle and the old workers stop, but no new one is ready: not known
+    /// yet, however many there are. Then it is a proof.
+    #[test]
+    fn workers_that_start_slowly_are_waited_for() {
+        let fake = Fake::new(&[61]);
+        let before = fake.processes().look(MASTER).unwrap().workers;
+        let answer = || verdict(&before, &fake.processes().look(MASTER).unwrap());
+        fake.starting(71, 300);
+        fake.starting(72, 300);
+        assert_eq!(answer(), None);
+        fake.stop(61);
+        assert_eq!(answer(), None);
+        fake.end(61);
+        assert_eq!(answer(), None);
+        fake.worker(71, 300);
+        assert_eq!(answer(), Some(true));
+        // They crashed at the start.
+        fake.end(71);
+        fake.end(72);
+        assert_eq!(answer(), Some(false));
+    }
+
+    #[test]
+    fn a_worker_that_never_gets_ready_is_no_proof() {
+        let fake = Fake::new(&[61]);
+        let text = not_loaded_text(fake.prove(|nginx| {
+            nginx.stop(61);
+            nginx.starting(71, 300);
+        }));
+        assert!(text.contains("not replaced in time"), "{text}");
+    }
+
+    /// Else a late worker of the reload before, with an older configuration, would
+    /// count as a new one.
+    #[test]
+    fn a_worker_of_an_earlier_reload_must_be_ready_first() {
+        let fake = Fake::new(&[]);
+        fake.starting(71, 200);
+        let Err(ReloadError::Failed(text)) = fake.prove(|_| panic!("reloaded")) else {
+            panic!("proven")
+        };
+        assert!(text.contains("an earlier reload"), "{text}");
+    }
+
+    /// Every state of the title while nginx overwrites it (`ngx_setproctitle`), as Linux
+    /// shows it.
+    #[test]
+    fn a_title_that_is_being_written_is_not_known_yet() {
+        let is_starting = |title: &str| {
+            let child = Child {
+                process: MASTER,
+                parent: 1,
+                title: title.into(),
+            };
+            child.is_starting(TITLE)
+        };
+        for title in [
+            TITLE,
+            "nginx:",
+            "nginx: waster process /usr/sbin/nginx",
+            "nginx: worter process /usr/sbin/nginx",
+            "nginx: worker process /usr/sbin/nginx",
+        ] {
+            assert!(is_starting(title), "{title}");
+        }
+        for title in [
+            SERVING_TITLE,
+            STOPPING,
+            "nginx: cache manager process",
+            "nginx: cache loader process",
+            "", // Ended.
+        ] {
+            assert!(!is_starting(title), "{title}");
+        }
+    }
+
+    /// SIGUSR2: the new master is a child of the old one, with the same title, and takes
+    /// over the pid file. Neither of the two can prove anything while both serve.
+    #[test]
+    fn an_upgrade_that_is_not_over_is_no_proof() {
+        let new = Process {
+            pid: 80,
+            started: 300,
+        };
+        let upgrade = |nginx: &Fake| {
+            nginx.process(new, MASTER.pid, TITLE);
+            let status = nginx.0.path().join("80/status");
+            fs::write(status, IDLE).unwrap();
+            nginx.process(Process { pid: 81, ..new }, new.pid, SERVING_TITLE);
+            fs::write(nginx.0.path().join("pid"), "80\n").unwrap();
+        };
+        // It begins during the reload: known at once, although a child has the title of
+        // the master.
+        let fake = Fake::new(&[61]);
+        let started = Instant::now();
+        let begun = || {
+            upgrade(&fake);
+            Ok(())
+        };
+        let result = prove(&fake.processes(), begun, Duration::from_secs(60));
+        assert!(started.elapsed() < Duration::from_secs(30));
+        let text = not_loaded_text(result);
+        assert!(text.contains("upgraded or restarted meanwhile"), "{text}");
+        // The old master has no pid file for a moment.
+        let fake = Fake::new(&[61]);
+        let hide = |nginx: &Fake| fs::remove_file(nginx.0.path().join("pid")).unwrap();
+        let text = not_loaded_text(fake.prove(hide));
+        assert!(text.contains("cannot be read"), "{text}");
+        // It had begun before.
+        let fake = Fake::new(&[61]);
+        upgrade(&fake);
+        let refused = || {
+            let Err(ReloadError::Failed(text)) = fake.prove(|_| panic!("reloaded")) else {
+                panic!("proven")
+            };
+            text
+        };
+        assert!(refused().contains("upgrade of Nginx is not over"));
+        fake.starting(61, 200);
+        assert!(refused().contains("upgrade of Nginx is not over"));
+        // The old master waits for its last connections: it does not matter any more.
+        fake.stop(61);
+        let reload = |nginx: &Fake| {
+            nginx.end(81);
+            let worker = Process { pid: 91, ..new };
+            nginx.process(worker, new.pid, SERVING_TITLE);
+        };
+        assert_eq!(fake.prove(reload), Ok(()));
     }
 
     /// A worker that crashed is replaced by one with the old configuration.
@@ -462,7 +677,12 @@ mod tests {
         fs::write(fake.0.path().join("pid"), "").unwrap();
         assert!(refused().contains("does not name its master"));
         fs::remove_file(fake.0.path().join("pid")).unwrap();
-        assert!(refused().contains("cannot be read"));
+        let text = refused();
+        assert!(text.contains("cannot be read"));
+        // With another path in nginx.conf nothing else tells what is wrong.
+        let path = fake.0.path().join("pid");
+        let needed = format!("(`pid {};` in nginx.conf)", path.display());
+        assert!(text.contains(&needed), "{text}");
     }
 
     #[test]
@@ -533,6 +753,56 @@ mod tests {
         fs::remove_file(config).unwrap();
         let text = not_loaded_text(refused);
         assert!(text.contains("older one"), "{text}");
+        assert_eq!(reload_nginx_proven(), Ok(()));
+    }
+
+    /// Changes `/etc/nginx/nginx.conf` and puts it back when dropped.
+    struct ChangedConf(String);
+
+    impl ChangedConf {
+        const PATH: &str = "/etc/nginx/nginx.conf";
+
+        /// Gives each setting (its name) the new value. All must be there.
+        fn new(settings: &[(&str, &str)]) -> Self {
+            let guard = Self(fs::read_to_string(Self::PATH).unwrap());
+            let line = |line: &str| {
+                let name = line.split_whitespace().next();
+                let new = settings.iter().find(|(setting, _)| Some(*setting) == name);
+                new.map_or_else(|| line.into(), |(name, value)| format!("{name} {value};"))
+            };
+            let conf: Vec<String> = guard.0.lines().map(line).collect();
+            let conf = conf.join("\n") + "\n";
+            for (name, value) in settings {
+                assert!(conf.contains(&format!("{name} {value};\n")), "no {name}");
+            }
+            fs::write(Self::PATH, conf).unwrap();
+            guard
+        }
+    }
+
+    impl Drop for ChangedConf {
+        fn drop(&mut self) {
+            fs::write(Self::PATH, &self.0).unwrap();
+            let _ = reload_nginx_quietly();
+        }
+    }
+
+    /// A worker with so many connections needs longer to start than the 100 ms after
+    /// which the master is idle again. All reloads are proven nevertheless.
+    #[test]
+    #[ignore]
+    fn workers_that_start_slowly_prove_the_reload_as_root() {
+        let _root = crate::test_support::root_test_lock();
+        const TEST: &str = "workers_that_start_slowly_prove_the_reload_as_root";
+        if !crate::test_support::e2e_image_or_skip(TEST, "it changes nginx.conf") {
+            return;
+        }
+        let conf =
+            ChangedConf::new(&[("worker_processes", "1"), ("worker_connections", "2000000")]);
+        for run in 0..3 {
+            assert_eq!(reload_nginx_proven(), Ok(()), "run {run}");
+        }
+        drop(conf);
         assert_eq!(reload_nginx_proven(), Ok(()));
     }
 }
