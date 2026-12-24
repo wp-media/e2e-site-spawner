@@ -36,7 +36,7 @@ use crate::utils::setup_profile::{
 use crate::utils::term::{self, err, out};
 use crate::utils::wp_cli::{PhpCliChoice, RunStep, WpCli, WpCliError, ensure_wp_cli_state_dir};
 use crate::utils::wp_setup::{
-    ADMIN_ROLE, CORE_INSTALL_LABEL, SetupFailure, SiteUrl, SslOutcome, WpSetupError, plan_setup,
+    ADMIN_ROLE, CORE_INSTALL_LABEL, SetupFailure, SiteUrl, SslOutcome, WpSetupError, plan_setup_on,
     reset_password_step, run_setup, setup_scheme,
 };
 
@@ -611,7 +611,7 @@ fn run_planned_setup(
     url: &SiteUrl,
 ) -> Result<(), WpSetupError> {
     announce_setup(profile_name);
-    run_setup(runner, &plan_setup(resolved, url))
+    run_setup(runner, &plan_setup_on(runner, resolved, url))
 }
 
 /// Prints the line that starts a setup run.
@@ -1416,7 +1416,7 @@ mod tests {
             labels: RefCell::new(Vec::new()),
         };
         assert_eq!(run_planned_setup(&runner, &setup, "default", &url), Ok(()));
-        let planned: Vec<String> = plan_setup(&setup, &url)
+        let planned: Vec<String> = crate::utils::wp_setup::plan_setup(&setup, &url)
             .into_iter()
             .map(|s| s.cli.label)
             .collect();

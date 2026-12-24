@@ -32,7 +32,7 @@ use crate::utils::wp_guard::has_wp_config;
 use crate::utils::wp_setup::{
     ADMIN_ROLE, Expectation, NonAdminState, Scheme, SetupStep, SiteUrl, SslOutcome, StepKind,
     WpSetupError, complete_admin_steps, is_installed_before, plan_completion, plan_setup,
-    restore_roles_step, run_plan_tracking, set_non_admin_role_step, setup_scheme,
+    plan_setup_on, restore_roles_step, run_plan_tracking, set_non_admin_role_step, setup_scheme,
 };
 use crate::utils::wp_tables::find_users;
 
@@ -378,7 +378,7 @@ fn apply_setup(
     login: LoginOutput,
     show_login: impl FnOnce() -> Result<(), ()>,
 ) -> SetupEnd {
-    let plan = plan_setup(&setup.resolved, url);
+    let plan = plan_setup_on(runner, &setup.resolved, url);
     apply_plan(runner, setup, &plan, url, site_name, login, show_login)
 }
 

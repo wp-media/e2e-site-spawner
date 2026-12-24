@@ -515,6 +515,22 @@ fn permalink_step(structure: Option<&str>) -> Option<SetupStep> {
     })
 }
 
+/// Has WordPress choose its permalinks: what `core install` does itself, but on a
+/// closed site in vain, as it asks the site whether they work. Changes nothing if there
+/// are some.
+const DEFAULT_PERMALINKS_PHP: &str = "require_once ABSPATH . 'wp-admin/includes/upgrade.php'; wp_install_maybe_enable_pretty_permalinks();";
+
+/// The step of [`DEFAULT_PERMALINKS_PHP`].
+fn default_permalinks_step() -> SetupStep {
+    step(
+        "set the default permalinks of WordPress".to_string(),
+        &["eval", DEFAULT_PERMALINKS_PHP],
+        None,
+        Expectation::Success,
+        WP_CLI_LOCAL_TIMEOUT,
+    )
+}
+
 /// `user create`, password on stdin for `--prompt` (D7). WP-CLI sends no email
 /// unless asked to (`--send-email`) and exits non-zero when the login or email
 /// is taken or the role does not exist, so exit 0 is enough. Validation
@@ -689,7 +705,42 @@ pub fn plan_setup(setup: &ResolvedSetup, url: &SiteUrl) -> Vec<SetupStep> {
     steps
 }
 
-/// [`plan_setup`] for a site whose earlier setup was interrupted after WordPress
+/// The plan for a WordPress that is not installed: [`plan_setup`], on a site that is
+/// closed with what cannot work before it is opened.
+///
+/// # Arguments
+///
+/// * `runner` - Of the site.
+/// * `setup`, `url` - See [`plan_setup`].
+pub fn plan_setup_on(
+    runner: &impl RunStep,
+    setup: &ResolvedSetup,
+    url: &SiteUrl,
+) -> Vec<SetupStep> {
+    if runner.is_closed() {
+        plan_closed_setup(setup, url)
+    } else {
+        plan_setup(setup, url)
+    }
+}
+
+/// [`plan_setup`] for a site that is closed until its first step has succeeded (pure).
+/// If the profile leaves the permalinks to WordPress, the second step sets them.
+///
+/// # Arguments
+///
+/// See [`plan_setup`].
+fn plan_closed_setup(setup: &ResolvedSetup, url: &SiteUrl) -> Vec<SetupStep> {
+    let mut plan = plan_setup(setup, url);
+    if setup.permalink_structure().is_none() {
+        let mut permalinks = default_permalinks_step();
+        permalinks.cli.args.push(admin_user_flag(setup));
+        plan.insert(1, permalinks);
+    }
+    plan
+}
+
+/// [`plan_closed_setup`] for a site whose earlier setup was interrupted after WordPress
 /// counted as installed (pure): its first step completes the installation, with the
 /// administrator and the new password of `setup`. Only for a site that is closed
 /// ([`crate::utils::wp_guard`]) and has no other user than this administrator, never
@@ -699,7 +750,7 @@ pub fn plan_setup(setup: &ResolvedSetup, url: &SiteUrl) -> Vec<SetupStep> {
 ///
 /// See [`plan_setup`].
 pub fn plan_completion(setup: &ResolvedSetup, url: &SiteUrl) -> Vec<SetupStep> {
-    let mut plan = plan_setup(setup, url);
+    let mut plan = plan_closed_setup(setup, url);
     plan[0] = complete_install_step(setup, url);
     plan
 }
@@ -2060,6 +2111,25 @@ mod tests {
         assert!(code.starts_with("$url = 'https://example.com';\n$title = 'It\\'s "));
         assert!(code.ends_with(COMPLETE_INSTALL_PHP));
         assert!(!code.contains(setup.admin_password().expose()));
+    }
+
+    /// Only if the profile has none, and only on a closed site: else `core install` has
+    /// done it.
+    #[test]
+    fn a_closed_site_gets_the_default_permalinks_after_it_was_opened() {
+        let url = SiteUrl::new(Scheme::Http, "example.com");
+        let own = resolved(&profile());
+        assert_eq!(plan_closed_setup(&own, &url), plan_setup(&own, &url));
+        let setup = resolved(&SetupProfile {
+            permalink_structure: Some(String::new()),
+            ..profile()
+        });
+        let (open, closed) = (plan_setup(&setup, &url), plan_closed_setup(&setup, &url));
+        assert_eq!(closed[..1], open[..1]);
+        assert_eq!(closed[2..], open[1..]);
+        assert_eq!(plan_completion(&setup, &url)[1..], closed[1..]);
+        let flag = format!("--user={}", setup.admin_user());
+        assert_eq!(closed[1].cli.args, ["eval", DEFAULT_PERMALINKS_PHP, &flag]);
     }
 
     #[test]

@@ -929,3 +929,43 @@ fn archive_with_a_config_leaves_the_site_closed_as_root() {
     password_of(&out, "test");
     assert_open_and_ours(&site);
 }
+
+/// Lets this host reach `site` by its name. Taken back on drop.
+struct HostsEntry(Vec<u8>);
+
+impl HostsEntry {
+    /// Where names are looked up first. Docker mounts it: it can only be written.
+    const FILE: &str = "/etc/hosts";
+
+    /// Adds it.
+    fn add(site: &Site) -> Self {
+        let before = std::fs::read(Self::FILE).unwrap();
+        let entry = format!("127.0.0.1 {}\n", site.0);
+        std::fs::write(Self::FILE, [&before, entry.as_bytes()].concat()).unwrap();
+        Self(before)
+    }
+}
+
+impl Drop for HostsEntry {
+    /// Writes the old content.
+    fn drop(&mut self) {
+        let _ = std::fs::write(Self::FILE, &self.0);
+    }
+}
+
+/// `permalink_structure = ""` leaves the permalinks to WordPress, which asks the site
+/// whether its own work: that must happen after the site was opened.
+#[test]
+#[ignore]
+fn default_permalinks_are_those_of_wordpress_as_root() {
+    let _root = root_test_lock();
+    if !e2e_image_or_skip("default_permalinks_are_those_of_wordpress_as_root", WHY) {
+        return;
+    }
+    let _config = TestFile::create(CONFIG, "[profiles.default]\npermalink_structure = \"\"\n");
+    let site = Site::fresh("closed-links.e2sp.test");
+    let _hosts = HostsEntry::add(&site);
+    password_of(&e2sp(&["spawn", site.0, "--setup"]), "test");
+    let structure = wp_text(&site, &["option", "get", "permalink_structure"]);
+    assert_eq!(structure, "/%year%/%monthnum%/%day%/%postname%/");
+}

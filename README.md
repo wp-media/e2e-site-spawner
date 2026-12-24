@@ -273,7 +273,7 @@ posts_per_page = 20
 | `non_admin_role` | string | `contributor` | `editor`, `author`, `contributor` or `subscriber` |
 | `locale` | string | `en_US` | Like `en_US`, `pt_BR`, `de_DE_formal`; other than `en_US` installs the language pack |
 | `timezone` | string | `UTC` | A PHP timezone identifier (checked with the site's PHP before anything is created) |
-| `permalink_structure` | string | `/%postname%/` | `""` keeps WordPress' plain links; otherwise starts with `/`, no whitespace, ≤200 |
+| `permalink_structure` | string | `/%postname%/` | `""` leaves them to WordPress: `/%year%/%monthnum%/%day%/%postname%/` if this host can reach the site by its name, else plain links; otherwise starts with `/`, no whitespace, ≤200 |
 | `blog_public` | bool | `false` | Search-engine visibility |
 | `[…options]` | table | none | Extra `wp option update` values: `name = string \| integer \| bool` (bool → `1`/`0`). Names `^[a-z0-9_]{1,64}$`, values ≤64 KiB; floats, dates, arrays and tables are rejected. Options owned by the fields above (`siteurl`, `home`, `blogname`, `admin_email`, `blog_public`, `timezone_string`, `permalink_structure`, `WPLANG`) are refused |
 
