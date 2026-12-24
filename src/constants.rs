@@ -91,7 +91,7 @@ pub const NGINX_CONF_PREFIX: &str = "/etc/nginx";
 /// ```text
 /// /root/.acme.sh/
 /// ├── account.conf
-/// └── example.com_ecc/        # `_ecc` suffix is used for ECC certs (acme.sh default)
+/// └── example.com_ecc/        # ECC certs (acme.sh default); RSA ones: `example.com/`
 ///     ├── example.com.conf    # Renewal configuration
 ///     ├── example.com.key     # Private key
 ///     └── fullchain.cer       # Certificate + intermediates
@@ -651,7 +651,7 @@ const fn longer_secs(a: Duration, b: Duration) -> u64 {
 }
 
 // A limit that outgrows the wait must not go unnoticed. The rollback runs
-// acme.sh twice (`--info`, `--remove`), waits for MySQL at most five times
+// acme.sh at most twice (`--remove`, once per kind of key), waits for MySQL at most five times
 // (connect, `DROP`, `REVOKE`, then connect and `KILL`) and runs nginx twice
 // (`-t`, reload).
 const _: () = assert!(

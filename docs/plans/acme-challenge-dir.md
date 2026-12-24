@@ -31,6 +31,19 @@ Real acme.sh 3.1.8 with Pebble in the e2e image, unless another version is named
 - **An issuance does not prove that the webroot is served:** if the CA still counts an earlier validation of the domain, acme.sh skips the challenge (`already verified, skipping`; source). So e2sp probes after every `spawn --ssl`, not only after a reuse.
 - **Race:** an edit in the first moments of a running renewal of the same site is overwritten. acme.sh has no lock.
 - Parallel acme.sh runs can fail (`wrong status`), also with separate webroots. Not new; `--cron` works one by one.
+- <a id="two-directories"></a>**Two directories per domain:** `<home>/<site>` (RSA key) and `<home>/<site>_ecc` (ECC key), each with its own conf; `--cron` renews both. Run on 3.0.0, 3.0.2, 3.0.7, 3.1.1 and 3.1.8, `--issue` on 3.0.2, 3.0.7 and 3.1.8:
+
+  | Directories | `--info`, `--install-cert`, `--remove` without `--ecc` | with `--ecc` | `--issue` (no `--keylength`) writes to |
+  |---|---|---|---|
+  | none | RSA (`--info` names it, the others fail) | ECC (same) | ECC |
+  | RSA only | RSA | `--info` names ECC, the others fail | ECC, **not where `--info` looks afterwards** |
+  | ECC only | ECC; **before 3.0.7 RSA, so the others fail** | ECC | ECC |
+  | both, or ECC and an empty RSA directory | RSA (empty: the others fail) | ECC | ECC |
+
+  - Before 3.0.7 (seen on 3.0.2; same code in 2.8.8 and 3.0.0, source) `--issue` always writes to RSA. The change came between 3.0.2 and 3.0.7. 3.0.0 has no `--info`.
+  - "Fails" is exit 1. `--issue` without `--force` fails on a leftover key in the directory it writes to; one in the other directory does not matter.
+  - So for a certificate with an ECC key **only `--ecc` always finds it**, and no command names both.
+  - e2sp itself was run by hand with all five versions and with a custom `CERT_HOME`, with and without both directories left over: `spawn --ssl`, `delete`, reuse, failing `spawn`.
 - With the new webroot a renewal opens nothing under `/var/www` (`strace`), only `stat`s on the current directory.
 
 **nginx** (the first five rows are root tests: `test_challenge_locations_serve_tokens_as_root`, `test_pebble_challenge_locations_renew_as_root`)
@@ -109,7 +122,7 @@ No caller yet. What later phases use:
 
 ### P3: new webroot of `spawn --ssl` (done)
 
-`spawn --ssl` puts nothing into the site. **`update --ssl` still passes the site directory**, and gives a reused registration that has the new one the site directory back, before it counts again: its config may be old.
+`spawn --ssl` puts nothing into the site. **`update --ssl` still passes the site directory**, and gives every registration that has the new one the site directory back (a removed one before it counts again): its config may be old.
 
 What each end of a `spawn --ssl` leaves (tested, but for the last row; * with the real acme.sh, too):
 
@@ -125,13 +138,15 @@ What each end of a `spawn --ssl` leaves (tested, but for the last row; * with th
 | the same with an earlier one * | gone | the earlier `Le_Webroot`, put back **before** the config goes |
 | the same, and it cannot be put back | gone | new; `partial`, no command, the message has the line |
 | killed during `--issue` * | new (HTTP block) | new: a renewal works |
+| two earlier registrations (RSA, ECC) * | as above | each as its row says; the certificate comes from the better one (RSA if equal) |
 | killed in the rollback of a late failure, before `acme.sh --remove` | gone | new: as before P3, renewals fail for a site that does not exist |
 
 What later phases use:
 
 - `utils::acme_conf`: `value`, `webroot`, `change_webroot(conf, from, to)` (one plain line, no other mention of the setting, `to` without special characters; atomic, never through a symlink), `SavedWebroot` (`read`, `put_back`; any form of the line). A kill during the rename leaves `.<site>.conf.<pid>.<random>.tmp`, closed to all but root, next to the conf.
-- `utils::ssl`: `generate_ssl(config, webroot)`, `registered_domain_conf(site)`, `registration_before_run(site)`.
-- `cli::renewal::settle_renewals(config)`: after the final reload, probes on 127.0.0.1 and moves a reused registration out of the site. Never fails; warns.
+- `utils::acme_dir`: `AcmeDir`, one of the [two directories](#two-directories) of a domain: path, confs, `args(command)` with `--ecc` for the ECC one. `EarlierRegistrations`: what was registered before a run, with its webroots; `made_since()` is what the run has registered.
+- `utils::ssl`: `generate_ssl(config, webroot)`, `registrations(site)`, `registrations_before_run(site)`, `rollback_acme_registration(site, before)`. Only `generate_ssl` chooses a directory (`most_useful`: ready, restorable, expired, incomplete, none); everything else works on all of them.
+- `cli::renewal::settle_renewals(config)`: after the final reload, probes once on 127.0.0.1 and moves every registration with the site directory out of the site. Never fails; one warning for each that stays.
 - `rollback_order` (`utils::sites`): an earlier registration comes first.
 - `CHALLENGE_ROOT` (`tests/support/mod.rs`), `leave_registration`, `assert_renews` (`tests/integration_tests.rs`).
 
@@ -148,6 +163,7 @@ What later phases use:
    |---|---|---|
    | removed, or there is none | taken back, `nginx -t`, reload | `rolled_back` |
    | kept, from before the run (`KeepPreExisting`) | **stay** | `rolled_back`, as today (leftover 3 of the contract, new wording in P6) |
+   | a new one removed, an earlier one for the other key kept (`UnregisterBesideEarlier`) | **stay** | `rolled_back` |
    | could not be removed (`Err`: acme.sh failed or hung) | **stay** | `partial` |
 
    Order: unregister, then take back. If taking back fails: `partial`; new config without registration does no harm.
@@ -176,7 +192,7 @@ At the start also a quiet reload (`cli::catch_up`): nginx may run an older confi
 - **Time:** the first probe after a reload has patience `CHALLENGE_LIVE_TIMEOUT`, all others zero, so one takes at most 21 s and 11 s. After step 3 the first failure ends the site. No probe starts more than 300 s after the site began: then it is handled like a failed probe. Check at compile time that `HOST_LOCK_WAIT` covers 1200 s (below) + 300 s + 23 s + 5 `NGINX_TIMEOUT` (`-T`, twice `-t` and reload).
 
 Per site:
-1. Registrations `<site>` and `<site>_ecc` (cron renews both). None → `unchanged`. Webroot already new → `unchanged` if the probe of step 4 works; if not, go on with 3 (e.g. an old config from a backup), or, if the text is `New` already: `failed`, nginx does not serve what is on the disk. Never `unchanged` for a deactivated site whose text does not prove it (below): `failed`, with the lines.
+1. Registrations `<site>` and `<site>_ecc` (cron renews both; `ssl::registrations`). None → `unchanged`. Webroot already new → `unchanged` if the probe of step 4 works; if not, go on with 3 (e.g. an old config from a backup), or, if the text is `New` already: `failed`, nginx does not serve what is on the disk. Never `unchanged` for a deactivated site whose text does not prove it (below): `failed`, with the lines.
 2. The webroot must be the site root (trailing `/` allowed). DNS mode, a list, another path → left alone, reported.
 3. `with_locations` to `migrated()`, `nginx -t`, reload.
 4. Probe every name in `Le_Domain` and `Le_Alt`: over HTTP, redirects followed, on [all addresses](#addresses) (IPv6 only if the name has an AAAA record). For the addresses other than 127.0.0.1 only what was served before must be served after: before step 3, probe with a file in the site (`safe_dir`).

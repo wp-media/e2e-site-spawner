@@ -10,5 +10,5 @@ Error output:
 ✗ Failed to remove 'golden-up-cert.e2sp.test' from acme.sh: Failed to remove site golden-up-cert.e2sp.test from acme:
 Error output:
     | acme.sh: injected
-  Run `acme.sh --remove -d golden-up-cert.e2sp.test` to stop its renewals.
+  Run `acme.sh --remove -d golden-up-cert.e2sp.test --ecc` to stop its renewals.
 ✗ Update of site 'golden-up-cert.e2sp.test' finished with errors.

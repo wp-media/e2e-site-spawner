@@ -8,5 +8,5 @@
 ✗ Failed to remove 'golden-stuck.e2sp.test' from acme.sh: Failed to remove site golden-stuck.e2sp.test from acme:
 Error output:
     | acme.sh: injected
-  Run `acme.sh --remove -d golden-stuck.e2sp.test` to stop its renewals.
+  Run `acme.sh --remove -d golden-stuck.e2sp.test --ecc` to stop its renewals.
 ✗ Nginx may still serve site 'golden-stuck.e2sp.test': '/etc/nginx/conf.d/golden-stuck.e2sp.test.conf' could not be removed. Remove it, then run: sudo nginx -t && sudo systemctl reload nginx

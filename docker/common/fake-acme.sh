@@ -8,12 +8,15 @@
 #   --version
 #   --info         -d D
 #   --issue        -d D --webroot W --server letsencrypt [--force]
-#   --install-cert -d D --key-file K --fullchain-file F --reloadcmd CMD --server letsencrypt
-#   --remove       -d D
+#   --install-cert -d D [--ecc] --key-file K --fullchain-file F --reloadcmd CMD --server letsencrypt
+#   --remove       -d D [--ecc]
 # Option order is free; each option must appear exactly once.
 #
-# Behaviour mirrors acme.sh 3.x (ECC default): state in $ACME_HOME/<D>_ecc/
-# (<D>.conf, <D>.key, <D>.cer, ca.cer, fullchain.cer). --issue proves HTTP-01
+# Behaviour mirrors acme.sh 3.0.7 to 3.1.8 (ECC default): --issue keeps its state in
+# $ACME_HOME/<D>_ecc/ (<D>.conf, <D>.key, <D>.cer, ca.cer, fullchain.cer), also if
+# $ACME_HOME/<D>/, the directory of an RSA certificate, exists. The other commands
+# use <D>_ecc/ with --ecc or if there is no <D>/, else <D>/, even an empty one
+# (measured, see docs/plans/acme-challenge-dir.md). --issue proves HTTP-01
 # locally: it writes a token under <W>/.well-known/acme-challenge/ and fetches
 # it from nginx on 127.0.0.1, so a site nginx does not serve fails with
 # "Verification error" like the real CA would. The certificate is self-signed.
@@ -43,7 +46,7 @@
 set -eu
 
 # Options are "set or unset" state: never inherit them from the environment.
-unset opt_d opt_webroot opt_server opt_force opt_key_file opt_fullchain_file opt_reloadcmd
+unset opt_d opt_webroot opt_server opt_force opt_ecc opt_key_file opt_fullchain_file opt_reloadcmd
 
 ACME_HOME=/root/.acme.sh
 MARKER=e2sp-fake-acme
@@ -71,7 +74,7 @@ set_opt() {
 }
 
 # parse_opts ALLOWED ARG... — parse the options after the command; ALLOWED is
-# a space-separated list of option names (d webroot server force key_file
+# a space-separated list of option names (d webroot server force ecc key_file
 # fullchain_file reloadcmd) this command accepts.
 parse_opts() {
     _allowed=" $1 "
@@ -85,11 +88,12 @@ parse_opts() {
             --fullchain-file) _name=fullchain_file ;;
             --reloadcmd) _name=reloadcmd ;;
             --force) _name=force ;;
+            --ecc) _name=ecc ;;
             *) reject_argv "unknown argument '$1'" ;;
         esac
         case "$_allowed" in *" $_name "*) ;; *) reject_argv "'$1' not expected here" ;; esac
-        if [ "$_name" = force ]; then
-            set_opt force 1
+        if [ "$_name" = force ] || [ "$_name" = ecc ]; then
+            set_opt "$_name" 1
             shift
             continue
         fi
@@ -107,7 +111,8 @@ require_opts() {
     done
 }
 
-# check_common — validate the domain and, when given, the CA server.
+# check_common — validate the domain and, when given, the CA server; choose the
+# directory like acme.sh's `_initpath`.
 check_common() {
     case "$opt_d" in
         '' | [.-]* | *[!A-Za-z0-9.-]*) reject_argv "invalid domain '$opt_d'" ;;
@@ -116,6 +121,10 @@ check_common() {
         reject_argv "server must be letsencrypt"
     fi
     DOMAIN_PATH="$ACME_HOME/${opt_d}_ecc"
+    if [ "$command" != --issue ] && [ -z "${opt_ecc+x}" ] \
+        && { [ -d "$ACME_HOME/$opt_d" ] || [ ! -d "$DOMAIN_PATH" ]; }; then
+        DOMAIN_PATH="$ACME_HOME/$opt_d"
+    fi
     DOMAIN_CONF="$DOMAIN_PATH/$opt_d.conf"
 }
 
@@ -278,9 +287,9 @@ case "$command" in
         check_fail_mode; parse_opts "d webroot server force" "$@"; require_opts d webroot server
         check_common; cmd_issue ;;
     --install-cert)
-        check_fail_mode; parse_opts "d key_file fullchain_file reloadcmd server" "$@"
+        check_fail_mode; parse_opts "d ecc key_file fullchain_file reloadcmd server" "$@"
         require_opts d key_file fullchain_file reloadcmd server; check_common; cmd_install_cert ;;
     --remove)
-        check_fail_mode; parse_opts "d" "$@"; require_opts d; check_common; cmd_remove ;;
+        check_fail_mode; parse_opts "d ecc" "$@"; require_opts d; check_common; cmd_remove ;;
     *) reject_argv "unknown command '$command'" ;;
 esac

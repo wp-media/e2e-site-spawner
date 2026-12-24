@@ -11,6 +11,9 @@ pub mod acme_bin;
 /// Reads acme.sh's record of a domain, and changes the webroot in it.
 pub mod acme_conf;
 
+/// acme.sh's two directories of a domain (RSA, ECC) and its registrations there.
+pub mod acme_dir;
+
 /// Runs a command under a wall-clock limit, killing its whole process group
 /// on expiry (WP-CLI, acme.sh, WordPress download/extraction).
 pub mod bounded_process;

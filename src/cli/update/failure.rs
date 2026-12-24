@@ -62,7 +62,7 @@ pub(super) fn left_behind(records: &Records, removable: Vec<Left>) -> BTreeSet<L
     }
     let certificates_stay = certificates_stay(records);
     let is_there = |left: &Left| match left {
-        Left::AcmeRegistration | Left::SslDirectory if certificates_stay => true,
+        Left::AcmeRegistration(_) | Left::SslDirectory if certificates_stay => true,
         _ => removal_failed(records, left),
     };
     let not_reloaded = records
@@ -111,6 +111,7 @@ mod tests {
     use crate::cli::recovery::{RELOAD_NGINX, recovery_commands};
     use crate::cli::update_steps::{FAILED, LEFT_MODIFIED, PRESENT, UpdateStep, ver, wp_step};
     use crate::nginx::config::NginxConfig;
+    use crate::utils::acme_dir::KeyType;
 
     /// `--ssl` that failed, was undone and said why in two lines.
     fn ssl() -> StepRecord {
@@ -223,7 +224,8 @@ mod tests {
     /// Everything a step can have made.
     fn everything() -> Vec<Left> {
         let database = Left::Database("wp_x_com".into());
-        vec![Left::SslDirectory, database, Left::AcmeRegistration]
+        let registration = Left::AcmeRegistration(KeyType::Rsa);
+        vec![Left::SslDirectory, database, registration]
     }
 
     /// acme.sh must forget the certificate before its directory is gone, or it

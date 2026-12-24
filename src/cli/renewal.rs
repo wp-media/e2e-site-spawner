@@ -13,6 +13,7 @@
 //! - A registration with any other webroot belongs to somebody else's setup and is
 //!   left alone.
 
+use std::cell::LazyCell;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
@@ -24,7 +25,7 @@ use crate::utils::acme_conf;
 use crate::utils::challenge_dir::ensure_challenge_dir;
 use crate::utils::challenge_probe::{Scheme, Target, check_challenge_served};
 use crate::utils::diag;
-use crate::utils::ssl::registered_domain_conf;
+use crate::utils::ssl::registrations;
 use crate::utils::term::out;
 use crate::utils::untrusted::inline;
 
@@ -61,9 +62,9 @@ impl Concern {
     }
 }
 
-/// Checks the acme.sh registration of a site just spawned, and moves its challenge
-/// files out of the site if it still has the site directory. Prints and records a
-/// warning if that cannot be done.
+/// Checks the acme.sh registrations of a site just spawned (acme.sh renews one per
+/// type of key), and moves the challenge files out of the site for each that still
+/// has the site directory. Prints and records a warning for each that cannot be.
 ///
 /// Must come last: nothing takes the change back but the rollback of a panic.
 ///
@@ -72,25 +73,28 @@ impl Concern {
 /// * `config` - The site. Nginx was told to load its config.
 pub(super) fn settle_renewals(config: &NginxConfig) {
     let site_name = &config.site_name;
-    let (conf, settled) = match registered_domain_conf(site_name) {
-        // acme.sh has no record, so it renews nothing.
-        Ok(None) => return,
-        Ok(Some(conf)) => {
-            let probe = || check_outside_directory(site_name);
-            let settled = settle(&conf, &config.root, probe);
-            (Some(conf), settled)
-        }
-        Err(e) => (None, Err(Concern::Exposed(e))),
+    let warn = |conf: Option<&Path>, concern: Concern| {
+        let (code, text) = concern.warning(site_name);
+        diag::warn(code, conf, &text);
     };
-    match settled {
-        Ok(false) => {}
-        Ok(true) => out!(
-            "✓ acme.sh renews the certificate through '{ACME_CHALLENGE_ROOT}' now, not through the site directory"
-        ),
-        Err(concern) => {
-            let (code, text) = concern.warning(site_name);
-            diag::warn(code, conf.as_deref(), &text);
+    let registrations = match registrations(site_name) {
+        Ok(registrations) => registrations,
+        Err(e) => return warn(None, Concern::Exposed(e)),
+    };
+    // Nginx is asked at most once: the answer is the same for all.
+    let served = LazyCell::new(|| check_outside_directory(site_name));
+    let mut moved = false;
+    // None: acme.sh renews nothing.
+    for conf in registrations.iter().map(|registration| registration.conf()) {
+        match settle(&conf, &config.root, || (*served).clone()) {
+            Ok(changed) => moved |= changed,
+            Err(concern) => warn(Some(&conf), concern),
         }
+    }
+    if moved {
+        out!(
+            "✓ acme.sh renews the certificate through '{ACME_CHALLENGE_ROOT}' now, not through the site directory"
+        );
     }
 }
 

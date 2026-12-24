@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use crate::cli::outcome::{RollbackStep, SiteState, StepCode};
 use crate::cli::setup::update::shell_quote;
 use crate::nginx::config::NginxConfig;
+use crate::utils::acme_dir::KeyType;
 use crate::utils::db::{LeftByCreate, drop_statement, manual_revoke_sql};
 use crate::utils::sites::FileCreationError;
 
@@ -20,8 +21,8 @@ pub enum Left {
     /// Maybe a database, but nothing proves that this run created it: no
     /// command, a person must look.
     UnknownDatabase,
-    /// The acme.sh registration.
-    AcmeRegistration,
+    /// The acme.sh registration for this type of key.
+    AcmeRegistration(KeyType),
     /// The webroot of an acme.sh registration that is older than this run: no
     /// command, as removing the registration would take what is not this run's.
     /// The step's message has the line to put back.
@@ -110,7 +111,9 @@ impl Left {
     pub fn removed_by(&self) -> Option<StepCode> {
         match self {
             Self::Database(_) | Self::Grant(_) => Some(StepCode::Database),
-            Self::AcmeRegistration | Self::ChangedAcmeWebroot => Some(StepCode::AcmeRegistration),
+            Self::AcmeRegistration(_) | Self::ChangedAcmeWebroot => {
+                Some(StepCode::AcmeRegistration)
+            }
             Self::SiteDirectory | Self::ExposedSiteDirectory => Some(StepCode::SiteDirectory),
             Self::SslDirectory => Some(StepCode::SslDirectory),
             Self::NginxConfig => Some(StepCode::NginxConfig),
@@ -133,11 +136,9 @@ impl Left {
                 vec![mysql(drop_statement(name)), mysql(manual_revoke_sql(name))]
             }
             Self::Grant(name) => vec![mysql(manual_revoke_sql(name))],
-            Self::AcmeRegistration => vec![format!(
-                "{} --remove -d {}",
-                shell_quote(acme),
-                config.site_name
-            )],
+            Self::AcmeRegistration(key_type) => {
+                vec![key_type.removal_command(&shell_quote(acme), &config.site_name)]
+            }
             Self::SiteDirectory => vec![remove(&config.root)],
             Self::SslDirectory => config.ssl_root.as_deref().map(remove).into_iter().collect(),
             Self::DownloadDirectory(path) => vec![remove(path)],
@@ -182,8 +183,13 @@ impl Rollback {
     /// * `left` - What stays.
     /// * `cause` - Why, for people.
     pub fn failed(&mut self, step: StepCode, left: Left, cause: &str) {
+        self.failed_leaving(step, vec![left], cause);
+    }
+
+    /// [`Self::failed`] for a step that left more than one thing.
+    pub fn failed_leaving(&mut self, step: StepCode, left: Vec<Left>, cause: &str) {
         self.steps.push(RollbackStep::failed(step, cause));
-        self.left.push(left);
+        self.left.extend(left);
     }
 
     /// Whether `step` ran and removed its thing.
@@ -274,10 +280,12 @@ mod tests {
     use super::*;
     use crate::cli::commands::{SpawnSteps, build_spawn_config};
     use crate::cli::spawn::spawn_site;
+    use crate::constants::ACME_CONFIG_HOME;
     use crate::test_support::{
         db_client, e2e_image_or_skip, fake_or_pebble_acme_or_skip, root_test_lock,
     };
     use crate::utils::acme_bin::{AcmeBinary, acme_binary};
+    use crate::utils::acme_dir::{AcmeDir, EarlierRegistrations};
     use crate::utils::db::create_site_database;
     use crate::utils::php::PhpVersion;
     use crate::utils::sites::revert_site_spawn;
@@ -383,8 +391,13 @@ mod tests {
             (StepCode::Database, Left::Grant(DB.into()), vec![revoke]),
             (
                 StepCode::AcmeRegistration,
-                Left::AcmeRegistration,
+                Left::AcmeRegistration(KeyType::Rsa),
                 vec![format!("{ACME} --remove -d {SITE}")],
+            ),
+            (
+                StepCode::AcmeRegistration,
+                Left::AcmeRegistration(KeyType::Ecc),
+                vec![format!("{ACME} --remove -d {SITE} --ecc")],
             ),
             // Not this run's to remove.
             (StepCode::AcmeRegistration, Left::ChangedAcmeWebroot, vec![]),
@@ -422,7 +435,10 @@ mod tests {
             (StepCode::NginxConfig, Left::NginxConfig),
             (StepCode::SiteDirectory, Left::SiteDirectory),
             (StepCode::SslDirectory, Left::SslDirectory),
-            (StepCode::AcmeRegistration, Left::AcmeRegistration),
+            (
+                StepCode::AcmeRegistration,
+                Left::AcmeRegistration(KeyType::Rsa),
+            ),
             (StepCode::Database, Left::Database(DB.into())),
             (StepCode::NginxReload, Left::NginxReload),
         ];
@@ -446,7 +462,7 @@ mod tests {
     /// A path with a space or a quote stays one word.
     #[test]
     fn the_path_of_acme_sh_is_quoted() {
-        let left = BTreeSet::from([Left::AcmeRegistration]);
+        let left = BTreeSet::from([Left::AcmeRegistration(KeyType::Rsa)]);
         assert_eq!(
             recovery_commands(&left, &config(), "/opt/it's me/acme.sh"),
             [format!(r"'/opt/it'\''s me/acme.sh' --remove -d {SITE}")]
@@ -554,7 +570,7 @@ mod tests {
     fn everything() -> BTreeSet<Left> {
         BTreeSet::from([
             Left::Database(ROOT_DB.into()),
-            Left::AcmeRegistration,
+            Left::AcmeRegistration(KeyType::Ecc),
             Left::SiteDirectory,
             Left::SslDirectory,
             Left::NginxConfig,
@@ -648,13 +664,15 @@ mod tests {
         assert_eq!(made.leftovers(), [""; 0]);
         drop(made);
 
+        let dirs = AcmeDir::both(Path::new(ACME_CONFIG_HOME), ROOT_SITE);
+        let before = EarlierRegistrations::read(dirs).unwrap();
         let made = Made::new();
         let steps = [
             SpawnSteps::CreateNginxConfig,
             SpawnSteps::CreateSiteDirectory,
             SpawnSteps::NginxReloaded,
             SpawnSteps::CreateSSLDirectory,
-            SpawnSteps::AcmeRegistration { before: None },
+            SpawnSteps::AcmeRegistration { before },
             SpawnSteps::CreateDatabase(ROOT_DB.into()),
         ];
         let rollback = revert_site_spawn(ROOT_SITE, &steps, &made.0);

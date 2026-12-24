@@ -58,7 +58,7 @@ src/
 │   ├── update.rs            # update: check_update (changes nothing) → run_parts: steps, final nginx result, URL switch, setup; a record per part
 │   ├── update/              # php.rs, ssl.rs, wordpress.rs: the steps and their undo; nginx.rs: final nginx result; failure.rs: error and `recovery` (pure); report.rs: `result` of --json, read from the disk
 │   ├── catch_up.rs          # nothing to change on the disk: check and reload nginx before saying so (delete, toggles, update)
-│   ├── renewal.rs           # last step of spawn --ssl: moves a reused registration out of the site once Nginx serves the outside directory, else a warning
+│   ├── renewal.rs           # last step of spawn --ssl: moves reused registrations out of the site once Nginx serves the outside directory, else a warning
 │   ├── recovery.rs          # what a failed spawn leaves: `state`, `recovery` commands (`update` shares them), rollback report (pure)
 │   ├── https_urls.rs        # update --ssl beyond the certificate: already-on-https no-op, WordPress URLs to https, resume, messages
 │   ├── spawn_checks.rs      # spawn preflight: existing SSL dir / database, DB name length (nothing changed)
@@ -82,6 +82,7 @@ src/
 └── utils/
     ├── acme_bin.rs          # locate acme.sh: PATH, else trusted /root/.acme.sh/acme.sh
     ├── acme_conf.rs         # acme.sh's <domain>.conf: read a value, change only the webroot line, remember it and put it back
+    ├── acme_dir.rs          # acme.sh's two directories of a domain (RSA, ECC): paths, `--ecc`, registrations before and since a run
     ├── bounded_process.rs   # run a command under a wall-clock limit (own process group, SIGKILL on expiry, parent-death SIGTERM): WP-CLI, acme.sh, curl/tar, nginx
     ├── bounded_process/signals.rs # SIGINT/TERM/HUP to e2sp: SIGKILL the run's group, then die of the signal
     ├── challenge_dir.rs     # /var/lib/e2sp/acme for ACME tokens: created, or refused if others could change it (no caller yet)
@@ -241,7 +242,7 @@ The codebase uses a deliberate two-layer strategy — follow it:
 - Extract complex logic into private helpers with descriptive names; public
   command functions should read like a table of contents (as `spawn_site` does).
 - Follow the existing module boundaries: filesystem → `utils::sites`, DB →
-  `utils::db`, SSL → `utils::ssl` (acme.sh lookup → `utils::acme_bin`, its domain conf → `utils::acme_conf`),
+  `utils::db`, SSL → `utils::ssl` (acme.sh lookup → `utils::acme_bin`, its two directories of a domain → `utils::acme_dir` (never assume one), its domain conf → `utils::acme_conf`),
   root-trust rules → `utils::trust`, child processes with a time limit →
   `utils::bounded_process`, Nginx files → `nginx::utils`, running
   the nginx program → `nginx::command` (never `Command::new("nginx")` elsewhere), Nginx config
@@ -370,9 +371,9 @@ dependency, run once without `--locked` to update `Cargo.lock`.
 ### Current baseline (verified green)
 
 As of this commit (rustc 1.100.1, edition 2024) the suite above is clean with
-**zero warnings**. `cargo test --locked`: 1426 unit + 73 integration + 37 golden + 201 JSON + 27 README + 33 e2e-shard
-pass; 328 are `#[ignore]`d (54 unit + 143 integration + 32 golden + 93 JSON + 6 README: root / Nginx / MySQL / WP-CLI /
-network / acme.sh), all green in the Docker e2e stack on both databases (the 15
+**zero warnings**. `cargo test --locked`: 1428 unit + 73 integration + 37 golden + 201 JSON + 27 README + 33 e2e-shard
+pass; 336 are `#[ignore]`d (55 unit + 149 integration + 32 golden + 94 JSON + 6 README: root / Nginx / MySQL / WP-CLI /
+network / acme.sh), all green in the Docker e2e stack on both databases (the 16
 `test_pebble_*` ones in its Pebble leg, skipped elsewhere).
 **Keep it green — do not introduce new fmt/clippy violations, test failures, or
 rustdoc warnings.**

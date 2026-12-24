@@ -35,6 +35,7 @@ use crate::nginx;
 use crate::nginx::ReloadError;
 use crate::nginx::config::ConfigCheckError;
 use crate::utils::acme_conf::SavedWebroot;
+use crate::utils::acme_dir::EarlierRegistrations;
 use crate::utils::bounded_process::{self, Input, ProcError, timed_out_message};
 use crate::utils::db::{self, DropOutcome};
 use crate::utils::diag;
@@ -259,9 +260,11 @@ pub fn revert_site_spawn(
                 }
             }
             SpawnSteps::AcmeRegistration { before } => {
-                match revert_acme_registration(site_name, before.as_ref()) {
+                match revert_acme_registration(site_name, before) {
                     Ok(()) => rollback.done(StepCode::AcmeRegistration),
-                    Err((left, e)) => rollback.failed(StepCode::AcmeRegistration, left, &e),
+                    Err((left, e)) => {
+                        rollback.failed_leaving(StepCode::AcmeRegistration, left, &e);
+                    }
                 }
             }
             SpawnSteps::CreateDatabase(db_name) => {
@@ -311,7 +314,9 @@ pub fn revert_site_spawn(
 fn rollback_order(steps: &[SpawnSteps]) -> Vec<&SpawnSteps> {
     let mut order: Vec<&SpawnSteps> = steps.iter().rev().collect();
     // Stable, and `false` sorts first.
-    order.sort_by_key(|step| !matches!(step, SpawnSteps::AcmeRegistration { before: Some(_) }));
+    order.sort_by_key(
+        |step| !matches!(step, SpawnSteps::AcmeRegistration { before } if before.any()),
+    );
     order
 }
 
@@ -462,27 +467,39 @@ fn revert_directory(
 }
 
 /// Reverts [`SpawnSteps::AcmeRegistration`]: unregisters the domain from
-/// acme.sh if this spawn registered it, else gives the earlier registration its
+/// acme.sh if this spawn registered it, and gives each earlier registration its
 /// webroot back. Best effort (a failure is reported and the rollback goes on).
 ///
 /// # Arguments
 ///
 /// * `site_name` - Name of the site being reverted
-/// * `before` - The webroot from before the spawn, if acme.sh tracked the domain
+/// * `before` - The registrations from before the spawn
 ///
 /// # Errors
 ///
 /// What stays and why, already printed.
 fn revert_acme_registration(
     site_name: &str,
-    before: Option<&SavedWebroot>,
-) -> Result<(), (Left, String)> {
+    before: &EarlierRegistrations,
+) -> Result<(), (Vec<Left>, String)> {
     out!("Reverting: acme.sh registration for site: {}", site_name);
-    ssl::rollback_acme_registration_best_effort(site_name, before.is_some())
-        .map_err(|e| (Left::AcmeRegistration, e))?;
-    if let Some(webroot) = before {
-        put_webroot_back(site_name, webroot).map_err(|e| (Left::ChangedAcmeWebroot, e))?;
-        ssl::print_acme_tracking_note(site_name, "spawn");
+    let (mut left, mut errors) = (Vec::new(), Vec::new());
+    if let Err(e) = ssl::rollback_acme_registration(site_name, before) {
+        let stay = before.made_since().into_iter();
+        left.extend(stay.map(|dir| Left::AcmeRegistration(dir.key_type)));
+        errors.push(e);
+    }
+    for webroot in before.webroots() {
+        if let Err(e) = put_webroot_back(site_name, webroot) {
+            left.push(Left::ChangedAcmeWebroot);
+            errors.push(e);
+        }
+    }
+    if !errors.is_empty() {
+        return Err((left, errors.join("\n")));
+    }
+    if before.any() {
+        ssl::print_acme_tracking_note(site_name, before, "spawn");
     }
     Ok(())
 }
@@ -2336,6 +2353,7 @@ pub fn remove_file(file_path: &str) -> Result<(), FileCreationError> {
 mod tests {
     use super::*;
     use crate::cli::outcome::RollbackStep;
+    use crate::utils::acme_dir::AcmeDir;
     use std::fs;
     #[allow(unused_imports)]
     use std::io::Write;
@@ -2857,7 +2875,8 @@ define('NONCE_SALT',       'put your unique phrase here');
     fn test_acme_registration_step_is_never_skipped_as_grouped() {
         // Its own rollback (acme.sh --remove) is not covered by removing the
         // SSL directory, so reverting SSL steps must not skip it.
-        let step = SpawnSteps::AcmeRegistration { before: None };
+        let before = EarlierRegistrations::read([]).unwrap();
+        let step = SpawnSteps::AcmeRegistration { before };
         let reverted = vec![
             SpawnSteps::CreateSSL,
             SpawnSteps::CreateSSLDirectory,
@@ -2870,9 +2889,11 @@ define('NONCE_SALT',       'put your unique phrase here');
     #[test]
     fn test_earlier_registration_is_reverted_before_the_config() {
         let dir = TempDir::new().unwrap();
-        let conf = dir.path().join("a.conf");
-        fs::write(&conf, "Le_Webroot='/srv/x'\n").unwrap();
-        let earlier = SavedWebroot::read(conf).unwrap();
+        let dirs = AcmeDir::both(dir.path(), "a.test");
+        let none = EarlierRegistrations::read(dirs.clone()).unwrap();
+        fs::create_dir(&dirs[1].path).unwrap();
+        fs::write(dirs[1].conf(), "Le_Webroot='/srv/x'\n").unwrap();
+        let earlier = EarlierRegistrations::read(dirs).unwrap();
         let steps = |before| {
             [
                 SpawnSteps::CreateNginxConfig,
@@ -2882,12 +2903,50 @@ define('NONCE_SALT',       'put your unique phrase here');
                 SpawnSteps::CreateNginxConfigWithSSL,
             ]
         };
-        let new = steps(None);
+        let new = steps(none);
         let reversed: Vec<&SpawnSteps> = new.iter().rev().collect();
         assert_eq!(rollback_order(&new), reversed);
-        let kept = steps(Some(earlier));
+        let kept = steps(earlier);
         let [config, directory, acme, ssl, https] = &kept;
         assert_eq!(rollback_order(&kept), [acme, https, ssl, directory, config]);
+    }
+
+    /// Each earlier registration is put back, whatever becomes of the other; and
+    /// what stays is named.
+    #[test]
+    fn test_revert_acme_registration_puts_every_webroot_back() {
+        for broken in [None, Some(0), Some(1)] {
+            let home = TempDir::new().unwrap();
+            let dirs = AcmeDir::both(home.path(), "a.test");
+            for (i, dir) in dirs.iter().enumerate() {
+                fs::create_dir(&dir.path).unwrap();
+                fs::write(dir.conf(), format!("Le_Webroot='/{i}'\n")).unwrap();
+            }
+            let before = EarlierRegistrations::read(dirs.clone()).unwrap();
+            for (i, dir) in dirs.iter().enumerate() {
+                let line = if broken == Some(i) {
+                    ""
+                } else {
+                    "Le_Webroot='/new'\n"
+                };
+                fs::write(dir.conf(), line).unwrap();
+            }
+            let reverted = revert_acme_registration("a.test", &before);
+            for (i, dir) in dirs.iter().enumerate().filter(|(i, _)| broken != Some(*i)) {
+                let conf = fs::read_to_string(dir.conf()).unwrap();
+                assert_eq!(conf, format!("Le_Webroot='/{i}'\n"), "{broken:?}");
+            }
+            let Some(broken) = broken else {
+                assert_eq!(reverted, Ok(()));
+                continue;
+            };
+            let (left, error) = reverted.unwrap_err();
+            assert_eq!(left, [Left::ChangedAcmeWebroot]);
+            assert!(
+                error.contains(&format!("Le_Webroot='/{broken}'")),
+                "{error}"
+            );
+        }
     }
 
     #[test]

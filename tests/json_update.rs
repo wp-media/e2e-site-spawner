@@ -666,7 +666,7 @@ fn update_ssl_as_root() {
         let undone = [("ssl_directory", false), ("acme_registration", false)];
         assert_eq!(rollback(&error), undone);
         let acme = stuck.0.path().join("acme.sh");
-        let unregister = format!("{} --remove -d {}", acme.display(), site.0);
+        let unregister = format!("{} --remove -d {} --ecc", acme.display(), site.0);
         assert_eq!(error.recovery, [unregister, remove.clone()]);
         std::fs::write(stuck.0.path().join("repaired"), "").unwrap();
         recover(&error);
@@ -701,7 +701,7 @@ fn update_ssl_as_root() {
             ]
         );
         assert_eq!(rollback(&error), [("nginx_config", true)]);
-        let unregister = format!("/usr/local/bin/acme.sh --remove -d {}", site.0);
+        let unregister = format!("/usr/local/bin/acme.sh --remove -d {} --ecc", site.0);
         let certificate = [unregister, remove];
         assert_eq!(error.recovery[..2], certificate);
         assert_eq!(error.recovery[2..], [RELOAD]);
