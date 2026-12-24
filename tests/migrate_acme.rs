@@ -475,7 +475,8 @@ fn an_edited_config_moves_once_it_has_the_lines_as_root() {
     std::fs::write(config_of(&site), &by_hand).unwrap();
     let out = migrate(&site, 0);
     assert!(out.contains("(1 changed, "), "{out}");
-    assert!(out.contains("written or edited by hand"), "{out}");
+    // Both blocks have the lines, so nobody is told to add them.
+    assert!(!out.contains('⚠'), "{out}");
     assert_eq!(config(&site), by_hand);
     assert_eq!(webroot_of(&site).as_deref(), Some(CHALLENGE_ROOT));
 }
